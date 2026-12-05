@@ -834,13 +834,14 @@ def test_main_launch_force_new_creates_despite_existing(
         assert "Pod created! ID: pod-new-2" in capsys.readouterr().out
 
 
-def test_main_launch_ignores_terminated_pod_with_same_name(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
+@pytest.mark.parametrize("inactive_status", ["TERMINATED", "EXITED", "STOPPED"])
+def test_main_launch_ignores_inactive_pod_with_same_name(
+    inactive_status: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """#441: Terminated pods with the same name do not block launching a new pod."""
+    """#441: Terminated/exited/stopped pods with the same name do not block launching a new pod."""
     tracker_file = tmp_path / "tracker.json"
     existing_pods = [
-        {"id": "pod-old-dead", "name": "monica-poc-retry", "desiredStatus": "TERMINATED", "costPerHr": 0.40}
+        {"id": "pod-old-dead", "name": "monica-poc-retry", "desiredStatus": inactive_status, "costPerHr": 0.40}
     ]
     mock_new_pod = {"id": "pod-fresh-3", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
     with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(

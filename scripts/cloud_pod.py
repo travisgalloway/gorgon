@@ -566,11 +566,11 @@ class RunPodClient:
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
 
 
-_INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED"})
+_INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED", "STOPPED"})
 
 
 def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] | None:
-    """Return the first active (non-terminated) pod matching `name`, or None (#441)."""
+    """Return the first active (non-terminated/non-stopped) pod matching `name`, or None (#441)."""
     for pod in client.get_pods():
         if pod.get("name") != name:
             continue
