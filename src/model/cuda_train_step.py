@@ -211,7 +211,20 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
     def _loss(mb) -> torch.Tensor:
         inputs, targets, mask = mb
         if getattr(model.config, "mtp_depth", 0) > 0:
-            logits, aux_logits = model.forward_with_mtp(inputs)
+            alpha = float(getattr(model.config, "mtp_soft_kl_weight", 0.0))
+            soft_kl_scales = None
+            if alpha > 0.0:
+                mask_np = np.asarray(mask, dtype=np.float32)
+                m0 = max(float(mask_np.sum()), 1.0)
+                lam = float(model.config.mtp_loss_weight)
+                K = int(model.config.mtp_depth)
+                L = mask_np.shape[1]
+                soft_kl_scales = [
+                    alpha * lam * (m0 / m_k) if (m_k := float(mask_np[:, k:].sum())) > 0.0 else 0.0
+                    for k in range(1, K + 1)
+                    if L > k
+                ]
+            logits, aux_logits = model.forward_with_mtp(inputs, soft_kl_scales=soft_kl_scales)
             V = logits.shape[-1]
             device = logits.device
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long, device=device).reshape(-1)

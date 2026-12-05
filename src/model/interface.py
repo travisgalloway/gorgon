@@ -80,9 +80,18 @@ class ModelInterface(ABC):
         )
 
     def forward_with_mtp(
-        self, token_batch: Array, seg_ids: Array = None
+        self,
+        token_batch: Array,
+        seg_ids: Array = None,
+        *,
+        soft_kl_scales: Optional[Sequence[float]] = None,
     ) -> Tuple[Array, list[Array]]:
-        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356)."""
+        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463).
+
+        When Soft-MTP KL gradient recovery is active (`config.mtp_soft_kl_weight > 0`
+        or explicit `soft_kl_scales`), straight-through hidden-state shifts cancel the
+        noisy hard-label residual without allocating extra vocab-sized logit matrices.
+        """
         raise NotImplementedError(
             f"{type(self).__name__} does not implement forward_with_mtp"
         )
