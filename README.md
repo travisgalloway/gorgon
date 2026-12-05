@@ -1,15 +1,14 @@
-# Monica — Mamba-2 Hybrid POC
+# Gorgon — SSM / Transformer MoE Hybrid Code Model
 
-A proof-of-concept **Mamba-2 hybrid** language model, developed and validated on
-**Apple Silicon with MLX**, architected behind **one hardware seam** so a successful POC
-migrates to **CUDA** for a larger run with minimal rewrite. The current program (**M12**) is a
-from-scratch, **TypeScript-first Mamba-2 hybrid Mixture-of-Experts (MoE) code model**: a mostly
-Mamba-2/SSD backbone with ~12.5% attention layers for cross-file recall and Jamba-style MoE on the
-MLPs, trained on a general multilingual Essential-Web + Stack-v2 corpus with its own byte-level
-BPE and fill-in-the-middle, at two sizes (small ~120M-active/700M-total; large "Large A"
-~700M-active/3.5B-total, sparse-upcycled from the small dense checkpoint). A **secondary axis**
-studies feeding language-server / static-analysis signal into the model. See
-[`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md) and
+A from-scratch, **SSM / Transformer Mixture-of-Experts (MoE) hybrid** code model
+architected behind **one hardware seam** supporting both **CUDA** and **MLX** backends, paired
+with a planned cross-platform **Rust agent harness**. The current program (**M12**) uses a mostly
+selective state-space (SSM) backbone with ~12.5% attention layers for cross-file recall and
+sparse MoE on the MLPs, trained on a general multilingual Essential-Web + Stack-v2 corpus with
+its own byte-level BPE and fill-in-the-middle, at two sizes (small ~120M-active/700M-total; large
+"Large A" ~700M-active/3.5B-total, sparse-upcycled from the small dense checkpoint). A **secondary
+axis** studies feeding language-server / static-analysis signal into the model during RLVR
+training. See [`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md) and
 [issue #198](https://github.com/travisgalloway/monica/issues/198).
 
 > The earlier **M10 distillation program** (distil a ~1B student from a frozen
@@ -18,9 +17,11 @@ studies feeding language-server / static-analysis signal into the model. See
 > OLMo pretrain path is complete and stays in reserve.
 
 **Usage:** [`docs/usage.md`](docs/usage.md) — end-to-end commands (install → data →
-train → serve/chat → eval). **Cloud:** [`docs/infrastructure.md`](docs/infrastructure.md)
-— running the data + training pipeline on object storage + rented GPUs (R2 + RunPod).
-**Design & rationale:** [`docs/design/`](docs/design/README.md).
+train → serve/chat → eval). **Roadmap:** [`docs/roadmap.md`](docs/roadmap.md) — full
+lifecycle (`Local Dev → Local Testing → Cloud CUDA Train → Post-Train/RLVR → Full Model & Rust Harness Test`).
+**Cloud:** [`docs/infrastructure.md`](docs/infrastructure.md) — running the data + training
+pipeline on object storage + rented GPUs (R2 + RunPod).
+**Design & rationale:** [`docs/design/`](docs/design/README.md) · **Specs:** [`openspec/`](openspec/config.yaml).
 
 > **Licensing note.** This project keeps its training corpus entirely **third-party/non-Claude**
 > (Essential-Web, Stack-v2, Wikipedia, etc.). Anthropic's Usage Policy restricts training a model
@@ -34,20 +35,20 @@ train → serve/chat → eval). **Cloud:** [`docs/infrastructure.md`](docs/infra
 
 ## TL;DR — what is this?
 
-**The model.** Monica is a small language model whose backbone is **Mamba-2**, a
-_state-space model_. Where a normal Transformer re-reads the whole conversation for every
-new word (a cost and memory footprint that grow with length), a state-space model keeps a
-small fixed-size running summary and updates it one token at a time. That means **constant
-memory per generated token and no growing KV cache** — it stays fast and cheap on a local
-Mac, even for long inputs (whole files, long reasoning traces). Pure state-space models are
-weak at _exact_ recall (copying a variable name, quoting a number), so Monica is a
-**hybrid**: it mixes in a _few_ ordinary attention layers (roughly one in eight) to recover
-precise lookup where it matters — math and code.
+**The model.** Gorgon is a small language model built on a **hybrid SSM / Transformer**
+architecture. Where a normal Transformer re-reads the whole conversation for every new word (a
+cost and memory footprint that grow with length), a state-space model keeps a small fixed-size
+running summary and updates it one token at a time. That means **constant memory per generated
+token and no growing KV cache** — it stays fast and memory-efficient on local hardware, even for
+long inputs (whole files, long reasoning traces). Pure state-space models are weak at _exact_
+recall (copying a variable name, quoting a number), so Gorgon is a **hybrid**: it mixes in a
+_few_ attention layers (roughly one in eight) to recover precise lookup where it matters — math
+and code.
 
-**How it's built.** Monica is a **code model trained from scratch**. To get strong capability
+**How it's built.** Gorgon is a **code model trained from scratch**. To get strong capability
 per parameter it uses a **Mixture-of-Experts (MoE)**: many small "expert" sub-networks of which
 only a few fire per token, so the model holds a lot of knowledge while staying cheap to run. It's
-**TypeScript-first**, trained with **fill-in-the-middle** (so it learns to complete code from both
+**multilingual across programming languages**, trained with **fill-in-the-middle** (so it learns to complete code from both
 sides, not just left-to-right), and comes in two sizes — a small rung and a larger one
 **sparse-upcycled** from it (the small dense model is grown into the big sparse one instead of
 training the big one from zero).
@@ -55,15 +56,14 @@ training the big one from zero).
 **The intended process, in order:**
 
 1. **Build the corpus + tokenizer** — a general multilingual code+text mixture (Essential-Web +
-   Stack-v2) and Monica's own byte-level BPE trained on it. The tokenizer is a **native
-   cross-platform Swift** package (`swift/`, #191/#245): Python cleans the corpus, Swift
-   tokenizes+packs it — reading the cleaned Parquet shards **directly** (#247, a minimal
-   pure-Swift reader — no `cleaned.jsonl` round trip needed).
-2. **Build the MoE architecture & harness** — load-balancing router, the CUDA MoE backend,
+   Stack-v2) and Gorgon's own byte-level BPE trained on it. Python cleans the corpus and the
+   native tokenizer packs cleaned Parquet shards directly into `uint16` binary shards.
+2. **Build the MoE architecture & harness** — load-balancing router, the CUDA and MLX backends,
    fill-in-the-middle, a length curriculum, and the evals (bits-per-byte is the primary metric).
 3. **Sweep small designs, then run** — cheaply ablate attention ratio / state size / routing,
    train the small model, then sparse-upcycle to the large one.
-4. **Run it locally** — serve it on Apple Silicon, where the constant-memory design pays off.
+4. **Run it anywhere** — serve it over the stateful HTTP/SSE seam (`CUDA` or `MLX` backends)
+   with the cross-platform Rust harness, where constant-memory SSM state pays off.
 
 Alongside this, a **secondary axis** asks whether feeding a language server's diagnostics into
 generation helps — a validated way to raise type-cleanliness, though (so far) not functional
@@ -119,43 +119,21 @@ docs/usage.md              usage guide   docs/infrastructure.md  cloud runbook  
 
 ## Status
 
-The POC core is **implemented and verified on Apple Silicon**, and the **CUDA backend is done and
-was verified on a rented A40** at M8 (full suite green on both). Note the A40 run predates the M12
-MoE work: the CUDA MoE block, fp8 experts and 8-bit optimizer paths added since have **not** been
-exercised on that hardware — see `docs/infrastructure.md`'s manual-verification checklist. The active program is **M12 — the
-from-scratch Mamba-2 hybrid MoE code model**
-([issue #198](https://github.com/travisgalloway/monica/issues/198)); the M1–M8 core was tracked in
-[issue #2](https://github.com/travisgalloway/monica/issues/2). The earlier M10 distillation program
-(#65) was **dropped 2026-07-19** (code removed #189) — design record kept as reserve under
-[`docs/reserve/`](docs/reserve/10-distillation.md).
+The POC core (M1–M9), CUDA and MLX backends, native tokenizer, and agent/sandbox pipelines are
+**code-complete and CI-verified**, with local hardware benchmarks confirming the long-context
+SSM-hybrid win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
 
-| Milestone                 | State                                                                             |
-| ------------------------- | --------------------------------------------------------------------------------- |
-| 1 Seam + MLX model        | done; MLX backend + forward/step parity verified                                  |
-| 2 Data pipeline           | done; FineWeb-Edu / Wikipedia / instruction sources, unit-tested                  |
-| 3 Minimal training loop   | done; `train_step` + loop exercised by the smoke gate                             |
-| 4 Smoke test (gate)       | passing — resume exact, eval runs                                                 |
-| 5 POC scale run           | infra done; ~1.9B-token Qwen2.5 corpus built → R2; ~205M `poc-qwen` run on RunPod; prior OLMo run hit val-ppl ~77 |
-| 6 OLMES / lm-eval         | done — loglikelihood + generative (`generate_until`) tasks                        |
-| 7 Serving + chat + rewind | done — CLI generate/chat over `SessionStore` + `RewindTree`                       |
-| 8 CUDA backend            | **done** — pure-PyTorch Mamba-2/SSD + optional mamba-ssm fast paths; A40-verified as of M8 |
-| 9 Post-training           | **done** — SFT / DPO / GRPO machinery on MLX (+ CUDA step-factory parity)         |
-| 10 Distillation           | machinery **built, then dropped** 2026-07-19 (reserve; see `docs/reserve/`)        |
-| 12 MoE code model         | **active** — MoE build **done on both backends** (#213/#214); next: corpus #252, sweep #219 |
+1. **Pre-cloud audit fixes (`#440`–`#445`):** Atomic R2 checkpoint upload order, idempotent RunPod launches, GraphQL variable binding, acyclic verifier package, and complete portable import-guard coverage.
+2. **P0/P1 Architecture & Training Upgrades ([`docs/design/21`](docs/design/21-p0-p1-training-and-quantization-upgrades.md), [`19`](docs/design/19-engram-conditional-memory.md), [`22`](docs/design/22-gdn2-phase-hybrid.md)):** GSPO + DAPO dynamic sampling for MoE RLVR, Drop-Upcycling, Global-Batch / Quantile Balancing, Polar Express + MuonClip (`QK-clip`), Engram conditional memory, Quamba2/MambaQuant W4+KV8 rotations, and an optional Phase-Rotated GDN-2 backbone ablation.
+3. **Cross-Platform Rust Harness Pivot ([`docs/design/20`](docs/design/20-cross-platform-harness.md)):** Single native Rust workspace (`harness/`) for **Linux, Windows, and macOS** (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok`) talking to pluggable stateful model servers over streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`. **`src/lsp/` stays strictly in Python RLVR training** (never shipped in the user-facing harness).
+4. **Real Cloud Pretraining & Post-Training (`#424`–`#438`):** Full 50B–70B R2 corpus packing, real multi-GPU CUDA pretraining, SFT + GSPO RLVR + DPO, and full-model E2E verification.
 
-**M12 — the active program.** A from-scratch **TypeScript-first Mamba-2 hybrid MoE code model**
-(tracker [#198](https://github.com/travisgalloway/monica/issues/198); design record
-[`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md)). The spine: own byte-level
-BPE (#191 — **done: native Swift, #245**) → Essential-Web + Stack-v2 corpus (pipeline #193 done;
-the corpus build itself is #252, the current blocker) → aux-loss-free MoE router (#213 — **done**)
-→ CUDA MoE backend (#214 — **done**) → FIM / length curriculum / evals (#215/#216/#221 — **done**)
-→ ablation sweep (#219) → small full run (#222) → sparse-upcycled large run (#223). **MoE now runs
-on both backends**: MLX keeps the dense-evaluation reference, and CUDA adds grouped-gather dispatch,
-a shared expert and a sparse-upcycle init path. Multi-GPU sharding (#271) and the `d_model`
-conflict between #200 and Large A (#272) are both **resolved**; the net-new work remaining ahead
-of the runs is the corpus (#252), plus #288 (grad_checkpoint does not compose with FSDP2, which
-blocks #223). A **secondary axis (SSI)** studies language-server / static-analysis signal:
-a validated clean-rate tool with a found functional ceiling (#225/#226/#227/#230).
+| Milestone | State |
+|---|---|
+| 1–9 Core POC, CUDA/MLX & Post-Training | **code-complete & CI-verified** (benchmarks recorded in `docs/benchmarks.md`) |
+| 10 Distillation | **dropped 2026-07-19** (code removed `#189`; reserve record in `docs/reserve/10-distillation.md`) |
+| 12 MHM Code Model & Upgrades | **active** — P0/P1 upgrades ahead of real 50B–70B cloud CUDA runs (`#430`–`#436`) |
+| 13 Cross-Platform Rust Harness | **planned** — stateful server seam + Rust `harness/` (`Linux`/`Windows`/`macOS`), retiring legacy `swift/Sources/MonicaLSP/` and Python `src/agent/` |
 
 **Reserve — M10 distillation (dropped 2026-07-19; code removed #189).** The frozen-teacher
 machinery (teacher/student-init/staged-loss modules, manifest parser, sweep table,
@@ -211,15 +189,14 @@ both are portable, the same code runs unchanged on the CUDA backend.
 ## Quickstart
 
 ```bash
-# Apple Silicon (full backend):
-pip install -e ".[dev,data,mlx]"  # the mlx extra installs only on Apple Silicon
-
-# Linux / CUDA host (training backend; runs CPU-only for conformance too):
+# Linux / CUDA host (primary training backend; runs CPU-only for conformance too):
 pip install -e ".[dev,data,cuda]"        # base CUDA backend (pure-PyTorch)
 pip install -e ".[dev,data,cuda-fast]"   # + mamba-ssm Triton scan + causal-conv1d
 
-pytest                            # Mac: full suite (MLX paths included).
-                                  # Linux: MLX-only tests skip (importorskip), not fail.
+# Optional MLX backend (supported behind the same ModelInterface seam):
+pip install -e ".[dev,data,mlx]"
+
+pytest                            # runs portable + installed backend suites (missing backends skip)
 
 # Data pipeline offline smoke (no network/tokenizer):
 python -m src.data.download --dummy --out data/raw --max-docs 2000

@@ -41,7 +41,7 @@ from typing import (
 )
 
 from src.lsp.tsc import resolve_tsc
-from src.train.verifiers import (
+from src.train.verifiers.core import (
     is_degenerate_output,
 )
 

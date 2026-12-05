@@ -8,6 +8,7 @@
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
 .claude/plans/
+.claude/audit/
 
 # Wrangler (Cloudflare CLI) local state.
 .wrangler/

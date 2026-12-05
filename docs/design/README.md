@@ -1,18 +1,18 @@
 # Design docs
 
-Why the Mamba-2 Hybrid POC is built the way it is. These files explain the **design
+Why **Gorgon** (the SSM / Transformer MoE hybrid code model) is built the way it is. These files explain the **design
 choices and their rationale** — the *what* and *why*. The POC core (M1–M7), the **CUDA
 backend (M8, A40-verified — that run predates the M12 MoE/fp8/8-bit paths, which have not
 been exercised on it)**, and the **post-training machinery (M9, SFT/DPO/GRPO)** are
 implemented and verified; the M1–M8 milestones were tracked in
 [issue #2](https://github.com/travisgalloway/monica/issues/2). The **active program is M12 — the
-from-scratch Mamba-2 hybrid MoE code model** ([issue #198](https://github.com/travisgalloway/monica/issues/198));
+from-scratch SSM / Transformer MoE hybrid code model** ([issue #198](https://github.com/travisgalloway/monica/issues/198));
 see topic 13 below. (The earlier M10 distillation program, #65, was dropped 2026-07-19 — reserve
 under [`../reserve/`](../reserve/10-distillation.md).) For the
 project overview, see the root [`README.md`](../../README.md); for end-to-end commands
 (install → data → train → serve/chat → eval) see [`../usage.md`](../usage.md), for the
 cloud (R2 + RunPod) runbook see [`../infrastructure.md`](../infrastructure.md), and for the
-local Apple-Silicon dev loop (one-command validation, small training configs) see
+local dev loop (one-command validation, small training configs) see
 [`../local-development.md`](../local-development.md).
 
 Every claim here is sourced from a docstring or config comment in the code, with a
@@ -75,6 +75,22 @@ Every claim here is sourced from a docstring or config comment in the code, with
     (Docker/Podman, #353): ephemeral container lifecycles, workspace filesystem mounting,
     resource/timeout limits, and seamless toggling between local subprocess and containerized
     execution for agent tools and RLVR verifiers.
+19. [Engram conditional memory](19-engram-conditional-memory.md) — proposed config-gated
+    (`use_engram`) $N$-gram hashed lookup memory adapted for Gorgon's Mamba-2 Hybrid MoE:
+    deterministic `uint64` multi-head prime hashing, boundary-safe `reset_mask` handling,
+    context-aware RMSNorm gating, `forward`/`step` state parity, and AdamW/Muon routing.
+20. [Cross-platform harness & stateful model seam](20-cross-platform-harness.md) — proposed
+    Linux/Windows/macOS Rust harness (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok`) decoupled
+    from pluggable stateful model servers via streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`,
+    keeping `src/lsp/` strictly in Python RLVR training.
+21. [P0 & P1 training, MoE, RLVR & quantization upgrades](21-p0-p1-training-and-quantization-upgrades.md) —
+    adopted 2025–2026 upgrades before MVP pretraining: GSPO + DAPO dynamic sampling,
+    Drop-Upcycling, Global-Batch / Quantile Balancing, Polar Express + MuonClip (`QK-clip`),
+    Engram, Quamba2/MambaQuant W4+KV8 rotations, and Soft-MTP.
+22. [Phase-rotated Gated DeltaNet-2 hybrid (Option C)](22-gdn2-phase-hybrid.md) — future
+    backbone ablation candidate fusing GDN-2's decoupled erase/write delta rule with Mamba-3's
+    complex/RoPE phase rotation and trapezoidal discretization behind a 2-mixer (`GDN-2` + `MLA`)
+    architecture.
 
 > **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/monica/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a
@@ -113,3 +129,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Native engine (M13) | **Swift + MLX, Mac-first** (B1); ggml/llama.cpp port deferred | reuses our MLX numerics/weights/quant and the native `swift/Sources/MonicaTokenizer`; parity-checkable against the Python seam at fp32 ~1e-4. Not Mac-locked (mlx-swift#320 CUDA build) but Apple Silicon first; ggml is gated on arch freeze + MoE-Mamba support and has no training path | `docs/design/14-inference-engine.md` |
 | Build method (reserve) | **distillation** from a frozen teacher — Qwen3 vocab, `Qwen/Qwen3-4B-Thinking-2507`, ~1B student | M10 program, **dropped 2026-07-19**; machinery built then pruned from the tree (#189/#248), design record kept as history | `docs/reserve/10-distillation.md` |
 | Sandboxed execution (M12) | Docker / Podman CLI with resource & timeout guards | environmental isolation for untrusted rollouts and verifiers (arXiv:2609.20804) | `src/runtime/sandbox.py`, `docs/design/18-container-sandbox.md` |
+| Live LSP vs. RLVR | **LSP strictly in RLVR training; tools for live ops** | LSP logit masking hit a flat pass@1 ceiling; removes live `tsserver`/`VocabTrie` from user-facing harness | `docs/design/12-lsp-in-the-loop.md`, `docs/design/20-cross-platform-harness.md` |
+| Cross-platform harness | **Rust workspace (`harness/`) + stateful HTTP/SSE seam** | single static binary for Linux/Windows/macOS (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok`); $O(1)$ SSM `snapshot`/`rewind` over pluggable servers | `docs/design/20-cross-platform-harness.md` |
+| P0/P1 model & training upgrades | **GSPO, Drop-Upcycling, Quantile Balancing, Polar Express + MuonClip, Engram, Quamba2 W4+KV8, Soft-MTP** | 2025–2026 drop-in upgrades adopted before the 50B–70B MVP pretraining run | `docs/design/19-engram-conditional-memory.md`, `docs/design/21-p0-p1-training-and-quantization-upgrades.md` |
+| Future backbone candidate | **Option C: Phase-Rotated GDN-2 + MLA** | 2-mixer ablation candidate (`recurrent_mixer: "gdn2"`) gated on small-rung `code_needle.py` win over Mamba-2 | `docs/design/22-gdn2-phase-hybrid.md` |

@@ -1,5 +1,7 @@
 # Containerized Execution Sandbox for Agent Tools and RLVR Verifiers (#353)
 
+> **Migration note:** `src/runtime/sandbox.py` remains active for Python RLVR verifiers; user-facing agent tool execution and cross-platform Docker/Podman/WASI sandboxing migrate to `harness/crates/monica-tools` per [20-cross-platform-harness.md](20-cross-platform-harness.md).
+
 This document describes the design and implementation of the containerized execution sandbox backend (`src/runtime/sandbox.py`, #353) for autonomous coding agent tools and Reinforcement Learning from Verifiable Rewards (RLVR) reward verifiers.
 
 ---

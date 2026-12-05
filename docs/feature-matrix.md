@@ -15,7 +15,13 @@ Status is one of `Planned`, `In progress`, `Shipped`, `Deprecated` — nothing e
 meaning *partially done*; that state lives in the per-layer columns. A capability reaches
 `Shipped` only when its full definition of done passes.
 
-Last audited 2026-09-23 (`/audit`, whole repo).
+Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-05 for POC/MVP hardware-verification clarity and planned P0/P1, corpus, and Rust harness milestones.
+
+**‡ Code-complete / simulated verification only (not yet hardware-verified on cloud GPUs).**
+Rows marked `‡` (including POC/MVP pipeline runs `#421`–`#423`) have verified code paths and
+local/simulated test coverage, but have **not** yet completed real multi-billion-token CUDA GPU
+training runs (`#430`–`#432`). They remain `In progress` or explicitly flagged with `‡` until
+real hardware checkpoints and eval artifacts are recorded.
 
 ## Data pipeline
 
@@ -34,6 +40,7 @@ Last audited 2026-09-23 (`/audit`, whole repo).
 | DATA-11 | A person can sweep vocab size against a sample | done | n/a | n/a | n/a | Shipped | #251 | design/08 |
 | DATA-12 | A person can train with FIM and a length curriculum | done | done | done | done | Shipped | #216 | design/13 |
 | DATA-13 | A person can pack repository context by import-graph topological sort | done | n/a | n/a | done | Shipped | #359 | design/13 |
+| DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | none | n/a | n/a | n/a | Planned | #469 | design/08 |
 
 ## Native tokenizer (`swift/`)
 
@@ -59,13 +66,17 @@ Last audited 2026-09-23 (`/audit`, whole repo).
 | MODEL-6 | A person can sparse-upcycle a dense checkpoint to MoE | done | n/a | n/a | n/a | Shipped | #214 | design/13 |
 | MODEL-7 | A person can size a config and estimate its train time | done | done | n/a | n/a | Shipped | — | design/07 |
 | MODEL-8 | A person can quantize a checkpoint | done | done | n/a | done | Shipped | #196 | design/14 |
-| MODEL-9 | A person can target the POC to MVP configuration matrix (100M Mac, 1B CUDA, 4B MVP) | done | done | done | done | Shipped | #272, #222, #223 | design/16 |
+| MODEL-9 | A person can target the POC to MVP configuration matrix (100M Mac, 1B CUDA, 4B MVP) ‡ | done | done | done | done | Shipped | #272, #222, #223 | design/16 |
 | MODEL-10 | A person can serve with Native FP16/BF16 and Mixed Precision W4 + KV8 | done | done | done | done | Shipped | #168 | design/16 |
 | MODEL-11 | A person can attach an auxiliary decision-critic head to a backbone's hidden states | done | done | done | n/a | Shipped | #386 | design/13 |
 | MODEL-12 | A person can configure a hybrid layer to use Multi-Head Latent Attention instead of plain MHA | done | done | done | n/a | Shipped | #355 | design/13 |
 | MODEL-13 | A person can train with sequential Multi-Token Prediction and a speculative head | done | done | done | n/a | Shipped | #356 | design/13 |
 | MODEL-14 | A person can run an architecture ablation sweep and an AR-harness ablation comparison | done | done | done | n/a | Shipped | #219, #200, #201 | design/13 |
-| MODEL-15 | A person gets a fused Metal SSD-scan/conv kernel on the MLX backend | n/a | done | n/a | n/a | In progress | #171, #443 | design/14 |
+| MODEL-15 | A person gets a fused Metal SSD-scan/conv kernel on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443 | design/14 |
+| MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) | none | none | none | n/a | Planned | #461 | design/19 |
+| MODEL-17 | A person can apply Quamba2 / MambaQuant outlier rotations for W4+KV8 quantization | none | none | none | n/a | Planned | #462 | design/21 |
+| MODEL-18 | A person can train sequential MTP heads with Soft-MTP KL gradient recovery | none | none | none | n/a | Planned | #463 | design/21 |
+| MODEL-19 | A person can benchmark the Option C Phase-Rotated Trapezoidal GDN-2 backbone vs Mamba-2 | none | none | none | n/a | Planned | #464 | design/22 |
 
 ## Training
 
@@ -82,6 +93,10 @@ Last audited 2026-09-23 (`/audit`, whole repo).
 | TRAIN-9 | A person can read structured progress from a run | done | n/a | n/a | n/a | Shipped | — | design/05 |
 | TRAIN-10 | A person can run a frozen-backbone training and calibration pipeline for the decision critic | done | n/a | n/a | n/a | Shipped | #387 | design/13 |
 | TRAIN-11 | A person can run a WSD decay-phase general-knowledge replay buffer alongside the code corpus | done | n/a | n/a | n/a | Shipped | #364 | design/05 |
+| TRAIN-12 | A person can execute the POC dense baseline tranche and sparse upcycle to Small MoE on real CUDA GPUs ‡ | done | done | done | n/a | In progress | #421, #422, #430, #431, #432 | design/16 |
+| TRAIN-13 | A person can train with Polar Express polynomial orthogonalization and MuonClip QK-clip | n/a | n/a | none | n/a | Planned | #457 | design/21 |
+| TRAIN-14 | A person can balance MoE experts with global-batch count sync and exact quantile / PID updates | none | none | none | n/a | Planned | #458 | design/21 |
+| TRAIN-15 | A person can sparse-upcycle with Drop-Upcycling partial FFN re-initialization | none | n/a | n/a | n/a | Planned | #459 | design/21 |
 
 ## Post-training
 
@@ -91,6 +106,7 @@ Last audited 2026-09-23 (`/audit`, whole repo).
 | POST-2 | A person can run DPO | done | done | done | n/a | Shipped | — | design/11 |
 | POST-3 | A person can run GRPO/RLVR against a verifier reward | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439 | design/11 |
 | POST-4 | A person can generate on-policy preference pairs | done | done | n/a | n/a | Shipped | — | design/11 |
+| POST-5 | A person can train RLVR with GSPO sequence-level ratios and DAPO dynamic sampling | none | none | none | n/a | Planned | #460 | design/21 |
 
 ## Serving
 
@@ -123,7 +139,7 @@ Last audited 2026-09-23 (`/audit`, whole repo).
 | EVAL-12 | A person can evaluate against the TS error-injection set | done | n/a | n/a | n/a | Shipped | #224 | design/15 |
 | EVAL-13 | A person can run a technical-prose and general-knowledge recall probe | done | n/a | n/a | n/a | Shipped | #363 | design/06 |
 | EVAL-14 | A person can measure a local-hardware headline metric, Mamba-2 hybrid vs a same-size transformer | done | done | n/a | n/a | Shipped | #104 | benchmarks |
-| EVAL-15 | A person can measure MoE expert specialization and routing overlap for non-code domains | done | n/a | n/a | n/a | Shipped | #365 | design/13 |
+| EVAL-15 | A person can measure MoE expert specialization and routing overlap for non-code domains ‡ | done | n/a | n/a | n/a | In progress | #365, #423 | design/13 |
 
 ## LSP / structural-signal integration
 
@@ -177,7 +193,16 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | AGENT-4 | A person can drive the agent loop with capability-adaptive planning scaffolding | done | n/a | n/a | n/a | Shipped | #352 | design/17 |
 | AGENT-5 | A person can execute agent tools and RLVR verifiers inside a containerized sandbox | done | n/a | n/a | n/a | Shipped | #353 | design/18 |
 | AGENT-6 | A person can give the agent loop native web tools (web_search, fetch_web_page) with SSRF guards | done | n/a | n/a | n/a | Shipped | #366, #367, #368 | design/17 |
-| AGENT-7 | A person can run an autonomous coding-agent benchmark harness (POC and MVP runs) | done | n/a | n/a | n/a | Shipped | #371 | design/17 |
+| AGENT-7 | A person can run an autonomous coding-agent benchmark harness (POC and MVP runs) ‡ | done | n/a | n/a | n/a | Shipped | #371 | design/17 |
+
+## Cross-platform Rust harness (`harness/`)
+
+| ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
+|----|-----------|----------|-----|------|-------|--------|-------|--------|
+| HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | none | none | none | n/a | Planned | #465 | design/20 |
+| HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows | n/a | n/a | n/a | n/a | Planned | #466 | design/20 |
+| HARNESS-3 | A person can run the standalone Rust coding agent (`gorgon-agent`) with zero live LSP coupling | n/a | n/a | n/a | n/a | Planned | #467 | design/20 |
+| HARNESS-4 | A person can run cross-platform Rust BPE tokenization and FIM/SPM packing (`gorgon-tok`) | n/a | n/a | n/a | n/a | Planned | #468 | design/20 |
 
 ## Conformance
 
