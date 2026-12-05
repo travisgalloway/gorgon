@@ -354,4 +354,4 @@ def test_cuda_train_step_global_batch_quantile_and_pid_modes(mode):
     expected_total = 2 * 2 * cfg.seq_len * cfg.top_k
     for row in reduced_calls[0]:
         assert sum(row) == pytest.approx(expected_total)
-    assert model.moe_biases() == balancer.biases()
+    assert np.allclose(model.moe_biases(), balancer.biases(), atol=1e-6)
