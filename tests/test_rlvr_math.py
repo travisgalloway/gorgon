@@ -123,3 +123,85 @@ def test_rlvr_math_hendrycks_math_e2e(tmp_path):
     assert "mean_adv" in grpo
     assert "mean_kl" in grpo
     assert grpo["mean_kl"] >= 0.0
+
+
+def test_rlvr_gspo_dapo_dr_grpo_flags_e2e(tmp_path):
+    if importlib.util.find_spec("mlx") is None and importlib.util.find_spec("torch") is None:
+        pytest.skip("test requires mlx or torch backend")
+
+    from src.model.backend import get_backend
+    from src.model.blocks import load_config
+
+    cfg_path = REPO_ROOT / "config" / "toy-mhm.yaml"
+    cfg = load_config(str(cfg_path))
+    backend = get_backend()
+    model = backend.model_cls(cfg)
+
+    init_path = tmp_path / "init.safetensors"
+    model.save(str(init_path))
+
+    problems_path = REPO_ROOT / "eval_sets" / "math" / "gsm8k.jsonl"
+    out_dir = tmp_path / "rlvr_gspo_out"
+
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "rlvr.py"),
+        "--config", str(cfg_path),
+        "--init", str(init_path),
+        "--problems", str(problems_path),
+        "--reward", "math",
+        "--use-gspo",
+        "--gspo-eps-low", "0.2",
+        "--gspo-eps-high", "0.28",
+        "--dapo-filter",
+        "--no-normalize-std",
+        "--beta", "0.02",
+        "--steps", "2",
+        "--group-size", "4",
+        "--verifier-workers", "2",
+        "--byte-fallback",
+        "--max-new-tokens", "8",
+        "--out", str(out_dir),
+    ]
+
+    res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT))
+    assert res.returncode == 0, f"rlvr gspo failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    telemetry = json.loads((out_dir / "telemetry.json").read_text(encoding="utf-8"))
+    grpo = telemetry["grpo"]
+    assert grpo["use_gspo"] is True
+    assert grpo["dapo_filter"] is True
+    assert grpo["normalize_std"] is False
+    # Untrained toy model with 8 tokens scores 0 on every rollout -> both steps skipped by DAPO filter
+    assert grpo["n_skipped_zero_var"] == 2
+
+    # Second run without --dapo-filter exercises the actual GSPO + KL update path end-to-end
+    out_dir_update = tmp_path / "rlvr_gspo_update_out"
+    cmd_update = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "rlvr.py"),
+        "--config", str(cfg_path),
+        "--init", str(init_path),
+        "--problems", str(problems_path),
+        "--reward", "math",
+        "--use-gspo",
+        "--gspo-eps-low", "0.2",
+        "--gspo-eps-high", "0.28",
+        "--no-dapo-filter",
+        "--no-normalize-std",
+        "--beta", "0.02",
+        "--track-kl",
+        "--steps", "1",
+        "--group-size", "4",
+        "--verifier-workers", "2",
+        "--byte-fallback",
+        "--max-new-tokens", "8",
+        "--out", str(out_dir_update),
+    ]
+    res_up = subprocess.run(cmd_update, capture_output=True, text=True, cwd=str(REPO_ROOT))
+    assert res_up.returncode == 0, f"rlvr gspo update failed:\nSTDOUT:\n{res_up.stdout}\nSTDERR:\n{res_up.stderr}"
+    grpo_up = json.loads((out_dir_update / "telemetry.json").read_text(encoding="utf-8"))["grpo"]
+    assert grpo_up["use_gspo"] is True
+    assert grpo_up["dapo_filter"] is False
+    assert grpo_up["n_skipped_zero_var"] == 0
+    assert grpo_up["mean_kl"] is not None and grpo_up["mean_kl"] >= 0.0

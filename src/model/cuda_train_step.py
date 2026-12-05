@@ -342,17 +342,27 @@ def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1
 
 def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                          scaler=None, balancer=None, load_reduce=None,
-                         beta: float = 0.0, kl_estimator: str = "schulman") -> Callable:
-    """Build a GRPO `train_step(model, micro_batches, lr) -> dict`.
+                         beta: float = 0.0, kl_estimator: str = "schulman",
+                         use_gspo: bool = False, eps_low: float = 0.2,
+                         eps_high: float = 0.28) -> Callable:
+    """Build a GRPO / GSPO `train_step(model, micro_batches, lr) -> dict`.
 
-    `micro_batches` is a list of `(inputs, targets, mask, advantages)` (or optionally
-    5-tuples with `ref_logp`): sampled rollouts (mask = 1 on the completion tokens)
-    and their group-standardized advantages (one per sequence, precomputed via
-    `train.grpo.group_advantages`). If `beta > 0.0` and `ref_logp` is provided,
-    penalizes policy divergence from the reference model via KL divergence (#103).
-    The loss is `-mean(advantage * logp) + beta * mean(kl)`.
+    `micro_batches` is a list of `(inputs, targets, mask, advantages)` (optionally
+    5-tuples with `ref_logp`, or 6-tuples `(..., ref_logp, old_logp)` for off-policy
+    GSPO where `ref_logp` may be `None`).
+    - When `use_gspo=False` (default): vanilla GRPO loss `-mean(advantage * logp) + beta * mean(kl)`.
+    - When `use_gspo=True` (#460): GSPO sequence-level length-normalized geometric mean
+      importance ratio `s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))` with asymmetric
+      `clip-higher` bounds `[1 - eps_low, 1 + eps_high]`. When `old_logp` is omitted/`None`,
+      uses `logp.detach()` (on-policy length-normalized GSPO).
     `balancer` (#213/#214) and `load_reduce` (#271) as in `make_train_step`.
     """
+    if use_gspo:
+        if not (0.0 <= eps_low < 1.0):
+            raise ValueError(f"eps_low must be in [0.0, 1.0); got {eps_low}")
+        if not (eps_high >= 0.0):
+            raise ValueError(f"eps_high must be >= 0.0; got {eps_high}")
+
     params = list(model.parameters())
 
     def _loss(mb) -> torch.Tensor:
@@ -363,7 +373,20 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
         logp = _masked_seq_logprob(model, inputs, targets, mask)     # (B,)
         adv = torch.as_tensor(np.asarray(advantages), dtype=torch.float32,
                               device=logp.device).reshape(-1)        # (B,)
-        loss = -(adv * logp).mean()
+        if use_gspo:
+            m = torch.as_tensor(np.asarray(mask), dtype=torch.float32, device=logp.device)
+            seq_lens = torch.clamp(m.sum(dim=-1), min=1.0)
+            if len(mb) > 5 and mb[5] is not None:
+                old_lp = torch.as_tensor(np.asarray(mb[5]), dtype=torch.float32,
+                                         device=logp.device).reshape(-1)
+            else:
+                old_lp = logp.detach()
+            log_ratio = torch.clamp((logp - old_lp) / seq_lens, -20.0, 20.0)
+            ratio = torch.exp(log_ratio)
+            clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
+            loss = -torch.minimum(ratio * adv, clipped * adv).mean()
+        else:
+            loss = -(adv * logp).mean()
         if beta > 0.0 and len(mb) > 4 and mb[4] is not None:
             ref_lp = torch.as_tensor(np.asarray(mb[4]), dtype=torch.float32,
                                      device=logp.device).reshape(-1)
