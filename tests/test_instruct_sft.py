@@ -102,3 +102,58 @@ def test_build_instruct_sft_with_code_records(tmp_path):
 
     tok_dir = tmp_path / "sft" / "tokenized" / "qwen25-4k"
     assert (tok_dir / "instruct.jsonl").exists()
+
+
+def test_m12_49152_tokenizer_wired_across_sft_drivers(tmp_path):
+    import json
+    from pathlib import Path
+    from src.data.reasoning_sft import build_reasoning_sft
+    from src.data.tool_sft import build_tool_sft
+    from src.data.tokenize import M12_VOCAB_SIZE, load_m12_tokenizer
+
+    vocab_file = tmp_path / "vocab-49152.json"
+    vocab_file.write_text(json.dumps({
+        "vocab": {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
+    }))
+    tok = load_m12_tokenizer(str(vocab_file))
+    assert tok.vocab_size == M12_VOCAB_SIZE == 49152
+    assert len(tok) == 49152
+
+    instruct_rows = [{
+        "messages": [{"role": "user", "content": "Say hi"}, {"role": "assistant", "content": "Hi!"}],
+        "source": "handauthored",
+        "license": "mit",
+    }]
+    m_inst = build_instruct_sft(instruct_rows, tmp_path / "inst", tokenizer="m12",
+                                model_id=str(vocab_file), seq_len=128)
+    assert m_inst["tokenizer"] == "m12"
+    assert m_inst["n_records"] == 1
+
+    reasoning_rows = [{
+        "messages": [
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "<think>2+2=4</think>\n4"},
+        ],
+        "source": "handauthored",
+        "license": "mit",
+    }]
+    m_reas = build_reasoning_sft(reasoning_rows, tmp_path / "reas", tokenizer="m12",
+                                 model_id=str(vocab_file), seq_len=128)
+    assert m_reas["tokenizer"] == "m12"
+    assert m_reas["n_masked_records"] == 1
+    packed_m = json.loads((Path(m_reas["packed_dir"]) / "manifest.json").read_text())
+    assert packed_m["dtype"] == "uint16"
+
+    tool_rows = [{
+        "messages": [
+            {"role": "system", "content": 'Tools:\n<tools>\n[{"name": "add", "parameters": {"type": "object", "properties": {"a": {"type": "number"}}}}]\n</tools>'},
+            {"role": "user", "content": "Add 1"},
+            {"role": "assistant", "content": '<tool_call>\n{"name": "add", "arguments": {"a": 1}}\n</tool_call>'},
+        ],
+        "source": "handauthored",
+        "license": "mit",
+    }]
+    m_tool = build_tool_sft(tool_rows, tmp_path / "tool", tokenizer="m12",
+                            model_id=str(vocab_file), seq_len=256)
+    assert m_tool["tokenizer"] == "m12"
+    assert m_tool["n_records"] == 1

@@ -24,16 +24,35 @@ import argparse
 import json
 from array import array
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .corpus_registry import DOMAIN_IDS, domain_id_for
 from .pack import DTYPE, typecode_for
+
+
+def _resolve_domain_id(dom: int | str | None, domain_map: Dict[str, int]) -> int:
+    if isinstance(dom, int):
+        if 0 <= dom <= 255:
+            return dom
+        raise ValueError(f"domain id out of uint8 range [0, 255]: {dom}")
+    if dom is None:
+        return DOMAIN_IDS["unknown"]
+    key = str(dom).strip().lower()
+    if key in domain_map:
+        return domain_map[key]
+    did = domain_id_for(key)
+    if key and key not in domain_map:
+        domain_map[key] = did
+    return did
 
 
 def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 8192,
                    shard_size_mb: int = 512, prefix: str = "part", tokenizer: str = "",
-                   chunk_align: int | None = None, pad_id: int = 0, dtype=DTYPE) -> dict:
+                   chunk_align: int | None = None, pad_id: int = 0, dtype=DTYPE,
+                   doc_domains: Optional[Iterable[int | str]] = None,
+                   domain_map: Optional[Dict[str, int]] = None) -> dict:
     """Pack per-document token lists into fixed `seq_len` sequences across few large shards,
     writing token `.bin` + doc-boundary `.bounds` sidecars + a `manifest.json`. The final
     partial sequence (< seq_len) is dropped. Returns the manifest dict.
@@ -68,6 +87,11 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
 
     tok_buf = array(typecode_for(dtype))   # uint16 'H' / uint32 'I' — overflow-checked
     bnd_buf = bytearray()
+    dom_buf = bytearray() if doc_domains is not None else None
+    resolved_domain_map: Dict[str, int] = dict(DOMAIN_IDS)
+    if domain_map:
+        resolved_domain_map.update(domain_map)
+    dom_iter = iter(doc_domains) if doc_domains is not None else None
     shards: List[dict] = []
     state = {"idx": 0, "docs": 0, "seqs": 0, "tokens": 0}
 
@@ -77,6 +101,8 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
         toks.tofile(out_dir / f"{name}.bin")
         del toks   # release the exported buffer before resizing tok_buf below
         (out_dir / f"{name}.bounds").write_bytes(bytes(bnd_buf[:n_tokens]))
+        if dom_buf is not None:
+            (out_dir / f"{name}.domains").write_bytes(bytes(dom_buf[:n_tokens]))
         n_seq = n_tokens // seq_len
         shards.append({"name": name, "n_sequences": n_seq, "n_tokens": n_tokens})
         state["idx"] += 1
@@ -87,8 +113,11 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
         state["docs"] += int(sum(bnd_buf[:n_tokens]))
         del tok_buf[:n_tokens]
         del bnd_buf[:n_tokens]
+        if dom_buf is not None:
+            del dom_buf[:n_tokens]
 
     for doc in token_docs:
+        raw_dom = next(dom_iter, None) if dom_iter is not None else None
         ids = list(doc)
         if not ids:
             continue
@@ -99,6 +128,9 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
         tok_buf.extend(ids)                       # OverflowError if any id exceeds the dtype
         bnd_buf.append(1)
         bnd_buf.extend(b"\x00" * (len(ids) - 1))
+        if dom_buf is not None:
+            did = _resolve_domain_id(raw_dom, resolved_domain_map)
+            dom_buf.extend(bytes([did]) * len(ids))
         while len(tok_buf) >= budget:
             emit(budget)
     # Flush remaining COMPLETE sequences; drop the final partial.
@@ -109,13 +141,18 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
     manifest = {"seq_len": seq_len, "dtype": dtype.name, "tokenizer": tokenizer,
                 "n_documents": state["docs"], "n_sequences": state["seqs"],
                 "n_tokens": state["tokens"], "shards": shards}
+    if dom_buf is not None:
+        manifest["has_domains"] = True
+        manifest["domain_map"] = resolved_domain_map
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
 
 
 def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 8192,
                 shard_size_mb: int = 512, prefix: str = "part", tokenizer: str = "",
-                chunk_align: int | None = None, pad_id: int = 0, dtype=DTYPE) -> dict:
+                chunk_align: int | None = None, pad_id: int = 0, dtype=DTYPE,
+                doc_domains: Optional[Iterable[int | str]] = None,
+                domain_map: Optional[Dict[str, int]] = None) -> dict:
     """Pack per-document token lists into fixed `seq_len` sequences such that **no document spans a
     sequence boundary** — the atomic-packing guarantee #96 needs for reasoning traces.
 
@@ -147,20 +184,28 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
 
     tok_buf = array(typecode_for(dtype))
     bnd_buf = bytearray()
+    dom_buf = bytearray() if doc_domains is not None else None
+    resolved_domain_map: Dict[str, int] = dict(DOMAIN_IDS)
+    if domain_map:
+        resolved_domain_map.update(domain_map)
+    dom_iter = iter(doc_domains) if doc_domains is not None else None
     cur: List[int] = []                 # the in-progress sequence (< seq_len until flushed)
     cur_bnd: List[int] = []
+    cur_dom: List[int] = []
     shards: List[dict] = []
     state = {"idx": 0, "docs": 0, "seqs": 0, "tokens": 0, "dropped": 0}
 
     def flush_seq() -> None:
         """Pad the in-progress sequence out to `seq_len` and append it to the shard buffers."""
-        nonlocal cur, cur_bnd
+        nonlocal cur, cur_bnd, cur_dom
         if not cur:
             return
         pad = seq_len - len(cur)
         tok_buf.extend(cur + [pad_id] * pad)         # OverflowError if any id exceeds the dtype
         bnd_buf.extend(bytes(cur_bnd) + b"\x00" * pad)
-        cur, cur_bnd = [], []
+        if dom_buf is not None:
+            dom_buf.extend(bytes(cur_dom) + b"\x00" * pad)
+        cur, cur_bnd, cur_dom = [], [], []
 
     def emit(n_tokens: int) -> None:
         name = f"{prefix}-{state['idx']:05d}"
@@ -168,6 +213,8 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
         toks.tofile(out_dir / f"{name}.bin")
         del toks
         (out_dir / f"{name}.bounds").write_bytes(bytes(bnd_buf[:n_tokens]))
+        if dom_buf is not None:
+            (out_dir / f"{name}.domains").write_bytes(bytes(dom_buf[:n_tokens]))
         n_seq = n_tokens // seq_len
         shards.append({"name": name, "n_sequences": n_seq, "n_tokens": n_tokens})
         state["idx"] += 1
@@ -176,8 +223,11 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
         state["docs"] += int(sum(bnd_buf[:n_tokens]))
         del tok_buf[:n_tokens]
         del bnd_buf[:n_tokens]
+        if dom_buf is not None:
+            del dom_buf[:n_tokens]
 
     for doc in token_docs:
+        raw_dom = next(dom_iter, None) if dom_iter is not None else None
         ids = list(doc)
         if not ids:
             continue
@@ -193,6 +243,9 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
         cur.extend(ids)
         cur_bnd.append(1)
         cur_bnd.extend([0] * (len(ids) - 1))
+        if dom_buf is not None:
+            did = _resolve_domain_id(raw_dom, resolved_domain_map)
+            cur_dom.extend([did] * len(ids))
         while len(tok_buf) >= budget:
             emit(budget)
     flush_seq()                                      # pad + keep the final partial sequence
@@ -205,8 +258,65 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
                 "n_documents": state["docs"], "n_sequences": state["seqs"],
                 "n_tokens": state["tokens"], "n_dropped_overlength": state["dropped"],
                 "shards": shards}
+    if dom_buf is not None:
+        manifest["has_domains"] = True
+        manifest["domain_map"] = resolved_domain_map
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
+
+
+def emit_domains_from_bounds(
+    out_dir,
+    doc_domains: Sequence[int | str],
+    *,
+    domain_map: Optional[Dict[str, int]] = None,
+) -> dict:
+    """Emit aligned uint8 `.domains` sidecars for existing `.bin`/`.bounds` shards (#469).
+
+    Uses each shard's `.bounds` doc-start markers (`1` at the first token of each document)
+    to assign every token position the uint8 domain ID of its owning document, and updates
+    `manifest.json` with `has_domains: true` and `domain_map`.
+    """
+    out_dir = Path(out_dir)
+    manifest_path = out_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    resolved_domain_map: Dict[str, int] = dict(DOMAIN_IDS)
+    if domain_map:
+        resolved_domain_map.update(domain_map)
+
+    resolved_arr = np.asarray(
+        [_resolve_domain_id(d, resolved_domain_map) for d in doc_domains],
+        dtype=np.uint8,
+    )
+    doc_idx = -1
+
+    for s in manifest.get("shards", []):
+        name = s["name"]
+        bnds = np.memmap(out_dir / f"{name}.bounds", dtype=np.uint8, mode="r")
+        if len(bnds) == 0:
+            (out_dir / f"{name}.domains").write_bytes(b"")
+            continue
+        if len(resolved_arr) == 0:
+            out = np.full(len(bnds), DOMAIN_IDS["unknown"], dtype=np.uint8)
+        else:
+            indices = doc_idx + np.cumsum(bnds > 0, dtype=np.int64)
+            doc_idx = int(indices[-1])
+            clipped = np.clip(indices, 0, len(resolved_arr) - 1)
+            out = resolved_arr[clipped]
+        out.tofile(out_dir / f"{name}.domains")
+
+    manifest["has_domains"] = True
+    manifest["domain_map"] = resolved_domain_map
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    return manifest
+
+
+def open_shard_domains(out_dir, name: str) -> Optional[np.memmap]:
+    """Memory-map a shard's uint8 `.domains` sidecar read-only, or None if absent (#469)."""
+    p = Path(out_dir) / f"{name}.domains"
+    if not p.exists():
+        return None
+    return np.memmap(p, dtype=np.uint8, mode="r")
 
 
 def open_shard(out_dir, name: str) -> Tuple[np.memmap, np.memmap]:

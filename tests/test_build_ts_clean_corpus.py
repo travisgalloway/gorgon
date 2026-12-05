@@ -160,3 +160,45 @@ def test_iter_jsonl_records_reads_text_and_content_fields(tmp_path):
     assert out[0].license == "mit"
     assert out[1].meta["path"] == "b.ts"
     assert all(r.lang == "typescript" for r in out)
+
+
+def test_code_syntax_and_quality_clean_accepts_import_bearing_ts_and_python_and_drops_broken(tmp_path):
+    from src.data.ts_clean import code_syntax_and_quality_clean
+
+    valid_ts = (
+        'import { Router } from "express";\n'
+        'import { ExternalType } from "@org/missing-pkg";\n'
+        'export function handle(x: ExternalType): string {\n'
+        '    return `ok: ${String(x)}`;\n'
+        '}\n'
+    )
+    broken_ts = 'export function broken(a: number { return a + 1;\n'
+    valid_py = 'import nonexistent_pkg\ndef compute(x: int) -> int:\n    return x * 2\n'
+    broken_py = 'def broken(:\n    pass\n'
+
+    records = [
+        Record(text=valid_ts, source="stack-v2", lang="typescript", license="mit", meta={"is_code": True}),
+        Record(text=broken_ts, source="stack-v2", lang="typescript", license="mit", meta={"is_code": True}),
+        Record(text=valid_py, source="stack-v2", lang="python", license="mit", meta={"is_code": True}),
+        Record(text=broken_py, source="stack-v2", lang="python", license="mit", meta={"is_code": True}),
+    ]
+    stats = CleanRateStats()
+    kept = list(code_syntax_and_quality_clean(records, stats=stats))
+    assert len(kept) == 2
+    assert stats.n_seen == 4 and stats.n_clean == 2 and stats.n_dirty == 2
+    assert {r.lang for r in kept} == {"typescript", "python"}
+
+    manifest = run_pipeline(records, tmp_path / "ast_out", threshold=0.99, use_ast_clean=True)
+    assert manifest["ast_clean_applied"] is True
+    assert manifest["tsc_clean_applied"] is False
+    assert manifest["n_cleaned_docs"] == 2
+
+
+def test_code_syntax_quality_accepts_rust_cpp_go_bash_sql_idioms():
+    from src.data.ts_clean import code_syntax_quality_ok
+
+    assert code_syntax_quality_ok("pub fn first<'a>(s: &'a str) -> &'a str { s }\n", lang="rust")
+    assert code_syntax_quality_ok("const int kMillion = 1'000'000;\nint main() { return kMillion; }\n", lang="cpp")
+    assert code_syntax_quality_ok('package main\nconst raw = `C:\\Users\\test\\`\nfunc f() {}\n', lang="go")
+    assert code_syntax_quality_ok("case \"$1\" in\n  start) echo 'starting\nnow' ;;\n  *) echo other ;;\nesac\n", lang="bash")
+    assert code_syntax_quality_ok("SELECT 'line1\nline2' AS msg FROM items WHERE id = 1;\n", lang="sql")

@@ -40,7 +40,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-11 | A person can sweep vocab size against a sample | done | n/a | n/a | n/a | Shipped | #251 | design/08 |
 | DATA-12 | A person can train with FIM and a length curriculum | done | done | done | done | Shipped | #216 | design/13 |
 | DATA-13 | A person can pack repository context by import-graph topological sort | done | n/a | n/a | done | Shipped | #359 | design/13 |
-| DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | none | n/a | n/a | n/a | Planned | #469 | design/08 |
+| DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | done | n/a | n/a | n/a | Shipped | #469 | design/08 |
 
 ## Native tokenizer (`swift/`)
 

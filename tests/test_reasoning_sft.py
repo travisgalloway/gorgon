@@ -83,3 +83,23 @@ def test_code_reasoning_trace_records_cover_algorithms_and_logic():
         assert "<think>" in assistant_content and "</think>" in assistant_content
         assert "<answer>" in assistant_content and "</answer>" in assistant_content
 
+
+def test_2026_reasoning_loaders_openthoughts3_and_openr1_math():
+    from src.data.reasoning_traces import load_openr1_math, load_openthoughts3
+
+    ot3 = list(load_openthoughts3(rows=[{
+        "conversations": [
+            {"from": "human", "value": "What is 6*7?"},
+            {"from": "gpt", "value": "<|begin_of_thought|>6*7=42<|end_of_thought|><|begin_of_solution|>42<|end_of_solution|>"},
+        ],
+    }]))
+    assert len(ot3) == 1 and ot3[0]["source"] == "openthoughts3" and ot3[0]["license"] == "apache-2.0"
+
+    r1m = list(load_openr1_math(rows=[{
+        "problem": "Solve x + 3 = 10",
+        "solution": "Subtract 3 from both sides: x = 7.",
+        "answer": "7",
+    }]))
+    assert len(r1m) == 1 and r1m[0]["source"] == "openr1_math" and r1m[0]["license"] == "apache-2.0"
+    assert "<think>" in r1m[0]["messages"][-1]["content"]
+

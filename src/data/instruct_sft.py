@@ -107,12 +107,14 @@ def _write_cleaned(rows: Iterable[dict], path: Path) -> List[dict]:
 
 
 def _load_tokenizer(tokenizer: str, model_id: Optional[str], byte_fallback: bool):
-    from .tokenize import (ByteTokenizer, load_olmo_tokenizer, load_qwen3_tokenizer,
-                           load_qwen25_tokenizer, load_starcoder2_tokenizer)
+    from .tokenize import (ByteTokenizer, load_m12_tokenizer, load_olmo_tokenizer,
+                           load_qwen3_tokenizer, load_qwen25_tokenizer,
+                           load_starcoder2_tokenizer)
     if byte_fallback:
         return ByteTokenizer()
-    loaders = {"qwen3": load_qwen3_tokenizer, "qwen25": load_qwen25_tokenizer,
-               "olmo": load_olmo_tokenizer, "starcoder2": load_starcoder2_tokenizer}
+    loaders = {"m12": load_m12_tokenizer, "qwen3": load_qwen3_tokenizer,
+               "qwen25": load_qwen25_tokenizer, "olmo": load_olmo_tokenizer,
+               "starcoder2": load_starcoder2_tokenizer}
     return loaders[tokenizer](model_id)
 
 
@@ -180,8 +182,8 @@ def main() -> None:
                     choices=tuple(_LOADERS), help="clean-license SFT sources to include")
     ap.add_argument("--out-root", type=Path, default=Path("data/shared"),
                     help="root for the shared prefix (writes <root>/sft/...)")
-    ap.add_argument("--tokenizer", choices=("qwen3", "qwen25", "olmo", "starcoder2"),
-                    default="qwen3")
+    ap.add_argument("--tokenizer", choices=("m12", "qwen3", "qwen25", "olmo", "starcoder2"),
+                    default="m12")
     ap.add_argument("--model-id", default=None)
     ap.add_argument("--byte-fallback", action="store_true", help="offline testing only")
     ap.add_argument("--seq-len", type=int, default=8192, help="tokenized-prefix dir width (qwen3-8k)")

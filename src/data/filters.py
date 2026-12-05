@@ -213,7 +213,19 @@ _SCRUBBERS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[AWS_KEY]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"), "[GITHUB_TOKEN]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[SLACK_TOKEN]"),
+    (re.compile(r"\bsk-(?:ant-[A-Za-z0-9_-]{16,}|(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,})\b"),
+     "[API_KEY]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+     "[JWT]"),
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "[EMAIL]"),
+    (re.compile(r"(?<![A-Za-z0-9_.])"
+                r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
+                r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+                r"(?![A-Za-z0-9_.])"), "[IP_ADDRESS]"),
+    (re.compile(r"(?<![A-Fa-f0-9:])"
+                r"(?:(?:[A-Fa-f0-9]{1,4}:){7}[A-Fa-f0-9]{1,4}"
+                r"|(?:[A-Fa-f0-9]{1,4}:){1,6}:(?:[A-Fa-f0-9]{1,4}:){0,5}[A-Fa-f0-9]{1,4})"
+                r"(?![A-Fa-f0-9:])"), "[IP_ADDRESS]"),
     (re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b"
                 r"(\s*[:=]\s*)(['\"]?)[A-Za-z0-9_\-./+]{12,}\3"),
      r"\1\2[REDACTED]"),

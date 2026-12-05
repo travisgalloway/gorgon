@@ -135,3 +135,160 @@ def test_packed_loader_undersized_shard_diagnostic(tmp_path):
     assert "too small for one chunk: 10 tokens < stride 65" in err
     assert "(seq_len=64 + 1)" in err
 
+
+def test_stage_a_and_stage_b_blends_and_domains_sidecars(tmp_path):
+    """Verify 2026 Stage A (Base) & Stage B (WSD Anneal) weighted blends + .domains sidecars (#469)."""
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.datatrove_pipeline import build_stage_blend_records, build_stage_shards
+    from src.data.dedup import Decontaminator
+    from src.data.shard import open_shard, open_shard_domains
+
+    base_fixtures = {
+        "stack-edu": [
+            {"text": "export function add(a: number, b: number): number {\n  return a + b;\n}\n" * 4, "lang": "typescript", "license": "mit"},
+        ] * 4,
+        "fineweb-v1.4": [
+            {"text": "Modern distributed systems rely on deterministic consensus protocols and durable storage engines to maintain strong consistency across regions. " * 4, "lang": "en", "license": "odc-by"},
+        ] * 4,
+        "finemath": [
+            {"text": "Theorem: For every prime number p greater than two, p squared minus one is divisible by twenty four. Proof by modular arithmetic over integers. " * 4, "lang": "en", "license": "odc-by"},
+        ] * 4,
+        "official-docs": [
+            {"text": "TypeScript interfaces describe object shapes and support structural subtyping across modules and declaration files in large repositories. " * 4, "lang": "en", "license": "mit"},
+        ] * 4,
+    }
+
+    anneal_fixtures = {
+        "stack-edu-anneal": [
+            {"text": "def binary_search(arr: list[int], target: int) -> int:\n    lo, hi = 0, len(arr) - 1\n    return lo\n" * 4, "lang": "python", "license": "mit"},
+        ] * 4,
+        "fineweb-edu-anneal": [
+            {"text": "Compiler optimization passes transform abstract syntax trees into static single assignment intermediate representations for register allocation. " * 4, "lang": "en", "license": "odc-by"},
+        ] * 4,
+        "openr1-math-220k": [
+            {"problem": "Compute the sum of the first ten positive integers and verify with Gauss formula.", "solution": "Using n(n+1)/2 with n=10 gives 55 as the exact sum of the first ten positive integers. " * 3, "lang": "en", "license": "apache-2.0"},
+        ] * 4,
+        "opencodeinstruct": [
+            {"messages": [{"role": "user", "content": "Write a TypeScript clamp helper."}, {"role": "assistant", "content": "export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v)); " * 3}], "lang": "en", "license": "cc-by-4.0"},
+        ] * 4,
+    }
+
+    base_recs = list(build_stage_blend_records("base", rows_by_source=base_fixtures, seed=7))
+    assert len(base_recs) == 16
+    assert {r.meta["domain"] for r in base_recs} == {"code", "web_prose", "math_reasoning", "official_docs"}
+
+    decon = Decontaminator.from_texts(["forbidden benchmark prompt text that should never appear in any training shard"])
+    m_base = build_stage_shards("base", tmp_path / "base_shards", rows_by_source=base_fixtures, decontaminator=decon, seq_len=64)
+    m_anneal = build_stage_shards("anneal", tmp_path / "anneal_shards", rows_by_source=anneal_fixtures, decontaminator=decon, seq_len=64)
+
+    for stage_name, m, sdir in (("base", m_base, tmp_path / "base_shards"), ("anneal", m_anneal, tmp_path / "anneal_shards")):
+        assert m["stage"] == stage_name
+        assert m["has_domains"] is True
+        assert m["dropped_decontam"] == 0
+        assert m["n_tokens"] > 0
+        shard_name = m["shards"][0]["name"]
+        toks, bnds = open_shard(sdir, shard_name)
+        doms = open_shard_domains(sdir, shard_name)
+        assert doms is not None
+        assert len(doms) == len(toks) == len(bnds)
+        assert doms.dtype == np.uint8
+        assert set(int(x) for x in doms).issubset(set(DOMAIN_IDS.values()))
+
+
+def test_2026_rlvr_sources_and_docker_only_swe_task_extraction():
+    import pytest
+    from src.data.rlvr_sources import (
+        iter_rlvr_sources,
+        load_dapo_math_17k,
+        load_deepcoder_preview,
+        load_deepscaler_preview,
+        load_swe_rebench_tasks,
+        load_swe_smith_tasks,
+        load_verifiable_coding_problems,
+    )
+
+    dc = list(load_deepcoder_preview(rows=[{"id": "dc1", "prompt": "Sort a list", "tests": "assert sort([2,1])==[1,2]"}]))
+    assert len(dc) == 1 and dc[0]["source"] == "deepcoder" and dc[0]["license"] == "mit"
+
+    vcp = list(load_verifiable_coding_problems(rows=[{"id": "v1", "prompt": "Find GCD", "verification_info": {"fn": "gcd"}}]))
+    assert len(vcp) == 1 and vcp[0]["source"] == "verifiable_coding" and vcp[0]["license"] == "apache-2.0"
+
+    dapo = list(load_dapo_math_17k(rows=[{"id": "m1", "prompt": "2+2?", "reward_model": {"ground_truth": "4"}}]))
+    assert len(dapo) == 1 and dapo[0]["answer"] == "4" and dapo[0]["domain"] == "math"
+
+    ds = list(load_deepscaler_preview(rows=[{"id": "m2", "problem": "3*5?", "answer": "15"}]))
+    assert len(ds) == 1 and ds[0]["answer"] == "15"
+
+    # Docker-only SWE task environments must strip trajectories by default and reject in strict mode.
+    raw_swe = {
+        "instance_id": "swe-1",
+        "problem_statement": "Fix null pointer in parser",
+        "repo": "acme/parser",
+        "base_commit": "abc123",
+        "image_name": "swebench/acme-parser:latest",
+        "test_patch": "diff --git a/test.py b/test.py",
+        "FAIL_TO_PASS": ["test_null"],
+        "trajectory": [{"role": "assistant", "content": "Claude rollout"}],
+        "model_patch": "forbidden patch",
+    }
+    smith = list(load_swe_smith_tasks(rows=[raw_swe]))
+    assert len(smith) == 1 and smith[0]["docker_only"] is True
+    assert "trajectory" not in smith[0] and "model_patch" not in smith[0]
+
+    rebench = list(load_swe_rebench_tasks(rows=[raw_swe]))
+    assert len(rebench) == 1 and "trajectory" not in rebench[0]
+
+    with pytest.raises(ValueError, match="forbidden trajectory fields"):
+        list(load_swe_smith_tasks(rows=[raw_swe], strict_reject_trajectories=True))
+
+    # Hard-excluded trajectory datasets must be rejected immediately.
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(iter_rlvr_sources(["SWE-bench/SWE-smith-trajectories"]))
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(iter_rlvr_sources(["SWE-Gym"]))
+
+
+def test_e2e_sample_base_and_anneal_with_real_decontam_blocklist(tmp_path):
+    """End-to-end sample slice: Base + WSD Anneal shards with .domains and zero decontam overlap (#469)."""
+    from pathlib import Path
+    from src.data.datatrove_pipeline import build_stage_shards
+    from src.data.dedup import Decontaminator
+    from src.data.shard import open_shard, open_shard_domains
+
+    blocklist_path = Path(__file__).resolve().parents[1] / "eval_sets/decontam/blocklist.txt"
+    block_lines = [ln.strip() for ln in blocklist_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(block_lines) > 400
+    decon = Decontaminator.from_texts(block_lines)
+
+    planted_contam = block_lines[0]
+    base_rows = {
+        "stack-edu": [
+            {"text": "export function clampValue(v: number, lo: number, hi: number): number {\n  return Math.min(hi, Math.max(lo, v));\n}\n" * 4, "lang": "typescript", "license": "mit"},
+        ] * 3,
+        "fineweb-v1.4": [
+            {"text": "Deterministic sharded storage engines separate durable cleaned corpora from tokenizer-specific packed binary views for rapid iteration. " * 4, "lang": "en", "license": "odc-by"},
+            {"text": planted_contam + " extra padding words for length checks " * 4, "lang": "en", "license": "odc-by"},
+        ],
+    }
+    anneal_rows = {
+        "stack-edu-anneal": [
+            {"text": "def fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n" * 4, "lang": "python", "license": "mit"},
+        ] * 3,
+        "openr1-math-220k": [
+            {"problem": "Compute the product of the first four primes.", "solution": "2 * 3 * 5 * 7 = 210 by direct integer multiplication. " * 4, "lang": "en", "license": "apache-2.0"},
+        ] * 2,
+    }
+
+    m_base = build_stage_shards("base", tmp_path / "base", rows_by_source=base_rows, decontaminator=decon, seq_len=64)
+    m_anneal = build_stage_shards("anneal", tmp_path / "anneal", rows_by_source=anneal_rows, decontaminator=decon, seq_len=64)
+
+    assert m_base["dropped_decontam"] == 1
+    assert m_anneal["dropped_decontam"] == 0
+    for m, sdir in ((m_base, tmp_path / "base"), (m_anneal, tmp_path / "anneal")):
+        assert m["has_domains"] is True
+        assert m["n_tokens"] > 0
+        s = m["shards"][0]["name"]
+        toks, bnds = open_shard(sdir, s)
+        doms = open_shard_domains(sdir, s)
+        assert doms is not None and len(doms) == len(toks) == len(bnds)
+

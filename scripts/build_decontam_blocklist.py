@@ -44,6 +44,8 @@ _BUILTIN: Dict[str, Tuple[Path, Tuple[str, ...]]] = {
                      ("prompt", "tests")),
     "code_recall": (REPO_ROOT / "eval_sets/code_recall/fixture_repo.jsonl", ("text",)),
     "code_needle": (REPO_ROOT / "eval_sets/code_needle/haystack.jsonl", ("text",)),
+    "gsm8k": (REPO_ROOT / "eval_sets/math/gsm8k.jsonl", ("prompt", "answer")),
+    "math": (REPO_ROOT / "eval_sets/math/math.jsonl", ("prompt", "answer")),
 }
 
 

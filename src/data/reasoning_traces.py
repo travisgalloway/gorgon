@@ -19,15 +19,15 @@ from __future__ import annotations
 
 from typing import Iterable, Iterator, List, Optional
 
+from .corpus_registry import assert_dataset_allowed
+
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 ANSWER_OPEN, ANSWER_CLOSE = "<answer>", "</answer>"
 
 # Source -> license (clean-license accounting; MoT is ODC-BY / Apache-mixed, flagged).
-# "openthoughts" is tentatively apache-2.0 (open-thoughts/OpenThoughts-114k's card at plan time);
-# verify against the live dataset card before the real build. "openthoughts2" (OpenThoughts2-1M,
-# which supersets 114k -- confirmed apache-2.0 on its own card, #65 corpus-extension session).
 SOURCE_LICENSES = {"mot": "odc-by", "topup": "generated", "handauthored": "cc0",
                    "openthoughts": "apache-2.0", "openthoughts2": "apache-2.0",
+                   "openthoughts3": "apache-2.0", "openr1_math": "apache-2.0",
                    "code_reasoning": "cc0"}
 
 
@@ -227,6 +227,58 @@ def code_reasoning_trace_records(max_examples: Optional[int] = None) -> Iterator
         yield trace_to_messages(question, reasoning, answer, source="code_reasoning")
 
 
+def load_openthoughts3(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `open-thoughts/OpenThoughts3-1.2M` (QwQ-32B, Apache-2.0) traces (#469)."""
+    dataset = "open-thoughts/OpenThoughts3-1.2M"
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        rec = openthoughts_row_to_messages(row, source="openthoughts3")
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_openr1_math(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `open-r1/OpenR1-Math-220k` (Apache-2.0) math reasoning traces (#469)."""
+    dataset = "open-r1/OpenR1-Math-220k"
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        rec = mot_row_to_messages(row, source="openr1_math")
+        if rec is None:
+            q = (row.get("problem") or row.get("question") or "").strip()
+            sol = (row.get("solution") or "").strip()
+            ans = (row.get("answer") or sol).strip()
+            if q and sol:
+                rec = trace_to_messages(q, sol, ans, source="openr1_math")
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
 # --------------------------------------------------------------------------- #
 # Aggregator
 # --------------------------------------------------------------------------- #
@@ -236,14 +288,16 @@ _LOADERS = {
     "mot": lambda n: load_mixture_of_thoughts(max_examples=n),
     "openthoughts": lambda n: load_openthoughts(max_examples=n),
     "openthoughts2": lambda n: load_openthoughts2(max_examples=n),
+    "openthoughts3": lambda n: load_openthoughts3(max_examples=n),
+    "openr1_math": lambda n: load_openr1_math(max_examples=n),
 }
 
 
 def iter_reasoning_traces(sources: Iterable[str],
                           max_per_source: Optional[int] = None) -> Iterator[dict]:
-    """Concatenate tagged trace rows from the named sources (`handauthored` / `mot` /
-    `openthoughts` / `openthoughts2`)."""
+    """Concatenate tagged trace rows from the named sources."""
     for name in sources:
+        assert_dataset_allowed(name)
         if name not in _LOADERS:
             raise ValueError(f"unknown reasoning source {name!r} (have {sorted(_LOADERS)})")
         yield from _LOADERS[name](max_per_source)

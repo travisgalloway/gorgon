@@ -302,8 +302,45 @@ def normalize_mceval(row: dict) -> dict:
                        "entry_point": row.get("entry_point"), "level": row.get("level")})
 
 
+def normalize_livecodebench(row: dict) -> dict:
+    """`livecodebench/code_generation_lite`: competitive programming tasks (#469)."""
+    _require(row, "livecodebench", "question_id", "question_content")
+    return _norm(
+        "livecodebench",
+        id=row["question_id"],
+        kind="completion",
+        prompt=row["question_content"],
+        suffix=None,
+        answer=row.get("starter_code"),
+        meta={
+            "title": row.get("question_title"),
+            "difficulty": row.get("difficulty"),
+            "platform": row.get("platform"),
+        },
+    )
+
+
+def normalize_multi_swe_bench(row: dict) -> dict:
+    """`ByteDance-Seed/Multi-SWE-bench`: multilingual SWE issue benchmark (strictly held-out, #469)."""
+    _require(row, "multi-swe-bench", "instance_id", "problem_statement")
+    return _norm(
+        "multi-swe-bench",
+        id=row["instance_id"],
+        kind="cross_file",
+        prompt=row["problem_statement"],
+        suffix=None,
+        answer=None,
+        meta={
+            "repo": row.get("repo"),
+            "language": row.get("language"),
+            "base_commit": row.get("base_commit"),
+        },
+    )
+
+
 #: How every SHA below was obtained, echoed into the notes so the method travels with the pin.
 _CONFIRMED = "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20"
+_CONFIRMED_2026_12 = "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-12-05"
 
 EXTERNAL_SETS: Dict[str, ExternalSet] = {
     spec.name: spec for spec in (
@@ -380,6 +417,22 @@ EXTERNAL_SETS: Dict[str, ExternalSet] = {
                  "is the completion-from-docstring config; `completion` is a separate "
                  "FIM-style config with a different schema. Adapter rewritten: there is no "
                  "`language` column, so it is derived from task_id.",
+        ),
+        ExternalSet(
+            name="livecodebench", hf_repo="livecodebench/code_generation_lite", config=None,
+            split="test", revision="0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+            kind="completion", fixture=FIXTURE_ROOT / "livecodebench/fixture.jsonl",
+            normalize=normalize_livecodebench, repo_verified=True,
+            note=f"{_CONFIRMED_2026_12}. Added in #469 so LiveCodeBench coding tasks are "
+                 "included in the decontamination blocklist and held-out evaluation suite.",
+        ),
+        ExternalSet(
+            name="multi-swe-bench", hf_repo="ByteDance-Seed/Multi-SWE-bench", config=None,
+            split="test", revision="56ff018c04a38e27ada1e9d0a6d5839a51f88f0d",
+            kind="cross_file", fixture=FIXTURE_ROOT / "multi-swe-bench/fixture.jsonl",
+            normalize=normalize_multi_swe_bench, repo_verified=True,
+            note=f"{_CONFIRMED_2026_12}. Added in #469; kept strictly held out in the "
+                 "decontamination blocklist and eval suite (never used for RLVR training).",
         ),
     )
 }

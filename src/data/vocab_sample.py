@@ -39,7 +39,10 @@ from .stack_v2 import download_contents
 
 #: HF repo paths. Opened file-by-file rather than through ``load_dataset`` (see module docstring).
 ESSENTIAL_WEB_REPO = "datasets/EssentialAI/essential-web-v1.0"
-ESSENTIAL_WEB_DIR = f"{ESSENTIAL_WEB_REPO}/data/crawl=CC-MAIN-2013-20"
+ESSENTIAL_WEB_DATA_ROOT = f"{ESSENTIAL_WEB_REPO}/data"
+#: Unpinned from single 2013 crawl (`crawl=CC-MAIN-2013-20`) to full 2013-2024 taxonomy root (#469).
+ESSENTIAL_WEB_DIR = ESSENTIAL_WEB_DATA_ROOT
+ESSENTIAL_WEB_CRAWL_YEARS: tuple[int, ...] = tuple(range(2013, 2025))
 STACK_V2_REPO = "datasets/bigcode/the-stack-v2-dedup"
 
 #: Metadata pre-filter bounds. Below ``MIN_FILE_BYTES`` a file is mostly a stub/licence header
@@ -140,31 +143,148 @@ def _list_parquet(directory: str) -> List[str]:
     return sorted(p for p in fs.ls(directory, detail=False) if p.endswith(".parquet"))
 
 
+def _list_entries(directory: str) -> List[str]:
+    """Sorted directory entries under an HF repo directory."""
+    import fsspec
+
+    fs = fsspec.filesystem("hf")
+    return sorted(fs.ls(directory, detail=False))
+
+
+def _crawl_year_from_path(path: str) -> Optional[int]:
+    """Extract YYYY from a ``crawl=CC-MAIN-YYYY-WW`` path segment, or None."""
+    for part in str(path).split("/"):
+        if part.startswith("crawl=CC-MAIN-"):
+            rest = part[len("crawl=CC-MAIN-"):]
+            year_str = rest.split("-", 1)[0]
+            if year_str.isdigit():
+                return int(year_str)
+    return None
+
+
+def list_essential_web_files(
+    *,
+    crawls: Optional[Sequence[str]] = None,
+    years: Sequence[int] = ESSENTIAL_WEB_CRAWL_YEARS,
+    max_files: Optional[int] = None,
+    list_dir: Optional[Callable[[str], List[str]]] = None,
+) -> List[str]:
+    """Discover Essential-Web parquet shards across multi-crawl 2013-2024 directories (#469).
+
+    Interleaves shards round-robin across matching crawls so bounded reads (`max_files`)
+    sample across the 2013-2024 crawl range instead of pinning to a single 2013 crawl.
+    """
+    lister = list_dir or _list_entries
+    entries = sorted(lister(ESSENTIAL_WEB_DATA_ROOT))
+    crawl_dirs = [e for e in entries if "crawl=CC-MAIN-" in e]
+
+    if crawls:
+        wanted = {c.strip() for c in crawls if c.strip()}
+        crawl_dirs = [d for d in crawl_dirs if any(w in d for w in wanted)]
+    elif years:
+        year_set = set(years)
+        crawl_dirs = [d for d in crawl_dirs if _crawl_year_from_path(d) in year_set]
+
+    if not crawl_dirs:
+        # Flat directory fallback (e.g. local/mocked layout with parquet directly under root).
+        flat = [p for p in entries if p.endswith(".parquet")]
+        return flat[:max_files] if max_files is not None else flat
+
+    per_crawl: List[List[str]] = []
+    for cdir in crawl_dirs:
+        shards = sorted(p for p in lister(cdir) if p.endswith(".parquet"))
+        if shards:
+            per_crawl.append(shards)
+
+    out: List[str] = []
+    idx = 0
+    while per_crawl:
+        next_round = []
+        for shards in per_crawl:
+            if idx < len(shards):
+                out.append(shards[idx])
+                if max_files is not None and len(out) >= max_files:
+                    return out
+                if idx + 1 < len(shards):
+                    next_round.append(shards)
+        per_crawl = next_round
+        idx += 1
+    return out
+
+
+def _matches_taxonomy(row: Dict[str, Any], wanted: Optional[frozenset[str]]) -> bool:
+    """Return True if a row matches any requested Essential-Web taxonomy category."""
+    if not wanted:
+        return True
+    for col in ("eai_taxonomy", "taxonomy", "category", "categories", "domain"):
+        val = row.get(col)
+        if not val:
+            continue
+        if isinstance(val, str):
+            if val.strip().lower() in wanted:
+                return True
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                if str(k).strip().lower() in wanted and v:
+                    return True
+                if isinstance(v, str) and v.strip().lower() in wanted:
+                    return True
+        elif isinstance(val, (list, tuple, set)):
+            if any(str(x).strip().lower() in wanted for x in val):
+                return True
+    return False
+
+
 def iter_essential_web(target_bytes: int, *, files: Optional[Sequence[str]] = None,
                        batch_rows: int = 1000,
                        open_parquet: Optional[Callable[[str], Any]] = None,
+                       crawls: Optional[Sequence[str]] = None,
+                       taxonomy_categories: Optional[Sequence[str]] = None,
+                       list_dir: Optional[Callable[[str], List[str]]] = None,
                        ) -> Iterator[str]:
-    """Yield Essential-Web documents in parquet row order until ``target_bytes`` is reached.
+    """Yield Essential-Web documents across multi-crawl 2013-2024 shards until ``target_bytes``.
 
-    ``files`` defaults to the first shards of one crawl; ``open_parquet`` is injected by tests.
-    Row order from a fixed starting file makes the sample reproducible.
+    ``files`` overrides crawl discovery; ``open_parquet`` and ``list_dir`` are injected by tests.
+    When ``taxonomy_categories`` is given, only rows matching those taxonomy labels are yielded.
     """
     opener = open_parquet or _hf_parquet
-    paths = list(files) if files else [
-        f"{ESSENTIAL_WEB_DIR}/train-{i:05d}-of-04233.parquet" for i in range(4)]
+    paths = list(files) if files else list_essential_web_files(
+        crawls=crawls, max_files=16, list_dir=list_dir,
+    )
+    wanted = frozenset(c.strip().lower() for c in taxonomy_categories if c.strip()) if taxonomy_categories else None
     total = 0
     for path in paths:
         if total >= target_bytes:
             return
         pf = opener(path)
-        for batch in pf.iter_batches(batch_size=batch_rows, columns=["text"]):
-            for text in batch.column("text").to_pylist():
-                if not text:
-                    continue
-                total += len(text.encode("utf-8"))
-                yield text
-                if total >= target_bytes:
-                    return
+        cols = ["text"]
+        if wanted:
+            schema_names = getattr(getattr(pf, "schema", None), "names", None)
+            if schema_names is not None:
+                cols = [c for c in ("text", "eai_taxonomy", "taxonomy", "category", "categories", "domain") if c in schema_names]
+            else:
+                cols = None
+        for batch in pf.iter_batches(batch_size=batch_rows, columns=cols):
+            if wanted:
+                rows_iter = batch.to_pylist()
+                for row in rows_iter:
+                    if not _matches_taxonomy(row, wanted):
+                        continue
+                    text = row.get("text")
+                    if not text:
+                        continue
+                    total += len(text.encode("utf-8"))
+                    yield text
+                    if total >= target_bytes:
+                        return
+            else:
+                for text in batch.column("text").to_pylist():
+                    if not text:
+                        continue
+                    total += len(text.encode("utf-8"))
+                    yield text
+                    if total >= target_bytes:
+                        return
 
 
 def iter_stack_v2_metadata(lang_dir: str, *, batch_rows: int = 2000,

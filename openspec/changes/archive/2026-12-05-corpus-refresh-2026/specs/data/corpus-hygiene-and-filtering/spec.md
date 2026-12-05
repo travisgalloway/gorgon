@@ -1,0 +1,55 @@
+# Spec Delta
+
+## Purpose
+
+Enforces clean-license and non-Claude dataset hygiene, syntax-aware code quality filtering, secret and PII redaction, and multi-benchmark evaluation decontamination across all corpus preparation stages.
+
+## ADDED Requirements
+
+### Requirement: Hard-Exclusion Enforcement for Contaminated and Restricted Datasets
+The corpus pipeline SHALL reject any dataset identifier belonging to the hard-exclusion list for Claude-contaminated trajectories or license-restricted/non-commercial splits before reading or downloading data.
+
+#### Scenario: Claude-contaminated trajectory dataset is requested
+- **WHEN** a caller requests ingestion of `SWE-bench/SWE-smith-trajectories`, `SWE-Gym` trajectories, or `R2E-Gym` trajectories
+- **THEN** the pipeline MUST raise a validation error identifying the dataset as excluded due to Claude-generated trajectory contamination and MUST NOT yield any records
+
+#### Scenario: License-restricted or non-commercial split is requested
+- **WHEN** a caller requests ingestion of `allenai/llama-3.1-tulu-3-8b-preference-mixture`, `allenai/tulu-3-sft-mixture`, `facebook/natural_reasoning`, `LogiQA 2.0`, `nvidia/Nemotron-CC-v2`, or `nvidia/Nemotron-CC-Math-v1`
+- **THEN** the pipeline MUST raise a validation error identifying the dataset as excluded due to license restrictions and MUST NOT yield any records
+
+#### Scenario: Clean-license dataset passes exclusion check
+- **WHEN** a caller requests ingestion of an approved clean-license dataset such as `HuggingFaceTB/stack-edu` or `nvidia/OpenCodeInstruct`
+- **THEN** the hard-exclusion check succeeds and allows dataset reading to proceed
+
+### Requirement: AST Syntax-Parse and Code Quality Filtering
+The code cleaning filter SHALL validate source files using syntax parsing and structural code quality heuristics rather than isolated-file TypeScript compiler diagnostics.
+
+#### Scenario: Valid source file with unresolved external imports passes
+- **WHEN** a syntactically valid TypeScript or Python file containing external module imports is passed through the code cleaning filter
+- **THEN** the filter MUST retain the file and increment the clean record count
+
+#### Scenario: Syntactically broken or degenerate code file is dropped
+- **WHEN** a code file with unbalanced delimiters, unparseable syntax, or degenerate line/token structure is passed through the code cleaning filter
+- **THEN** the filter MUST drop the file and increment the dirty record count
+
+### Requirement: Expanded Secret and PII Scrubbing
+The secret scrubber SHALL redact IPv4 and IPv6 addresses, JSON Web Tokens, and `sk-` / `sk-ant-` API keys in addition to private keys, cloud credentials, tokens, and email addresses.
+
+#### Scenario: Secrets and PII are redacted with redaction counts recorded
+- **WHEN** a document contains an IPv4 address, a JWT bearer token, an `sk-` API key, or an `sk-ant-` API key
+- **THEN** the scrubber MUST replace each matched value with its corresponding redaction placeholder and record the total redaction count in document metadata
+
+#### Scenario: Benign code and version numbers are preserved
+- **WHEN** a document contains ordinary source code, semantic version numbers, or non-secret identifiers
+- **THEN** the scrubber MUST leave the document text unmodified and report zero redactions
+
+### Requirement: Multi-Benchmark Decontamination Blocklist
+The decontamination blocklist builder SHALL populate a deterministic, sorted blocklist and provenance manifest covering HumanEval, MBPP, LiveCodeBench, RepoBench, Multi-SWE-bench, GSM8K, and MATH benchmarks.
+
+#### Scenario: Offline blocklist build is deterministic and complete
+- **WHEN** the decontamination blocklist builder runs in offline mode without network access
+- **THEN** it MUST produce a non-empty sorted blocklist file and a companion manifest containing per-source counts and a reproducible SHA-256 digest covering all required benchmark suites
+
+#### Scenario: Contaminated training document is dropped during corpus build
+- **WHEN** a training document shares a 13-gram or 7-gram overlap with an entry in the rebuilt decontamination blocklist
+- **THEN** the decontamination filter MUST drop the document and record the drop in pipeline statistics

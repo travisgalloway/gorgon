@@ -428,3 +428,63 @@ def test_run_pretokenization_end_to_end(tmp_path):
         assert "export interface MatrixTransform2D {" in ts_clean_record["text"]
     else:
         assert "MatrixTransform2D" in ts_clean_record["text"]
+
+
+def test_stage_a_and_stage_b_blends_and_domains_sidecars(tmp_path):
+    """Verify 2026 Stage A (Base) & Stage B (WSD Anneal) weighted blends + .domains sidecars (#469)."""
+    import numpy as np
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.datatrove_pipeline import build_stage_blend_records, build_stage_shards
+    from src.data.dedup import Decontaminator
+    from src.data.shard import open_shard, open_shard_domains
+
+    base_fixtures = {
+        "stack-edu": [
+            {"text": "export function add(a: number, b: number): number {\n  return a + b;\n}\n" * 4, "lang": "typescript", "license": "mit"},
+        ] * 4,
+        "fineweb-v1.4": [
+            {"text": "Modern distributed systems rely on deterministic consensus protocols and durable storage engines to maintain strong consistency across regions. " * 4, "lang": "en", "license": "odc-by"},
+        ] * 4,
+        "finemath": [
+            {"text": "Theorem: For every prime number p greater than two, p squared minus one is divisible by twenty four. Proof by modular arithmetic over integers. " * 4, "lang": "en", "license": "odc-by"},
+        ] * 4,
+        "official-docs": [
+            {"text": "TypeScript interfaces describe object shapes and support structural subtyping across modules and declaration files in large repositories. " * 4, "lang": "en", "license": "mit"},
+        ] * 4,
+    }
+
+    anneal_fixtures = {
+        "stack-edu-anneal": [
+            {"text": "def binary_search(arr: list[int], target: int) -> int:\n    lo, hi = 0, len(arr) - 1\n    return lo\n" * 4, "lang": "python", "license": "mit"},
+        ] * 4,
+        "fineweb-edu-anneal": [
+            {"text": "Compiler optimization passes transform abstract syntax trees into static single assignment intermediate representations for register allocation. " * 4, "lang": "en", "license": "odc-by"},
+        ] * 4,
+        "openr1-math-220k": [
+            {"problem": "Compute the sum of the first ten positive integers and verify with Gauss formula.", "solution": "Using n(n+1)/2 with n=10 gives 55 as the exact sum of the first ten positive integers. " * 3, "lang": "en", "license": "apache-2.0"},
+        ] * 4,
+        "opencodeinstruct": [
+            {"messages": [{"role": "user", "content": "Write a TypeScript clamp helper."}, {"role": "assistant", "content": "export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v)); " * 3}], "lang": "en", "license": "cc-by-4.0"},
+        ] * 4,
+    }
+
+    base_recs = list(build_stage_blend_records("base", rows_by_source=base_fixtures, seed=7))
+    assert len(base_recs) == 16
+    assert {r.meta["domain"] for r in base_recs} == {"code", "web_prose", "math_reasoning", "official_docs"}
+
+    decon = Decontaminator.from_texts(["forbidden benchmark prompt text that should never appear in any training shard"])
+    m_base = build_stage_shards("base", tmp_path / "base_shards", rows_by_source=base_fixtures, decontaminator=decon, seq_len=64)
+    m_anneal = build_stage_shards("anneal", tmp_path / "anneal_shards", rows_by_source=anneal_fixtures, decontaminator=decon, seq_len=64)
+
+    for stage_name, m, sdir in (("base", m_base, tmp_path / "base_shards"), ("anneal", m_anneal, tmp_path / "anneal_shards")):
+        assert m["stage"] == stage_name
+        assert m["has_domains"] is True
+        assert m["dropped_decontam"] == 0
+        assert m["n_tokens"] > 0
+        shard_name = m["shards"][0]["name"]
+        toks, bnds = open_shard(sdir, shard_name)
+        doms = open_shard_domains(sdir, shard_name)
+        assert doms is not None
+        assert len(doms) == len(toks) == len(bnds)
+        assert doms.dtype == np.uint8
+        assert set(int(x) for x in doms).issubset(set(DOMAIN_IDS.values()))

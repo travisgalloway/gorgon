@@ -151,3 +151,41 @@ def test_iter_stack_v2_ts_allows_a_non_typescript_config_when_lang_is_also_given
     client = _client_for(rows)
     out = list(iter_stack_v2_ts(rows=rows, s3_client=client, config="Python", lang="python"))
     assert all(r.lang == "python" for r in out)
+
+
+def test_iter_stack_v2_multilang_supports_all_eight_languages():
+    from src.data.corpus_registry import STACK_V2_LANGUAGES
+    from src.data.stack_v2 import iter_stack_v2_multilang
+
+    expected_langs = {"typescript", "python", "rust", "go", "java", "cpp", "sql", "bash"}
+    assert {lang for _, lang in STACK_V2_LANGUAGES} == expected_langs
+
+    rows_by_cfg = {}
+    blobs = {}
+    for cfg, lang in STACK_V2_LANGUAGES:
+        bid = f"blob_{lang}"
+        rows_by_cfg[cfg] = [
+            {"blob_id": bid, "path": f"a.{lang}", "repo_name": f"r/{lang}",
+             "detected_licenses": ["MIT"], "src_encoding": "utf-8"},
+        ]
+        blobs[bid] = _gzip_blob(f"// {lang} source\n")
+
+    client = _FakeS3Client(blobs)
+    records = list(iter_stack_v2_multilang(rows_by_config=rows_by_cfg, s3_client=client))
+    assert {r.lang for r in records} == expected_langs
+    assert len(records) == 8
+
+
+def test_datatrove_swh_blob_uses_unified_authenticated_client(monkeypatch):
+    from src.data import datatrove_pipeline, stack_v2
+
+    fake_client = _FakeS3Client({"b99": _gzip_blob("export const ok = true;\n")})
+    monkeypatch.setattr(stack_v2, "resolve_swh_s3", lambda: fake_client)
+    text = datatrove_pipeline._download_swh_blob("b99")
+    assert text == "export const ok = true;\n"
+    assert fake_client.calls == [("softwareheritage", "content/b99")]
+
+    # Without credentials or injected client, must fail explicitly (never silent anon s3fs).
+    monkeypatch.setattr(stack_v2, "resolve_swh_s3", lambda: None)
+    with pytest.raises(RuntimeError, match="AWS credentials"):
+        datatrove_pipeline._download_swh_blob("b99")

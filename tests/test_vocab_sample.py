@@ -312,6 +312,13 @@ def test_build_sample_writes_tagged_jsonl_and_a_manifest(tmp_path, monkeypatch):
                         lambda path: _FakeParquetFile(prose if "essential" in path
                                                       else code_rows))
     monkeypatch.setattr(vs, "_list_parquet", lambda d: ["shard"])
+    monkeypatch.setattr(
+        vs,
+        "_list_entries",
+        lambda d: [f"{vs.ESSENTIAL_WEB_DATA_ROOT}/crawl=CC-MAIN-2024-38"]
+        if d == vs.ESSENTIAL_WEB_DATA_ROOT
+        else [f"{d}/essential-00000.parquet"],
+    )
 
     mixture = [SliceSpec("en", "essential_web", 200),
                SliceSpec("typescript", "stack_v2", 200, "TypeScript")]
@@ -346,3 +353,48 @@ def test_build_sample_requires_an_s3_client_for_code_slices(tmp_path):
     with pytest.raises(RuntimeError, match="S3 client"):
         build_sample(tmp_path, mixture=[SliceSpec("typescript", "stack_v2", 10, "TypeScript")],
                      log=lambda m: None)
+
+
+def test_essential_web_unpinned_multicrawl_and_taxonomy_filter():
+    from src.data.vocab_sample import ESSENTIAL_WEB_DIR, list_essential_web_files
+
+    assert "CC-MAIN-2013-20" not in ESSENTIAL_WEB_DIR
+
+    fake_tree = {
+        ESSENTIAL_WEB_DIR: [
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2013-20",
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2020-50",
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2024-38",
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2012-01",  # out of 2013-2024 range
+        ],
+        f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2013-20": [
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2013-20/part-0.parquet",
+        ],
+        f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2020-50": [
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2020-50/part-0.parquet",
+        ],
+        f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2024-38": [
+            f"{ESSENTIAL_WEB_DIR}/crawl=CC-MAIN-2024-38/part-0.parquet",
+        ],
+    }
+    discovered = list_essential_web_files(list_dir=lambda d: fake_tree[d])
+    assert len(discovered) == 3
+    assert any("2013" in p for p in discovered)
+    assert any("2020" in p for p in discovered)
+    assert any("2024" in p for p in discovered)
+    assert not any("2012" in p for p in discovered)
+
+    rows = [
+        {"text": "Linear algebra theorem proof " * 10, "taxonomy": "STEM"},
+        {"text": "Celebrity gossip blog post " * 10, "taxonomy": "Entertainment"},
+        {"text": "Official RFC protocol spec " * 10, "eai_taxonomy": {"subject": "Reference"}},
+    ]
+    kept = list(iter_essential_web(
+        10_000,
+        files=["f0"],
+        open_parquet=lambda _p: _FakeParquetFile(rows),
+        taxonomy_categories=["stem", "reference"],
+    ))
+    assert len(kept) == 2
+    assert "Linear algebra" in kept[0]
+    assert "RFC protocol" in kept[1]
