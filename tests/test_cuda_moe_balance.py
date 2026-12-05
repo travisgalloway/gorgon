@@ -318,3 +318,40 @@ def test_grad_checkpoint_doubles_the_counts_and_changes_nothing_else():
     assert checkpointed == [[2 * c for c in layer] for layer in plain]
     assert MoEBalancer.utilization_variance(plain) == \
         MoEBalancer.utilization_variance(checkpointed)
+
+
+@pytest.mark.parametrize("mode", ["quantile", "pid"])
+def test_cuda_train_step_global_batch_quantile_and_pid_modes(mode):
+    """End-to-end CUDA train_step (#458): accumulates expert counts across multiple
+    micro-batches, invokes `load_reduce` once per global step, and updates router biases
+    under `quantile` and `pid` modes."""
+    cfg = _cfg(moe_balance_rate=0.1, moe_balance_mode=mode)
+    torch.manual_seed(0)
+    model = CUDAMambaModel(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    balancer = balancer_for_config(cfg)
+    assert balancer is not None and balancer.mode == mode
+
+    reduced_calls = []
+
+    def _load_reduce(loads):
+        reduced_calls.append([list(row) for row in loads])
+        return [[c * 2.0 for c in row] for row in loads]
+
+    from src.train.moe_balance import attach_balancer
+    attach_balancer(balancer, model)
+    step = make_train_step(
+        model, opt, grad_clip=1.0, scaler=None, balancer=balancer, load_reduce=_load_reduce
+    )
+
+    rng = np.random.default_rng(1)
+    mb1 = rng.integers(0, cfg.vocab_size, size=(2, cfg.seq_len + 1))
+    mb2 = rng.integers(0, cfg.vocab_size, size=(2, cfg.seq_len + 1))
+    out = step(model, [(mb1[:, :-1], mb1[:, 1:]), (mb2[:, :-1], mb2[:, 1:])], 1e-3)
+    assert "moe_util_var" in out
+    assert len(reduced_calls) == 1
+    # Global batch has 2 micro-batches * 2 seqs * seq_len * top_k routed tokens per layer
+    expected_total = 2 * 2 * cfg.seq_len * cfg.top_k
+    for row in reduced_calls[0]:
+        assert sum(row) == pytest.approx(expected_total)
+    assert model.moe_biases() == balancer.biases()

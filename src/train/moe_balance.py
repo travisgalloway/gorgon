@@ -34,38 +34,114 @@ state.
 from __future__ import annotations
 
 
+_VALID_MODES = ("sign", "quantile", "pid")
+_PID_INTEGRAL_CLAMP = 10.0
+
+
 class MoEBalancer:
-    def __init__(self, n_layers: int, n_experts: int, rate: float = 1e-3):
+    def __init__(self, n_layers: int, n_experts: int, rate: float = 1e-3,
+                 mode: str = "sign", ki: float = 0.1, kd: float = 0.05):
+        if mode not in _VALID_MODES:
+            raise ValueError(
+                f"unknown moe_balance_mode {mode!r} (expected one of {_VALID_MODES})"
+            )
+        if ki < 0.0 or kd < 0.0:
+            raise ValueError(f"PID gains must be >= 0.0, got ki={ki}, kd={kd}")
         self.n_layers = int(n_layers)
         self.n_experts = int(n_experts)
         self.rate = float(rate)
+        self.mode = mode
+        self.ki = float(ki)
+        self.kd = float(kd)
         self.bias: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
+        self._integral: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
+        self._prev_error: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
+        self._acc_loads: list | None = None
+
+    def accumulate(self, micro_loads: list) -> None:
+        """Accumulate per-micro-batch expert load counts across a global batch (#458).
+
+        Call `flush_and_update(load_reduce=...)` once per global optimizer step so
+        domain-skewed micro-batches combine before any router bias update occurs.
+        """
+        self._check_shape(micro_loads, "loads")
+        if self._acc_loads is None:
+            self._acc_loads = [
+                list(row) if row else [0.0] * self.n_experts for row in micro_loads
+            ]
+            return
+        for acc_row, row in zip(self._acc_loads, micro_loads):
+            if not row:
+                continue
+            for i, val in enumerate(row):
+                acc_row[i] += val
+
+    def flush_and_update(self, load_reduce=None) -> None:
+        """Optionally all-reduce accumulated global-batch counts and apply one `update()`."""
+        if self._acc_loads is None:
+            return
+        loads = self._acc_loads
+        self._acc_loads = None
+        if load_reduce is not None:
+            loads = load_reduce(loads)
+        self.update(loads)
 
     def update(self, loads: list) -> None:
         """Nudge each layer's per-expert bias from that layer's per-expert token counts.
 
-        `loads` is `[n_layers][n_experts]` (this step's routed-token counts, per MoE
-        layer in layer order). Under-used experts (count below the layer mean) gain
-        bias; over-used experts lose it — a unit step in `sign(mean - count)`, scaled by
-        `rate`. Pure Python; no numpy/backend.
+        `loads` is `[n_layers][n_experts]` (this step's global-batch routed-token counts,
+        per MoE layer in layer order). Pure Python; no numpy/backend.
 
-        Invariant to a uniform positive scale on `loads` (only the sign of the deviation
-        matters), which is what makes the `grad_checkpoint` double-count harmless — see
-        `MoEBlock._moe`'s counting comment (#213 D5).
+        Modes (#458):
+          - `"sign"` (default): unit step `rate * sign(mean - count)` (byte-identical to #213).
+          - `"quantile"`: exact global-batch quantile margin `rate * clip((1/E - f_i) * E, -1, 1)`.
+          - `"pid"`: proportional-integral-derivative feedback on normalized load error
+            `(mean - count) / mean` with anti-windup integral clamp.
 
-        Raises on a shape mismatch rather than `zip`-truncating it: a short/long `loads`
-        means the model and the policy disagree about the MoE layout, and silently
-        skipping a layer would mis-steer routing for the rest of the run.
+        All three modes are invariant to a uniform positive scale on `loads`, keeping
+        `grad_checkpoint` double-counting harmless (#213 D5).
         """
         self._check_shape(loads, "loads")
-        for layer_bias, layer_loads in zip(self.bias, loads):
+        for layer_idx, (layer_bias, layer_loads) in enumerate(zip(self.bias, loads)):
             if not layer_loads:
                 continue
-            mean = sum(layer_loads) / len(layer_loads)
-            for i, load in enumerate(layer_loads):
-                diff = mean - load
-                sign = (diff > 0) - (diff < 0)   # -1, 0, or +1 (no numpy dependency)
-                layer_bias[i] += self.rate * sign
+            if self.mode == "sign":
+                mean = sum(layer_loads) / len(layer_loads)
+                for i, load in enumerate(layer_loads):
+                    diff = mean - load
+                    sign = (diff > 0) - (diff < 0)   # -1, 0, or +1 (no numpy dependency)
+                    layer_bias[i] += self.rate * sign
+            elif self.mode == "quantile":
+                total = sum(layer_loads)
+                if total <= 0:
+                    continue
+                n = len(layer_loads)
+                target = 1.0 / n
+                for i, load in enumerate(layer_loads):
+                    frac = load / total
+                    margin = (target - frac) * n
+                    if margin > 1.0:
+                        margin = 1.0
+                    elif margin < -1.0:
+                        margin = -1.0
+                    layer_bias[i] += self.rate * margin
+            else:  # "pid"
+                mean = sum(layer_loads) / len(layer_loads)
+                if mean <= 0:
+                    continue
+                layer_int = self._integral[layer_idx]
+                layer_prev = self._prev_error[layer_idx]
+                for i, load in enumerate(layer_loads):
+                    err = (mean - load) / mean
+                    integ = layer_int[i] + err
+                    if integ > _PID_INTEGRAL_CLAMP:
+                        integ = _PID_INTEGRAL_CLAMP
+                    elif integ < -_PID_INTEGRAL_CLAMP:
+                        integ = -_PID_INTEGRAL_CLAMP
+                    deriv = err - layer_prev[i]
+                    layer_bias[i] += self.rate * (err + self.ki * integ + self.kd * deriv)
+                    layer_int[i] = integ
+                    layer_prev[i] = err
 
     def _check_shape(self, rows: list, what: str) -> None:
         """Assert `rows` is `[n_layers][n_experts]`, allowing an EMPTY row (a layer with
@@ -105,7 +181,11 @@ class MoEBalancer:
         return out
 
     def state_dict(self) -> dict:
-        return {"bias": self.biases()}
+        out: dict = {"bias": self.biases()}
+        if self.mode == "pid":
+            out["integral"] = [list(r) for r in self._integral]
+            out["prev_error"] = [list(r) for r in self._prev_error]
+        return out
 
     def load_state_dict(self, state: dict) -> None:
         """Seed the bias from a snapshot — either this object's own `state_dict()` or
@@ -125,6 +205,20 @@ class MoEBalancer:
             return
         self._check_shape(rows, "bias")
         self.bias = [list(row) if row else [0.0] * self.n_experts for row in rows]
+        if state.get("integral"):
+            self._check_shape(state["integral"], "integral")
+            self._integral = [
+                list(row) if row else [0.0] * self.n_experts for row in state["integral"]
+            ]
+        else:
+            self._integral = [[0.0] * self.n_experts for _ in range(self.n_layers)]
+        if state.get("prev_error"):
+            self._check_shape(state["prev_error"], "prev_error")
+            self._prev_error = [
+                list(row) if row else [0.0] * self.n_experts for row in state["prev_error"]
+            ]
+        else:
+            self._prev_error = [[0.0] * self.n_experts for _ in range(self.n_layers)]
 
 
 def moe_routing_metrics(stats: list) -> dict:
@@ -171,7 +265,14 @@ def balancer_for_config(cfg) -> "MoEBalancer | None":
         return None
     if cfg.moe_balance_rate is None:
         return None
-    return MoEBalancer(cfg.n_moe_layers, cfg.n_experts, cfg.moe_balance_rate)
+    return MoEBalancer(
+        cfg.n_moe_layers,
+        cfg.n_experts,
+        cfg.moe_balance_rate,
+        mode=getattr(cfg, "moe_balance_mode", "sign"),
+        ki=getattr(cfg, "moe_balance_ki", 0.1),
+        kd=getattr(cfg, "moe_balance_kd", 0.05),
+    )
 
 
 def attach_balancer(balancer, model) -> None:

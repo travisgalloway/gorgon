@@ -675,6 +675,50 @@ class AttentionBlock(nn.Module):
         else:
             self.qkv_proj = nn.Linear(config.d_model, 3 * d_attn, bias=False)
         self.o_proj = nn.Linear(d_attn, config.d_model, bias=False)
+        # Opt-in MuonClip QK-clip max pre-softmax logit tracking (#457, arXiv:2507.20534).
+        # Off by default (when qk_clip_threshold is None) so inference/eval has zero overhead.
+        self._track_qk_max: bool = config.qk_clip_threshold is not None
+        self._qk_max_logits: Optional[torch.Tensor] = None
+
+    def set_qk_clip_tracking(self, flag: bool) -> None:
+        self._track_qk_max = bool(flag)
+        if not self._track_qk_max:
+            self._qk_max_logits = None
+
+    def pop_qk_max_logits(self) -> Optional[torch.Tensor]:
+        out = self._qk_max_logits
+        self._qk_max_logits = None
+        return out
+
+    @torch.no_grad()
+    def _record_qk_max(self, q: Array, k: Array, scale: float,
+                       seg_ids: Array = None, chunk_size: int = 256) -> None:
+        """Record per-head max pre-softmax causal attention logit without O(L^2) peak RAM."""
+        L = q.shape[2]
+        q_f = q.detach().float()
+        k_f = k.detach().float()
+        head_max: Optional[torch.Tensor] = None
+        for start in range(0, L, chunk_size):
+            end = min(L, start + chunk_size)
+            q_c = q_f[:, :, start:end, :]                            # (B, H, C, D)
+            k_c = k_f[:, :, :end, :]                                 # (B, H, end, D)
+            scores = torch.matmul(q_c, k_c.transpose(-1, -2)) * scale  # (B, H, C, end)
+            qi = torch.arange(start, end, device=q.device)[:, None]
+            kj = torch.arange(0, end, device=q.device)[None, :]
+            allow = kj <= qi                                         # (C, end)
+            if seg_ids is not None:
+                same = seg_ids[:, start:end, None] == seg_ids[:, None, :end]  # (B, C, end)
+                allow = allow[None, :, :] & same
+                scores = scores.masked_fill(~allow[:, None, :, :], float("-inf"))
+            else:
+                scores = scores.masked_fill(~allow[None, None, :, :], float("-inf"))
+            c_max = scores.amax(dim=(0, 2, 3))                       # (H,)
+            head_max = c_max if head_max is None else torch.maximum(head_max, c_max)
+        if head_max is not None:
+            if self._qk_max_logits is None:
+                self._qk_max_logits = head_max
+            else:
+                self._qk_max_logits = torch.maximum(self._qk_max_logits, head_max)
 
     @property
     def W_DKV(self):
@@ -742,6 +786,8 @@ class AttentionBlock(nn.Module):
         k_full = torch.cat([kc, kr.expand(-1, self.H, -1, -1)], dim=-1).to(cd)
         v = v.to(cd)
         scale = 1.0 / math.sqrt(self.Dh + self.dr)
+        if self._track_qk_max and self.training:
+            self._record_qk_max(q_full, k_full, scale, seg_ids=seg_ids)
 
         if seg_ids is None:
             out = F.scaled_dot_product_attention(q_full, k_full, v, is_causal=True, scale=scale)
@@ -838,6 +884,8 @@ class AttentionBlock(nn.Module):
         # bf16 run becomes FlashAttention-eligible.
         q, k, v = q.to(cd), k.to(cd), v.to(cd)
         scale = 1.0 / math.sqrt(self.Dh)
+        if self._track_qk_max and self.training:
+            self._record_qk_max(q, k, scale, seg_ids=seg_ids)
         if seg_ids is None:
             out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale)
         else:
@@ -1985,6 +2033,17 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         contract. This is the ONLY pop the train step performs; `pop_moe_load()` must
         not also be called for the same step."""
         return [block.pop_routing_stats() for block in self.moe_blocks()]
+
+    def attention_blocks(self) -> List[AttentionBlock]:
+        """Hybrid attention blocks in layer order (for MuonClip QK-clip, #457)."""
+        return [layer for layer in self.layers if isinstance(layer, AttentionBlock)]
+
+    def set_qk_clip_tracking(self, flag: bool) -> None:
+        for block in self.attention_blocks():
+            block.set_qk_clip_tracking(flag)
+
+    def pop_attention_max_logits(self) -> List[Optional[torch.Tensor]]:
+        return [block.pop_qk_max_logits() for block in self.attention_blocks()]
 
     def set_ep_group(self, group) -> None:
         """Give every MoE block the expert-parallel process group its all-to-all

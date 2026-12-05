@@ -123,7 +123,8 @@ def check_upcycle_compatible(src_cfg: MambaConfig, dst_cfg: MambaConfig) -> None
 def upcycle_dense_to_moe(weights: Dict[str, np.ndarray], src_cfg: MambaConfig,
                          dst_cfg: MambaConfig, *, seed: int,
                          router_init_scale: float = 1.0,
-                         shared_expert_init: str = "zero_down") -> Dict[str, np.ndarray]:
+                         shared_expert_init: str = "zero_down",
+                         drop_reinit_frac: float = 0.0) -> Dict[str, np.ndarray]:
     """Transform a dense (`src_cfg`, `n_experts=1`) portable weight dict into a real MoE
     (`dst_cfg`, `n_experts>1`) one, exact at step 0.
 
@@ -193,6 +194,13 @@ def upcycle_dense_to_moe(weights: Dict[str, np.ndarray], src_cfg: MambaConfig,
             f"unknown shared_expert_init {shared_expert_init!r} "
             "(expected 'zero_down' or 'forbid')"
         )
+    if (isinstance(drop_reinit_frac, bool)
+            or not isinstance(drop_reinit_frac, (int, float))
+            or not (0.0 <= float(drop_reinit_frac) <= 1.0)):
+        raise UpcycleError(
+            f"drop_reinit_frac={drop_reinit_frac!r} must be a float in [0.0, 1.0]"
+        )
+    drop_reinit_frac = float(drop_reinit_frac)
 
     rng = np.random.default_rng(seed)
     out: Dict[str, np.ndarray] = {
@@ -203,6 +211,7 @@ def upcycle_dense_to_moe(weights: Dict[str, np.ndarray], src_cfg: MambaConfig,
     d_ff = dst_cfg.moe_d_ff_resolved
     router_bound = router_init_scale / math.sqrt(d_model)
     gate_up_bound = 1.0 / math.sqrt(d_model)          # fan_in of gate/up is d_model
+    down_bound = 1.0 / math.sqrt(d_ff)                # fan_in of down is d_ff
 
     moe_idx = sorted(i for i in range(dst_cfg.n_layers) if dst_cfg.is_moe_layer(i))
     for i in moe_idx:
@@ -226,6 +235,26 @@ def upcycle_dense_to_moe(weights: Dict[str, np.ndarray], src_cfg: MambaConfig,
         for j in range(dst_cfg.n_experts):
             for lin in _EXPERT_LINS:
                 out[f"{prefix}experts.{j}.{lin}.weight"] = src_expert[lin].copy()
+            if drop_reinit_frac > 0.0 and d_ff > 0:
+                # Drop-Upcycling (#459, arXiv:2502.19261): deterministically re-initialize
+                # a per-expert seeded subset of routed FFN neurons to break step-0 symmetry
+                # while leaving shared experts intact and keeping the main router/shared
+                # RNG stream untouched.
+                exp_rng = np.random.default_rng(np.random.SeedSequence([int(seed), i, j]))
+                k = min(d_ff, max(1, int(round(drop_reinit_frac * d_ff))))
+                idx = exp_rng.choice(d_ff, size=k, replace=False)
+                gate_w = out[f"{prefix}experts.{j}.gate.weight"]
+                up_w = out[f"{prefix}experts.{j}.up.weight"]
+                down_w = out[f"{prefix}experts.{j}.down.weight"]
+                gate_w[idx, :] = exp_rng.uniform(
+                    -gate_up_bound, gate_up_bound, size=(k, d_model)
+                ).astype(gate_w.dtype)
+                up_w[idx, :] = exp_rng.uniform(
+                    -gate_up_bound, gate_up_bound, size=(k, d_model)
+                ).astype(up_w.dtype)
+                down_w[:, idx] = exp_rng.uniform(
+                    -down_bound, down_bound, size=(d_model, k)
+                ).astype(down_w.dtype)
 
         out[f"{prefix}router.weight"] = rng.uniform(
             -router_bound, router_bound, size=(dst_cfg.n_experts, d_model)
@@ -325,7 +354,7 @@ def _expected_keys(cfg: MambaConfig) -> Dict[str, Tuple[int, ...]]:
 
 def upcycle_manifest(*, src: str, src_sha256: str, seed: int, router_init_scale: float,
                      shared_expert_init: str, src_cfg: MambaConfig,
-                     dst_cfg: MambaConfig) -> Dict[str, Any]:
+                     dst_cfg: MambaConfig, drop_reinit_frac: float = 0.0) -> Dict[str, Any]:
     """The `<out>.upcycle.json` sidecar `scripts/upcycle.py` writes: enough to know
     exactly what produced an upcycled checkpoint (and to re-run it) without re-deriving
     anything from the weights themselves."""
@@ -336,6 +365,7 @@ def upcycle_manifest(*, src: str, src_sha256: str, seed: int, router_init_scale:
         "seed": int(seed),
         "router_init_scale": float(router_init_scale),
         "shared_expert_init": shared_expert_init,
+        "drop_reinit_frac": float(drop_reinit_frac),
         "n_experts_src": src_cfg.n_experts,
         "n_experts_dst": dst_cfg.n_experts,
         "moe_layers": moe_layers,

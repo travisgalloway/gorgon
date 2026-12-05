@@ -280,3 +280,87 @@ def test_attach_balancer_ignores_a_partially_biased_read_back():
     b = MoEBalancer(n_layers=2, n_experts=3, rate=0.1)
     attach_balancer(b, m)
     assert b.biases() == [[0.0] * 3, [0.0] * 3]
+
+
+# --------------------------------------------------------------------------- #
+# Global-batch accumulation + quantile / PID modes (#458)
+# --------------------------------------------------------------------------- #
+def test_global_batch_accumulation_preserves_microbatch_domain_specialization():
+    """Two domain-skewed micro-batches (e.g. code vs prose) whose combined global batch
+    is balanced must leave biases unchanged when accumulated across the global batch."""
+    for mode in ("sign", "quantile", "pid"):
+        b = MoEBalancer(n_layers=1, n_experts=4, rate=0.1, mode=mode)
+        b.accumulate([[20.0, 20.0, 0.0, 0.0]])   # micro-batch 1: domain A
+        b.accumulate([[0.0, 0.0, 20.0, 20.0]])   # micro-batch 2: domain B
+        assert b.biases() == [[0.0, 0.0, 0.0, 0.0]]  # no premature micro-batch update
+        b.flush_and_update()
+        assert b.biases() == [[0.0, 0.0, 0.0, 0.0]]
+
+
+def test_global_batch_flush_invokes_load_reduce_before_update():
+    """Distributed `load_reduce` sums across ranks before the balancer updates."""
+    b = MoEBalancer(n_layers=1, n_experts=2, rate=0.1, mode="quantile")
+    b.accumulate([[10.0, 0.0]])
+    # Peer rank had the complementary domain shard [[0.0, 10.0]] -> global sum [10, 10]
+    b.flush_and_update(load_reduce=lambda local: [[local[0][0] + 0.0, local[0][1] + 10.0]])
+    assert b.biases() == [[0.0, 0.0]]
+
+
+def test_config_validates_moe_balance_mode_and_wires_balancer():
+    import pytest
+
+    for mode in ("sign", "quantile", "pid"):
+        cfg = _cfg(moe_every=2, n_experts=4, top_k=2, moe_balance_rate=0.01, moe_balance_mode=mode)
+        cfg.validate()
+        b = balancer_for_config(cfg)
+        assert b is not None and b.mode == mode
+
+    bad = _cfg(moe_every=2, n_experts=4, top_k=2, moe_balance_rate=0.01, moe_balance_mode="bogus")
+    with pytest.raises(ValueError, match="unknown moe_balance_mode"):
+        bad.validate()
+
+
+def test_quantile_and_pid_balance_skewed_domain_routing_without_chatter():
+    """Both `quantile` and `pid` modes drive collapsed global utilization toward balance
+    over multi-step skewed-domain streams and remain scale-invariant."""
+    for mode in ("quantile", "pid"):
+        n_experts = 8
+        b = MoEBalancer(n_layers=1, n_experts=n_experts, rate=0.2, mode=mode)
+        # Scale invariance check
+        b_scaled = MoEBalancer(n_layers=1, n_experts=n_experts, rate=0.2, mode=mode)
+        b.update([[40.0, 20.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0]])
+        b_scaled.update([[80.0, 40.0, 20.0, 20.0, 0.0, 0.0, 0.0, 0.0]])
+        assert b.biases() == b_scaled.biases()
+
+        # Closed-loop de-collapse on 8 experts
+        b2 = MoEBalancer(n_layers=1, n_experts=n_experts, rate=0.25, mode=mode)
+        loads = [[100.0] + [0.0] * (n_experts - 1)]
+        init_var = MoEBalancer.utilization_variance(loads)[0]
+        for _ in range(150):
+            b2.update(loads)
+            bias = b2.biases()[0]
+            weights = [max(0.0, 1.0 + bias[i]) for i in range(n_experts)]
+            s = sum(weights) or 1.0
+            loads = [[100.0 * w / s for w in weights]]
+        final_var = MoEBalancer.utilization_variance(loads)[0]
+        assert final_var < init_var
+        assert final_var < 0.005, f"{mode} final_var={final_var}"
+
+
+def test_pid_state_dict_round_trip():
+    b = MoEBalancer(n_layers=1, n_experts=4, rate=0.1, mode="pid", ki=0.2, kd=0.05)
+    b.update([[20.0, 10.0, 5.0, 5.0]])
+    b.update([[15.0, 12.0, 8.0, 5.0]])
+    snap = b.state_dict()
+    assert "integral" in snap and "prev_error" in snap
+
+    restored = MoEBalancer(n_layers=1, n_experts=4, rate=0.1, mode="pid", ki=0.2, kd=0.05)
+    restored.load_state_dict(snap)
+    b.update([[10.0, 10.0, 10.0, 10.0]])
+    restored.update([[10.0, 10.0, 10.0, 10.0]])
+    assert restored.biases() == b.biases()
+
+    # Loading a bias-only snapshot resets PID integral/prev_error to zero
+    restored.load_state_dict({"bias": [[0.0, 0.0, 0.0, 0.0]]})
+    assert restored._integral == [[0.0, 0.0, 0.0, 0.0]]
+    assert restored._prev_error == [[0.0, 0.0, 0.0, 0.0]]

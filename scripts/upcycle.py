@@ -55,6 +55,10 @@ def _parse_args() -> argparse.Namespace:
                     help="how to init a target shared expert with no source "
                          "counterpart: zero_down (default, step-0 exact) or forbid "
                          "(raise instead of guessing)")
+    ap.add_argument("--drop-reinit-frac", type=float, default=0.0,
+                    help="Drop-Upcycling (#459): fraction in [0.0, 1.0] of routed FFN "
+                         "neurons per expert to re-initialize deterministically at step 0 "
+                         "(default 0.0 = exact replication; shared experts stay intact)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the plan and exit before touching --src or --out")
     return ap.parse_args()
@@ -87,6 +91,10 @@ def main() -> None:
     # should fail in milliseconds, not after loading gigabytes of tensors.
     if not args.dry_run and args.out is None:
         raise SystemExit("--out is required when not in --dry-run mode")
+    if not (0.0 <= args.drop_reinit_frac <= 1.0):
+        raise SystemExit(
+            f"--drop-reinit-frac must be in [0.0, 1.0], got {args.drop_reinit_frac}"
+        )
 
     check_upcycle_compatible(src_cfg, dst_cfg)
 
@@ -102,6 +110,9 @@ def main() -> None:
     if dst_cfg.n_shared_experts:
         print(f"[upcycle] shared experts per MoE layer: {src_cfg.n_shared_experts} -> "
               f"{dst_cfg.n_shared_experts}  (new ones: {args.shared_expert_init})")
+    if args.drop_reinit_frac > 0.0:
+        print(f"[upcycle] drop_reinit_frac={args.drop_reinit_frac} "
+              "(per-expert routed FFN partial re-init; shared experts intact)")
     print(f"[upcycle] num_parameters: {src_cfg.num_parameters():,} -> "
           f"{dst_cfg.num_parameters():,}")
     print(f"[upcycle] active_num_parameters: {src_cfg.active_num_parameters():,} -> "
@@ -116,6 +127,7 @@ def main() -> None:
         weights, src_cfg, dst_cfg, seed=args.seed,
         router_init_scale=args.router_init_scale,
         shared_expert_init=args.shared_expert_init,
+        drop_reinit_frac=args.drop_reinit_frac,
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +138,7 @@ def main() -> None:
         src=str(args.src), src_sha256=src_sha256, seed=args.seed,
         router_init_scale=args.router_init_scale,
         shared_expert_init=args.shared_expert_init, src_cfg=src_cfg, dst_cfg=dst_cfg,
+        drop_reinit_frac=args.drop_reinit_frac,
     )
     import json
     Path(str(args.out) + ".upcycle.json").write_text(json.dumps(manifest, indent=2))
