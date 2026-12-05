@@ -93,7 +93,7 @@ ALL_JOBS = PR_PUSH_JOBS | HEAVY_JOBS
 def _load(name: str) -> dict[str, Any]:
     path = WORKFLOWS / name
     assert path.is_file(), f"missing workflow file: {path}"
-    doc = yaml.safe_load(path.read_text())
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(doc, dict) and doc, f"{name} did not parse into a non-empty mapping"
     return doc
 
@@ -316,6 +316,20 @@ def test_every_job_is_accounted_for() -> None:
     assert ci_jobs and scheduled_jobs, "one of the workflows parsed with no jobs"
     assert ci_jobs & scheduled_jobs == set(), "a job id is duplicated across both workflows"
     assert ci_jobs | scheduled_jobs == ALL_JOBS
+
+
+def test_portable_job_covers_all_three_operating_systems() -> None:
+    """The backend-free `portable` Python CI gate must run across Linux, macOS, and
+    Windows with fail-fast disabled so cross-OS regressions are caught on every PR."""
+    portable = _load(CI)["jobs"]["portable"]
+    assert portable.get("runs-on") == "${{ matrix.os }}"
+    strategy = portable.get("strategy") or {}
+    assert strategy.get("fail-fast") is False
+    os_list = (strategy.get("matrix") or {}).get("os") or []
+    expected = {"ubuntu-latest", "macos-latest", "windows-latest"}
+    assert isinstance(os_list, list) and len(os_list) == len(expected) and set(os_list) == expected, (
+        f"portable matrix.os={os_list!r}, expected unique {sorted(expected)}"
+    )
 
 
 # ── the parser's own guard rails ──────────────────────────────────────────────

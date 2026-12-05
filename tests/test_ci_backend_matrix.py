@@ -66,7 +66,7 @@ REQUIRED_EXTRAS = ("mlx", "cuda")
 def _ci_jobs() -> dict[str, Any]:
     path = WORKFLOWS / CI
     assert path.is_file(), f"missing workflow file: {path}"
-    doc = yaml.safe_load(path.read_text())
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(doc, dict) and doc, f"{CI} did not parse into a non-empty mapping"
     jobs = doc.get("jobs")
     assert isinstance(jobs, dict) and jobs, f"{CI} has no `jobs:` mapping"

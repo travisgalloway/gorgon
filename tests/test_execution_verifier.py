@@ -49,6 +49,7 @@ solution()
     assert not res.memory_exceeded
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX RLIMIT_AS/RSS memory enforcement only")
 def test_sandboxed_verifier_terminates_memory_allocation():
     """Verify SandboxedCodeVerifier terminates excessive memory allocations."""
     verifier = SandboxedCodeVerifier(timeout_s=2.0, memory_limit_mb=100)

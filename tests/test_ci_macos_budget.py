@@ -113,6 +113,7 @@ JOB_OVERHEAD_ALLOWANCE_SECONDS = 240
 # values: a new macOS job must be a deliberate edit here, never a silent addition to the
 # critical path.
 MACOS_JOBS = {
+    "portable": 20,
     SUITE_JOB: 17,
     PARITY_JOB: 15,
     "swift-macos": 20,
@@ -139,7 +140,7 @@ MIN_MARGIN_SECONDS = 300
 def _ci_jobs() -> dict[str, Any]:
     path = WORKFLOWS / CI
     assert path.is_file(), f"missing workflow file: {path}"
-    doc = yaml.safe_load(path.read_text())
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(doc, dict) and doc, f"{CI} did not parse into a non-empty mapping"
     jobs = doc.get("jobs")
     assert isinstance(jobs, dict) and jobs, f"{CI} has no `jobs:` mapping"
@@ -386,11 +387,16 @@ def test_every_macos_job_stays_under_the_pr_path_ceiling() -> None:
     critical path (and the free-tier concurrency cap) without any other test noticing.
     """
     jobs = _ci_jobs()
-    found = {
-        job_id
-        for job_id, job in jobs.items()
-        if isinstance(job, dict) and str(job.get("runs-on", "")).startswith("macos-")
-    }
+
+    def _uses_macos_runner(job: object) -> bool:
+        if not isinstance(job, dict):
+            return False
+        if str(job.get("runs-on", "")).startswith("macos-"):
+            return True
+        matrix_os = ((job.get("strategy") or {}).get("matrix") or {}).get("os") or []
+        return any(str(os_name).startswith("macos-") for os_name in matrix_os)
+
+    found = {job_id for job_id, job in jobs.items() if _uses_macos_runner(job)}
     assert found == set(MACOS_JOBS), (
         f"{CI}: the macOS jobs are {sorted(found)}, this contract records "
         f"{sorted(MACOS_JOBS)}. Adding or removing a macOS job changes the PR path "

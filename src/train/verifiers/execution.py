@@ -81,9 +81,19 @@ def _get_process_rss_bytes(pid: int) -> Optional[int]:
 def _kill_process_group(proc: subprocess.Popen) -> None:
     """Terminate an entire process group cleanly and forcefully."""
     try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, OSError):
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        elif hasattr(os, "getpgid") and hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, OSError, AttributeError):
         try:
             proc.kill()
         except Exception:
@@ -257,6 +267,12 @@ class SandboxedCodeVerifier:
         }
         if "VIRTUAL_ENV" in os.environ:
             env["VIRTUAL_ENV"] = os.environ["VIRTUAL_ENV"]
+        if sys.platform == "win32":
+            for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+            env["TEMP"] = str(cwd)
+            env["TMP"] = str(cwd)
 
         def _preexec() -> None:
             os.setsid()
@@ -278,15 +294,18 @@ class SandboxedCodeVerifier:
         timed_out = False
         mem_exceeded = False
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            preexec_fn=_preexec,
-        )
+        popen_kwargs: dict = {
+            "cwd": str(cwd),
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["preexec_fn"] = _preexec
+        proc = subprocess.Popen(cmd, **popen_kwargs)
 
         while True:
             ret = proc.poll()
