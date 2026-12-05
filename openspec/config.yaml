@@ -1,7 +1,7 @@
 schema: spec-driven
 
 context: |
-  Gorgon is a from-scratch Mamba-2 Hybrid MoE code model (Python training/RLVR behind CUDA and MLX backends) paired with a cross-platform Rust agent harness (Linux, Windows, macOS).
+  Gorgon is a from-scratch SSM / Transformer MoE hybrid code model (Python training/RLVR behind CUDA and MLX backends) paired with a cross-platform Rust agent harness (Linux, Windows, macOS).
   Hard architectural invariants:
   - Single hardware seam: portable Python modules above src/model/interface.py MUST NEVER import mlx or torch (enforced by tests/test_import_guard.py).
   - LSP (src/lsp/) is used strictly during Python/Linux RLVR training as reward verifiers, NEVER in live user-facing inference or the Rust harness.

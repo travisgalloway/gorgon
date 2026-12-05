@@ -1,12 +1,12 @@
 # Design docs
 
-Why **Gorgon** (the Mamba-2 Hybrid MoE code model) is built the way it is. These files explain the **design
+Why **Gorgon** (the SSM / Transformer MoE hybrid code model) is built the way it is. These files explain the **design
 choices and their rationale** — the *what* and *why*. The POC core (M1–M7), the **CUDA
 backend (M8, A40-verified — that run predates the M12 MoE/fp8/8-bit paths, which have not
 been exercised on it)**, and the **post-training machinery (M9, SFT/DPO/GRPO)** are
 implemented and verified; the M1–M8 milestones were tracked in
 [issue #2](https://github.com/travisgalloway/monica/issues/2). The **active program is M12 — the
-from-scratch Mamba-2 hybrid MoE code model** ([issue #198](https://github.com/travisgalloway/monica/issues/198));
+from-scratch SSM / Transformer MoE hybrid code model** ([issue #198](https://github.com/travisgalloway/monica/issues/198));
 see topic 13 below. (The earlier M10 distillation program, #65, was dropped 2026-07-19 — reserve
 under [`../reserve/`](../reserve/10-distillation.md).) For the
 project overview, see the root [`README.md`](../../README.md); for end-to-end commands

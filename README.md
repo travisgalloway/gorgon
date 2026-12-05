@@ -1,14 +1,14 @@
-# Gorgon — Mamba-2 Hybrid MoE Code Model
+# Gorgon — SSM / Transformer MoE Hybrid Code Model
 
-A from-scratch, **TypeScript-first Mamba-2 hybrid Mixture-of-Experts (MoE)** code model
+A from-scratch, **TypeScript-first SSM / Transformer Mixture-of-Experts (MoE) hybrid** code model
 architected behind **one hardware seam** supporting both **CUDA** and **MLX** backends, paired
 with a planned cross-platform **Rust agent harness**. The current program (**M12**) uses a mostly
-Mamba-2/SSD backbone with ~12.5% attention layers for cross-file recall and Jamba-style MoE on the
-MLPs, trained on a general multilingual Essential-Web + Stack-v2 corpus with its own byte-level
-BPE and fill-in-the-middle, at two sizes (small ~120M-active/700M-total; large "Large A"
-~700M-active/3.5B-total, sparse-upcycled from the small dense checkpoint). A **secondary axis**
-studies feeding language-server / static-analysis signal into the model during RLVR training. See
-[`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md) and
+selective state-space (SSM) backbone with ~12.5% attention layers for cross-file recall and
+sparse MoE on the MLPs, trained on a general multilingual Essential-Web + Stack-v2 corpus with
+its own byte-level BPE and fill-in-the-middle, at two sizes (small ~120M-active/700M-total; large
+"Large A" ~700M-active/3.5B-total, sparse-upcycled from the small dense checkpoint). A **secondary
+axis** studies feeding language-server / static-analysis signal into the model during RLVR
+training. See [`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md) and
 [issue #198](https://github.com/travisgalloway/monica/issues/198).
 
 > The earlier **M10 distillation program** (distil a ~1B student from a frozen
@@ -35,15 +35,15 @@ pipeline on object storage + rented GPUs (R2 + RunPod).
 
 ## TL;DR — what is this?
 
-**The model.** Gorgon is a small language model whose backbone is **Mamba-2**, a
-_state-space model_. Where a normal Transformer re-reads the whole conversation for every
-new word (a cost and memory footprint that grow with length), a state-space model keeps a
-small fixed-size running summary and updates it one token at a time. That means **constant
-memory per generated token and no growing KV cache** — it stays fast and memory-efficient on
-local hardware, even for long inputs (whole files, long reasoning traces). Pure state-space models
-are weak at _exact_ recall (copying a variable name, quoting a number), so Gorgon is a
-**hybrid**: it mixes in a _few_ ordinary attention layers (roughly one in eight) to recover
-precise lookup where it matters — math and code.
+**The model.** Gorgon is a small language model built on a **hybrid SSM / Transformer**
+architecture. Where a normal Transformer re-reads the whole conversation for every new word (a
+cost and memory footprint that grow with length), a state-space model keeps a small fixed-size
+running summary and updates it one token at a time. That means **constant memory per generated
+token and no growing KV cache** — it stays fast and memory-efficient on local hardware, even for
+long inputs (whole files, long reasoning traces). Pure state-space models are weak at _exact_
+recall (copying a variable name, quoting a number), so Gorgon is a **hybrid**: it mixes in a
+_few_ attention layers (roughly one in eight) to recover precise lookup where it matters — math
+and code.
 
 **How it's built.** Gorgon is a **code model trained from scratch**. To get strong capability
 per parameter it uses a **Mixture-of-Experts (MoE)**: many small "expert" sub-networks of which
@@ -121,7 +121,7 @@ docs/usage.md              usage guide   docs/infrastructure.md  cloud runbook  
 
 The POC core (M1–M9), CUDA and MLX backends, native tokenizer, and agent/sandbox pipelines are
 **code-complete and CI-verified**, with local hardware benchmarks confirming the long-context
-Mamba-2 win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
+SSM-hybrid win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
 
 1. **Pre-cloud audit fixes (`#440`–`#445`):** Atomic R2 checkpoint upload order, idempotent RunPod launches, GraphQL variable binding, acyclic verifier package, and complete portable import-guard coverage.
 2. **P0/P1 Architecture & Training Upgrades ([`docs/design/21`](docs/design/21-p0-p1-training-and-quantization-upgrades.md), [`19`](docs/design/19-engram-conditional-memory.md), [`22`](docs/design/22-gdn2-phase-hybrid.md)):** GSPO + DAPO dynamic sampling for MoE RLVR, Drop-Upcycling, Global-Batch / Quantile Balancing, Polar Express + MuonClip (`QK-clip`), Engram conditional memory, Quamba2/MambaQuant W4+KV8 rotations, and an optional Phase-Rotated GDN-2 backbone ablation.

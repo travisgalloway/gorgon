@@ -1,8 +1,8 @@
 # AGENTS.md
 
-**Gorgon** is a from-scratch, TypeScript-first **Mamba-2 Hybrid Mixture-of-Experts (MoE)** code
-model (Python training/RLVR behind one hardware seam supporting CUDA and MLX) paired with a
-planned cross-platform **Rust agent harness** (`harness/` — Linux, Windows, macOS).
+**Gorgon** is a from-scratch, TypeScript-first **SSM / Transformer Mixture-of-Experts (MoE)
+hybrid** code model (Python training/RLVR behind one hardware seam supporting CUDA and MLX)
+paired with a planned cross-platform **Rust agent harness** (`harness/` — Linux, Windows, macOS).
 
 ## Commands
 
