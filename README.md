@@ -18,9 +18,11 @@ studies feeding language-server / static-analysis signal into the model. See
 > OLMo pretrain path is complete and stays in reserve.
 
 **Usage:** [`docs/usage.md`](docs/usage.md) — end-to-end commands (install → data →
-train → serve/chat → eval). **Cloud:** [`docs/infrastructure.md`](docs/infrastructure.md)
-— running the data + training pipeline on object storage + rented GPUs (R2 + RunPod).
-**Design & rationale:** [`docs/design/`](docs/design/README.md).
+train → serve/chat → eval). **Roadmap:** [`docs/roadmap.md`](docs/roadmap.md) — full
+lifecycle (`Local Dev → Local Testing → Cloud CUDA Train → Post-Train/RLVR → Full Model & Rust Harness Test`).
+**Cloud:** [`docs/infrastructure.md`](docs/infrastructure.md) — running the data + training
+pipeline on object storage + rented GPUs (R2 + RunPod).
+**Design & rationale:** [`docs/design/`](docs/design/README.md) · **Specs:** [`openspec/`](openspec/config.yaml).
 
 > **Licensing note.** This project keeps its training corpus entirely **third-party/non-Claude**
 > (Essential-Web, Stack-v2, Wikipedia, etc.). Anthropic's Usage Policy restricts training a model
@@ -119,43 +121,21 @@ docs/usage.md              usage guide   docs/infrastructure.md  cloud runbook  
 
 ## Status
 
-The POC core is **implemented and verified on Apple Silicon**, and the **CUDA backend is done and
-was verified on a rented A40** at M8 (full suite green on both). Note the A40 run predates the M12
-MoE work: the CUDA MoE block, fp8 experts and 8-bit optimizer paths added since have **not** been
-exercised on that hardware — see `docs/infrastructure.md`'s manual-verification checklist. The active program is **M12 — the
-from-scratch Mamba-2 hybrid MoE code model**
-([issue #198](https://github.com/travisgalloway/monica/issues/198)); the M1–M8 core was tracked in
-[issue #2](https://github.com/travisgalloway/monica/issues/2). The earlier M10 distillation program
-(#65) was **dropped 2026-07-19** (code removed #189) — design record kept as reserve under
-[`docs/reserve/`](docs/reserve/10-distillation.md).
+The POC core (M1–M9), CUDA backend, native Swift tokenizer, and agent/sandbox pipelines are
+**code-complete and CI-verified**, with real Apple Silicon MLX benchmarks confirming the
+long-context Mamba-2 win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
 
-| Milestone                 | State                                                                             |
-| ------------------------- | --------------------------------------------------------------------------------- |
-| 1 Seam + MLX model        | done; MLX backend + forward/step parity verified                                  |
-| 2 Data pipeline           | done; FineWeb-Edu / Wikipedia / instruction sources, unit-tested                  |
-| 3 Minimal training loop   | done; `train_step` + loop exercised by the smoke gate                             |
-| 4 Smoke test (gate)       | passing — resume exact, eval runs                                                 |
-| 5 POC scale run           | infra done; ~1.9B-token Qwen2.5 corpus built → R2; ~205M `poc-qwen` run on RunPod; prior OLMo run hit val-ppl ~77 |
-| 6 OLMES / lm-eval         | done — loglikelihood + generative (`generate_until`) tasks                        |
-| 7 Serving + chat + rewind | done — CLI generate/chat over `SessionStore` + `RewindTree`                       |
-| 8 CUDA backend            | **done** — pure-PyTorch Mamba-2/SSD + optional mamba-ssm fast paths; A40-verified as of M8 |
-| 9 Post-training           | **done** — SFT / DPO / GRPO machinery on MLX (+ CUDA step-factory parity)         |
-| 10 Distillation           | machinery **built, then dropped** 2026-07-19 (reserve; see `docs/reserve/`)        |
-| 12 MoE code model         | **active** — MoE build **done on both backends** (#213/#214); next: corpus #252, sweep #219 |
+1. **Pre-cloud audit fixes (`#440`–`#445`):** Atomic R2 checkpoint upload order, idempotent RunPod launches, GraphQL variable binding, and portable import-guard cleanup.
+2. **P0/P1 Architecture & Training Upgrades ([`docs/design/21`](docs/design/21-p0-p1-training-and-quantization-upgrades.md), [`19`](docs/design/19-engram-conditional-memory.md), [`22`](docs/design/22-gdn2-phase-hybrid.md)):** GSPO + DAPO dynamic sampling for MoE RLVR, Drop-Upcycling, Global-Batch / Quantile Balancing, Polar Express + MuonClip (`QK-clip`), Engram conditional memory, Quamba2/MambaQuant W4+KV8 rotations, and an optional Phase-Rotated GDN-2 backbone ablation.
+3. **Cross-Platform Rust Harness Pivot ([`docs/design/20`](docs/design/20-cross-platform-harness.md)):** Single native Rust workspace (`harness/`) for **macOS, Linux, and Windows** (`monica-agent`, `monica-tools`, `monica-client`, `monica-tok`) talking to pluggable stateful model servers over streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`. **`src/lsp/` stays strictly in Python RLVR training** (never shipped in the user-facing harness).
+4. **Real Cloud Pretraining & Post-Training (`#424`–`#438`):** Full 50B–70B R2 corpus packing, real multi-GPU CUDA pretraining, SFT + GSPO RLVR + DPO, and full-model E2E verification.
 
-**M12 — the active program.** A from-scratch **TypeScript-first Mamba-2 hybrid MoE code model**
-(tracker [#198](https://github.com/travisgalloway/monica/issues/198); design record
-[`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md)). The spine: own byte-level
-BPE (#191 — **done: native Swift, #245**) → Essential-Web + Stack-v2 corpus (pipeline #193 done;
-the corpus build itself is #252, the current blocker) → aux-loss-free MoE router (#213 — **done**)
-→ CUDA MoE backend (#214 — **done**) → FIM / length curriculum / evals (#215/#216/#221 — **done**)
-→ ablation sweep (#219) → small full run (#222) → sparse-upcycled large run (#223). **MoE now runs
-on both backends**: MLX keeps the dense-evaluation reference, and CUDA adds grouped-gather dispatch,
-a shared expert and a sparse-upcycle init path. Multi-GPU sharding (#271) and the `d_model`
-conflict between #200 and Large A (#272) are both **resolved**; the net-new work remaining ahead
-of the runs is the corpus (#252), plus #288 (grad_checkpoint does not compose with FSDP2, which
-blocks #223). A **secondary axis (SSI)** studies language-server / static-analysis signal:
-a validated clean-rate tool with a found functional ceiling (#225/#226/#227/#230).
+| Milestone | State |
+|---|---|
+| 1–9 Core POC, CUDA & Post-Training | **code-complete & CI-verified** (Apple Silicon MLX benchmarks recorded in `docs/benchmarks.md`) |
+| 10 Distillation | **dropped 2026-07-19** (code removed `#189`; reserve record in `docs/reserve/10-distillation.md`) |
+| 12 MHM Code Model & Upgrades | **active** — P0/P1 upgrades + audit fixes ahead of real 50B–70B cloud CUDA runs (`#430`–`#436`) |
+| 13 Cross-Platform Rust Harness | **planned** — stateful server seam + Rust `harness/` (`macOS`/`Linux`/`Windows`), retiring `swift/Sources/MonicaLSP/` and Python `src/agent/` |
 
 **Reserve — M10 distillation (dropped 2026-07-19; code removed #189).** The frozen-teacher
 machinery (teacher/student-init/staged-loss modules, manifest parser, sweep table,

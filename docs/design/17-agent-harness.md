@@ -1,5 +1,7 @@
 # Agent Harness: Autonomous Execution Loop, Anti-Spin Circuit Breakers, Staged Context Compaction, Native Web Tools, Safety Gates, Planning Scaffolding, and Tool SFT Integration (#349, #350, #351, #352, #366, #367, #368)
 
+> **Migration note:** The behavioral contracts in this document remain authoritative while implementation migrates from Python (`src/agent/`) to the cross-platform Rust workspace (`harness/crates/monica-agent`) per [20-cross-platform-harness.md](20-cross-platform-harness.md).
+
 This document describes how the Monica agent harness implements autonomous multi-turn ReAct execution loops (`src/agent/runtime.py`, #349), anti-spin circuit breakers (#349), staged context compaction (`src/agent/compaction.py`, #350), native web tools (`src/agent/search.py`, `src/agent/fetcher.py`, #366, #367), deterministic safety gates (`src/agent/safety.py`, #351), capability-adaptive planning scaffolding with out-of-history plan injection (`src/agent/planning.py`, #352), and web tool runtime dispatch with SFT distractor integration (#368) above the hardware seam.
 
 ## 1. Autonomous Multi-Turn Execution Loop (`src/agent/runtime.py`)

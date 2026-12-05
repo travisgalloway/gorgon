@@ -4,26 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A proof-of-concept **Mamba-2 hybrid** (selective state-space + a few attention layers)
-language model, developed and validated on **Apple Silicon with MLX**, architected behind
-**one hardware seam** so it migrates to **CUDA** for a larger run with minimal rewrite. The
-**active program is M12** — a from-scratch, **TypeScript-first Mamba-2 hybrid Mixture-of-Experts
-(MoE) code model** (the "MHM" spine): a mostly Mamba-2/SSD backbone with ~12.5% attention layers
-for cross-file recall and Jamba-style MoE on the MLPs, trained on a general multilingual
-Essential-Web + Stack-v2 corpus with its own byte-level BPE (a native cross-platform Swift
-tokenizer — `swift/`, #191/#245; not Python/MLX) and FIM, at two sizes (small
-~120M-active/700M-total; large "Large A" ~700M-active/3.5B-total, sparse-upcycled from the small
-dense checkpoint). A **secondary axis (SSI)** studies feeding language-server / static-analysis
-signal into the model — a *validated clean-rate tool with a found functional ceiling*, not the
-lever for functional correctness (see `docs/design/13-code-model-moe.md`). Tracked in
-[issue #198](https://github.com/travisgalloway/monica/issues/198); design record in
-`docs/design/13-code-model-moe.md`. **Reserve/history:** the M10 distillation program (distil a
-~1B student from a frozen `Qwen/Qwen3-4B-Thinking-2507` teacher, #65) was dropped 2026-07-19 — its
-code machinery was **removed from the tree** (#189, recoverable via git history); its design record
-is kept under `docs/reserve/`. The original from-scratch
-pretrain path (OLMo tokenizer) is complete and is a validated foundation / production reserve.
-POC success is a smoothly improving curve plus a local-hardware win (context length + tok/s), with
-**BPB** the primary small-model metric — not benchmark scores.
+A from-scratch, **TypeScript-first Mamba-2 Hybrid Mixture-of-Experts (MoE)** code model
+(Python training/RLVR behind one hardware seam) paired with a planned **cross-platform Rust
+agent harness** (`harness/` — macOS, Linux, Windows). See [`docs/roadmap.md`](docs/roadmap.md)
+for the end-to-end execution lifecycle, [`docs/design/README.md`](docs/design/README.md) for
+design specs (including Engram `19`, Rust harness `20`, P0/P1 upgrades `21`, and Option C GDN-2
+`22`), and `openspec/config.yaml` for spec-driven change workflows.
+
+**Key standing invariants:**
+- **LSP strictly in RLVR:** `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) runs exclusively during Python/Linux RLVR reward verification — never in live user-facing inference or the Rust harness.
+- **No Claude-generated training data:** All pretrain/SFT/RLVR corpora remain strictly third-party/non-Claude.
+- **POC/MVP success bar:** Smoothly improving BPB learning curves + a clear local-hardware speed/memory win over same-size Transformers (`docs/benchmarks.md`).
 
 ## Commands
 
@@ -128,13 +119,13 @@ job an `if:`, or retiming either cron fails that test.
 
 All hardware-specific code lives behind `src/model/interface.py`
 (`ModelInterface`). Everything above the seam — `src/data/`, `src/train/`,
-`src/serve/`, `src/eval/`, `src/conformance/`, `src/lsp/` — is **portable Python that
-must never import `mlx` or `torch`/CUDA**. Exactly seven modules may touch a hardware
-library: `src/model/mlx_backend.py`, `src/model/mlx_train_step.py`,
-`src/model/cuda_backend.py`, `src/model/cuda_train_step.py`, `src/model/cuda_muon.py`
-(#237's Muon/AdamW hybrid), `src/model/cuda_distributed.py` (#271's FSDP2 + expert-
-parallel process-group/mesh/collective plumbing for the CUDA backend), and the
-LSP-harness's model adapter `src/model/mlx_lm_adapter.py`. Note `src/model/backend.py` is
+`src/serve/`, `src/eval/`, `src/conformance/`, `src/lsp/`, `src/agent/`, `src/runtime/` — is
+**portable Python that must never import `mlx` or `torch`/CUDA**. Exactly eight modules may touch
+a hardware library: `src/model/mlx_backend.py`, `src/model/mlx_train_step.py`,
+`src/model/metal_kernels.py` (#171 fused Metal SSD kernel), `src/model/cuda_backend.py`,
+`src/model/cuda_train_step.py`, `src/model/cuda_muon.py` (#237's Muon/AdamW hybrid),
+`src/model/cuda_distributed.py` (#271's FSDP2 + expert-parallel process-group/mesh/collective
+plumbing for the CUDA backend), and `src/model/mlx_lm_adapter.py`. Note `src/model/backend.py` is
 **not** one of them — it is the portable backend-factory registry and keeps its backend
 imports inside the factory closures. `src/train/parallel.py` (#271's dp/ep sizing +
 expert-partition policy math) is likewise portable — it computes WHO owns which expert,
