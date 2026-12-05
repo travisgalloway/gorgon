@@ -49,7 +49,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from src.lsp.diagnostics import Diagnostic, mask_strings_and_comments
-from src.train.verifiers import (
+from src.train.verifiers.core import (
     DEFAULT_SEVERITY_WEIGHTS,
     diagnostics_to_reward,
     is_degenerate_output,

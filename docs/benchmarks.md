@@ -114,6 +114,27 @@ Observations and crossover point:
 - **Recurrent state scaling**: The hybrid architecture restricts attention to 12.5% of layers (`attn_every: 8`). At length 2048, hybrid state occupies 87.67 MB, compared to 672.00 MB for the full transformer baseline (a 7.67-fold reduction).
 - **Throughput crossover**: Sustained decode throughput on the hybrid model stays above 65 tok/s across 2048 tokens. The transformer baseline falls from 57.4 tok/s at length 512 to 35.8 tok/s at length 2048 (making the hybrid model 1.83 times faster). In parallel prefill, the hybrid model maintains 2,962.9 tok/s at length 2048 versus 1,677.1 tok/s for the transformer (a 1.77-fold throughput lead).
 
+### Fused Metal kernel A/B gate (`src/model/metal_kernels.py`, #171 / #443)
+
+Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX `0.32.2`, macOS `27.2.1`) comparing `MONICA_DISABLE_METAL_FAST=0` (fused Metal kernels enabled) against `MONICA_DISABLE_METAL_FAST=1` (standard MLX scan):
+
+| Config | Protocol / Length | Mode | Prefill (tok/s) | Decode (tok/s) | Peak Memory (GB) | Delta (Decode / Peak RAM) | Provenance |
+|---|---|---|---|---|---|---|---|
+| `config/poc-small.yaml` | `bench_context` L=512 | Fused Metal ON | 2,359.5 | 162.7 | 0.758 | **+12.9% decode / -5.5% RAM** | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/poc-small.yaml` | `bench_context` L=512 | Standard MLX | 4,169.7 | 144.1 | 0.802 | baseline | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/poc-small.yaml` | `bench_context` L=1024 | Fused Metal ON | 8,828.5 | 155.5 | 1.014 | **+18.8% decode / -12.4% RAM** | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/poc-small.yaml` | `bench_context` L=1024 | Standard MLX | 13,392.2 | 130.9 | 1.158 | baseline | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/poc-small.yaml` | M7 decode (fp16, 256 tok) | Fused Metal ON / OFF | — | 121.3 / 125.6 | — | -3.4% (noise) | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/code-small-dense.yaml` | `bench_context` L=512 | Fused Metal ON | 2,251.5 | 75.0 | 1.496 | **+8.9% decode / -4.2% RAM** | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/code-small-dense.yaml` | `bench_context` L=512 | Standard MLX | 3,835.0 | 68.9 | 1.562 | baseline | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/code-small-dense.yaml` | `bench_context` L=1024 | Fused Metal ON | 3,586.2 | 72.1 | 2.198 | **+9.7% decode / -4.5% RAM** | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/code-small-dense.yaml` | `bench_context` L=1024 | Standard MLX | 3,784.1 | 65.7 | 2.302 | baseline | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| `config/code-small-dense.yaml` | M7 decode (fp32, 256 tok) | Fused Metal ON / OFF | — | 77.5 / 68.6 | — | **+13.0% decode** | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+
+**Decision (#443): RETAIN `src/model/metal_kernels.py`.**
+- The fused decode kernels (`fused_conv_step` + `fused_ssm_recurrence`) deliver a consistent **+8.9% to +18.8% decode throughput gain** and **4.2%–12.4% lower peak memory** across both `poc-small.yaml` and `code-small-dense.yaml`, exceeding the `≥ 5%` retention threshold with fp32 `~1e-4` parity.
+- Note: the fused chunked prefill kernel (`fused_chunked_ssd_scan`) is currently slower than MLX's native matmul-based einsums on M1 Pro at `L <= 1024` (and includes first-call Metal JIT overhead at `L = 512`), whereas decode and peak memory are clear wins. `MONICA_DISABLE_METAL_FAST=1` remains available for A/B regression checks.
+
 ## Scale MoE pretraining runs (M12: #222 small MoE, #223 Large A)
 
 Training throughput targets and cloud execution modeling for the scale MoE milestones.

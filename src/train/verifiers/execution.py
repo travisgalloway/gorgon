@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from src.train.verifiers import is_degenerate_output
+from src.train.verifiers.core import is_degenerate_output
 from src.train.verifiers.mutations import MutationEngine, Mutant, score_mutation
 
 

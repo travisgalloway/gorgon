@@ -34,6 +34,10 @@ from typing import List
 #: key/secret itself from the standard `AWS_*` vars; only the non-AWS endpoint must be injected.)
 _ENDPOINT_ENV = ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "R2_ENDPOINT")
 
+#: Basenames treated as commit/pointer markers and uploaded only after all payload files succeed.
+#: Ordered by publication precedence so `LATEST` is always written very last (#440).
+_POINTER_FILENAMES = ("manifest.json", "COMMIT", "LATEST")
+
 
 def r2_endpoint() -> str | None:
     """The configured R2/S3 endpoint URL from the environment, or None (then s3fs hits AWS)."""
@@ -70,6 +74,10 @@ def upload_dir(local_dir, dst_uri) -> List[str]:
     """Mirror every file under local `local_dir` to `dst_uri` (a directory prefix on any fsspec
     backend), preserving the relative tree. Returns the destination paths written, in order.
 
+    Two-phase atomic ordering (#440): all non-pointer payload files are uploaded in deterministic
+    sorted order first; pointer/commit markers (`manifest.json`, `COMMIT`, `LATEST`) are uploaded
+    only after every payload upload succeeds, with `LATEST` always last.
+
     Per-file `put_file` (not a recursive `put`) keeps the behaviour identical across the local /
     `memory://` / `s3://` backends the tests and R2 use."""
     local_dir = Path(local_dir)
@@ -77,10 +85,20 @@ def upload_dir(local_dir, dst_uri) -> List[str]:
         raise NotADirectoryError(f"{local_dir} is not a directory")
     fs, root = _fs_for(dst_uri)
     root = root.rstrip("/")
+
+    all_files = sorted(
+        (p for p in local_dir.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(local_dir).as_posix(),
+    )
+    pointer_rank = {name: idx for idx, name in enumerate(_POINTER_FILENAMES)}
+    payload_files = [p for p in all_files if p.name not in pointer_rank]
+    pointer_files = sorted(
+        (p for p in all_files if p.name in pointer_rank),
+        key=lambda p: (pointer_rank[p.name], p.relative_to(local_dir).as_posix()),
+    )
+
     written: List[str] = []
-    for p in sorted(local_dir.rglob("*")):
-        if not p.is_file():
-            continue
+    for p in payload_files + pointer_files:
         rel = p.relative_to(local_dir).as_posix()
         remote = f"{root}/{rel}"
         fs.makedirs(remote.rsplit("/", 1)[0], exist_ok=True)

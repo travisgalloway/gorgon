@@ -284,9 +284,13 @@ class RunPodClient:
         self.api_mode = api_mode  # "graphql", "rest", or "sdk"
         self.transport = transport
 
-    def execute_graphql(self, query: str) -> dict[str, Any]:
+    def execute_graphql(
+        self,
+        query: str,
+        variables: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self.transport is not None:
-            res = self.transport("graphql", query=query)
+            res = self.transport("graphql", query=query, variables=variables)
         else:
             url = f"{self.api_url}/graphql"
             headers = {
@@ -294,7 +298,10 @@ class RunPodClient:
                 "User-Agent": "monica-cloud-pod/1.0",
                 "Authorization": f"Bearer {self.api_key}",
             }
-            data = json.dumps({"query": query}).encode("utf-8")
+            payload: dict[str, Any] = {"query": query}
+            if variables is not None:
+                payload["variables"] = variables
+            data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
@@ -355,9 +362,9 @@ class RunPodClient:
                     return None
                 raise
 
-        query = f"""
-        query pod {{
-            pod(input: {{podId: "{pod_id}"}}) {{
+        query = """
+        query GetPod($input: PodFilter!) {
+            pod(input: $input) {
                 id
                 name
                 desiredStatus
@@ -366,24 +373,24 @@ class RunPodClient:
                 containerDiskInGb
                 volumeInGb
                 imageName
-                machine {{
+                machine {
                     gpuDisplayName
                     costPerHr
-                }}
-                runtime {{
+                }
+                runtime {
                     uptimeInSeconds
-                    ports {{
+                    ports {
                         ip
                         isIpPublic
                         privatePort
                         publicPort
                         type
-                    }}
-                }}
-            }}
-        }}
+                    }
+                }
+            }
+        }
         """
-        res = self.execute_graphql(query)
+        res = self.execute_graphql(query, variables={"input": {"podId": pod_id}})
         return res.get("data", {}).get("pod")
 
     def get_pods(self) -> list[dict[str, Any]]:
@@ -446,15 +453,15 @@ class RunPodClient:
         if self.api_mode == "rest":
             return self.execute_rest(f"v1/pods/{pod_id}/stop", method="POST")
 
-        mutation = f"""
-        mutation {{
-            podStop(input: {{ podId: "{pod_id}" }}) {{
+        mutation = """
+        mutation StopPod($input: PodStopInput!) {
+            podStop(input: $input) {
                 id
                 desiredStatus
-            }}
-        }}
+            }
+        }
         """
-        res = self.execute_graphql(mutation)
+        res = self.execute_graphql(mutation, variables={"input": {"podId": pod_id}})
         return res.get("data", {}).get("podStop", {})
 
     def terminate_pod(self, pod_id: str) -> dict[str, Any]:
@@ -471,12 +478,12 @@ class RunPodClient:
         if self.api_mode == "rest":
             return self.execute_rest(f"v1/pods/{pod_id}", method="DELETE")
 
-        mutation = f"""
-        mutation {{
-            podTerminate(input: {{ podId: "{pod_id}" }})
-        }}
+        mutation = """
+        mutation TerminatePod($input: PodTerminateInput!) {
+            podTerminate(input: $input)
+        }
         """
-        res = self.execute_graphql(mutation)
+        res = self.execute_graphql(mutation, variables={"input": {"podId": pod_id}})
         return res.get("data", {}).get("podTerminate") or {"id": pod_id, "status": "TERMINATED"}
 
     def create_pod(
@@ -522,41 +529,55 @@ class RunPodClient:
             }
             return self.execute_rest("v1/pods", method="POST", body=body)
 
-        env_items = []
+        env_list: list[dict[str, str]] = []
         if isinstance(env, dict):
             for k, v in env.items():
-                env_items.append(f"{{ key: {json.dumps(str(k))}, value: {json.dumps(str(v))} }}")
+                env_list.append({"key": str(k), "value": str(v)})
         elif isinstance(env, list):
             for item in env:
                 if isinstance(item, dict):
-                    k = item.get("key", "")
-                    v = item.get("value", "")
-                    env_items.append(f"{{ key: {json.dumps(str(k))}, value: {json.dumps(str(v))} }}")
-        env_graphql = "[" + ", ".join(env_items) + "]"
+                    env_list.append({"key": str(item.get("key", "")), "value": str(item.get("value", ""))})
 
-        mutation = f"""
-        mutation {{
-            podFindAndDeployOnDemand(input: {{
-                name: "{name}",
-                imageName: "{image_name}",
-                gpuTypeId: "{gpu_type_id}",
-                gpuCount: 1,
-                cloudType: {cloud_type},
-                volumeInGb: {volume_in_gb},
-                containerDiskInGb: {container_disk_in_gb},
-                startSsh: true,
-                ports: "{ports}",
-                env: {env_graphql}
-            }}) {{
+        mutation = """
+        mutation CreatePod($input: PodFindAndDeployOnDemandInput!) {
+            podFindAndDeployOnDemand(input: $input) {
                 id
                 name
                 desiredStatus
                 costPerHr
-            }}
-        }}
+            }
+        }
         """
-        res = self.execute_graphql(mutation)
+        variables = {
+            "input": {
+                "name": name,
+                "imageName": image_name,
+                "gpuTypeId": gpu_type_id,
+                "gpuCount": 1,
+                "cloudType": cloud_type,
+                "volumeInGb": volume_in_gb,
+                "containerDiskInGb": container_disk_in_gb,
+                "startSsh": True,
+                "ports": ports,
+                "env": env_list,
+            }
+        }
+        res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
+
+
+_INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED"})
+
+
+def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] | None:
+    """Return the first active (non-terminated) pod matching `name`, or None (#441)."""
+    for pod in client.get_pods():
+        if pod.get("name") != name:
+            continue
+        status = str(pod.get("desiredStatus", "")).upper()
+        if status not in _INACTIVE_POD_STATUSES:
+            return pod
+    return None
 
 
 def watch_pod(
@@ -717,6 +738,12 @@ def main() -> None:
         action="store_true",
         default=False,
         help="Enter lifecycle watch loop immediately after launch",
+    )
+    p_launch.add_argument(
+        "--force-new",
+        action="store_true",
+        default=False,
+        help="Provision a new pod even if an active pod with the same name already exists",
     )
 
     # List
@@ -930,43 +957,72 @@ def main() -> None:
         )
         auto_action = args.auto_action or env.get("RUNPOD_AUTO_ACTION") or "terminate"
 
-        pub_key = get_ssh_key()
-        pod_env = {
-            "PUBLIC_KEY": pub_key,
-            "AWS_ENDPOINT_URL_S3": env.get("AWS_ENDPOINT_URL_S3", ""),
-            "AWS_ACCESS_KEY_ID": env.get("AWS_ACCESS_KEY_ID", ""),
-            "AWS_SECRET_ACCESS_KEY": env.get("AWS_SECRET_ACCESS_KEY", ""),
-            "AWS_DEFAULT_REGION": "auto",
-            "R2_BUCKET": env.get("R2_BUCKET", "monica-training"),
-        }
+        existing = None if args.force_new else find_active_pod_by_name(client, name)
+        if existing is not None:
+            pod = existing
+            pod_id = pod.get("id")
+            if not pod_id:
+                sys.exit(f"Found matching pod '{name}' without an ID: {pod}")
+            status = pod.get("desiredStatus", "UNKNOWN")
+            rate = float(
+                pod.get("costPerHr")
+                or (pod.get("machine") or {}).get("costPerHr")
+                or tmpl.get("approx_hourly_cost", 0.44)
+            )
+            if tracker.get_pod(pod_id) is None:
+                tracker.track_pod(
+                    pod_id=pod_id,
+                    name=name,
+                    gpu=gpu,
+                    cost_per_hr=rate,
+                    max_runtime_seconds=max_runtime_hours * 3600.0,
+                    max_budget_usd=max_budget,
+                    idle_timeout_seconds=idle_timeout_min * 60.0,
+                    auto_action=auto_action,
+                )
+            print(
+                f"Reusing existing active pod '{name}'! ID: {pod_id} "
+                f"(status: {status}, estimated rate: ${rate:.2f}/hr). "
+                "Pass --force-new to provision a duplicate pod."
+            )
+        else:
+            pub_key = get_ssh_key()
+            pod_env = {
+                "PUBLIC_KEY": pub_key,
+                "AWS_ENDPOINT_URL_S3": env.get("AWS_ENDPOINT_URL_S3", ""),
+                "AWS_ACCESS_KEY_ID": env.get("AWS_ACCESS_KEY_ID", ""),
+                "AWS_SECRET_ACCESS_KEY": env.get("AWS_SECRET_ACCESS_KEY", ""),
+                "AWS_DEFAULT_REGION": "auto",
+                "R2_BUCKET": env.get("R2_BUCKET", "monica-training"),
+            }
 
-        print(f"Launching pod '{name}' with GPU '{gpu}' (template: {tmpl_key or 'custom'})...")
-        pod = client.create_pod(
-            name=name,
-            image_name=image,
-            gpu_type_id=gpu,
-            cloud_type=cloud_type,
-            volume_in_gb=volume_gb,
-            container_disk_in_gb=disk_gb,
-            ports="22/tcp",
-            env=pod_env,
-        )
-        pod_id = pod.get("id")
-        if not pod_id:
-            sys.exit(f"Failed to create pod: {pod}")
+            print(f"Launching pod '{name}' with GPU '{gpu}' (template: {tmpl_key or 'custom'})...")
+            pod = client.create_pod(
+                name=name,
+                image_name=image,
+                gpu_type_id=gpu,
+                cloud_type=cloud_type,
+                volume_in_gb=volume_gb,
+                container_disk_in_gb=disk_gb,
+                ports="22/tcp",
+                env=pod_env,
+            )
+            pod_id = pod.get("id")
+            if not pod_id:
+                sys.exit(f"Failed to create pod: {pod}")
 
-        rate = float(pod.get("costPerHr") or tmpl.get("approx_hourly_cost", 0.44))
-        tracker.track_pod(
-            pod_id=pod_id,
-            name=name,
-            gpu=gpu,
-            cost_per_hr=rate,
-            max_runtime_seconds=max_runtime_hours * 3600.0,
-            max_budget_usd=max_budget,
-            idle_timeout_seconds=idle_timeout_min * 60.0,
-            auto_action=auto_action,
-        )
-        print(f"Pod created! ID: {pod_id} (estimated rate: ${rate:.2f}/hr)")
+            rate = float(pod.get("costPerHr") or tmpl.get("approx_hourly_cost", 0.44))
+            tracker.track_pod(
+                pod_id=pod_id,
+                name=name,
+                gpu=gpu,
+                cost_per_hr=rate,
+                max_runtime_seconds=max_runtime_hours * 3600.0,
+                max_budget_usd=max_budget,
+                idle_timeout_seconds=idle_timeout_min * 60.0,
+                auto_action=auto_action,
+            )
+            print(f"Pod created! ID: {pod_id} (estimated rate: ${rate:.2f}/hr)")
         if max_budget > 0:
             print(f"  Hard budget cap: ${max_budget:.2f} ({auto_action})")
         if max_runtime_hours > 0:

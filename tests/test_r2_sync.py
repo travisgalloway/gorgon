@@ -85,4 +85,59 @@ def test_r2_region_defaults_to_auto(monkeypatch):
     assert captured_kwargs.get("client_kwargs", {}).get("region_name") == "auto"
 
 
+def test_upload_dir_publishes_payloads_before_latest(tmp_path):
+    """#440: Payload files (even when lexicographically after 'LATEST') upload before LATEST."""
+    src = tmp_path / "ckpt"
+    (src / "slot-a").mkdir(parents=True)
+    (src / "slot-b").mkdir(parents=True)
+    (src / "LATEST").write_text("slot-b\n")
+    (src / "COMMIT").write_text("step=100\n")
+    (src / "slot-a" / "weights.safetensors").write_bytes(b"weights-a")
+    (src / "slot-b" / "state.bin").write_bytes(b"state-b")
+
+    written = upload_dir(src, "memory://ckpt-ordering-test")
+    rel_order = [p.split("ckpt-ordering-test/", 1)[1] for p in written]
+
+    assert rel_order == [
+        "slot-a/weights.safetensors",
+        "slot-b/state.bin",
+        "COMMIT",
+        "LATEST",
+    ]
+
+
+def test_upload_dir_aborts_before_latest_on_payload_failure(tmp_path, monkeypatch):
+    """#440: A mid-sync payload failure must abort without uploading LATEST."""
+    src = tmp_path / "ckpt-fail"
+    (src / "slot-a").mkdir(parents=True)
+    (src / "slot-b").mkdir(parents=True)
+    (src / "LATEST").write_text("slot-b\n")
+    (src / "slot-a" / "weights.safetensors").write_bytes(b"weights-a")
+    (src / "slot-b" / "state.bin").write_bytes(b"state-b")
+
+    import src.data.r2_sync as r2_sync
+
+    fs, root = r2_sync._fs_for("memory://ckpt-failure-test")
+    attempted: list[str] = []
+    orig_put_file = fs.put_file
+
+    def flaky_put_file(lpath, rpath, **kwargs):
+        attempted.append(rpath)
+        if rpath.endswith("slot-b/state.bin"):
+            raise OSError("simulated network drop")
+        return orig_put_file(lpath, rpath, **kwargs)
+
+    monkeypatch.setattr(fs, "put_file", flaky_put_file)
+    monkeypatch.setattr(r2_sync, "_fs_for", lambda uri: (fs, root))
+
+    with pytest.raises(OSError, match="simulated network drop"):
+        upload_dir(src, "memory://ckpt-failure-test")
+
+    assert any(p.endswith("slot-a/weights.safetensors") for p in attempted)
+    assert any(p.endswith("slot-b/state.bin") for p in attempted)
+    assert not any(p.endswith("LATEST") for p in attempted)
+    assert not fs.exists(f"{root.rstrip('/')}/LATEST")
+
+
+
 

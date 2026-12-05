@@ -299,9 +299,11 @@ def test_graphql_get_pod() -> None:
         },
     }
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         assert mode == "graphql"
-        assert 'pod(input: {podId: "pod-12345"})' in query
+        assert "pod(input: $input)" in query
+        assert "pod-12345" not in query
+        assert variables == {"input": {"podId": "pod-12345"}}
         return {"data": {"pod": mock_pod_data}}
 
     client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=mock_transport)
@@ -319,8 +321,9 @@ def test_graphql_get_pods() -> None:
         {"id": "pod-2", "name": "pod-two", "desiredStatus": "STOPPED"},
     ]
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         assert "myself" in query
+        assert variables is None
         return {"data": {"myself": {"pods": mock_pods_list}}}
 
     client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=mock_transport)
@@ -330,10 +333,13 @@ def test_graphql_get_pods() -> None:
 
 
 def test_graphql_create_pod() -> None:
-    """Verify create_pod issues deployment mutation with sanitized parameters."""
-    def mock_transport(mode: str, query: str = "") -> dict:
-        assert "podFindAndDeployOnDemand" in query
-        assert "NVIDIA GeForce RTX 4090" in query
+    """Verify create_pod issues deployment mutation with parameterized variables."""
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        assert "podFindAndDeployOnDemand(input: $input)" in query
+        assert "NVIDIA GeForce RTX 4090" not in query
+        assert variables is not None
+        assert variables["input"]["gpuTypeId"] == "NVIDIA GeForce RTX 4090"
+        assert variables["input"]["name"] == "poc-run"
         return {"data": {"podFindAndDeployOnDemand": {"id": "pod-new", "name": "poc-run", "costPerHr": 0.44}}}
 
     client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=mock_transport)
@@ -348,18 +354,63 @@ def test_graphql_create_pod() -> None:
     assert res["costPerHr"] == 0.44
 
 
+def test_graphql_create_pod_parameterizes_special_characters() -> None:
+    """#442: Quotes, newlines, and braces in pod names and env vars stay in JSON variables."""
+    captured_payload: dict = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {"data": {"podFindAndDeployOnDemand": {"id": "pod-safe", "name": "ok", "costPerHr": 0.44}}}
+            ).encode("utf-8")
+
+    def fake_urlopen(req, timeout=30):
+        captured_payload.update(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    tricky_name = 'pod-"evil"\n} mutation { podTerminate(input: {podId: "x"})'
+    tricky_env = {
+        'KEY_"1"': 'val\nwith\n"quotes" and {braces}',
+    }
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql")
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        res = client.create_pod(
+            name=tricky_name,
+            image_name="runpod/pytorch:2.4.0",
+            gpu_type_id="NVIDIA A40",
+            env=tricky_env,
+        )
+
+    assert res["id"] == "pod-safe"
+    assert "podTerminate" not in captured_payload["query"]
+    assert tricky_name not in captured_payload["query"]
+    assert captured_payload["variables"]["input"]["name"] == tricky_name
+    assert captured_payload["variables"]["input"]["env"] == [
+        {"key": 'KEY_"1"', "value": 'val\nwith\n"quotes" and {braces}'}
+    ]
+
+
 def test_graphql_stop_and_terminate() -> None:
     """Verify stop_pod and terminate_pod issue respective GraphQL mutations."""
     stopped = False
     terminated = False
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         nonlocal stopped, terminated
         if "podStop" in query:
             stopped = True
+            assert variables == {"input": {"podId": "pod-1"}}
             return {"data": {"podStop": {"id": "pod-1", "desiredStatus": "STOPPED"}}}
         if "podTerminate" in query:
             terminated = True
+            assert variables == {"input": {"podId": "pod-1"}}
             return {"data": {"podTerminate": None}}
         raise ValueError(f"Unexpected query: {query}")
 
@@ -375,7 +426,7 @@ def test_graphql_stop_and_terminate() -> None:
 
 def test_graphql_error_handling() -> None:
     """Verify GraphQL error payload raises RuntimeError with clear message."""
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         return {"errors": [{"message": "Pod not found or access denied."}]}
 
     client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=mock_transport)
@@ -435,7 +486,7 @@ def test_watch_pod_healthy_once(tmp_path: Path) -> None:
         idle_timeout_seconds=1800.0,
     )
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         return {
             "data": {
                 "pod": {
@@ -470,7 +521,7 @@ def test_watch_pod_terminates_on_budget_exceeded(tmp_path: Path) -> None:
 
     terminated = False
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         nonlocal terminated
         if "pod(" in query:
             return {
@@ -521,7 +572,7 @@ def test_watch_pod_stops_on_idle_timeout(tmp_path: Path) -> None:
 
     stopped = False
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         nonlocal stopped
         if "pod(" in query:
             return {
@@ -567,7 +618,7 @@ def test_watch_pod_dry_run(tmp_path: Path) -> None:
 
     terminated = False
 
-    def mock_transport(mode: str, query: str = "") -> dict:
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
         nonlocal terminated
         if "pod(" in query:
             return {
@@ -691,7 +742,9 @@ def test_main_launch_subcommand(capsys: pytest.CaptureFixture[str], tmp_path: Pa
     }
     with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
         "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
-    ), mock.patch.object(RunPodClient, "create_pod", return_value=mock_new_pod):
+    ), mock.patch.object(RunPodClient, "get_pods", return_value=[]), mock.patch.object(
+        RunPodClient, "create_pod", return_value=mock_new_pod
+    ):
         with mock.patch(
             "sys.argv",
             [
@@ -718,3 +771,88 @@ def test_main_launch_subcommand(capsys: pytest.CaptureFixture[str], tmp_path: Pa
         assert rec["name"] == "custom-name"
         assert rec["gpu"] == "NVIDIA A40"
         assert rec["max_budget_usd"] == 12.50
+
+
+def test_main_launch_reuses_existing_active_pod(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """#441: Retrying launch with an existing active pod name must not call create_pod."""
+    tracker_file = tmp_path / "tracker.json"
+    existing_pods = [
+        {
+            "id": "pod-existing-1",
+            "name": "monica-poc-retry",
+            "desiredStatus": "RUNNING",
+            "costPerHr": 0.40,
+        }
+    ]
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), mock.patch.object(RunPodClient, "get_pods", return_value=existing_pods), mock.patch.object(
+        RunPodClient, "create_pod"
+    ) as mock_create:
+        with mock.patch(
+            "sys.argv",
+            ["cloud_pod.py", "launch", "--template", "a40", "--name", "monica-poc-retry", "--no-wait"],
+        ):
+            main()
+
+        mock_create.assert_not_called()
+        captured = capsys.readouterr()
+        assert "Reusing existing active pod 'monica-poc-retry'! ID: pod-existing-1" in captured.out
+        assert "RUNNING" in captured.out
+
+
+def test_main_launch_force_new_creates_despite_existing(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """#441: --force-new explicitly bypasses existing-pod reuse."""
+    tracker_file = tmp_path / "tracker.json"
+    existing_pods = [
+        {"id": "pod-existing-1", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
+    ]
+    mock_new_pod = {"id": "pod-new-2", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), mock.patch.object(RunPodClient, "get_pods", return_value=existing_pods), mock.patch.object(
+        RunPodClient, "create_pod", return_value=mock_new_pod
+    ) as mock_create:
+        with mock.patch(
+            "sys.argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                "a40",
+                "--name",
+                "monica-poc-retry",
+                "--force-new",
+                "--no-wait",
+            ],
+        ):
+            main()
+
+        mock_create.assert_called_once()
+        assert "Pod created! ID: pod-new-2" in capsys.readouterr().out
+
+
+def test_main_launch_ignores_terminated_pod_with_same_name(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """#441: Terminated pods with the same name do not block launching a new pod."""
+    tracker_file = tmp_path / "tracker.json"
+    existing_pods = [
+        {"id": "pod-old-dead", "name": "monica-poc-retry", "desiredStatus": "TERMINATED", "costPerHr": 0.40}
+    ]
+    mock_new_pod = {"id": "pod-fresh-3", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), mock.patch.object(RunPodClient, "get_pods", return_value=existing_pods), mock.patch.object(
+        RunPodClient, "create_pod", return_value=mock_new_pod
+    ) as mock_create:
+        with mock.patch(
+            "sys.argv",
+            ["cloud_pod.py", "launch", "--template", "a40", "--name", "monica-poc-retry", "--no-wait"],
+        ):
+            main()
+
+        mock_create.assert_called_once()
+        assert "Pod created! ID: pod-fresh-3" in capsys.readouterr().out
