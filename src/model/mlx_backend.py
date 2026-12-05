@@ -1632,21 +1632,29 @@ class MLXMambaModel(ModelInterface, nn.Module):
         return aux_logits
 
     def forward_with_mtp(
-        self, token_batch: Array, seg_ids: Array = None
+        self,
+        token_batch: Array,
+        seg_ids: Array = None,
+        *,
+        soft_kl_scales: Optional[Sequence[float]] = None,
     ) -> Tuple[Array, list[Array]]:
-        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356)."""
+        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463)."""
         ids = mx.array(token_batch)
         embed = _cast(self.embedding(ids), self._cd)
         seg = mx.array(seg_ids) if seg_ids is not None else None
         h = self._run_layers(ids, embed, seg)
         h_trunk = self.norm_f(h)
-        logits = self._head(h_trunk)
 
         aux_logits = []
+        h_ntp = h_trunk
         if getattr(self.config, "mtp_depth", 0) > 0 and len(self.mtp_blocks) > 0:
             curr_h = h_trunk
             L = ids.shape[1]
             shared_weight = self.embedding.weight if self._tie_embeddings else self.lm_head.weight
+            alpha = float(getattr(self.config, "mtp_soft_kl_weight", 0.0))
+            lam = float(getattr(self.config, "mtp_loss_weight", 0.3))
+            use_soft_kl = soft_kl_scales is not None or alpha > 0.0
+            kl_shift = None
             for k, mtp_block in enumerate(self.mtp_blocks, start=1):
                 if L <= k:
                     break
@@ -1657,7 +1665,20 @@ class MLXMambaModel(ModelInterface, nn.Module):
                     h_in, e_in, shared_embedding_weight=shared_weight, seg_ids=seg_in, return_hidden=True
                 )
                 aux_logits.append(mtp_logit)
+                if use_soft_kl:
+                    if soft_kl_scales is not None:
+                        c_k = float(soft_kl_scales[k - 1]) if (k - 1) < len(soft_kl_scales) else 0.0
+                    else:
+                        c_k = alpha * lam * (L / (L - k))
+                    if c_k != 0.0:
+                        next_h_f32 = _f32(next_h)
+                        delta = c_k * (mx.stop_gradient(next_h_f32) - next_h_f32)
+                        padded = mx.pad(delta, [(0, 0), (k, 0), (0, 0)])
+                        kl_shift = padded if kl_shift is None else (kl_shift + padded)
                 curr_h = next_h
+            if kl_shift is not None:
+                h_ntp = _f32(h_trunk) + kl_shift
+        logits = self._head(h_ntp)
         return logits, aux_logits
 
     def forward_hidden(self, token_batch: Array, seg_ids: Array = None) -> Array:

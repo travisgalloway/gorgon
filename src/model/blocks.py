@@ -208,12 +208,15 @@ class MambaConfig:
     # (forward) and one-step recurrence (step) stay parity-exact.
     long_ctx_factor: float = 1.0
 
-    # --- sequential multi-token prediction (#356) ---
+    # --- sequential multi-token prediction (#356, Soft-MTP #463) ---
     # Gloeckle et al. (Meta FAIR, 2024) and DeepSeek-V3 sequential MTP.
     # mtp_depth K: number of sequential auxiliary prediction heads (0 = off).
     # mtp_loss_weight: compound loss weight lambda_MTP for auxiliary MTP heads.
+    # mtp_soft_kl_weight: Soft-MTP KL gradient-recovery weight alpha in [0, 1]
+    #   (0.0 = standard hard-target CE; 1.0 = exact KL(sg(q) || p_k) gradient recovery).
     mtp_depth: int = 0
     mtp_loss_weight: float = 0.3
+    mtp_soft_kl_weight: float = 0.0
 
     # --- auxiliary decision critic heads (#386) ---
     critic_heads: Optional[Dict[str, CriticConfig]] = None
@@ -234,6 +237,15 @@ class MambaConfig:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
         if not isinstance(self.mtp_loss_weight, (int, float)) or isinstance(self.mtp_loss_weight, bool) or self.mtp_loss_weight < 0.0:
             raise ValueError(f"mtp_loss_weight={self.mtp_loss_weight} must be a non-negative float")
+        if (
+            not isinstance(self.mtp_soft_kl_weight, (int, float))
+            or isinstance(self.mtp_soft_kl_weight, bool)
+            or not math.isfinite(self.mtp_soft_kl_weight)
+            or not (0.0 <= self.mtp_soft_kl_weight <= 1.0)
+        ):
+            raise ValueError(
+                f"mtp_soft_kl_weight={self.mtp_soft_kl_weight} must be a finite float in [0.0, 1.0]"
+            )
         if self.critic_heads is not None:
             converted = {}
             for name, head in self.critic_heads.items():
@@ -673,6 +685,15 @@ class MambaConfig:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
         if not isinstance(self.mtp_loss_weight, (int, float)) or isinstance(self.mtp_loss_weight, bool) or self.mtp_loss_weight < 0.0:
             raise ValueError(f"mtp_loss_weight={self.mtp_loss_weight} must be a non-negative float")
+        if (
+            not isinstance(self.mtp_soft_kl_weight, (int, float))
+            or isinstance(self.mtp_soft_kl_weight, bool)
+            or not math.isfinite(self.mtp_soft_kl_weight)
+            or not (0.0 <= self.mtp_soft_kl_weight <= 1.0)
+        ):
+            raise ValueError(
+                f"mtp_soft_kl_weight={self.mtp_soft_kl_weight} must be a finite float in [0.0, 1.0]"
+            )
         if self.critic_heads is not None:
             if not isinstance(self.critic_heads, dict):
                 raise ValueError("critic_heads must be a dict or None")

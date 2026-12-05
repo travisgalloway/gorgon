@@ -41,6 +41,7 @@
   "long_ctx_factor": 1.0,
   "mtp_depth": 0,
   "mtp_loss_weight": 0.3,
+  "mtp_soft_kl_weight": 0.0,
   "critic_heads": null,
   "use_engram": false,
   "engram_layers": null,

@@ -20,6 +20,7 @@ try:
 
     from src.model.mlx_backend import MLXMambaModel
     from src.model.mlx_backend import MTPBlock as MLXMTPBlock
+    from src.model.mlx_train_step import make_sft_train_step as make_mlx_sft_train_step
     from src.model.mlx_train_step import make_train_step as make_mlx_train_step
     HAVE_MLX = True
 except ImportError:
@@ -31,6 +32,7 @@ try:
 
     from src.model.cuda_backend import CUDAMambaModel
     from src.model.cuda_backend import MTPBlock as CUDAMTPBlock
+    from src.model.cuda_train_step import make_sft_train_step as make_cuda_sft_train_step
     from src.model.cuda_train_step import make_train_step as make_cuda_train_step
     HAVE_TORCH = True
 except ImportError:
@@ -45,15 +47,24 @@ def test_mtp_config_defaults_and_validation():
     cfg = MambaConfig(d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32)
     assert cfg.mtp_depth == 0
     assert cfg.mtp_loss_weight == 0.3
+    assert cfg.mtp_soft_kl_weight == 0.0
     cfg.validate()
 
     cfg_mtp = MambaConfig(
         d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32,
-        mtp_depth=2, mtp_loss_weight=0.5
+        mtp_depth=2, mtp_loss_weight=0.5, mtp_soft_kl_weight=1.0
     )
     assert cfg_mtp.mtp_depth == 2
     assert cfg_mtp.mtp_loss_weight == 0.5
+    assert cfg_mtp.mtp_soft_kl_weight == 1.0
     cfg_mtp.validate()
+
+    cfg_blend = MambaConfig(
+        d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32,
+        mtp_depth=2, mtp_loss_weight=0.3, mtp_soft_kl_weight=0.5
+    )
+    assert cfg_blend.mtp_soft_kl_weight == 0.5
+    cfg_blend.validate()
 
     with pytest.raises(ValueError):
         bad_cfg = MambaConfig(
@@ -66,6 +77,22 @@ def test_mtp_config_defaults_and_validation():
             d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32, mtp_loss_weight=-0.1
         )
         bad_weight.validate()
+
+    for bad_soft_kl in (-0.1, 1.01, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError):
+            MambaConfig(
+                d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32,
+                mtp_soft_kl_weight=bad_soft_kl,
+            )
+
+    # Post-mutation validate() check
+    cfg_mut = MambaConfig(
+        d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32,
+        mtp_depth=1, mtp_soft_kl_weight=0.5,
+    )
+    cfg_mut.mtp_soft_kl_weight = -0.1
+    with pytest.raises(ValueError):
+        cfg_mut.validate()
 
 
 def test_mtp_parameter_breakdown():
@@ -260,3 +287,542 @@ def test_cuda_mtp_block_direct():
     embed = torch.ones((2, 8, 32))
     out = block(h, embed)
     assert out.shape == (2, 8, 32)
+
+
+@pytest.mark.skipif(not HAVE_TORCH, reason="requires torch")
+def test_cuda_soft_mtp_forward_exact_and_no_extra_logits():
+    """Soft-MTP STE shift must be an identity in forward and allocate zero extra vocab-sized logits."""
+    B, L, V, K = 2, 16, 64, 2
+    cfg_hard = MambaConfig(
+        d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+        mtp_depth=K, mtp_loss_weight=0.3, mtp_soft_kl_weight=0.0, precision="fp32",
+    )
+    cfg_soft = MambaConfig(
+        d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+        mtp_depth=K, mtp_loss_weight=0.3, mtp_soft_kl_weight=1.0, precision="fp32",
+    )
+    torch.manual_seed(7)
+    m_hard = CUDAMambaModel(cfg_hard, device="cpu")
+    m_soft = CUDAMambaModel(cfg_soft, device="cpu")
+    m_soft.load_state_dict(m_hard.state_dict())
+
+    rng = np.random.default_rng(123)
+    inp = rng.integers(0, V, size=(B, L)).astype(np.int64)
+
+    head_calls = 0
+    orig_head = m_soft._head
+
+    def _counted_head(h):
+        nonlocal head_calls
+        head_calls += 1
+        return orig_head(h)
+
+    m_soft._head = _counted_head
+    logits_hard, aux_hard = m_hard.forward_with_mtp(inp)
+    logits_soft, aux_soft = m_soft.forward_with_mtp(inp)
+
+    assert head_calls == 1, f"Expected exactly 1 _head projection, got {head_calls}"
+    assert len(aux_soft) == K
+    assert torch.equal(logits_hard, logits_soft), "Soft-MTP changed forward NTP logits"
+    for k in range(K):
+        assert aux_soft[k].shape == (B, L - (k + 1), V)
+        assert torch.equal(aux_hard[k], aux_soft[k]), f"Soft-MTP changed forward aux logits at depth {k + 1}"
+
+
+@pytest.mark.skipif(not HAVE_TORCH, reason="requires torch")
+def test_cuda_soft_mtp_exact_kl_gradient_recovery_pretrain_and_sft():
+    """Soft-MTP recovers the exact KL(sg(q) || p_k) gradient for MTP blocks and trunk layers
+    in both pretraining and masked SFT, and interpolates linearly for 0 < alpha < 1."""
+    import torch.nn.functional as F
+
+    B, L, V, K = 2, 14, 48, 2
+    lam = 0.3
+    rng = np.random.default_rng(99)
+    inp = rng.integers(0, V, size=(B, L)).astype(np.int64)
+    tgt = rng.integers(0, V, size=(B, L)).astype(np.int64)
+    tgt_t = torch.as_tensor(tgt, dtype=torch.long)
+
+    def _make_model(alpha: float, state_dict=None):
+        cfg = MambaConfig(
+            d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+            mtp_depth=K, mtp_loss_weight=lam, mtp_soft_kl_weight=alpha, precision="fp32",
+        )
+        m = CUDAMambaModel(cfg, device="cpu")
+        if state_dict is not None:
+            m.load_state_dict(state_dict)
+        return m
+
+    torch.manual_seed(11)
+    base = _make_model(0.0)
+    sd = {k: v.clone() for k, v in base.state_dict().items()}
+
+    # 1. Pretraining: compare alpha=1.0 against explicit KL(sg(q) || p_k)
+    m_soft = _make_model(1.0, sd)
+    logits, aux = m_soft.forward_with_mtp(inp)
+    loss_soft = F.cross_entropy(logits.reshape(-1, V), tgt_t.reshape(-1))
+    for k, a in enumerate(aux, start=1):
+        loss_soft = loss_soft + lam * F.cross_entropy(a.reshape(-1, V), tgt_t[:, k:].reshape(-1))
+    loss_soft.backward()
+
+    m_ref = _make_model(0.0, sd)
+    logits_r, aux_r = m_ref.forward_with_mtp(inp)
+    loss_ref = F.cross_entropy(logits_r.reshape(-1, V), tgt_t.reshape(-1))
+    for k, a in enumerate(aux_r, start=1):
+        q_k = F.softmax(logits_r[:, k:, :].detach(), dim=-1)
+        log_p_k = F.log_softmax(a, dim=-1)
+        kl_k = -(q_k * log_p_k).sum(dim=-1).mean()
+        loss_ref = loss_ref + lam * kl_k
+    loss_ref.backward()
+
+    # Standard hard MTP (alpha=0.0) and half blend (alpha=0.5)
+    m_hard = _make_model(0.0, sd)
+    logits_h, aux_h = m_hard.forward_with_mtp(inp)
+    loss_hard = F.cross_entropy(logits_h.reshape(-1, V), tgt_t.reshape(-1))
+    for k, a in enumerate(aux_h, start=1):
+        loss_hard = loss_hard + lam * F.cross_entropy(a.reshape(-1, V), tgt_t[:, k:].reshape(-1))
+    loss_hard.backward()
+
+    m_blend = _make_model(0.5, sd)
+    logits_b, aux_b = m_blend.forward_with_mtp(inp)
+    loss_blend = F.cross_entropy(logits_b.reshape(-1, V), tgt_t.reshape(-1))
+    for k, a in enumerate(aux_b, start=1):
+        loss_blend = loss_blend + lam * F.cross_entropy(a.reshape(-1, V), tgt_t[:, k:].reshape(-1))
+    loss_blend.backward()
+
+    checked = 0
+    hard_diff_found = False
+    for (name, p_s), (_, p_r), (_, p_h), (_, p_b) in zip(
+        m_soft.named_parameters(),
+        m_ref.named_parameters(),
+        m_hard.named_parameters(),
+        m_blend.named_parameters(),
+    ):
+        if name.startswith("embedding.") or name.startswith("lm_head."):
+            continue
+        assert p_s.grad is not None and p_r.grad is not None
+        assert torch.isfinite(p_s.grad).all(), f"Non-finite Soft-MTP grad on {name}"
+        torch.testing.assert_close(p_s.grad, p_r.grad, rtol=1e-4, atol=1e-5)
+        expected_blend = 0.5 * p_h.grad + 0.5 * p_r.grad
+        torch.testing.assert_close(p_b.grad, expected_blend, rtol=1e-4, atol=1e-5)
+        if name.startswith("mtp_blocks.") and (p_h.grad - p_r.grad).abs().max().item() > 1e-3:
+            hard_diff_found = True
+        checked += 1
+    assert checked > 0
+    assert hard_diff_found, "Hard MTP and KL gradients should differ materially on MTP blocks"
+
+    # 2. Masked SFT: verify mask-adjusted soft_kl_scales with M_0 > M_1 > M_2 recovers exact masked KL
+    mask = np.zeros((B, L), dtype=np.float32)
+    mask[0, 0] = 1.0
+    mask[0, 1] = 1.0
+    mask[:, 4:] = 1.0
+    mask_t = torch.as_tensor(mask, dtype=torch.float32)
+    m0 = max(float(mask.sum()), 1.0)
+    m1 = float(mask[:, 1:].sum())
+    m2 = float(mask[:, 2:].sum())
+    assert m0 > m1 > m2 > 0.0, "Test mask must exercise distinct M_0 > M_1 > M_2 denominators"
+    scales = [
+        lam * (m0 / m_k) if (m_k := float(mask[:, k:].sum())) > 0.0 else 0.0
+        for k in range(1, K + 1)
+    ]
+
+    m_sft = _make_model(1.0, sd)
+    logits_s, aux_s = m_sft.forward_with_mtp(inp, soft_kl_scales=scales)
+    ce_s = F.cross_entropy(logits_s.reshape(-1, V), tgt_t.reshape(-1), reduction="none")
+    loss_sft = (ce_s * mask_t.reshape(-1)).sum() / torch.clamp(mask_t.sum(), min=1.0)
+    for k, a in enumerate(aux_s, start=1):
+        m_k = mask_t[:, k:].reshape(-1)
+        ce_k = F.cross_entropy(a.reshape(-1, V), tgt_t[:, k:].reshape(-1), reduction="none")
+        loss_sft = loss_sft + lam * (ce_k * m_k).sum() / torch.clamp(m_k.sum(), min=1.0)
+    loss_sft.backward()
+
+    m_sft_ref = _make_model(0.0, sd)
+    logits_sr, aux_sr = m_sft_ref.forward_with_mtp(inp)
+    ce_sr = F.cross_entropy(logits_sr.reshape(-1, V), tgt_t.reshape(-1), reduction="none")
+    loss_sft_ref = (ce_sr * mask_t.reshape(-1)).sum() / torch.clamp(mask_t.sum(), min=1.0)
+    for k, a in enumerate(aux_sr, start=1):
+        m_k = mask_t[:, k:]
+        q_k = F.softmax(logits_sr[:, k:, :].detach(), dim=-1)
+        log_p_k = F.log_softmax(a, dim=-1)
+        kl_tok = -(q_k * log_p_k).sum(dim=-1)
+        loss_sft_ref = loss_sft_ref + lam * (kl_tok * m_k).sum() / torch.clamp(m_k.sum(), min=1.0)
+    loss_sft_ref.backward()
+
+    for (name, p_s), (_, p_r) in zip(m_sft.named_parameters(), m_sft_ref.named_parameters()):
+        if name.startswith("embedding.") or name.startswith("lm_head."):
+            continue
+        torch.testing.assert_close(p_s.grad, p_r.grad, rtol=1e-4, atol=1e-5)
+
+    # 3. Masked SFT edge case: M_k == 0 (all response tokens at position 0) yields finite zero MTP grads
+    mask_zero_tail = np.zeros((B, L), dtype=np.float32)
+    mask_zero_tail[:, 0] = 1.0
+    m_zt = _make_model(1.0, sd)
+    opt_zt = torch.optim.AdamW(m_zt.parameters(), lr=1e-3)
+    sft_step_zt = make_cuda_sft_train_step(m_zt, opt_zt, grad_clip=1.0)
+    res_zt = sft_step_zt(m_zt, [(inp, tgt, mask_zero_tail)], 1e-3)
+    assert np.isfinite(res_zt["loss"]) and np.isfinite(res_zt["grad_norm"])
+    for block in m_zt.mtp_blocks:
+        for p in block.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+                assert torch.allclose(p.grad, torch.zeros_like(p.grad), atol=1e-6)
+
+
+@pytest.mark.skipif(not HAVE_TORCH, reason="requires torch")
+def test_cuda_soft_mtp_training_finite_and_loss_scale_stability():
+    """CUDA pretrain and SFT train_steps with Soft-MTP keep finite grads and stable loss scale."""
+    cfg = MambaConfig(
+        d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32,
+        mtp_depth=2, mtp_loss_weight=0.3, mtp_soft_kl_weight=1.0,
+    )
+    rng = np.random.default_rng(42)
+    inp = rng.integers(0, 128, size=(4, 16)).astype(np.int64)
+    tgt = rng.integers(0, 128, size=(4, 16)).astype(np.int64)
+    mask = np.zeros((4, 16), dtype=np.float32)
+    mask[:, 4:] = 1.0
+
+    # Pretraining step
+    model = CUDAMambaModel(cfg, device="cpu")
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    scaler = DynamicLossScaler(init_scale=1024.0)
+    step_fn = make_cuda_train_step(model, opt, grad_clip=1.0, scaler=scaler)
+    for _ in range(3):
+        res = step_fn(model, [(inp, tgt)], 1e-3)
+        assert not res.get("skipped", False)
+        assert np.isfinite(res["loss"])
+        assert np.isfinite(res["grad_norm"])
+        assert res["loss_scale"] == 1024.0
+    for k, block in enumerate(model.mtp_blocks, start=1):
+        grads = [p.grad for p in block.parameters() if p.grad is not None]
+        assert len(grads) > 0, f"No gradients on MTP head depth {k}"
+        assert all(torch.isfinite(g).all() for g in grads)
+
+    # SFT step
+    model_sft = CUDAMambaModel(cfg, device="cpu")
+    opt_sft = torch.optim.AdamW(model_sft.parameters(), lr=1e-3)
+    scaler_sft = DynamicLossScaler(init_scale=1024.0)
+    sft_step_fn = make_cuda_sft_train_step(model_sft, opt_sft, grad_clip=1.0, scaler=scaler_sft)
+    for _ in range(3):
+        res = sft_step_fn(model_sft, [(inp, tgt, mask)], 1e-3)
+        assert not res.get("skipped", False)
+        assert np.isfinite(res["loss"])
+        assert np.isfinite(res["grad_norm"])
+        assert res["loss_scale"] == 1024.0
+
+
+@pytest.mark.skipif(not HAVE_MLX, reason="requires mlx")
+def test_mlx_soft_mtp_forward_exact_and_no_extra_logits():
+    """Soft-MTP STE shift must be an identity in forward and allocate zero extra vocab-sized logits (MLX)."""
+    B, L, V, K = 2, 16, 64, 2
+    cfg_hard = MambaConfig(
+        d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+        mtp_depth=K, mtp_loss_weight=0.3, mtp_soft_kl_weight=0.0, precision="fp32",
+    )
+    cfg_soft = MambaConfig(
+        d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+        mtp_depth=K, mtp_loss_weight=0.3, mtp_soft_kl_weight=1.0, precision="fp32",
+    )
+    mx.random.seed(7)
+    m_hard = MLXMambaModel(cfg_hard)
+    m_soft = MLXMambaModel(cfg_soft)
+    from mlx.utils import tree_flatten
+    m_soft.load_weights(tree_flatten(m_hard.parameters()))
+
+    rng = np.random.default_rng(123)
+    inp = rng.integers(0, V, size=(B, L)).astype(np.int64)
+
+    head_calls = 0
+    orig_head = m_soft._head
+
+    def _counted_head(h):
+        nonlocal head_calls
+        head_calls += 1
+        return orig_head(h)
+
+    m_soft._head = _counted_head
+    logits_hard, aux_hard = m_hard.forward_with_mtp(inp)
+    logits_soft, aux_soft = m_soft.forward_with_mtp(inp)
+    mx.eval(logits_hard, logits_soft, *aux_hard, *aux_soft)
+
+    assert head_calls == 1, f"Expected exactly 1 _head projection, got {head_calls}"
+    assert len(aux_soft) == K
+    np.testing.assert_array_equal(np.asarray(logits_hard), np.asarray(logits_soft))
+    for k in range(K):
+        assert aux_soft[k].shape == (B, L - (k + 1), V)
+        np.testing.assert_array_equal(np.asarray(aux_hard[k]), np.asarray(aux_soft[k]))
+
+
+@pytest.mark.skipif(not HAVE_MLX, reason="requires mlx")
+def test_mlx_soft_mtp_exact_kl_gradient_recovery_pretrain_and_sft():
+    """Soft-MTP recovers the exact KL(sg(q) || p_k) gradient for MTP blocks and trunk layers
+    in both pretraining and masked SFT on MLX, and interpolates linearly for 0 < alpha < 1."""
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+
+    B, L, V, K = 2, 14, 48, 2
+    lam = 0.3
+    rng = np.random.default_rng(99)
+    inp = rng.integers(0, V, size=(B, L)).astype(np.int64)
+    tgt = rng.integers(0, V, size=(B, L)).astype(np.int64)
+
+    def _make_model(alpha: float, weights=None):
+        cfg = MambaConfig(
+            d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+            mtp_depth=K, mtp_loss_weight=lam, mtp_soft_kl_weight=alpha, precision="fp32",
+        )
+        m = MLXMambaModel(cfg)
+        if weights is not None:
+            m.load_weights(weights)
+        return m
+
+    mx.random.seed(11)
+    base = _make_model(0.0)
+    mx.eval(base.parameters())
+    weights = [(k, mx.array(np.asarray(v))) for k, v in tree_flatten(base.parameters())]
+
+    def _ce_loss(model):
+        logits, aux = model.forward_with_mtp(inp)
+        t = mx.array(tgt).reshape(-1).astype(mx.int32)
+        loss = mx_nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="mean")
+        t_arr = mx.array(tgt)
+        for k, a in enumerate(aux, start=1):
+            t_k = t_arr[:, k:].reshape(-1).astype(mx.int32)
+            loss = loss + lam * mx_nn.losses.cross_entropy(a.reshape(-1, V).astype(mx.float32), t_k, reduction="mean")
+        return loss
+
+    def _explicit_kl_loss(model):
+        logits, aux = model.forward_with_mtp(inp)
+        t = mx.array(tgt).reshape(-1).astype(mx.int32)
+        loss = mx_nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="mean")
+        for k, a in enumerate(aux, start=1):
+            q_k = mx.softmax(mx.stop_gradient(logits[:, k:, :].astype(mx.float32)), axis=-1)
+            a_f32 = a.astype(mx.float32)
+            log_p_k = a_f32 - mx.logsumexp(a_f32, axis=-1, keepdims=True)
+            kl_k = mx.mean(-mx.sum(q_k * log_p_k, axis=-1))
+            loss = loss + lam * kl_k
+        return loss
+
+    m_soft = _make_model(1.0, weights)
+    _, g_soft_tree = mx_nn.value_and_grad(m_soft, _ce_loss)(m_soft)
+    m_ref = _make_model(0.0, weights)
+    _, g_ref_tree = mx_nn.value_and_grad(m_ref, _explicit_kl_loss)(m_ref)
+    m_hard = _make_model(0.0, weights)
+    _, g_hard_tree = mx_nn.value_and_grad(m_hard, _ce_loss)(m_hard)
+    m_blend = _make_model(0.5, weights)
+    _, g_blend_tree = mx_nn.value_and_grad(m_blend, _ce_loss)(m_blend)
+    mx.eval(g_soft_tree, g_ref_tree, g_hard_tree, g_blend_tree)
+
+    g_soft = dict(tree_flatten(g_soft_tree))
+    g_ref = dict(tree_flatten(g_ref_tree))
+    g_hard = dict(tree_flatten(g_hard_tree))
+    g_blend = dict(tree_flatten(g_blend_tree))
+
+    checked = 0
+    hard_diff_found = False
+    for name in g_soft:
+        if name.startswith("embedding.") or name.startswith("lm_head."):
+            continue
+        gs = np.asarray(g_soft[name])
+        gr = np.asarray(g_ref[name])
+        gh = np.asarray(g_hard[name])
+        gb = np.asarray(g_blend[name])
+        assert np.all(np.isfinite(gs)), f"Non-finite Soft-MTP grad on {name}"
+        np.testing.assert_allclose(gs, gr, rtol=1e-4, atol=1e-5, err_msg=f"Soft-MTP != KL on {name}")
+        np.testing.assert_allclose(gb, 0.5 * gh + 0.5 * gr, rtol=1e-4, atol=1e-5, err_msg=f"Blend mismatch on {name}")
+        if name.startswith("mtp_blocks.") and np.max(np.abs(gh - gr)) > 1e-3:
+            hard_diff_found = True
+        checked += 1
+    assert checked > 0
+    assert hard_diff_found, "Hard MTP and KL gradients should differ materially on MTP blocks"
+
+    # Masked SFT parity with distinct M_0 > M_1 > M_2 denominators
+    mask = np.zeros((B, L), dtype=np.float32)
+    mask[0, 0] = 1.0
+    mask[0, 1] = 1.0
+    mask[:, 4:] = 1.0
+    m0 = max(float(mask.sum()), 1.0)
+    m1 = float(mask[:, 1:].sum())
+    m2 = float(mask[:, 2:].sum())
+    assert m0 > m1 > m2 > 0.0, "Test mask must exercise distinct M_0 > M_1 > M_2 denominators"
+    scales = [
+        lam * (m0 / m_k) if (m_k := float(mask[:, k:].sum())) > 0.0 else 0.0
+        for k in range(1, K + 1)
+    ]
+
+    def _sft_soft_loss(model):
+        logits, aux = model.forward_with_mtp(inp, soft_kl_scales=scales)
+        t = mx.array(tgt).reshape(-1).astype(mx.int32)
+        m = mx.array(mask).reshape(-1).astype(mx.float32)
+        ce = mx_nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="none")
+        loss = (ce * m).sum() / mx.maximum(m.sum(), 1.0)
+        t_arr = mx.array(tgt)
+        m_arr = mx.array(mask)
+        for k, a in enumerate(aux, start=1):
+            t_k = t_arr[:, k:].reshape(-1).astype(mx.int32)
+            m_k = m_arr[:, k:].reshape(-1).astype(mx.float32)
+            ce_k = mx_nn.losses.cross_entropy(a.reshape(-1, V).astype(mx.float32), t_k, reduction="none")
+            loss = loss + lam * (ce_k * m_k).sum() / mx.maximum(m_k.sum(), 1.0)
+        return loss
+
+    def _sft_explicit_kl_loss(model):
+        logits, aux = model.forward_with_mtp(inp)
+        t = mx.array(tgt).reshape(-1).astype(mx.int32)
+        m = mx.array(mask).reshape(-1).astype(mx.float32)
+        ce = mx_nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="none")
+        loss = (ce * m).sum() / mx.maximum(m.sum(), 1.0)
+        m_arr = mx.array(mask).astype(mx.float32)
+        for k, a in enumerate(aux, start=1):
+            m_k = m_arr[:, k:]
+            q_k = mx.softmax(mx.stop_gradient(logits[:, k:, :].astype(mx.float32)), axis=-1)
+            a_f32 = a.astype(mx.float32)
+            log_p_k = a_f32 - mx.logsumexp(a_f32, axis=-1, keepdims=True)
+            kl_tok = -mx.sum(q_k * log_p_k, axis=-1)
+            loss = loss + lam * (kl_tok * m_k).sum() / mx.maximum(m_k.sum(), 1.0)
+        return loss
+
+    m_sft = _make_model(1.0, weights)
+    _, g_sft_tree = mx_nn.value_and_grad(m_sft, _sft_soft_loss)(m_sft)
+    m_sft_ref = _make_model(0.0, weights)
+    _, g_sft_ref_tree = mx_nn.value_and_grad(m_sft_ref, _sft_explicit_kl_loss)(m_sft_ref)
+    mx.eval(g_sft_tree, g_sft_ref_tree)
+
+    g_sft = dict(tree_flatten(g_sft_tree))
+    g_sft_ref = dict(tree_flatten(g_sft_ref_tree))
+    for name in g_sft:
+        if name.startswith("embedding.") or name.startswith("lm_head."):
+            continue
+        np.testing.assert_allclose(
+            np.asarray(g_sft[name]), np.asarray(g_sft_ref[name]), rtol=1e-4, atol=1e-5,
+            err_msg=f"SFT Soft-MTP != masked KL on {name}",
+        )
+
+    # Masked SFT edge case: M_k == 0 (all response tokens at position 0) yields finite zero MTP grads
+    mask_zero_tail = np.zeros((B, L), dtype=np.float32)
+    mask_zero_tail[:, 0] = 1.0
+
+    def _sft_zero_tail_loss(model):
+        logits, aux = model.forward_with_mtp(inp, soft_kl_scales=[0.0] * K)
+        t = mx.array(tgt).reshape(-1).astype(mx.int32)
+        m = mx.array(mask_zero_tail).reshape(-1).astype(mx.float32)
+        ce = mx_nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="none")
+        loss = (ce * m).sum() / mx.maximum(m.sum(), 1.0)
+        t_arr = mx.array(tgt)
+        m_arr = mx.array(mask_zero_tail)
+        for k, a in enumerate(aux, start=1):
+            t_k = t_arr[:, k:].reshape(-1).astype(mx.int32)
+            m_k = m_arr[:, k:].reshape(-1).astype(mx.float32)
+            ce_k = mx_nn.losses.cross_entropy(a.reshape(-1, V).astype(mx.float32), t_k, reduction="none")
+            loss = loss + lam * (ce_k * m_k).sum() / mx.maximum(m_k.sum(), 1.0)
+        return loss
+
+    m_zt = _make_model(1.0, weights)
+    loss_zt, g_zt_tree = mx_nn.value_and_grad(m_zt, _sft_zero_tail_loss)(m_zt)
+    mx.eval(loss_zt, g_zt_tree)
+    assert np.isfinite(float(loss_zt))
+    for name, g in tree_flatten(g_zt_tree):
+        arr = np.asarray(g)
+        assert np.all(np.isfinite(arr)), f"Non-finite grad on {name} for M_k==0"
+        if name.startswith("mtp_blocks."):
+            np.testing.assert_allclose(arr, np.zeros_like(arr), atol=1e-6)
+
+
+@pytest.mark.skipif(not HAVE_MLX, reason="requires mlx")
+def test_mlx_soft_mtp_training_finite_and_loss_scale_stability():
+    """MLX pretrain and SFT train_steps with Soft-MTP keep finite grads and stable loss scale."""
+    cfg = MambaConfig(
+        d_model=64, n_layers=2, head_dim=16, d_state=8, vocab_size=128, seq_len=32,
+        mtp_depth=2, mtp_loss_weight=0.3, mtp_soft_kl_weight=1.0,
+    )
+    rng = np.random.default_rng(42)
+    inp = rng.integers(0, 128, size=(4, 16)).astype(np.int64)
+    tgt = rng.integers(0, 128, size=(4, 16)).astype(np.int64)
+    mask = np.zeros((4, 16), dtype=np.float32)
+    mask[:, 4:] = 1.0
+
+    # Pretraining step
+    model = MLXMambaModel(cfg)
+    opt = optim.AdamW(learning_rate=1e-3)
+    scaler = DynamicLossScaler(init_scale=1024.0)
+    step_fn = make_mlx_train_step(model, opt, grad_clip=1.0, scaler=scaler)
+    for _ in range(3):
+        res = step_fn(model, [(inp, tgt)], 1e-3)
+        assert not res.get("skipped", False)
+        assert np.isfinite(res["loss"])
+        assert np.isfinite(res["grad_norm"])
+        assert res["loss_scale"] == 1024.0
+
+    # SFT step
+    model_sft = MLXMambaModel(cfg)
+    opt_sft = optim.AdamW(learning_rate=1e-3)
+    scaler_sft = DynamicLossScaler(init_scale=1024.0)
+    sft_step_fn = make_mlx_sft_train_step(model_sft, opt_sft, grad_clip=1.0, scaler=scaler_sft)
+    for _ in range(3):
+        res = sft_step_fn(model_sft, [(inp, tgt, mask)], 1e-3)
+        assert not res.get("skipped", False)
+        assert np.isfinite(res["loss"])
+        assert np.isfinite(res["grad_norm"])
+        assert res["loss_scale"] == 1024.0
+
+
+@pytest.mark.skipif(not (HAVE_MLX and HAVE_TORCH), reason="requires both mlx and torch")
+def test_soft_mtp_cuda_mlx_gradient_parity():
+    """CUDA and MLX Soft-MTP pretraining losses and MTP gradients match in fp32 (~1e-4 rel)."""
+    import mlx.nn as mx_nn
+    import torch.nn.functional as F
+    from mlx.utils import tree_flatten
+
+    B, L, V, K = 2, 12, 48, 2
+    lam = 0.3
+    cfg = MambaConfig(
+        d_model=32, n_layers=2, head_dim=16, d_state=8, vocab_size=V, seq_len=L,
+        mtp_depth=K, mtp_loss_weight=lam, mtp_soft_kl_weight=1.0, precision="fp32",
+    )
+    torch.manual_seed(5)
+    m_cuda = CUDAMambaModel(cfg, device="cpu")
+    m_mlx = MLXMambaModel(cfg)
+    # Copy weights via portable safetensors roundtrip (or matching state_dict keys)
+    cuda_sd = {k: v.detach().cpu().numpy() for k, v in m_cuda.state_dict().items()}
+    mlx_weights = []
+    for k, v in tree_flatten(m_mlx.parameters()):
+        if k in cuda_sd:
+            arr = cuda_sd[k]
+            if arr.shape != tuple(v.shape) and arr.ndim == 3 and arr.transpose(0, 2, 1).shape == tuple(v.shape):
+                arr = arr.transpose(0, 2, 1)
+            mlx_weights.append((k, mx.array(arr)))
+    m_mlx.load_weights(mlx_weights)
+
+    rng = np.random.default_rng(77)
+    inp = rng.integers(0, V, size=(B, L)).astype(np.int64)
+    tgt = rng.integers(0, V, size=(B, L)).astype(np.int64)
+    tgt_t = torch.as_tensor(tgt, dtype=torch.long)
+
+    logits_c, aux_c = m_cuda.forward_with_mtp(inp)
+    loss_c = F.cross_entropy(logits_c.reshape(-1, V), tgt_t.reshape(-1))
+    for k, a in enumerate(aux_c, start=1):
+        loss_c = loss_c + lam * F.cross_entropy(a.reshape(-1, V), tgt_t[:, k:].reshape(-1))
+    loss_c.backward()
+
+    def _mlx_loss(model):
+        logits_m, aux_m = model.forward_with_mtp(inp)
+        t = mx.array(tgt).reshape(-1).astype(mx.int32)
+        loss_m = mx_nn.losses.cross_entropy(logits_m.reshape(-1, V).astype(mx.float32), t, reduction="mean")
+        t_arr = mx.array(tgt)
+        for k, a in enumerate(aux_m, start=1):
+            t_k = t_arr[:, k:].reshape(-1).astype(mx.int32)
+            loss_m = loss_m + lam * mx_nn.losses.cross_entropy(a.reshape(-1, V).astype(mx.float32), t_k, reduction="mean")
+        return loss_m
+
+    loss_m, g_m_tree = mx_nn.value_and_grad(m_mlx, _mlx_loss)(m_mlx)
+    mx.eval(loss_m, g_m_tree)
+    np.testing.assert_allclose(float(loss_m), float(loss_c.detach()), rtol=1e-4, atol=1e-5)
+
+    g_m = dict(tree_flatten(g_m_tree))
+    checked = 0
+    for name, p in m_cuda.named_parameters():
+        if name.startswith("mtp_blocks.") and name in g_m and p.grad is not None:
+            gc = p.grad.detach().cpu().numpy()
+            gm = np.asarray(g_m[name])
+            if gc.shape != gm.shape and gc.ndim == 3 and gc.transpose(0, 2, 1).shape == gm.shape:
+                gc = gc.transpose(0, 2, 1)
+            np.testing.assert_allclose(gm, gc, rtol=1e-4, atol=1e-4, err_msg=f"CUDA/MLX mismatch on {name}")
+            checked += 1
+    assert checked > 0, "Expected at least one matched MTP parameter between CUDA and MLX"
