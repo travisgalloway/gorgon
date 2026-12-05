@@ -74,6 +74,7 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 CI = "ci.yml"
+SCHEDULED = "scheduled-parity.yml"
 
 # The macOS Python jobs #315 split apart, with their recorded timeouts. Literal on
 # purpose (see above). `swift-macos`/`swift-engine` carry no Python suite and no budget,
@@ -136,14 +137,18 @@ CUDA_JOB = "cuda-cpu"
 MIN_MARGIN_SECONDS = 300
 
 
-def _ci_jobs() -> dict[str, Any]:
-    path = WORKFLOWS / CI
+def _workflow_jobs(name: str) -> dict[str, Any]:
+    path = WORKFLOWS / name
     assert path.is_file(), f"missing workflow file: {path}"
-    doc = yaml.safe_load(path.read_text())
-    assert isinstance(doc, dict) and doc, f"{CI} did not parse into a non-empty mapping"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict) and doc, f"{name} did not parse into a non-empty mapping"
     jobs = doc.get("jobs")
-    assert isinstance(jobs, dict) and jobs, f"{CI} has no `jobs:` mapping"
+    assert isinstance(jobs, dict) and jobs, f"{name} has no `jobs:` mapping"
     return jobs
+
+
+def _ci_jobs() -> dict[str, Any]:
+    return {**_workflow_jobs(CI), **_workflow_jobs(SCHEDULED)}
 
 
 def _job(job_id: str) -> dict[str, Any]:
@@ -380,31 +385,26 @@ def test_the_budget_leaves_the_pr_path_under_its_stated_ceiling() -> None:
 
 
 def test_every_macos_job_stays_under_the_pr_path_ceiling() -> None:
-    """DoD-3 measures the *max* over every macOS job, so every macOS job is pinned.
-
-    The set equality matters as much as the values: a fifth macOS job would join the PR
-    critical path (and the free-tier concurrency cap) without any other test noticing.
-    """
-    jobs = _ci_jobs()
-    found = {
+    """PR/push ci.yml must run zero macOS jobs (core ubuntu-latest Python/model gates only),
+    and every budgeted macOS job in scheduled-parity.yml stays under its pinned timeout."""
+    ci_macos = {
         job_id
-        for job_id, job in jobs.items()
+        for job_id, job in _workflow_jobs(CI).items()
         if isinstance(job, dict) and str(job.get("runs-on", "")).startswith("macos-")
     }
-    assert found == set(MACOS_JOBS), (
-        f"{CI}: the macOS jobs are {sorted(found)}, this contract records "
-        f"{sorted(MACOS_JOBS)}. Adding or removing a macOS job changes the PR path "
-        f"#315's DoD-3 measures, so it must be a deliberate edit here (#322)"
+    assert ci_macos == set(), (
+        f"{CI} must not run macOS jobs on PR/push; found {sorted(ci_macos)}"
     )
+    sched_jobs = _workflow_jobs(SCHEDULED)
     for job_id, expected in sorted(MACOS_JOBS.items()):
-        timeout = _job(job_id).get("timeout-minutes")
+        assert job_id in sched_jobs, f"{SCHEDULED}: missing macOS job {job_id!r}"
+        timeout = sched_jobs[job_id].get("timeout-minutes")
         assert timeout == expected, (
-            f"{CI}: {job_id} timeout-minutes is {timeout!r}, #322 recorded {expected}"
+            f"{SCHEDULED}: {job_id} timeout-minutes is {timeout!r}, #322 recorded {expected}"
         )
         assert expected * 60 <= PR_PATH_CEILING_SECONDS, (
-            f"{CI}: {job_id}'s {expected}-minute timeout exceeds the "
-            f"{PR_PATH_CEILING_SECONDS}s PR-path ceiling — a timeout above the ceiling "
-            f"is a job allowed to blow it, which is what #322 is about"
+            f"{SCHEDULED}: {job_id}'s {expected}-minute timeout exceeds the "
+            f"{PR_PATH_CEILING_SECONDS}s ceiling"
         )
 
 

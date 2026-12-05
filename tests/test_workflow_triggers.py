@@ -58,33 +58,27 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 CI = "ci.yml"
 SCHEDULED = "scheduled-parity.yml"
 
-# The 9 jobs that gate every pull request and every push to main.
+# The 3 core ubuntu-latest Python/model jobs that gate every pull request and push to main.
 PR_PUSH_JOBS = {
     "portable",
     "smoke-linux",
     "cuda-cpu",
-    "full-macos",
-    "parity-macos",
-    "swift-macos",
-    "swift-linux",
-    "swift-parity",
-    "swift-engine",
 }
 
-# The 5 heavy dispatch/schedule-only jobs (#195's training-fixture oracle pair, #267's
-# poc-scale parity pair, and #298's macOS buffer-reuse probe). These are the ones CLAUDE.md
-# says must never run on pull_request/push.
-#
-# `mlx-buffer-reuse-probe` (#298) belongs here rather than in ci.yml for two reasons, and
-# both are deliberate: it is a *measurement* of an upstream MLX defect this repo cannot fix
-# — a PR must never be gated on whether a hosted runner happens to reproduce it — and it
-# costs a macOS runner slot, which the weekly cron already budgets for.
+# The 11 dispatch/schedule-only jobs (heavy parity/oracle/probe jobs plus macOS & Swift
+# jobs deferred off the per-PR critical path to keep PR CI fast and ubuntu-latest only).
 HEAVY_JOBS = {
     "train-fixture-oracle",
     "train-fixture-oracle-verify",
     "poc-fixture-oracle",
     "poc-parity",
     "mlx-buffer-reuse-probe",
+    "full-macos",
+    "parity-macos",
+    "swift-macos",
+    "swift-linux",
+    "swift-parity",
+    "swift-engine",
 }
 
 ALL_JOBS = PR_PUSH_JOBS | HEAVY_JOBS
@@ -316,6 +310,18 @@ def test_every_job_is_accounted_for() -> None:
     assert ci_jobs and scheduled_jobs, "one of the workflows parsed with no jobs"
     assert ci_jobs & scheduled_jobs == set(), "a job id is duplicated across both workflows"
     assert ci_jobs | scheduled_jobs == ALL_JOBS
+
+
+def test_ci_pr_jobs_are_ubuntu_only() -> None:
+    """Every PR/push job in ci.yml runs on ubuntu-latest (core Python/model gates only;
+    macOS/Swift jobs live in scheduled-parity.yml)."""
+    jobs = _load(CI)["jobs"]
+    non_ubuntu = {
+        job_id: body.get("runs-on")
+        for job_id, body in jobs.items()
+        if body.get("runs-on") != "ubuntu-latest"
+    }
+    assert non_ubuntu == {}, f"ci.yml contains non-ubuntu runners on PR/push: {non_ubuntu}"
 
 
 # ── the parser's own guard rails ──────────────────────────────────────────────

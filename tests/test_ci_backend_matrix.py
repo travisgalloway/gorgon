@@ -51,7 +51,7 @@ import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
-CI = "ci.yml"
+CI = "scheduled-parity.yml"
 
 # The one job designated to carry both backends. Literal on purpose (see above).
 DESIGNATED_JOB = "parity-macos"
