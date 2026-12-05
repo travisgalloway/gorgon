@@ -80,6 +80,17 @@ class MambaConfig:
     muon_lr: Optional[float] = None
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
+    # Decoupled weight decay for Muon 2D params (#457, Moonlight arXiv:2502.16982).
+    # 0.0 (default) preserves pre-#457 behavior.
+    muon_weight_decay: float = 0.0
+    # Moonlight RMS update-norm scaling: 0.2 * sqrt(max(m, n)) across 2D weight shapes
+    # (#457, arXiv:2502.16982). False (default) keeps standard sqrt(max(1, m/n)) scaling.
+    muon_rms_scale: bool = False
+    # MuonClip QK-clip threshold (#457, arXiv:2507.20534). When set (> 0), hybrid
+    # attention layers track per-head max pre-softmax logits during training and rescale
+    # W_Q / W_K head projections after optimizer.step() whenever a head exceeds threshold.
+    # None (default) = OFF (zero tracking overhead).
+    qk_clip_threshold: Optional[float] = None
     # 8-bit Adam moments (#214), an ORTHOGONAL axis to `optimizer` (not a third enum
     # value) so it composes with the Muon hybrid: Muon already owns the 2D hidden
     # matrices, and `optimizer_8bit` only changes how the AdamW-routed remainder
@@ -155,6 +166,12 @@ class MambaConfig:
     # weights stay the unbiased softmax. See `src/train/moe_balance.py` (the portable
     # policy) and `MoEBlock._moe` (src/model/mlx_backend.py) for the mechanism.
     moe_balance_rate: Optional[float] = None
+    # Load-balancing update mode (#458): "sign" (default, byte-identical to #213),
+    # "quantile" (exact global-batch quantile margin, arXiv:2609.28053), or
+    # "pid" (proportional-integral-derivative damping, arXiv:2609.29053).
+    moe_balance_mode: str = "sign"
+    moe_balance_ki: float = 0.1
+    moe_balance_kd: float = 0.05
     # Extra experts run on EVERY token (DeepSeek-V2/V3 form), additive to the routed
     # top_k combination: output = shared(x) + sum_{i in top_k}(gate_i * expert_i(x)),
     # OUTSIDE the router softmax/renormalization so the routed gates still sum to 1.
@@ -461,6 +478,12 @@ class MambaConfig:
             raise ValueError("muon_ns_steps must be >= 1")
         if self.muon_lr is not None and self.muon_lr <= 0:
             raise ValueError("muon_lr must be positive or None")
+        if self.muon_weight_decay < 0:
+            raise ValueError(f"muon_weight_decay={self.muon_weight_decay} must be >= 0")
+        if not isinstance(self.muon_rms_scale, bool):
+            raise ValueError(f"muon_rms_scale must be a bool, got {type(self.muon_rms_scale).__name__}")
+        if self.qk_clip_threshold is not None and self.qk_clip_threshold <= 0:
+            raise ValueError(f"qk_clip_threshold={self.qk_clip_threshold} must be > 0 or None")
         if self.chunk_size is not None and self.chunk_size <= 0:
             raise ValueError("chunk_size must be positive or None")
         if self.long_ctx_factor < 1.0:
@@ -582,6 +605,15 @@ class MambaConfig:
                 raise ValueError(
                     f"moe_balance_rate={self.moe_balance_rate} must be > 0, or None (off)."
                 )
+        if self.moe_balance_mode not in ("sign", "quantile", "pid"):
+            raise ValueError(
+                f"unknown moe_balance_mode {self.moe_balance_mode!r} "
+                "(expected one of 'sign', 'quantile', 'pid')"
+            )
+        if self.moe_balance_ki < 0.0:
+            raise ValueError(f"moe_balance_ki={self.moe_balance_ki} must be >= 0.0")
+        if self.moe_balance_kd < 0.0:
+            raise ValueError(f"moe_balance_kd={self.moe_balance_kd} must be >= 0.0")
         if self.fp8_experts:
             # n_moe_layers==0 also catches moe_every=None (fp8 applies to expert GEMMs
             # only, so it needs an actual MoE model, not just moe_every set).

@@ -13,7 +13,14 @@ torch = pytest.importorskip("torch")
 from src.model.blocks import is_muon_param, load_config
 from src.model.backend import get_backend
 from src.model.cuda_backend import CUDAMambaModel
-from src.model.cuda_muon import HybridOptimizer, Muon, _newton_schulz5
+from src.model.cuda_muon import (
+    HybridOptimizer,
+    Muon,
+    _newton_schulz5,
+    _newton_schulz5_fixed,
+    _polar_express,
+    apply_qk_clip,
+)
 
 TOY_MUON_CFG = "config/toy-muon.yaml"
 
@@ -202,3 +209,153 @@ def test_mlx_backend_raises_on_muon_config():
     model = backend.model_cls(cfg)
     with pytest.raises(NotImplementedError):
         backend.make_optimizer(model, 1e-3)
+
+
+def test_polar_express_bf16_beats_fixed_ns5():
+    """Polar Express (#457, arXiv:2505.16932) achieves strictly tighter orthogonality
+    than fixed 5-step Newton-Schulz on BF16 gradients with finite outputs."""
+    torch.manual_seed(42)
+    G = torch.randn(64, 32, dtype=torch.bfloat16)
+    U_pe = _polar_express(G, steps=5)
+    U_ns = _newton_schulz5_fixed(G, steps=5)
+    assert U_pe.dtype == torch.bfloat16
+    assert torch.isfinite(U_pe).all()
+
+    eye = torch.eye(32)
+    err_pe = (U_pe.float().T @ U_pe.float() - eye).norm()
+    err_ns = (U_ns.float().T @ U_ns.float() - eye).norm()
+    assert err_pe < err_ns, f"expected Polar Express err ({err_pe:.4f}) < NS-5 ({err_ns:.4f})"
+
+
+def test_muon_decoupled_weight_decay_and_rms_scaling():
+    """Decoupled weight decay shrinks parameters independently of gradient orthogonality,
+    and Moonlight RMS scaling keeps update RMS consistent across square/tall/wide shapes."""
+    torch.manual_seed(0)
+    p_zero_grad = torch.nn.Parameter(torch.ones(8, 8))
+    p_zero_grad.grad = torch.zeros_like(p_zero_grad)
+    opt_wd = Muon([p_zero_grad], lr=0.1, lr_scale=1.0, weight_decay=0.5)
+    opt_wd.step()
+    assert torch.allclose(p_zero_grad, torch.full((8, 8), 0.95), atol=1e-6)
+
+    rms_vals = []
+    for shape in [(16, 16), (32, 8), (8, 32)]:
+        torch.manual_seed(7)
+        p = torch.nn.Parameter(torch.zeros(shape))
+        p.grad = torch.randn(shape)
+        opt = Muon([p], lr=1.0, lr_scale=1.0, rms_scale=True)
+        opt.step()
+        rms = p.detach().pow(2).mean().sqrt().item()
+        rms_vals.append(rms)
+    for r in rms_vals:
+        assert 0.15 < r < 0.25, f"expected Moonlight RMS ~0.2, got {rms_vals}"
+
+
+def test_qk_clip_trigger_noop_and_disabled():
+    """MuonClip QK-clip (#457) rescales only heads whose max pre-softmax logit exceeds
+    threshold, no-ops when below threshold, and stays dormant when disabled (None)."""
+    from src.model.blocks import MambaConfig
+
+    cfg_off = MambaConfig(
+        d_model=32, n_layers=2, d_state=8, head_dim=16, vocab_size=64,
+        seq_len=16, attn_every=2, n_attn_heads=2, qk_clip_threshold=None,
+    )
+    torch.manual_seed(0)
+    m_off = CUDAMambaModel(cfg_off)
+    m_off.train()
+    x = torch.randint(0, 64, (2, 8))
+    _ = m_off.forward(x)
+    assert all(v is None for v in m_off.pop_attention_max_logits())
+
+    cfg_on = MambaConfig(
+        d_model=32, n_layers=2, d_state=8, head_dim=16, vocab_size=64,
+        seq_len=16, attn_every=2, n_attn_heads=2, qk_clip_threshold=10.0,
+    )
+    torch.manual_seed(0)
+    m_on = CUDAMambaModel(cfg_on)
+    m_on.train()
+    attn = m_on.attention_blocks()[0]
+    w_before = attn.qkv_proj.weight.detach().clone()
+
+    # No-op when all heads <= threshold
+    res_noop = apply_qk_clip(m_on, [torch.tensor([5.0, 10.0])], threshold=10.0)
+    assert res_noop["qk_clip_triggers"] == 0
+    assert torch.equal(attn.qkv_proj.weight, w_before)
+
+    # Trigger on head 0 (40.0 > 10.0 => gamma=0.25, sqrt(gamma)=0.5), head 1 unchanged
+    res_trig = apply_qk_clip(m_on, [torch.tensor([40.0, 8.0])], threshold=10.0)
+    assert res_trig["qk_clip_triggers"] == 1
+    assert res_trig["qk_clip_max_logit"] == pytest.approx(40.0)
+    Dh, H = attn.Dh, attn.H
+    w_after = attn.qkv_proj.weight.detach()
+    assert torch.allclose(w_after[0:Dh], w_before[0:Dh] * 0.5, atol=1e-6)
+    assert torch.allclose(w_after[H * Dh:H * Dh + Dh], w_before[H * Dh:H * Dh + Dh] * 0.5, atol=1e-6)
+    # Head 1 Q/K and all V rows untouched
+    assert torch.equal(w_after[Dh:2 * Dh], w_before[Dh:2 * Dh])
+    assert torch.equal(w_after[H * Dh + Dh:2 * H * Dh], w_before[H * Dh + Dh:2 * H * Dh])
+    assert torch.equal(w_after[2 * H * Dh:], w_before[2 * H * Dh:])
+
+
+def test_qk_clip_record_max_and_train_step_integration():
+    """Exercises AttentionBlock._record_qk_max (causal + seg_ids + chunking),
+    MLA apply_qk_clip (w_kr untouched), and end-to-end make_train_step QK-clip."""
+    import numpy as np
+    from src.model.blocks import MambaConfig
+    from src.model.cuda_train_step import make_train_step
+
+    cfg = MambaConfig(
+        d_model=32, n_layers=2, d_state=8, head_dim=16, vocab_size=64,
+        seq_len=16, attn_every=2, n_attn_heads=2, qk_clip_threshold=0.01,
+    )
+    torch.manual_seed(0)
+    model = CUDAMambaModel(cfg)
+    model.train()
+    attn = model.attention_blocks()[0]
+
+    # Verify _record_qk_max matches eager causal max across chunk boundaries & seg_ids
+    q = torch.randn(2, 2, 10, 16)
+    k = torch.randn(2, 2, 10, 16)
+    seg_ids = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
+                            [0, 0, 0, 1, 1, 1, 2, 2, 2, 2]])
+    scale = 1.0 / (16 ** 0.5)
+    attn.pop_qk_max_logits()
+    attn._record_qk_max(q, k, scale, seg_ids=seg_ids, chunk_size=3)
+    got_max = attn.pop_qk_max_logits()
+    assert got_max is not None
+    scores = torch.matmul(q, k.transpose(-1, -2)) * scale
+    causal = torch.tril(torch.ones((10, 10), dtype=torch.bool))
+    same = seg_ids[:, :, None] == seg_ids[:, None, :]
+    allow = causal[None] & same
+    scores = scores.masked_fill(~allow[:, None], float("-inf"))
+    expected_max = scores.amax(dim=(0, 2, 3))
+    assert torch.allclose(got_max, expected_max, atol=1e-5)
+
+    # End-to-end make_train_step triggers QK-clip when threshold is tiny
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    step = make_train_step(model, opt, grad_clip=1.0)
+    rng = np.random.default_rng(0)
+    toks = rng.integers(0, 64, size=(2, 17))
+    out = step(model, [(toks[:, :-1], toks[:, 1:])], 1e-3)
+    assert "qk_clip_max_logit" in out
+    assert out["qk_clip_triggers"] >= 1
+
+    # MLA path: scales q_proj, w_uk by sqrt(gamma), q_rope_proj by gamma; leaves w_kr intact
+    cfg_mla = MambaConfig(
+        d_model=32, n_layers=2, d_state=8, head_dim=16, vocab_size=64,
+        seq_len=16, attn_every=2, n_attn_heads=2, use_mla=True,
+        mla_latent_dim=16, mla_rope_dim=8, qk_clip_threshold=10.0,
+    )
+    torch.manual_seed(1)
+    m_mla = CUDAMambaModel(cfg_mla)
+    attn_mla = m_mla.attention_blocks()[0]
+    q_before = attn_mla.q_proj.weight.detach().clone()
+    uk_before = attn_mla.w_uk.weight.detach().clone()
+    qr_before = attn_mla.q_rope_proj.weight.detach().clone()
+    kr_before = attn_mla.w_kr.weight.detach().clone()
+    res = apply_qk_clip(m_mla, [torch.tensor([40.0, 5.0])], threshold=10.0)
+    assert res["qk_clip_triggers"] == 1
+    Dh, dr = attn_mla.Dh, attn_mla.dr
+    assert torch.allclose(attn_mla.q_proj.weight[:Dh], q_before[:Dh] * 0.5, atol=1e-6)
+    assert torch.allclose(attn_mla.w_uk.weight[:Dh], uk_before[:Dh] * 0.5, atol=1e-6)
+    assert torch.allclose(attn_mla.q_rope_proj.weight[:dr], qr_before[:dr] * 0.25, atol=1e-6)
+    assert torch.equal(attn_mla.q_proj.weight[Dh:], q_before[Dh:])
+    assert torch.equal(attn_mla.w_kr.weight, kr_before)

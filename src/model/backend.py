@@ -246,8 +246,15 @@ def _cuda_backend() -> Backend:
                 (muon_params if is_muon_param(name, p.ndim) else adam_params).append(p)
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
             adam = _adamw(adam_params) if adam_params else None
-            muon = Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
-                       momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps) if muon_params else None
+            muon = Muon(
+                muon_params,
+                lr=base_lr,
+                lr_scale=muon_lr / base_lr,
+                momentum=cfg.muon_momentum,
+                ns_steps=cfg.muon_ns_steps,
+                weight_decay=cfg.muon_weight_decay,
+                rms_scale=cfg.muon_rms_scale,
+            ) if muon_params else None
             return HybridOptimizer(adam, muon)
         raise ValueError(f"unknown optimizer {cfg.optimizer!r}")
 

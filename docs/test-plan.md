@@ -82,6 +82,9 @@ including 183 `tests/test_*.py` + `conftest.py` + 2 Swift native runners).
 | TRAIN-9 | none | `test_train_loop.py` (`log_every` wiring only) | `scripts/smoke_test.py` (runs, output not asserted) | none | `src/train/logging.py` has no direct unit test; its output format is never asserted on |
 | TRAIN-10 | `test_critic_train.py` | none | none | Brier score, temperature-scaled ECE, AUC-ROC | the recorded calibration run (`results/critic_training_metrics.json`) trains on a synthetic, maximally-separable contrast rather than realistic model-generated near-miss completions |
 | TRAIN-11 | `test_wsd_replay.py` | none | none | data-mix ratios across warmup/stable/decay, deterministic resume, held-out BPB check | no CI job runs the replay buffer inside a real training run |
+| TRAIN-13 | `test_cuda_muon.py` | `test_cuda_muon.py` (`make_train_step` QK-clip) | none | Polar Express BF16 orthogonality vs NS-5, decoupled weight decay, Moonlight RMS scaling, `_record_qk_max` causal/`seg_ids`, MHA & MLA QK-clip trigger/no-op/disabled | CPU-torch gated in CI `cuda-cpu` |
+| TRAIN-14 | `test_moe_balance.py` | `test_cuda_moe_balance.py` | none | global-batch accumulation, distributed `load_reduce` hook, `sign` byte-identity, `quantile` & `pid` skewed-domain balancing + PID `state_dict` round-trip | driver checkpoint/resume restores `bias` from portable weights; PID `integral`/`prev_error` warm-start from zero on resume |
+| TRAIN-15 | `test_upcycle.py` | none | none | `--drop-reinit-frac 0.0` byte-identity, same-seed determinism, routed-expert symmetry breaking, shared-expert preservation, bounds validation | none |
 
 ## Post-training
 

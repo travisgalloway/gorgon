@@ -109,7 +109,9 @@ def main() -> None:
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
             adam = torch.optim.AdamW(adam_params, lr=base_lr) if adam_params else None
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
-                         momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps)
+                         momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
+                         weight_decay=cfg.muon_weight_decay,
+                         rms_scale=cfg.muon_rms_scale)
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:

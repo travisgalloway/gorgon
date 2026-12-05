@@ -78,6 +78,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         scaler.update(overflow)
         if overflow:                                     # drop the step
             optimizer.zero_grad(set_to_none=True)
+            pop_qk = getattr(model, "pop_attention_max_logits", None)
+            if pop_qk is not None:
+                pop_qk()
             return {"loss": loss, "grad_norm": float("nan"),
                     "loss_scale": scaler.scale, "skipped": True}
     else:
@@ -93,6 +96,24 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         group["lr"] = lr
     optimizer.step()
     out = {"loss": loss, "grad_norm": float(norm)}
+    # --- MuonClip QK-clip (#457, arXiv:2507.20534) ---------------------------
+    qk_thresh = getattr(getattr(model, "config", None), "qk_clip_threshold", None)
+    if qk_thresh is not None:
+        pop_qk = getattr(model, "pop_attention_max_logits", None)
+        if pop_qk is not None:
+            max_logits = pop_qk()
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                non_none_idx = [i for i, t in enumerate(max_logits) if t is not None]
+                if non_none_idx:
+                    reduce_dev = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
+                    stacked = torch.stack(
+                        [max_logits[i].detach().float().to(reduce_dev) for i in non_none_idx]
+                    )
+                    torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.MAX)
+                    for k, i in enumerate(non_none_idx):
+                        max_logits[i] = stacked[k]
+            from .cuda_muon import apply_qk_clip
+            out.update(apply_qk_clip(model, max_logits, float(qk_thresh)))
     if scaler:
         out["loss_scale"] = scaler.scale
         out["skipped"] = False

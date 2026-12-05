@@ -32,13 +32,22 @@ import torch
 from torch.distributed.tensor import DTensor, distribute_tensor
 
 
-def _newton_schulz5(G: torch.Tensor, steps: int) -> torch.Tensor:
-    """Orthogonalize `G` (2D) via `steps` quintic Newton-Schulz iterations.
+# Minimax-optimal BF16-safe Polar Express quintic coefficients (Amsel et al.,
+# arXiv:2505.16932). Each step applies X <- a*X + (b*A + c*A^2) @ X with A = X @ X.T
+# after pre-scaling by 1.02 * ||X||_F so spectral radius stays safely inside the
+# polynomial convergence interval even under BF16 rounding. For steps > 5, repeat the
+# asymptotic Remez fixed-point tuple.
+_POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
+    (8.156554524902461, -22.48329292557795, 15.878769915207462),
+    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+    (3.285753657755655, -2.368129193342300, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+)
 
-    Runs in fp32 regardless of the param dtype so it stays deterministic under fp16/bf16
-    training configs — required for the smoke gate's bit-exact resume assertion (the
-    orthogonalized update must reproduce identically from a restored momentum buffer).
-    """
+
+def _newton_schulz5_fixed(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Legacy fixed-coefficient 5-step quintic Newton-Schulz (kept for test comparisons)."""
     assert G.ndim == 2
     a, b, c = 3.4445, -4.7750, 2.0315
     X = G.float()
@@ -55,6 +64,34 @@ def _newton_schulz5(G: torch.Tensor, steps: int) -> torch.Tensor:
     return X.to(G.dtype)
 
 
+def _polar_express(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Orthogonalize `G` (2D) via `steps` Polar Express minimax-optimal iterations (#457).
+
+    Runs in fp32 regardless of the param dtype so it stays deterministic under fp16/bf16
+    training configs — required for the smoke gate's bit-exact resume assertion (the
+    orthogonalized update must reproduce identically from a restored momentum buffer).
+    """
+    assert G.ndim == 2
+    X = G.float()
+    X = X / (X.norm() * 1.02 + 1e-7)
+    transposed = X.shape[0] > X.shape[1]
+    if transposed:
+        X = X.T
+    for i in range(steps):
+        a, b, c = _POLAR_EXPRESS_COEFFS[min(i, len(_POLAR_EXPRESS_COEFFS) - 1)]
+        A = X @ X.T
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+def _newton_schulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Backward-compatible alias delegating to Polar Express orthogonalization (#457)."""
+    return _polar_express(G, steps=steps)
+
+
 class Muon(torch.optim.Optimizer):
     """SGD-momentum + Newton-Schulz orthogonalization, for 2D hidden weight matrices only.
 
@@ -64,8 +101,18 @@ class Muon(torch.optim.Optimizer):
     """
 
     def __init__(self, params, lr: float, lr_scale: float,
-                momentum: float = 0.95, ns_steps: int = 5):
-        defaults = dict(lr=lr, lr_scale=lr_scale, momentum=momentum, ns_steps=ns_steps)
+                momentum: float = 0.95, ns_steps: int = 5,
+                weight_decay: float = 0.0, rms_scale: bool = False):
+        if weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
+        defaults = dict(
+            lr=lr,
+            lr_scale=lr_scale,
+            momentum=momentum,
+            ns_steps=ns_steps,
+            weight_decay=weight_decay,
+            rms_scale=rms_scale,
+        )
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -75,9 +122,13 @@ class Muon(torch.optim.Optimizer):
             eff_lr = group["lr"] * group["lr_scale"]
             momentum = group["momentum"]
             ns_steps = group["ns_steps"]
+            weight_decay = group.get("weight_decay", 0.0)
+            rms_scale = group.get("rms_scale", False)
             for p in group["params"]:
                 if p.grad is None:
                     continue
+                if weight_decay > 0.0:
+                    p.mul_(1.0 - eff_lr * weight_decay)
                 state = self.state[p]
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(p)
@@ -88,14 +139,17 @@ class Muon(torch.optim.Optimizer):
                     # not ~10 implicit ones: orthogonalize the FULL matrix in fp32 —
                     # bit-identical math to the non-distributed path — then reshard the
                     # result back onto buf's mesh/placement before applying.
-                    full_update = _newton_schulz5(buf.full_tensor(), ns_steps)
+                    full_update = _polar_express(buf.full_tensor(), ns_steps)
                     update = distribute_tensor(full_update, buf.device_mesh, buf.placements)
                 else:
-                    update = _newton_schulz5(buf, ns_steps)
-                # Non-square rescale (standard Muon): keeps the update norm comparable
-                # across matrix aspect ratios. p.shape is the GLOBAL shape even when p
-                # is a DTensor, so this needs no branch.
-                scale = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
+                    update = _polar_express(buf, ns_steps)
+                # Update-norm scaling: Moonlight RMS scaling (0.2 * sqrt(max(m, n)),
+                # arXiv:2502.16982) gives ~0.2 RMS update norm across all 2D shapes;
+                # default preserves standard Muon sqrt(max(1, m / n)) scaling.
+                if rms_scale:
+                    scale = 0.2 * (max(p.shape[0], p.shape[1]) ** 0.5)
+                else:
+                    scale = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
                 p.add_(update, alpha=-eff_lr * scale)
         return loss
 
@@ -165,3 +219,84 @@ class HybridOptimizer:
     # both ARE real `Optimizer`s, so each can be DCP-bridged independently.
     def real_optimizers(self) -> list:
         return [o for o in (self.adam, self.muon) if o is not None]
+
+
+def _scale_rows_dtensor_safe(weight: torch.Tensor, row_scale: torch.Tensor) -> None:
+    """Multiply rows of 2D `weight` by `(weight.shape[0], 1)` `row_scale` in-place.
+
+    Safe for both plain `torch.Tensor` and FSDP2 `Shard(0)` `DTensor`s: distributes
+    `row_scale` onto `weight`'s mesh/placements before `weight.mul_(row_scale)` so
+    no dim-0 DTensor slice mutation occurs.
+    """
+    if isinstance(weight, DTensor):
+        row_scale = distribute_tensor(row_scale, weight.device_mesh, weight.placements)
+    weight.mul_(row_scale)
+
+
+@torch.no_grad()
+def apply_qk_clip(model, max_logits_per_layer, threshold: float) -> dict:
+    """MuonClip QK-clip (#457, arXiv:2507.20534): adaptively rescale per-head W_Q / W_K
+    projections on hybrid attention layers whenever max pre-softmax logits exceed
+    `threshold`.
+
+    For each head `h` with `s_max > threshold`, sets `gamma = threshold / s_max`:
+      - Standard MHA (`qkv_proj`): scales head `h`'s Q and K slices by `sqrt(gamma)`.
+      - MLA (`use_mla=True`): scales head `h`'s `q_proj` and `w_uk` slices by `sqrt(gamma)`,
+        and `q_rope_proj` slice by `gamma` (leaving shared `w_kr` untouched so non-exceeding
+        heads are unaffected).
+    """
+    if threshold <= 0:
+        raise ValueError(f"qk_clip threshold must be > 0, got {threshold}")
+    blocks = model.attention_blocks()
+    if len(blocks) != len(max_logits_per_layer):
+        raise ValueError(
+            f"got {len(max_logits_per_layer)} logit vectors for {len(blocks)} attention layers."
+        )
+    overall_max: float | None = None
+    triggers = 0
+    for block, head_max in zip(blocks, max_logits_per_layer):
+        if head_max is None:
+            continue
+        vals = head_max.detach().float().tolist()
+        triggered: list[tuple[int, float, float]] = []
+        for h, s_max in enumerate(vals):
+            if overall_max is None or s_max > overall_max:
+                overall_max = float(s_max)
+            if s_max > threshold:
+                gamma = float(threshold) / float(s_max)
+                triggered.append((h, gamma, gamma ** 0.5))
+        if not triggered:
+            continue
+        triggers += len(triggered)
+        Dh = block.Dh
+        if block.use_mla:
+            dr = block.dr
+            q_w = block.q_proj.weight
+            uk_w = block.w_uk.weight
+            qr_w = block.q_rope_proj.weight
+            q_scale = torch.ones((q_w.shape[0], 1), device=q_w.device, dtype=q_w.dtype)
+            uk_scale = torch.ones((uk_w.shape[0], 1), device=uk_w.device, dtype=uk_w.dtype)
+            qr_scale = torch.ones((qr_w.shape[0], 1), device=qr_w.device, dtype=qr_w.dtype)
+            for h, gamma, sqrt_gamma in triggered:
+                q_scale[h * Dh:(h + 1) * Dh] = sqrt_gamma
+                uk_scale[h * Dh:(h + 1) * Dh] = sqrt_gamma
+                qr_scale[h * dr:(h + 1) * dr] = gamma
+            _scale_rows_dtensor_safe(q_w, q_scale)
+            _scale_rows_dtensor_safe(uk_w, uk_scale)
+            _scale_rows_dtensor_safe(qr_w, qr_scale)
+        else:
+            H = block.H
+            qkv_w = block.qkv_proj.weight
+            qkv_scale = torch.ones((qkv_w.shape[0], 1), device=qkv_w.device, dtype=qkv_w.dtype)
+            for h, _gamma, sqrt_gamma in triggered:
+                q_start = h * Dh
+                k_start = H * Dh + h * Dh
+                qkv_scale[q_start:q_start + Dh] = sqrt_gamma
+                qkv_scale[k_start:k_start + Dh] = sqrt_gamma
+            _scale_rows_dtensor_safe(qkv_w, qkv_scale)
+    if overall_max is None:
+        return {}
+    return {
+        "qk_clip_max_logit": overall_max,
+        "qk_clip_triggers": triggers,
+    }

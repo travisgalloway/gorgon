@@ -501,3 +501,76 @@ def test_upcycle_dry_run_cli_code_small_dense(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "--dry-run: exiting before reading --src or writing --out" in out
     assert "experts per MoE layer: 1 -> 64" in out
+
+
+# --------------------------------------------------------------------------- #
+# Drop-Upcycling (#459, arXiv:2502.19261)
+# --------------------------------------------------------------------------- #
+def test_drop_reinit_frac_zero_is_byte_identical():
+    src_cfg = _dense_cfg()
+    dst_cfg = _fine_cfg(n_experts=4, top_k=2, n_shared_experts=1)
+    weights = _fake_weights(src_cfg)
+    baseline = upcycle_dense_to_moe(weights, src_cfg, dst_cfg, seed=42)
+    explicit_zero = upcycle_dense_to_moe(
+        weights, src_cfg, dst_cfg, seed=42, drop_reinit_frac=0.0
+    )
+    assert set(baseline) == set(explicit_zero)
+    for k in baseline:
+        assert np.array_equal(baseline[k], explicit_zero[k]), k
+
+
+def test_drop_reinit_determinism_symmetry_breaking_and_shared_intact():
+    src_cfg = _dense_cfg()
+    dst_cfg = _fine_cfg(n_experts=4, top_k=2, n_shared_experts=1)
+    weights = _fake_weights(src_cfg)
+
+    base = upcycle_dense_to_moe(weights, src_cfg, dst_cfg, seed=99, drop_reinit_frac=0.0)
+    run1 = upcycle_dense_to_moe(weights, src_cfg, dst_cfg, seed=99, drop_reinit_frac=0.25)
+    run2 = upcycle_dense_to_moe(weights, src_cfg, dst_cfg, seed=99, drop_reinit_frac=0.25)
+    diff_seed = upcycle_dense_to_moe(weights, src_cfg, dst_cfg, seed=100, drop_reinit_frac=0.25)
+
+    # Same seed -> byte-identical
+    for k in run1:
+        assert np.array_equal(run1[k], run2[k]), k
+
+    # Different seed -> routed experts diverge
+    moe_layer = next(i for i in range(dst_cfg.n_layers) if dst_cfg.is_moe_layer(i))
+    assert not np.array_equal(
+        run1[f"layers.{moe_layer}.experts.0.gate.weight"],
+        diff_seed[f"layers.{moe_layer}.experts.0.gate.weight"],
+    )
+
+    # Routed experts in the same layer break symmetry at step 0
+    for j in range(1, dst_cfg.n_experts):
+        assert not np.array_equal(
+            run1[f"layers.{moe_layer}.experts.0.gate.weight"],
+            run1[f"layers.{moe_layer}.experts.{j}.gate.weight"],
+        )
+
+    # Shared experts remain untouched by drop_reinit_frac
+    for lin in ("gate", "up", "down"):
+        key = f"layers.{moe_layer}.shared_experts.0.{lin}.weight"
+        assert np.array_equal(run1[key], base[key]), key
+
+    # Router init stream is also untouched by drop_reinit_frac
+    assert np.array_equal(
+        run1[f"layers.{moe_layer}.router.weight"],
+        base[f"layers.{moe_layer}.router.weight"],
+    )
+
+    # Manifest records drop_reinit_frac
+    manifest = upcycle_manifest(
+        src="dense.safetensors", src_sha256="abc", seed=99, router_init_scale=1.0,
+        shared_expert_init="zero_down", src_cfg=src_cfg, dst_cfg=dst_cfg,
+        drop_reinit_frac=0.25,
+    )
+    assert manifest["drop_reinit_frac"] == 0.25
+
+
+@pytest.mark.parametrize("bad_frac", [-0.01, 1.01, -1.0, 2.0])
+def test_drop_reinit_frac_validation_rejects_out_of_range(bad_frac):
+    src_cfg = _dense_cfg()
+    dst_cfg = _fine_cfg(n_experts=4, top_k=2)
+    weights = _fake_weights(src_cfg)
+    with pytest.raises(UpcycleError, match="drop_reinit_frac"):
+        upcycle_dense_to_moe(weights, src_cfg, dst_cfg, seed=0, drop_reinit_frac=bad_frac)
