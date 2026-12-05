@@ -115,6 +115,17 @@ def _mlx_backend() -> Backend:
             raise NotImplementedError(
                 "optimizer_8bit is CUDA-only (bitsandbytes has no MLX/Metal port)."
             )
+        if model.config.use_engram:
+            from .blocks import is_engram_table_param
+            lr_scale = float(model.config.engram_lr_scale)
+            engram_opt = optim.AdamW(learning_rate=base_lr * lr_scale, weight_decay=0.0)
+            base_opt = optim.AdamW(learning_rate=base_lr)
+            multi = optim.MultiOptimizer(
+                [engram_opt, base_opt],
+                filters=[lambda path, _w: is_engram_table_param(path)],
+            )
+            multi._lr_scales = [lr_scale, 1.0]
+            return multi
         return optim.AdamW(learning_rate=base_lr)
 
     return Backend(
@@ -228,8 +239,34 @@ def _cuda_backend() -> Backend:
                     model.embedding, "weight", {"optim_bits": 32})
             return opt
 
+        from .blocks import is_engram_table_param
+
+        def _adamw_groups(named_params):
+            named_params = list(named_params)
+            if not cfg.use_engram:
+                return [p for _, p in named_params]
+            engram_params, other_params = [], []
+            for name, p in named_params:
+                if is_engram_table_param(name):
+                    engram_params.append(p)
+                else:
+                    other_params.append(p)
+            if not engram_params:
+                return other_params
+            groups = []
+            if other_params:
+                groups.append({"params": other_params, "lr": base_lr})
+            lr_scale = float(cfg.engram_lr_scale)
+            groups.append({
+                "params": engram_params,
+                "lr": base_lr * lr_scale,
+                "weight_decay": 0.0,
+                "engram_lr_scale": lr_scale,
+            })
+            return groups
+
         if cfg.optimizer == "adamw":
-            return _adamw(model.parameters())
+            return _adamw(_adamw_groups(model.named_parameters()))
         if cfg.optimizer == "muon":
             # Hybrid optimizer (#237): 2D hidden weight matrices go through Newton-Schulz
             # orthogonalization (Muon); everything else stays on AdamW. `is_muon_param` is
@@ -241,11 +278,14 @@ def _cuda_backend() -> Backend:
             # real payoff of `optimizer_8bit` is on plain `adamw`, not stacked with Muon.
             from .blocks import is_muon_param
             from .cuda_muon import Muon, HybridOptimizer
-            muon_params, adam_params = [], []
+            muon_params, adam_named = [], []
             for name, p in model.named_parameters():
-                (muon_params if is_muon_param(name, p.ndim) else adam_params).append(p)
+                if is_muon_param(name, p.ndim):
+                    muon_params.append(p)
+                else:
+                    adam_named.append((name, p))
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
-            adam = _adamw(adam_params) if adam_params else None
+            adam = _adamw(_adamw_groups(adam_named)) if adam_named else None
             muon = Muon(
                 muon_params,
                 lr=base_lr,

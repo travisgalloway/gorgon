@@ -36,6 +36,7 @@ def _dynamo_disable(fn):
 
 from .blocks import MambaConfig
 from .critic import CriticConfig
+from .engram import engram_hash_multipliers
 from .interface import ModelInterface, State, Array
 
 
@@ -1648,6 +1649,162 @@ class MTPBlock(nn.Module):
 
 # Top-level model implementing the seam
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Engram conditional N-gram memory (#461, arXiv:2601.07372)
+# --------------------------------------------------------------------------- #
+def _uint64_mod_i64(h: torch.Tensor, prime: int) -> torch.Tensor:
+    """Exact unsigned `uint64(h) % prime` using only signed `torch.int64` ops.
+
+    Two's-complement multiply and bitwise_xor on `int64` are bit-identical to `uint64`.
+    Splitting the 64-bit word into unsigned 32-bit halves computes the exact `uint64`
+    remainder for all `1 <= prime < 2**31` without signed overflow or uint64 kernel gaps.
+    """
+    hi = torch.bitwise_and(torch.bitwise_right_shift(h, 32), 0xFFFFFFFF)
+    lo = torch.bitwise_and(h, 0xFFFFFFFF)
+    pow32_mod_p = (1 << 32) % prime
+    return ((hi % prime) * pow32_mod_p + (lo % prime)) % prime
+
+
+class EngramBlock(nn.Module):
+    """Pre-block Engram conditional N-gram memory module (CUDA / PyTorch).
+
+    Exact port of `mlx_backend.EngramBlock` with matching parameter names and
+    zero-init `w_v` + `conv.bias` so step-0 output is an exact identity.
+    """
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.config = config
+        self.n_tables = len(config.engram_orders) * config.engram_n_heads
+        self.d_engram = config.engram_d_engram
+        self.conv_width = config.engram_conv_width
+        self._inv_sqrt_d = 1.0 / math.sqrt(config.d_model)
+
+        self.engram_tables = nn.ModuleList([
+            nn.Embedding(config.engram_table_size, config.engram_head_dim)
+            for _ in range(self.n_tables)
+        ])
+        for tbl in self.engram_tables:
+            nn.init.normal_(tbl.weight, mean=0.0, std=0.02)
+
+        self.w_k = nn.Linear(self.d_engram, config.d_model, bias=False)
+        self.w_v = nn.Linear(self.d_engram, config.d_model, bias=False)
+        nn.init.zeros_(self.w_v.weight)
+
+        self.norm_h = RMSNorm(config.d_model)
+        self.norm_k = RMSNorm(config.d_model)
+        if self.conv_width > 0:
+            self.norm_u = RMSNorm(config.d_model)
+            self.conv = nn.Conv1d(
+                config.d_model,
+                config.d_model,
+                self.conv_width,
+                groups=config.d_model,
+                padding=self.conv_width - 1,
+            )
+            nn.init.zeros_(self.conv.bias)
+
+    def _gather(self, indices: Array, cd) -> Array:
+        parts = [tbl(indices[t]) for t, tbl in enumerate(self.engram_tables)]
+        return _cast(torch.cat(parts, dim=-1), cd)
+
+    def _gate_and_mul(self, h: Array, e: Array, cd) -> Array:
+        k = _linear(self.w_k, e, cd)
+        v = _linear(self.w_v, e, cd)
+        nh = self.norm_h(h)
+        nk = self.norm_k(k)
+        dot = torch.sum(_f32(nh) * _f32(nk), dim=-1, keepdim=True) * self._inv_sqrt_d
+        alpha = _cast(torch.sigmoid(dot), cd)
+        return alpha * v
+
+    def _conv_seq(self, x_in: Array, cd) -> Array:
+        c = self.conv
+        if _CAUSAL_CONV1D is not None and x_in.device.type == "cuda" and self.conv_width in (2, 3, 4):
+            w = c.weight.to(cd).squeeze(1)
+            y = _CAUSAL_CONV1D(x_in.transpose(1, 2).to(cd), w, c.bias.to(cd), activation=None)
+            return y.transpose(1, 2)
+        y = F.conv1d(x_in.transpose(1, 2).to(cd), c.weight.to(cd), c.bias.to(cd),
+                     c.stride, c.padding, c.dilation, c.groups)
+        return y.transpose(1, 2)
+
+    def _conv_seq_seg(self, x_in: Array, cd, seg: Array) -> Array:
+        c = self.conv
+        K = self.conv_width
+        B_, L, _ = x_in.shape
+        x = x_in.to(cd)
+        w = c.weight.to(cd)
+        acc = None
+        for k in range(K):
+            shift = K - 1 - k
+            wk = w[:, 0, k]
+            if shift == 0:
+                xs = x
+            elif shift >= L:
+                continue
+            else:
+                xs = F.pad(x[:, :L - shift], (0, 0, shift, 0))
+                same = seg[:, shift:] == seg[:, :-shift]
+                valid = F.pad(same, (shift, 0)).to(cd)
+                xs = xs * valid[..., None]
+            term = xs * wk
+            acc = term if acc is None else acc + term
+        if acc is None:
+            acc = torch.zeros((B_, L, x.shape[-1]), dtype=cd, device=x.device)
+        return acc + c.bias.to(cd)
+
+    def forward(self, h: Array, indices: Array, seg_ids: Array = None) -> Array:
+        cd = _DTYPES[self.config.precision]
+        e = self._gather(indices, cd)
+        u = self._gate_and_mul(h, e, cd)
+        if self.conv_width == 0:
+            return h + u
+        L = h.shape[1]
+        un = self.norm_u(u)
+        if seg_ids is None:
+            uc = self._conv_seq(un, cd)[:, :L]
+        else:
+            uc = self._conv_seq_seg(un, cd, seg_ids)
+        return h + u + _silu(uc)
+
+    forward_seq = forward
+
+    def forward_prefill(self, h: Array, indices: Array) -> Tuple[Array, Array]:
+        cd = _DTYPES[self.config.precision]
+        e = self._gather(indices, cd)
+        u = self._gate_and_mul(h, e, cd)
+        if self.conv_width == 0:
+            return h + u, torch.zeros((h.shape[0], 0), dtype=torch.float32, device=h.device)
+        L = h.shape[1]
+        un = self.norm_u(u)
+        uc = self._conv_seq(un, cd)[:, :L]
+        return h + u + _silu(uc), _conv_window(un, self.conv_width)
+
+    def step(
+        self,
+        h: Array,
+        indices: Array,
+        conv_state: Array,
+        *,
+        reset_mask: Array = None,
+    ) -> Tuple[Array, Array]:
+        cd = _DTYPES[self.config.precision]
+        e = self._gather(indices, cd)
+        u = self._gate_and_mul(h, e, cd)
+        if self.conv_width == 0:
+            return h + u, conv_state
+        if reset_mask is not None:
+            rm = torch.as_tensor(reset_mask, dtype=torch.bool, device=conv_state.device).reshape(-1, 1, 1)
+            conv_state = torch.where(rm, torch.zeros_like(conv_state), conv_state)
+        un = self.norm_u(u)
+        window = torch.cat([conv_state, _f32(un)[:, None, :]], dim=1)
+        wk = self.conv.weight[:, 0, :].t()
+        conv_out = (
+            torch.sum(window.to(cd) * wk.to(cd)[None], dim=1)
+            + self.conv.bias.to(cd)
+        )
+        return h + u + _silu(conv_out), window[:, 1:]
+
+
 class CUDAMambaModel(ModelInterface, nn.Module):
     # `moe_route_bias.{layer_index}` — the MoE route bias's key prefix in the portable
     # weights (#213 D3). Not a parameter (see MoEBlock.__init__), so it is added/popped
@@ -1683,6 +1840,20 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         self.mtp_blocks = nn.ModuleList()
         if getattr(config, "mtp_depth", 0) > 0:
             self.mtp_blocks = nn.ModuleList([MTPBlock(config, depth=k) for k in range(1, config.mtp_depth + 1)])
+        self._use_engram = bool(config.use_engram)
+        if self._use_engram:
+            self.engram_blocks = nn.ModuleList([EngramBlock(config) for _ in config.engram_layers])
+            mult_i64 = engram_hash_multipliers(
+                config.engram_n_heads, config.engram_max_order
+            ).view(np.int64)
+            self.register_buffer(
+                "_engram_mult",
+                torch.as_tensor(mult_i64.copy(), dtype=torch.int64),
+                persistent=False,
+            )
+            self._engram_layer_map = {
+                layer_idx: e_idx for e_idx, layer_idx in enumerate(config.engram_layers)
+            }
         self._state = None
         self.to(self._device)
         if self._device.type == "cuda":
@@ -1781,11 +1952,84 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return layer(h)
         return layer(h, seg_ids)
 
-    def _forward_compute(self, h: Array, seg: Array = None) -> Array:
+    def _engram_indices_seq(self, ids: Array, seg: Array = None) -> Array:
+        """Compute boundary-safe uint64 multi-head hash indices `(n_tables, B, L)` in int64."""
+        B_, L = ids.shape
+        toks = ids.to(torch.int64)
+        max_order = self.config.engram_max_order
+        lags = [toks]
+        zero = torch.zeros((), dtype=torch.int64, device=ids.device)
+        for m in range(1, max_order):
+            if m >= L:
+                lags.append(torch.zeros((B_, L), dtype=torch.int64, device=ids.device))
+            else:
+                shifted = F.pad(toks[:, :L - m], (m, 0))
+                if seg is not None:
+                    same = seg[:, m:] == seg[:, :-m]
+                    valid = F.pad(same, (m, 0))
+                    shifted = torch.where(valid, shifted, zero)
+                lags.append(shifted)
+        lags_t = torch.stack(lags, dim=0)                                # (M, B, L)
+        prod = lags_t[None, :, :, :] * self._engram_mult[:, :, None, None]  # (K, M, B, L)
+        order_hashes = []
+        for order in self.config.engram_orders:
+            acc = prod[:, 0]
+            for m in range(1, order):
+                acc = torch.bitwise_xor(acc, prod[:, m])
+            order_hashes.append(acc)                                     # (K, B, L)
+        stacked = torch.cat(order_hashes, dim=0)                         # (n_tables, B, L)
+        return _uint64_mod_i64(stacked, self.config.engram_table_size)
+
+    def _engram_indices_step(
+        self, token: Array, history: Array, *, reset_mask: Array = None
+    ) -> Tuple[Array, Array]:
+        """Compute single-step uint64 hash indices `(n_tables, B)` and updated history."""
+        tok = token.reshape(-1).to(torch.int64)
+        if reset_mask is not None:
+            rm = torch.as_tensor(reset_mask, dtype=torch.bool, device=history.device).reshape(-1, 1)
+            history = torch.where(rm, torch.zeros_like(history), history)
+        window = torch.cat([history, tok[:, None]], dim=1)               # (B, M)
+        lag_toks = torch.flip(window, dims=[1])                          # (B, M): col m is x_{t-m}
+        prod = lag_toks.t()[None, :, :] * self._engram_mult[:, :, None]  # (K, M, B)
+        order_hashes = []
+        for order in self.config.engram_orders:
+            acc = prod[:, 0]
+            for m in range(1, order):
+                acc = torch.bitwise_xor(acc, prod[:, m])
+            order_hashes.append(acc)                                     # (K, B)
+        stacked = torch.cat(order_hashes, dim=0)                         # (n_tables, B)
+        return _uint64_mod_i64(stacked, self.config.engram_table_size), window[:, 1:]
+
+    def _engram_forward(self, block: EngramBlock, h: Array, indices: Array, seg_ids: Array = None) -> Array:
+        if self.config.grad_checkpoint and torch.is_grad_enabled():
+            if seg_ids is None:
+                return _checkpoint(block, h, indices, use_reentrant=False)
+            return _checkpoint(block, h, indices, seg_ids, use_reentrant=False)
+        if seg_ids is None:
+            return block(h, indices)
+        return block(h, indices, seg_ids)
+
+    def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
+        if not self._use_engram:
+            for layer in self.layers:
+                h = self._layer_forward(layer, h, seg)
+            return h
+        engram_indices = self._engram_indices_seq(ids, seg)
+        for i, layer in enumerate(self.layers):
+            e_idx = self._engram_layer_map.get(i)
+            if e_idx is not None:
+                h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices, seg)
+            h = self._layer_forward(layer, h, seg)
+        return h
+
+    def _forward_compute(self, h: Array, seg: Array = None, ids: Array = None) -> Array:
         """Pure-tensor forward (layer loop + final norm + head) — the region torch.compile
         wraps (#145). Split out of `forward` so the numpy->tensor boundary stays eager."""
-        for layer in self.layers:
-            h = self._layer_forward(layer, h, seg)
+        if self._use_engram:
+            h = self._run_layers(ids, h, seg)
+        else:
+            for layer in self.layers:
+                h = self._layer_forward(layer, h, seg)
         return self._head(self.norm_f(h))
 
     # --- ModelInterface ---
@@ -1797,6 +2041,8 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         seg = None
         if seg_ids is not None:                      # (B, L) document ids -> boundary-aware (#68)
             seg = _to_tensor(seg_ids, torch.long, self._device)
+        if self._use_engram:
+            return self._forward_compute(h, seg, ids)
         return self._forward_compute(h, seg)
 
     def forward_mtp(self, token_batch: Array, seg_ids: Array = None) -> list[Array]:
@@ -1813,9 +2059,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         seg = None
         if seg_ids is not None:
             seg = _to_tensor(seg_ids, torch.long, self._device)
-        h = embed
-        for layer in self.layers:
-            h = self._layer_forward(layer, h, seg)
+        h = self._run_layers(ids, embed, seg)
         h_trunk = self.norm_f(h)
         logits = self._head(h_trunk)
 
@@ -1845,8 +2089,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         seg = None
         if seg_ids is not None:
             seg = _to_tensor(seg_ids, torch.long, self._device)
-        for layer in self.layers:
-            h = self._layer_forward(layer, h, seg)
+        h = self._run_layers(ids, h, seg)
         return self.norm_f(h)
 
     def forward_with_critics(
@@ -1863,8 +2106,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         seg = None
         if seg_ids is not None:
             seg = torch.as_tensor(np.asarray(seg_ids), dtype=torch.long, device=self._device)
-        for layer in self.layers:
-            h = self._layer_forward(layer, h, seg)
+        h = self._run_layers(ids, h, seg)
         h_post_norm = self.norm_f(h)
         logits = self._head(h_post_norm)
 
@@ -1891,28 +2133,75 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         ids = torch.as_tensor(np.asarray(token_batch), dtype=torch.long, device=self._device)
         h = _cast(self.embedding(ids), self._cd)
         state = []
-        # Raw layers, NOT _forward_compute: that is the torch.compile region and returns
-        # logits only; compiling a state-returning traversal is deliberate follow-up work.
-        # Grad checkpointing is skipped too — prefill is inference.
-        for layer in self.layers:
-            self._fsdp_unshard(layer)     # see _fsdp_unshard's docstring (#271)
+        if not self._use_engram:
+            # Raw layers, NOT _forward_compute: that is the torch.compile region and returns
+            # logits only; compiling a state-returning traversal is deliberate follow-up work.
+            # Grad checkpointing is skipped too — prefill is inference.
+            for layer in self.layers:
+                self._fsdp_unshard(layer)     # see _fsdp_unshard's docstring (#271)
+                h, st = layer.forward_prefill(h)
+                state.append(st)
+            h = self.norm_f(h)
+            if last_only:
+                h = h[:, -1]                                 # (B, d_model) -> logits (B, V)
+            return self._head(h), state
+
+        engram_indices = self._engram_indices_seq(ids, None)
+        engram_conv_states = []
+        for i, layer in enumerate(self.layers):
+            e_idx = self._engram_layer_map.get(i)
+            if e_idx is not None:
+                eblk = self.engram_blocks[e_idx]
+                self._fsdp_unshard(eblk)
+                h, est = eblk.forward_prefill(h, engram_indices)
+                engram_conv_states.append(est)
+            self._fsdp_unshard(layer)
             h, st = layer.forward_prefill(h)
             state.append(st)
+        B_, L = ids.shape
+        hist_len = self.config.engram_max_order - 1
+        if L >= hist_len:
+            engram_hist = ids[:, -hist_len:].to(torch.int64)
+        else:
+            engram_hist = F.pad(ids.to(torch.int64), (hist_len - L, 0))
         h = self.norm_f(h)
         if last_only:
-            h = h[:, -1]                                 # (B, d_model) -> logits (B, V)
-        return self._head(h), state
+            h = h[:, -1]
+        return self._head(h), (state, engram_hist, engram_conv_states)
 
-    def step(self, token: Array, state: State, *, return_hidden: bool = False) -> Union[Tuple[Array, State], Tuple[Array, State, Array]]:
+    def step(self, token: Array, state: State, *, return_hidden: bool = False,
+             reset_mask: Array = None) -> Union[Tuple[Array, State], Tuple[Array, State, Array]]:
         ids = torch.as_tensor(np.asarray(token), dtype=torch.long, device=self._device)
         h = _cast(self.embedding(ids), self._cd)
-        new_state = []
-        for layer, st in zip(self.layers, state):
-            self._fsdp_unshard(layer)     # see _fsdp_unshard's docstring (#271)
+        if not self._use_engram:
+            new_state = []
+            for layer, st in zip(self.layers, state):
+                self._fsdp_unshard(layer)     # see _fsdp_unshard's docstring (#271)
+                h, st2 = layer.step(h, st)
+                new_state.append(st2)
+            h_norm = self.norm_f(h)
+            logits = self._head(h_norm)
+            if return_hidden:
+                return logits, new_state, h_norm
+            return logits, new_state
+
+        layer_states, engram_hist, engram_convs = state
+        engram_indices, new_hist = self._engram_indices_step(ids, engram_hist, reset_mask=reset_mask)
+        new_layer_states = []
+        new_engram_convs = []
+        for i, (layer, st) in enumerate(zip(self.layers, layer_states)):
+            e_idx = self._engram_layer_map.get(i)
+            if e_idx is not None:
+                eblk = self.engram_blocks[e_idx]
+                self._fsdp_unshard(eblk)
+                h, est = eblk.step(h, engram_indices, engram_convs[e_idx], reset_mask=reset_mask)
+                new_engram_convs.append(est)
+            self._fsdp_unshard(layer)
             h, st2 = layer.step(h, st)
-            new_state.append(st2)
+            new_layer_states.append(st2)
         h_norm = self.norm_f(h)
         logits = self._head(h_norm)
+        new_state = (new_layer_states, new_hist, new_engram_convs)
         if return_hidden:
             return logits, new_state, h_norm
         return logits, new_state
@@ -1985,7 +2274,12 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         ids = torch.as_tensor(np.asarray(token_batch), dtype=torch.long, device=self._device)
         h = _cast(self.embedding(ids), self._cd)
         hs = [h]
-        for layer in self.layers:
+        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
+        for i, layer in enumerate(self.layers):
+            if self._use_engram:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices)
             h = self._layer_forward(layer, h)
             hs.append(h)
         return tuple(hs)
@@ -1997,8 +2291,13 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         `mlx_backend.MLXMambaModel.mixing_matrices`."""
         ids = torch.as_tensor(np.asarray(token_batch), dtype=torch.long, device=self._device)
         h = _cast(self.embedding(ids), self._cd)
+        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
         out: List[Tuple[int, Array]] = []
         for i, layer in enumerate(self.layers):
+            if self._use_engram:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices)
             if not self.config.is_attention_layer(i) and not self.config.is_moe_layer(i):
                 out.append((i, layer.mixing_matrix(h).mean(dim=1)))     # head-average -> (B,L,L)
             h = self._layer_forward(layer, h)
@@ -2076,7 +2375,17 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 return (z, z)                     # keeps clone_state's (a, b) unpack valid
             return (torch.zeros((batch_size, k - 1, di), device=dev),
                     torch.zeros((batch_size, H, P, N), device=dev))
-        return [layer_state(i) for i in range(self.config.n_layers)]
+        layer_states = [layer_state(i) for i in range(self.config.n_layers)]
+        if not self._use_engram:
+            return layer_states
+        engram_hist = torch.zeros((batch_size, c.engram_max_order - 1), dtype=torch.int64, device=dev)
+        engram_convs = [
+            torch.zeros((batch_size, c.engram_conv_width - 1, c.d_model), dtype=torch.float32, device=dev)
+            if c.engram_conv_width > 0
+            else torch.zeros((batch_size, 0), dtype=torch.float32, device=dev)
+            for _ in c.engram_layers
+        ]
+        return (layer_states, engram_hist, engram_convs)
 
     def get_state(self) -> State:
         return self._state
@@ -2087,6 +2396,13 @@ class CUDAMambaModel(ModelInterface, nn.Module):
     def clone_state(self, state: State) -> State:
         # torch `step` is not immutable, so deep-copy the buffers: the snapshot must not
         # be aliased by later steps.
+        if self._use_engram:
+            layer_states, engram_hist, engram_convs = state
+            return (
+                [(conv.clone(), ssm.clone()) for (conv, ssm) in layer_states],
+                engram_hist.clone(),
+                [c.clone() for c in engram_convs],
+            )
         return [(conv.clone(), ssm.clone()) for (conv, ssm) in state]
 
     def save(self, path: str) -> None:

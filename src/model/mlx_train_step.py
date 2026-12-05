@@ -72,7 +72,12 @@ def _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches, lr,
     if grad_clip:
         factor = mx.minimum(1.0, grad_clip / (norm + 1e-6))
         grads = _unscale(grads, factor)
-    optimizer.learning_rate = lr
+    lr_scales = getattr(optimizer, "_lr_scales", None)
+    if lr_scales is not None and hasattr(optimizer, "optimizers"):
+        for sub_opt, scale in zip(optimizer.optimizers, lr_scales):
+            sub_opt.learning_rate = lr * scale
+    else:
+        optimizer.learning_rate = lr
     optimizer.update(model, grads)
     mx.eval(model.parameters(), optimizer.state, loss)
     out = {"loss": float(loss), "grad_norm": float(norm)}

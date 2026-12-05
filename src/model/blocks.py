@@ -22,7 +22,7 @@ model is: token embedding -> N residual blocks -> final RMSNorm -> tied LM head.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Dict, Optional, Union
 
@@ -218,6 +218,17 @@ class MambaConfig:
     # --- auxiliary decision critic heads (#386) ---
     critic_heads: Optional[Dict[str, CriticConfig]] = None
 
+    # --- Engram conditional N-gram memory (#461, arXiv:2601.07372) ---
+    # Default False: zero Engram parameters allocated, byte-identical to pre-Engram models.
+    use_engram: bool = False
+    engram_layers: Optional[list[int]] = None   # 0-indexed layer positions where Engram is attached
+    engram_orders: list[int] = field(default_factory=lambda: [2, 3])
+    engram_n_heads: int = 8                     # independent hash heads per N-gram order
+    engram_head_dim: int = 32                   # embedding dim per head
+    engram_table_size: int = 262139             # prime rows per (order, head) table
+    engram_conv_width: int = 4                  # causal depthwise conv kernel width (0 disables)
+    engram_lr_scale: float = 4.0                # 3x-5x base AdamW LR for sparse engram_tables
+
     def __post_init__(self):
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
@@ -316,6 +327,30 @@ class MambaConfig:
             return 0
         return sum(self.is_moe_layer(i) for i in range(self.n_layers))
 
+    # --- Engram derived params (#461) ---
+    @property
+    def engram_d_engram(self) -> int:
+        return len(self.engram_orders) * self.engram_n_heads * self.engram_head_dim
+
+    @property
+    def engram_max_order(self) -> int:
+        return max(self.engram_orders) if self.engram_orders else 0
+
+    def is_engram_layer(self, i: int) -> bool:
+        return bool(self.use_engram and self.engram_layers and i in self.engram_layers)
+
+    def _engram_layer_params(self, *, active_only: bool = False) -> int:
+        d_engram = self.engram_d_engram
+        d_model = self.d_model
+        if active_only:
+            tables = d_engram
+        else:
+            tables = len(self.engram_orders) * self.engram_n_heads * self.engram_table_size * self.engram_head_dim
+        proj = 2 * d_model * d_engram            # w_k, w_v (bias-free)
+        norms = 2 * d_model                      # norm_h, norm_k
+        conv = (d_model + d_model * (self.engram_conv_width + 1)) if self.engram_conv_width > 0 else 0
+        return tables + proj + norms + conv
+
     def parameter_breakdown(self) -> dict:
         """Closed-form trainable-parameter count, broken out by named term.
 
@@ -406,6 +441,10 @@ class MambaConfig:
             )
             bd["mtp"] = self.mtp_depth * mtp_block_params
 
+        # Engram conditional N-gram memory (#461)
+        if self.use_engram and self.engram_layers:
+            bd["engram"] = len(self.engram_layers) * self._engram_layer_params(active_only=False)
+
         # Tied embedding reuses the input matrix as the LM head -> no extra params.
         if not self.tie_embeddings:
             bd["lm_head"] = self.vocab_size * d_model
@@ -435,6 +474,8 @@ class MambaConfig:
         bd = dict(self.parameter_breakdown())
         if self.n_moe_layers:
             bd["moe"] = self.n_moe_layers * self._moe_layer_params(self.top_k)
+        if self.use_engram and self.engram_layers:
+            bd["engram"] = len(self.engram_layers) * self._engram_layer_params(active_only=True)
         return bd
 
     def active_num_parameters(self) -> int:
@@ -652,6 +693,46 @@ class MambaConfig:
                     raise ValueError(
                         f"critic head {name!r} hidden_dim={head.hidden_dim} must divide d_model={self.d_model} cleanly"
                     )
+        if not isinstance(self.use_engram, bool):
+            raise ValueError(f"use_engram must be a bool, got {type(self.use_engram).__name__}")
+        if self.use_engram:
+            if not isinstance(self.engram_layers, (list, tuple)) or len(self.engram_layers) == 0:
+                raise ValueError("engram_layers must be a non-empty list of layer indices when use_engram=True")
+            for idx in self.engram_layers:
+                if not isinstance(idx, int) or isinstance(idx, bool):
+                    raise ValueError(f"engram_layers elements must be ints, got {idx!r}")
+                if not (0 <= idx < self.n_layers):
+                    raise ValueError(
+                        f"engram_layers index {idx} out of range [0, {self.n_layers})"
+                    )
+            if list(self.engram_layers) != sorted(set(self.engram_layers)):
+                raise ValueError(
+                    f"engram_layers must be strictly sorted and unique, got {self.engram_layers!r}"
+                )
+            if not isinstance(self.engram_orders, (list, tuple)) or len(self.engram_orders) == 0:
+                raise ValueError("engram_orders must be a non-empty list of ints >= 2 when use_engram=True")
+            for order in self.engram_orders:
+                if not isinstance(order, int) or isinstance(order, bool) or order < 2:
+                    raise ValueError(f"engram_orders elements must be ints >= 2, got {order!r}")
+            if len(self.engram_orders) != len(set(self.engram_orders)):
+                raise ValueError(f"engram_orders contains duplicate orders: {self.engram_orders!r}")
+            if not isinstance(self.engram_n_heads, int) or isinstance(self.engram_n_heads, bool) or self.engram_n_heads < 1:
+                raise ValueError(f"engram_n_heads={self.engram_n_heads} must be an int >= 1")
+            if not isinstance(self.engram_head_dim, int) or isinstance(self.engram_head_dim, bool) or self.engram_head_dim < 1:
+                raise ValueError(f"engram_head_dim={self.engram_head_dim} must be an int >= 1")
+            if (not isinstance(self.engram_table_size, int) or isinstance(self.engram_table_size, bool)
+                    or not (1 <= self.engram_table_size < (1 << 31))):
+                raise ValueError(
+                    f"engram_table_size={self.engram_table_size} must be an int in [1, 2**31 - 1]"
+                )
+            if (not isinstance(self.engram_conv_width, int) or isinstance(self.engram_conv_width, bool)
+                    or (self.engram_conv_width != 0 and self.engram_conv_width < 2)):
+                raise ValueError(
+                    f"engram_conv_width={self.engram_conv_width} must be 0 (disabled) or an int >= 2"
+                )
+            if (not isinstance(self.engram_lr_scale, (int, float)) or isinstance(self.engram_lr_scale, bool)
+                    or not math.isfinite(self.engram_lr_scale) or self.engram_lr_scale <= 0.0):
+                raise ValueError(f"engram_lr_scale={self.engram_lr_scale} must be a finite float > 0.0")
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -674,19 +755,31 @@ _MUON_EXCLUDE_EXACT = {"embedding.weight", "lm_head.weight"}
 _MUON_EXCLUDE_SUFFIX = (".router.weight", ".dt_proj.weight")
 
 
+def is_engram_table_param(name: str) -> bool:
+    """True if `name` is a sparse Engram N-gram embedding table parameter (#461).
+
+    Engram tables must always route to AdamW (never Muon) with weight_decay=0.0 and
+    a higher learning rate (`engram_lr_scale`) to compensate for sparse row gradients.
+    """
+    return ".engram_tables." in name
+
+
 def is_muon_param(name: str, ndim: int) -> bool:
     """True if the named parameter (given its `named_parameters()` dotted name and
     `.ndim`) is a Muon candidate: 2D hidden weight matrices (Mamba in/out/x_proj,
-    attention qkv/o_proj, MoE expert gate/up/down), EXCLUDING the embedding, LM head,
-    router, and dt_proj (the dt-bias init is load-bearing — see `dt_min`/`dt_max`
-    above). Everything else (1D norms/biases/A_log/D, 3D conv weights, and the
-    excluded 2D matrices) stays on AdamW.
+    attention qkv/o_proj, MoE expert gate/up/down, Engram w_k/w_v), EXCLUDING the
+    embedding, LM head, router, dt_proj (the dt-bias init is load-bearing — see
+    `dt_min`/`dt_max` above), and sparse Engram tables (`engram_tables`). Everything
+    else (1D norms/biases/A_log/D, 3D conv weights, and the excluded 2D matrices)
+    stays on AdamW.
     """
     if ndim != 2:
         return False
     if name in _MUON_EXCLUDE_EXACT:
         return False
     if name.endswith(_MUON_EXCLUDE_SUFFIX):
+        return False
+    if is_engram_table_param(name):
         return False
     return True
 

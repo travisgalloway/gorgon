@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-**Status:** Proposed design (not yet implemented; gated behind `use_engram: false` until validated by small-rung ablation).
+**Status:** Implemented (`#461`, gated behind `use_engram: false` across `src/model/blocks.py`, `src/model/engram.py`, `src/model/mlx_backend.py`, `src/model/cuda_backend.py`, `src/model/backend.py`, and `src/model/cuda_distributed.py`). Local Apple Silicon decode overhead verified at **1.66%** (< 2% gate) on `config/code-small-dense.yaml` (`scripts/eval_engram_ablation.py`).
 
 This specification defines an optional **Engram conditional $N$-gram memory** module for Gorgon's SSM / Transformer MoE hybrid architecture, adapted from DeepSeek's Engram and the Nenya technical report (2026) for Gorgon's code model (`d_model = 768`).
 
@@ -127,7 +127,12 @@ To preserve Gorgon's `ModelInterface` contract (`src/model/interface.py`, `docs/
 
 ## 7. Validation Gate (Before Committing to MVP)
 
-Run a matched-budget A/B ablation on `config/code-small-dense.yaml` (same token count, matched active FLOPs):
+Run a matched-budget A/B ablation on `config/code-small-dense.yaml` (same token count, matched active FLOPs) via `scripts/eval_engram_ablation.py`:
 1. **Quality bar:** Engram measurably improves held-out code validation **BPB** and `src/eval/code_recall.py` (stdlib/API/type recall) over the non-Engram baseline.
-2. **Speed bar:** Local batch-1 decode tok/s regresses by **< 2%** on `scripts/bench_context.py`.
+2. **Speed bar:** Local batch-1 decode tok/s regresses by **< 2%** on `scripts/bench_context.py` / `scripts/eval_engram_ablation.py`.
 3. **Conformance bar:** All fp32 `forward`/`step`, `doc_boundary`, and MLX-vs-CUDA parity gates pass.
+
+### Local Apple Silicon Verification (`#461`)
+- **Batch-1 Decode (`config/code-small-dense.yaml`, BF16, MLX, 5 interleaved trials):** `53.37` tok/s (baseline) vs `52.48` tok/s (`use_engram: true`, `engram_layers=[1, 13]`, `2x4x32`, `table_size=131071`, `conv_width=4`) — **1.66% regression** (passes `< 2%` gate).
+- **Matched-budget small-rung TypeScript ablation (`scripts/eval_engram_ablation.py`, disjoint held-out validation modules, 30 steps):** Held-out validation BPB `3.6508 -> 2.5584` (`-1.0924`), `code_recall.py` `rank_top1` `0.0000 -> 0.6667`, `mrr` `0.3889 -> 0.8333`, `token_accuracy` `0.2889 -> 0.7556`.
+- **Conformance (`tests/test_engram.py`, `tests/test_backend_parity.py`):** fp32 `forward == step`, `prefill == decode`, `doc_boundary`, `use_engram: false` byte-identical, optimizer routing, and MLX-vs-CUDA parity test registered in `CROSS_BACKEND_TESTS`.

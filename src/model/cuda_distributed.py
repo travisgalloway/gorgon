@@ -132,6 +132,9 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     """
     for layer in model.layers:
         fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+    if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
+        for block in model.engram_blocks:
+            fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
     fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if not model._tie_embeddings:
         fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)

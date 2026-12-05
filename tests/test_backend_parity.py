@@ -54,6 +54,7 @@ CROSS_BACKEND_TESTS = (
     "test_backend_parity_mlx_vs_torch",
     "test_backend_parity_hybrid",
     "test_backend_parity_mla",
+    "test_backend_parity_engram",
     "test_backend_parity_seg_ids",
     "test_portable_weights_roundtrip_both_directions",
     "test_moe_routing_entropy_parity_mlx_vs_torch",
@@ -345,6 +346,81 @@ def test_critic_heads_backend_parity_mlx_vs_torch(tmp_path):
             assert m_c["choice"] == c_c["choice"]
             assert m_c["choice_idx"] == c_c["choice_idx"]
         assert np.allclose(m_c["confidence"], c_c["confidence"], rtol=1e-4, atol=1e-5)
+
+
+@requires_both_backends
+def test_backend_parity_engram(tmp_path):
+    """Engram conditional N-gram memory (#461): bit-identical uint64 hash indices and
+    fp32 forward / seg_ids / prefill / step parity between MLX and CUDA."""
+    import dataclasses
+    import mlx.core as mx
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    base = load_config(CFG)
+    cfg = dataclasses.replace(
+        base,
+        n_layers=4,
+        attn_every=2,
+        chunk_size=8,
+        use_engram=True,
+        engram_layers=[1, 3],
+        engram_orders=[2, 3],
+        engram_n_heads=4,
+        engram_head_dim=8,
+        engram_table_size=257,
+        engram_conv_width=4,
+    )
+    cfg.validate()
+
+    torch.manual_seed(0)
+    src = CUDAMambaModel(cfg)
+    # Activate w_v and conv.bias so Engram actively contributes to logits.
+    with torch.no_grad():
+        for blk in src.engram_blocks:
+            blk.w_v.weight.normal_(0.0, 0.1)
+            blk.conv.bias.normal_(0.0, 0.05)
+    path = str(tmp_path / "engram.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg)
+    mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg)
+    cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=13)
+    seg = np.array([[0] * 8 + [1] * 8, [0] * 8 + [1] * 8], dtype=np.int64)
+
+    # 1) Bit-identical hash indices
+    mlx_idx = _mlx_np(mlx_m._engram_indices_seq(mx.array(tokens), mx.array(seg)))
+    cuda_idx = _torch_np(
+        cuda_m._engram_indices_seq(
+            torch.as_tensor(tokens, dtype=torch.long),
+            torch.as_tensor(seg, dtype=torch.long),
+        )
+    )
+    np.testing.assert_array_equal(mlx_idx, cuda_idx)
+
+    # 2) Forward, seg_ids, prefill, and step fp32 parity
+    with torch.no_grad():
+        res = check_backend_parity(
+            mlx_m, cuda_m, tokens,
+            to_numpy_a=_mlx_np, to_numpy_b=_torch_np,
+            rtol=1e-4, atol=1e-5,
+        )
+        assert res["ok"], res
+
+        y_mlx_seg = _mlx_np(mlx_m.forward(tokens, seg))
+        y_cuda_seg = _torch_np(cuda_m.forward(tokens, seg))
+        np.testing.assert_allclose(y_mlx_seg, y_cuda_seg, rtol=1e-4, atol=1e-5)
+
+        pre_mlx, st_mlx = mlx_m.prefill(tokens[:, :12])
+        pre_cuda, st_cuda = cuda_m.prefill(tokens[:, :12])
+        np.testing.assert_allclose(_mlx_np(pre_mlx), _torch_np(pre_cuda), rtol=1e-4, atol=1e-5)
+        for t in range(12, 16):
+            lt_m, st_mlx = mlx_m.step(tokens[:, t], st_mlx)
+            lt_c, st_cuda = cuda_m.step(tokens[:, t], st_cuda)
+            np.testing.assert_allclose(_mlx_np(lt_m), _torch_np(lt_c), rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.skipif(not HAVE_TORCH, reason="needs torch")

@@ -32,6 +32,7 @@ import pytest
 PORTABLE_MODULES = [
     "src.model.interface",
     "src.model.blocks",
+    "src.model.engram",
     "src.model.backend",
     "src.model.critic",
     "src.model.sizing",
