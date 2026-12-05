@@ -93,7 +93,7 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
                 if p.grad is not None:
                     p.grad.mul_(factor)
     for group in optimizer.param_groups:
-        group["lr"] = lr
+        group["lr"] = lr * group.get("engram_lr_scale", 1.0)
     optimizer.step()
     out = {"loss": loss, "grad_norm": float(norm)}
     # --- MuonClip QK-clip (#457, arXiv:2507.20534) ---------------------------

@@ -31,6 +31,7 @@ import numpy as np
 
 from .blocks import MambaConfig
 from .critic import CriticConfig
+from .engram import engram_hash_multipliers
 from .interface import ModelInterface, State, Array
 from .metal_kernels import (
     is_metal_fast_available,
@@ -1329,6 +1330,161 @@ class MTPBlock(nn.Module):
 
 # Top-level model implementing the seam
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Engram conditional N-gram memory (#461, arXiv:2601.07372)
+# --------------------------------------------------------------------------- #
+class EngramBlock(nn.Module):
+    """Pre-block Engram conditional N-gram memory module (MLX).
+
+    Given precomputed deterministic uint64 table indices `(n_tables, B, L)` (or
+    `(n_tables, B)` in `step`), gathers sparse N-gram embeddings, projects to key/value,
+    applies context-aware RMSNorm dot-product gating, optionally fuses via a boundary-safe
+    causal depthwise Conv1D + SiLU, and adds the residual to incoming hidden state `h`.
+    Initialized with zero `w_v` and zero `conv.bias` so attaching Engram is an exact
+    identity at step 0.
+    """
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.config = config
+        self.n_tables = len(config.engram_orders) * config.engram_n_heads
+        self.d_engram = config.engram_d_engram
+        self.conv_width = config.engram_conv_width
+        self._inv_sqrt_d = 1.0 / math.sqrt(config.d_model)
+
+        self.engram_tables = [
+            nn.Embedding(config.engram_table_size, config.engram_head_dim)
+            for _ in range(self.n_tables)
+        ]
+        for tbl in self.engram_tables:
+            tbl.weight = mx.random.normal(tbl.weight.shape) * 0.02
+
+        self.w_k = nn.Linear(self.d_engram, config.d_model, bias=False)
+        self.w_v = nn.Linear(self.d_engram, config.d_model, bias=False)
+        self.w_v.weight = mx.zeros_like(self.w_v.weight)
+
+        self.norm_h = RMSNorm(config.d_model)
+        self.norm_k = RMSNorm(config.d_model)
+        if self.conv_width > 0:
+            self.norm_u = RMSNorm(config.d_model)
+            self.conv = nn.Conv1d(
+                config.d_model,
+                config.d_model,
+                self.conv_width,
+                groups=config.d_model,
+                padding=self.conv_width - 1,
+            )
+            self.conv.bias = mx.zeros_like(self.conv.bias)
+
+    def _gather(self, indices: Array, cd) -> Array:
+        if isinstance(indices, list):
+            parts = [tbl(mx.stop_gradient(idx)) for tbl, idx in zip(self.engram_tables, indices)]
+        else:
+            idx_sg = mx.stop_gradient(indices)
+            parts = [tbl(idx_sg[t]) for t, tbl in enumerate(self.engram_tables)]
+        return _cast(mx.concatenate(parts, axis=-1), cd)
+
+    def _gate_and_mul(self, h: Array, e: Array, cd) -> Array:
+        k = _linear(self.w_k, e, cd)
+        v = _linear(self.w_v, e, cd)
+        nh = mx.fast.rms_norm(h, self.norm_h.weight.astype(h.dtype), self.norm_h.eps)
+        nk = mx.fast.rms_norm(k, self.norm_k.weight.astype(k.dtype), self.norm_k.eps)
+        dot = mx.sum(_f32(nh) * _f32(nk), axis=-1, keepdims=True) * self._inv_sqrt_d
+        alpha = _cast(mx.sigmoid(dot), cd)
+        return alpha * v
+
+    def _conv_seq(self, x_in: Array, cd) -> Array:
+        if cd == mx.float32:
+            return self.conv(x_in)
+        c = self.conv
+        y = mx.conv1d(x_in.astype(cd), c.weight.astype(cd),
+                      c.stride, c.padding, c.dilation, c.groups)
+        return y + c.bias.astype(cd)
+
+    def _conv_seq_seg(self, x_in: Array, cd, seg: Array) -> Array:
+        c = self.conv
+        K = self.conv_width
+        B_, L, _ = x_in.shape
+        x = x_in.astype(cd)
+        w = c.weight.astype(cd)
+        acc = None
+        for k in range(K):
+            shift = K - 1 - k
+            wk = w[:, k, 0]
+            if shift == 0:
+                xs = x
+            elif shift >= L:
+                continue
+            else:
+                xs = mx.pad(x[:, :L - shift], [(0, 0), (shift, 0), (0, 0)])
+                same = seg[:, shift:] == seg[:, :-shift]
+                valid = mx.pad(same, [(0, 0), (shift, 0)]).astype(cd)
+                xs = xs * valid[..., None]
+            term = xs * wk
+            acc = term if acc is None else acc + term
+        if acc is None:
+            acc = mx.zeros((B_, L, x.shape[-1]), dtype=cd)
+        return acc + c.bias.astype(cd)
+
+    def forward_seq(self, h: Array, indices: Array, seg_ids: Array = None) -> Array:
+        cd = _DTYPES[self.config.precision]
+        e = self._gather(indices, cd)
+        u = self._gate_and_mul(h, e, cd)
+        if self.conv_width == 0:
+            return h + u
+        L = h.shape[1]
+        un = self.norm_u(u)
+        if seg_ids is None:
+            uc = self._conv_seq(un, cd)[:, :L]
+        else:
+            uc = self._conv_seq_seg(un, cd, seg_ids)
+        return h + u + _silu(uc)
+
+    def forward_prefill(self, h: Array, indices: Array) -> Tuple[Array, Array]:
+        cd = _DTYPES[self.config.precision]
+        e = self._gather(indices, cd)
+        u = self._gate_and_mul(h, e, cd)
+        if self.conv_width == 0:
+            return h + u, mx.zeros((h.shape[0], 0), dtype=mx.float32)
+        L = h.shape[1]
+        un = self.norm_u(u)
+        uc = self._conv_seq(un, cd)[:, :L]
+        return h + u + _silu(uc), _conv_window(un, self.conv_width)
+
+    def step(
+        self,
+        h: Array,
+        indices: Array,
+        conv_state: Array,
+        *,
+        reset_mask: Array = None,
+        fused: bool | None = None,
+    ) -> Tuple[Array, Array]:
+        cd = _DTYPES[self.config.precision]
+        e = self._gather(indices, cd)
+        u = self._gate_and_mul(h, e, cd)
+        if self.conv_width == 0:
+            return h + u, conv_state
+        if reset_mask is not None:
+            rm = mx.array(reset_mask).astype(mx.bool_).reshape(-1, 1, 1)
+            conv_state = mx.where(rm, mx.zeros_like(conv_state), conv_state)
+        un = self.norm_u(u)
+        use_fused = fused if fused is not None else is_metal_fast_available()
+        if use_fused:
+            wk = self.conv.weight[:, :, 0].T
+            xc, new_conv = fused_conv_step(
+                conv_state, un, wk, self.conv.bias, h.shape[0], self.config.d_model, self.conv_width
+            )
+            return h + u + _cast(xc, cd), new_conv
+        window = mx.concatenate([conv_state, _f32(un)[:, None, :]], axis=1)
+        wk = self.conv.weight[:, :, 0].T
+        conv_out = (
+            mx.sum(window.astype(cd) * wk.astype(cd)[None], axis=1)
+            + self.conv.bias.astype(cd)
+        )
+        return h + u + _silu(conv_out), window[:, 1:]
+
+
 class MLXMambaModel(ModelInterface, nn.Module):
     def __init__(self, config: MambaConfig):
         nn.Module.__init__(self)
@@ -1351,14 +1507,98 @@ class MLXMambaModel(ModelInterface, nn.Module):
         self.mtp_blocks = []
         if getattr(config, "mtp_depth", 0) > 0:
             self.mtp_blocks = [MTPBlock(config, depth=k) for k in range(1, config.mtp_depth + 1)]
+        self._use_engram = bool(config.use_engram)
+        if self._use_engram:
+            self.engram_blocks = [EngramBlock(config) for _ in config.engram_layers]
+            self._engram_mult = mx.array(
+                engram_hash_multipliers(config.engram_n_heads, config.engram_max_order)
+            )
+            self._engram_prime = mx.array(np.uint64(config.engram_table_size))
+            self._engram_layer_map = {
+                layer_idx: e_idx for e_idx, layer_idx in enumerate(config.engram_layers)
+            }
         self._state = None
         # Gradient checkpointing: recompute each layer's forward in the backward pass
         # instead of retaining its activations. Essential at poc scale — without it the
         # 24-layer backward exceeds 32GB and swaps. `step` (inference) is unaffected.
         if config.grad_checkpoint:
             self._layer_fns = [_checkpoint(l, l.forward_seq) for l in self.layers]
+            if self._use_engram:
+                self._engram_fns = [_checkpoint(b, b.forward_seq) for b in self.engram_blocks]
         else:
             self._layer_fns = [l.forward_seq for l in self.layers]
+            if self._use_engram:
+                self._engram_fns = [b.forward_seq for b in self.engram_blocks]
+
+    def _engram_indices_seq(self, ids: Array, seg: Array = None) -> Array:
+        """Compute boundary-safe uint64 multi-head hash indices of shape `(n_tables, B, L)`."""
+        B_, L = ids.shape
+        toks = ids.astype(mx.uint64)
+        max_order = self.config.engram_max_order
+        lags = [toks]
+        zero_u64 = mx.zeros((), dtype=mx.uint64)
+        for m in range(1, max_order):
+            if m >= L:
+                lags.append(mx.zeros((B_, L), dtype=mx.uint64))
+            else:
+                shifted = mx.pad(toks[:, :L - m], [(0, 0), (m, 0)])
+                if seg is not None:
+                    same = seg[:, m:] == seg[:, :-m]
+                    valid = mx.pad(same, [(0, 0), (m, 0)])
+                    shifted = mx.where(valid, shifted, zero_u64)
+                lags.append(shifted)
+        # Vectorized across all K heads: lags_arr (max_order, B, L), mult (K, max_order)
+        # -> prod (K, max_order, B, L) in one multiply.
+        lags_arr = mx.stack(lags, axis=0)                                # (M, B, L)
+        prod = lags_arr[None, :, :, :] * self._engram_mult[:, :, None, None]  # (K, M, B, L)
+        order_hashes = []
+        for order in self.config.engram_orders:
+            acc = prod[:, 0]
+            for m in range(1, order):
+                acc = mx.bitwise_xor(acc, prod[:, m])
+            order_hashes.append(acc)                                     # (K, B, L)
+        stacked = mx.concatenate(order_hashes, axis=0)                   # (n_tables, B, L)
+        return mx.stop_gradient((stacked % self._engram_prime).astype(mx.int32))
+
+    def _engram_indices_step(
+        self, token: Array, history: Array, *, reset_mask: Array = None
+    ) -> Tuple[Array, Array]:
+        """Compute single-step uint64 hash indices `(n_tables, B)` and updated history."""
+        tok = token.reshape(-1).astype(mx.int64)
+        if reset_mask is not None:
+            rm = mx.array(reset_mask).astype(mx.bool_).reshape(-1, 1)
+            history = mx.where(rm, mx.zeros_like(history), history)
+        window = mx.concatenate([history, tok[:, None]], axis=1)         # (B, M)
+        # Reverse so lag m is at index m: lag_toks[:, m] = x_{t-m}.
+        lag_toks = window[:, ::-1].astype(mx.uint64)                     # (B, M)
+        # Vectorized across all K heads & M lags in one multiply: (K, M, B)
+        prod = lag_toks.T[None, :, :] * self._engram_mult[:, :, None]    # (K, M, B)
+        order_hashes = []
+        for order in self.config.engram_orders:
+            acc = prod[:, 0]
+            for m in range(1, order):
+                acc = mx.bitwise_xor(acc, prod[:, m])
+            order_hashes.append(acc)                                     # (K, B)
+        stacked = mx.concatenate(order_hashes, axis=0)                   # (n_tables, B)
+        return (stacked % self._engram_prime).astype(mx.int32), window[:, 1:]
+
+    def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
+        if not self._use_engram:
+            if seg is None:
+                for layer_fn in self._layer_fns:
+                    h = layer_fn(h)
+            else:
+                for layer_fn in self._layer_fns:
+                    h = layer_fn(h, seg)
+            return h
+        engram_indices = self._engram_indices_seq(ids, seg)
+        for i, layer_fn in enumerate(self._layer_fns):
+            e_idx = self._engram_layer_map.get(i)
+            if e_idx is not None:
+                efn = self._engram_fns[e_idx]
+                h = efn(h, engram_indices) if seg is None else efn(h, engram_indices, seg)
+            h = layer_fn(h) if seg is None else layer_fn(h, seg)
+        return h
 
     @staticmethod
     def _make_layer(config: MambaConfig, i: int):
@@ -1380,14 +1620,10 @@ class MLXMambaModel(ModelInterface, nn.Module):
     def forward(self, token_batch: Array, seg_ids: Array = None, *, return_mtp: bool = False) -> Union[Array, Tuple[Array, list[Array]]]:
         if return_mtp:
             return self.forward_with_mtp(token_batch, seg_ids)
-        h = _cast(self.embedding(mx.array(token_batch)), self._cd)   # activation stream in cd
-        if seg_ids is None:
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h)
-        else:
-            seg = mx.array(seg_ids)                                   # (B, L) document ids
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h, seg)                                  # boundary-aware (#68)
+        ids = mx.array(token_batch)
+        h = _cast(self.embedding(ids), self._cd)   # activation stream in cd
+        seg = mx.array(seg_ids) if seg_ids is not None else None
+        h = self._run_layers(ids, h, seg)
         return self._head(self.norm_f(h))
 
     def forward_mtp(self, token_batch: Array, seg_ids: Array = None) -> list[Array]:
@@ -1402,13 +1638,7 @@ class MLXMambaModel(ModelInterface, nn.Module):
         ids = mx.array(token_batch)
         embed = _cast(self.embedding(ids), self._cd)
         seg = mx.array(seg_ids) if seg_ids is not None else None
-        h = embed
-        if seg is None:
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h)
-        else:
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h, seg)
+        h = self._run_layers(ids, embed, seg)
         h_trunk = self.norm_f(h)
         logits = self._head(h_trunk)
 
@@ -1432,14 +1662,10 @@ class MLXMambaModel(ModelInterface, nn.Module):
 
     def forward_hidden(self, token_batch: Array, seg_ids: Array = None) -> Array:
         """Full-sequence forward pass returning post-norm hidden states (batch, seq_len, d_model) (#387)."""
-        h = _cast(self.embedding(mx.array(token_batch)), self._cd)
-        if seg_ids is None:
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h)
-        else:
-            seg = mx.array(seg_ids)
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h, seg)
+        ids = mx.array(token_batch)
+        h = _cast(self.embedding(ids), self._cd)
+        seg = mx.array(seg_ids) if seg_ids is not None else None
+        h = self._run_layers(ids, h, seg)
         return self.norm_f(h)
 
     def forward_with_critics(
@@ -1451,14 +1677,10 @@ class MLXMambaModel(ModelInterface, nn.Module):
     ) -> Tuple[Array, Dict[str, Any]]:
         if token_batch is None and "input_ids" in kwargs:
             token_batch = kwargs.pop("input_ids")
-        h = _cast(self.embedding(mx.array(token_batch)), self._cd)
-        if seg_ids is None:
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h)
-        else:
-            seg = mx.array(seg_ids)
-            for layer_fn in self._layer_fns:
-                h = layer_fn(h, seg)
+        ids = mx.array(token_batch)
+        h = _cast(self.embedding(ids), self._cd)
+        seg = mx.array(seg_ids) if seg_ids is not None else None
+        h = self._run_layers(ids, h, seg)
         h_post_norm = self.norm_f(h)
         logits = self._head(h_post_norm)
 
@@ -1482,26 +1704,72 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 "to zeros under the packing-aware scan, the conv window can straddle a "
                 "document boundary, and AttentionBlock.step has no per-document masking. "
                 "Use forward(token_batch, seg_ids) for packed training sequences.")
-        h = _cast(self.embedding(mx.array(token_batch)), self._cd)
+        ids = mx.array(token_batch)
+        h = _cast(self.embedding(ids), self._cd)
         state = []
-        # Raw layers, NOT self._layer_fns: grad checkpointing is a training concern
-        # (prefill is inference) and those closures thread no state.
-        for layer in self.layers:
+        if not self._use_engram:
+            # Raw layers, NOT self._layer_fns: grad checkpointing is a training concern
+            # (prefill is inference) and those closures thread no state.
+            for layer in self.layers:
+                h, st = layer.forward_prefill(h)
+                state.append(st)
+            h = self.norm_f(h)
+            if last_only:
+                h = h[:, -1]                                 # (B, d_model) -> logits (B, V)
+            return self._head(h), state
+
+        engram_indices = self._engram_indices_seq(ids, None)
+        engram_conv_states = []
+        for i, layer in enumerate(self.layers):
+            e_idx = self._engram_layer_map.get(i)
+            if e_idx is not None:
+                h, est = self.engram_blocks[e_idx].forward_prefill(h, engram_indices)
+                engram_conv_states.append(est)
             h, st = layer.forward_prefill(h)
             state.append(st)
+        B_, L = ids.shape
+        hist_len = self.config.engram_max_order - 1
+        if L >= hist_len:
+            engram_hist = ids[:, -hist_len:].astype(mx.int64)
+        else:
+            engram_hist = mx.pad(ids.astype(mx.int64), [(0, 0), (hist_len - L, 0)])
         h = self.norm_f(h)
         if last_only:
-            h = h[:, -1]                                 # (B, d_model) -> logits (B, V)
-        return self._head(h), state
+            h = h[:, -1]
+        return self._head(h), (state, engram_hist, engram_conv_states)
 
-    def step(self, token: Array, state: State, *, return_hidden: bool = False) -> Union[Tuple[Array, State], Tuple[Array, State, Array]]:
-        h = _cast(self.embedding(mx.array(token)), self._cd)
-        new_state = []
-        for layer, st in zip(self.layers, state):
+    def step(self, token: Array, state: State, *, return_hidden: bool = False,
+             reset_mask: Array = None) -> Union[Tuple[Array, State], Tuple[Array, State, Array]]:
+        ids = mx.array(token)
+        h = _cast(self.embedding(ids), self._cd)
+        if not self._use_engram:
+            new_state = []
+            for layer, st in zip(self.layers, state):
+                h, st2 = layer.step(h, st)
+                new_state.append(st2)
+            h_norm = self.norm_f(h)
+            logits = self._head(h_norm)
+            if return_hidden:
+                return logits, new_state, h_norm
+            return logits, new_state
+
+        layer_states, engram_hist, engram_convs = state
+        engram_indices, new_hist = self._engram_indices_step(ids, engram_hist, reset_mask=reset_mask)
+        engram_idx_list = [engram_indices[t] for t in range(engram_indices.shape[0])]
+        new_layer_states = []
+        new_engram_convs = []
+        for i, (layer, st) in enumerate(zip(self.layers, layer_states)):
+            e_idx = self._engram_layer_map.get(i)
+            if e_idx is not None:
+                h, est = self.engram_blocks[e_idx].step(
+                    h, engram_idx_list, engram_convs[e_idx], reset_mask=reset_mask
+                )
+                new_engram_convs.append(est)
             h, st2 = layer.step(h, st)
-            new_state.append(st2)
+            new_layer_states.append(st2)
         h_norm = self.norm_f(h)
         logits = self._head(h_norm)
+        new_state = (new_layer_states, new_hist, new_engram_convs)
         if return_hidden:
             return logits, new_state, h_norm
         return logits, new_state
@@ -1577,12 +1845,18 @@ class MLXMambaModel(ModelInterface, nn.Module):
         """Per-layer hidden states: the embedding output followed by each layer's output
         (length n_layers + 1) — the HF hidden-states convention. (Was the `hidden-align`
         distillation accessor #100; the M10 distillation consumers were removed in #189.)"""
-        h = _cast(self.embedding(mx.array(token_batch)), self._cd)
+        ids = mx.array(token_batch)
+        h = _cast(self.embedding(ids), self._cd)
         hs = [h]
+        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
         # Use the checkpointed layer closures (not raw forward_seq) so the hidden-align
         # distill stage respects grad_checkpoint — otherwise every layer's activations
         # are retained in backward at student depth and the run swaps.
-        for layer_fn in self._layer_fns:
+        for i, layer_fn in enumerate(self._layer_fns):
+            if self._use_engram:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    h = self._engram_fns[e_idx](h, engram_indices)
             h = layer_fn(h)
             hs.append(h)
         return tuple(hs)
@@ -1592,11 +1866,17 @@ class MLXMambaModel(ModelInterface, nn.Module):
         `(B, L, L)` paired with its layer index. Attention AND MoE layers are skipped
         (`MoEBlock` has no `mixing_matrix` — it is pointwise, not a mixer; matches
         `cuda_backend.CUDAMambaModel.mixing_matrices`)."""
-        h = _cast(self.embedding(mx.array(token_batch)), self._cd)
+        ids = mx.array(token_batch)
+        h = _cast(self.embedding(ids), self._cd)
+        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
         out: List[Tuple[int, Array]] = []
         # Advance through the checkpointed closures (grad_checkpoint-aware); the mixing
         # matrix itself is read off the layer input separately.
         for i, (layer, layer_fn) in enumerate(zip(self.layers, self._layer_fns)):
+            if self._use_engram:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    h = self._engram_fns[e_idx](h, engram_indices)
             # Materialize `h` before forking it into two independent consumers
             # (`layer.mixing_matrix(h)` below and `layer_fn(h)`'s own advance). Without
             # this barrier, MLX has been observed to silently corrupt a LATER, unrelated
@@ -1691,7 +1971,17 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 z = mx.zeros((batch_size, 0))     # MoE FFN is stateless; placeholder pair
                 return (z, z)                     # (keeps clone_state's (a, b) unpack valid)
             return (mx.zeros((batch_size, k - 1, di)), mx.zeros((batch_size, H, P, N)))
-        return [layer_state(i) for i in range(self.config.n_layers)]
+        layer_states = [layer_state(i) for i in range(self.config.n_layers)]
+        if not self._use_engram:
+            return layer_states
+        engram_hist = mx.zeros((batch_size, c.engram_max_order - 1), dtype=mx.int64)
+        engram_convs = [
+            mx.zeros((batch_size, c.engram_conv_width - 1, c.d_model), dtype=mx.float32)
+            if c.engram_conv_width > 0
+            else mx.zeros((batch_size, 0), dtype=mx.float32)
+            for _ in c.engram_layers
+        ]
+        return (layer_states, engram_hist, engram_convs)
 
     def get_state(self) -> State:
         return self._state
@@ -1702,6 +1992,9 @@ class MLXMambaModel(ModelInterface, nn.Module):
     def clone_state(self, state: State) -> State:
         # MLX arrays are immutable, so rebuilding the list/tuples (arrays shared) yields
         # an independent snapshot: later `step`s allocate new arrays rather than mutate.
+        if self._use_engram:
+            layer_states, engram_hist, engram_convs = state
+            return ([(conv, ssm) for (conv, ssm) in layer_states], engram_hist, list(engram_convs))
         return [(conv, ssm) for (conv, ssm) in state]
 
     def save(self, path: str) -> None:

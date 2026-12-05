@@ -73,7 +73,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-13 | A person can train with sequential Multi-Token Prediction and a speculative head | done | done | done | n/a | Shipped | #356 | design/13 |
 | MODEL-14 | A person can run an architecture ablation sweep and an AR-harness ablation comparison | done | done | done | n/a | Shipped | #219, #200, #201 | design/13 |
 | MODEL-15 | A person gets a fused Metal SSD-scan/conv kernel on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443 | design/14 |
-| MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) | none | none | none | n/a | Planned | #461 | design/19 |
+| MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) | done | done | done | n/a | Shipped | #461 | design/19 |
 | MODEL-17 | A person can apply Quamba2 / MambaQuant outlier rotations for W4+KV8 quantization | none | none | none | n/a | Planned | #462 | design/21 |
 | MODEL-18 | A person can train sequential MTP heads with Soft-MTP KL gradient recovery | none | none | none | n/a | Planned | #463 | design/21 |
 | MODEL-19 | A person can benchmark the Option C Phase-Rotated Trapezoidal GDN-2 backbone vs Mamba-2 | none | none | none | n/a | Planned | #464 | design/22 |
