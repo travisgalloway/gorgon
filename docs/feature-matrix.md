@@ -201,8 +201,8 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | none | none | none | n/a | Planned | #465 | design/20 |
 | HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows | n/a | n/a | n/a | n/a | Planned | #466 | design/20 |
-| HARNESS-3 | A person can run the standalone Rust coding agent (`monica-agent`) with zero live LSP coupling | n/a | n/a | n/a | n/a | Planned | #467 | design/20 |
-| HARNESS-4 | A person can run cross-platform Rust BPE tokenization and FIM/SPM packing (`monica-tok`) | n/a | n/a | n/a | n/a | Planned | #468 | design/20 |
+| HARNESS-3 | A person can run the standalone Rust coding agent (`gorgon-agent`) with zero live LSP coupling | n/a | n/a | n/a | n/a | Planned | #467 | design/20 |
+| HARNESS-4 | A person can run cross-platform Rust BPE tokenization and FIM/SPM packing (`gorgon-tok`) | n/a | n/a | n/a | n/a | Planned | #468 | design/20 |
 
 ## Conformance
 

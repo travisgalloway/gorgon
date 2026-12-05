@@ -4,7 +4,7 @@
 
 **Status:** Proposed design (not yet implemented; gated behind `use_engram: false` until validated by small-rung ablation).
 
-This specification defines an optional **Engram conditional $N$-gram memory** module for Monica's Mamba-2 Hybrid MoE (MHM) architecture, adapted from DeepSeek's Engram and the Nenya technical report (2026) for Monica's TypeScript-first code model (`d_model = 768`).
+This specification defines an optional **Engram conditional $N$-gram memory** module for Gorgon's Mamba-2 Hybrid MoE (MHM) architecture, adapted from DeepSeek's Engram and the Nenya technical report (2026) for Gorgon's TypeScript-first code model (`d_model = 768`).
 
 ---
 
@@ -49,7 +49,7 @@ For an Engram-enabled layer receiving hidden state $h_t \in \mathbb{R}^{d_{\text
 2. **Deterministic multi-head prime hashing:** For each order $n$ and head $k \in \{0, \dots, K-1\}$, compute the table index strictly in `uint64` arithmetic (no Python `hash()`, no floating-point rounding):
    $$\text{idx}_{n,k}(t) = \left(\bigoplus_{m=0}^{n-1} \left(x_{t-m} \cdot M_{k,m}\right)\right) \bmod P_{n,k}$$
    where $M_{k,m}$ are fixed odd `uint64` constants and $P_{n,k}$ is the prime row count (`engram_table_size`).
-   - **Code-specific choice:** Unlike prose Engram variants that case-fold tokens before hashing, Monica hashes raw token IDs directly because casing (`User` vs `user`, `Record` vs `record`) is semantically load-bearing in TypeScript.
+   - **Code-specific choice:** Unlike prose Engram variants that case-fold tokens before hashing, Gorgon hashes raw token IDs directly because casing (`User` vs `user`, `Record` vs `record`) is semantically load-bearing in TypeScript.
 3. **Concatenation & projection:** Gather $e_{n,k,t} = E_{n,k}[\text{idx}_{n,k}(t)] \in \mathbb{R}^{d_{\text{head}}}$, concatenate across all $(n, k)$ into $e_t \in \mathbb{R}^{d_{\text{engram}}}$ ($d_{\text{engram}} = |\text{orders}| \cdot K \cdot d_{\text{head}}$), and project:
    $$k_t = W_K e_t, \qquad v_t = W_V e_t \qquad (W_K, W_V \in \mathbb{R}^{d_{\text{model}} \times d_{\text{engram}}})$$
 4. **Context-aware gating & causal fusion:**
@@ -99,7 +99,7 @@ Validation rules in `MambaConfig.__post_init__`:
 
 ## 5. Hardware Seam, Recurrent State & Conformance
 
-To preserve Monica's `ModelInterface` contract (`src/model/interface.py`, `docs/design/03-conformance.md`):
+To preserve Gorgon's `ModelInterface` contract (`src/model/interface.py`, `docs/design/03-conformance.md`):
 
 1. **Recurrent state additions (`init_state` / `step`):**
    - Model-level `engram_token_history`: integer ring buffer of shape `(B, max(engram_orders) - 1)` holding the previous tokens (just **2 integers per batch item** for bigrams + trigrams). Zeroed on `reset_mask`.
@@ -129,5 +129,5 @@ To preserve Monica's `ModelInterface` contract (`src/model/interface.py`, `docs/
 
 Run a matched-budget A/B ablation on `config/code-small-dense.yaml` (same token count, matched active FLOPs):
 1. **Quality bar:** Engram measurably improves held-out code validation **BPB** and `src/eval/code_recall.py` (stdlib/API/type recall) over the non-Engram baseline.
-2. **Speed bar:** Apple Silicon batch-1 decode tok/s regresses by **< 2%** on `scripts/bench_context.py`.
+2. **Speed bar:** Local batch-1 decode tok/s regresses by **< 2%** on `scripts/bench_context.py`.
 3. **Conformance bar:** All fp32 `forward`/`step`, `doc_boundary`, and MLX-vs-CUDA parity gates pass.

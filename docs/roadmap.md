@@ -1,4 +1,4 @@
-# Monica End-to-End Implementation Roadmap
+# Gorgon End-to-End Implementation Roadmap
 
 This roadmap tracks the full lifecycle from **local development** through **local testing & ablations**, **cloud CUDA pretraining**, **RLVR/post-training**, **cross-platform Rust harness delivery**, and **full end-to-end model verification**.
 
@@ -8,13 +8,13 @@ flowchart LR
     S2 --> S3["3. Cloud Corpus & CUDA Train<br/>50B-70B R2 + Multi-GPU FSDP2"]
     S3 --> S4["4. Post-Training<br/>SFT + GSPO RLVR + DPO"]
     S4 --> S5["5. Full Model Test<br/>Quantization + Benchmarks + E2E"]
-    S1 --> H1["Parallel Track: Rust Harness<br/>Stateful Server + macOS/Linux/Win CLI"]
+    S1 --> H1["Parallel Track: Rust Harness<br/>Stateful Server + Cross-Platform CLI"]
     H1 --> S5
 ```
 
 ---
 
-## Stage 1 — Local Development (Mac / Linux, Zero GPU Cost)
+## Stage 1 — Local Development (Zero GPU Cost)
 
 **Goal:** Eliminate cloud durability/security bugs and implement all P0/P1 architecture & training upgrades cleanly behind config flags.
 
@@ -34,7 +34,7 @@ flowchart LR
 
 ---
 
-## Stage 2 — Local Testing & Small-Rung Ablations (Apple Silicon MLX + CPU Torch)
+## Stage 2 — Local Testing & Small-Rung Ablations (CPU Torch / MLX)
 
 **Goal:** Prove numerical parity, zero regressions, and empirical BPB/recall wins on small configs *before* spending cloud GPU budget.
 
@@ -44,7 +44,7 @@ flowchart LR
    - `scripts/smoke_test.py` (dense + MoE exact checkpoint resume + eval).
    - Engram & Option C `forward == step` and `reset_mask` document-boundary parity tests.
 2. **Small-Rung Empirical Ablations (`config/code-small-dense.yaml` / `config/code-small-moe.yaml`):**
-   - **Engram A/B:** Verify held-out code BPB + `src/eval/code_recall.py` win with `< 2%` Apple Silicon decode regression.
+   - **Engram A/B:** Verify held-out code BPB + `src/eval/code_recall.py` win with `< 2%` local decode regression.
    - **Option C Backbone Ablation ([22-gdn2-phase-hybrid.md](design/22-gdn2-phase-hybrid.md)):** Matched-budget A/B test of `recurrent_mixer: "mamba2"` vs. `"gdn2"` (Phase-Rotated Trapezoidal GDN-2) on `code_needle.py`, `code_recall.py`, val BPB, and MLX tok/s. **Freeze the winning backbone here.**
    - **Drop-Upcycling + Quantile Balancing A/B:** Verify faster expert specialization and zero routing collapse on `code-small-moe.yaml`.
 
@@ -83,16 +83,16 @@ flowchart LR
 
 ## Stage 5 — Parallel Track: Cross-Platform Rust Harness Pivot (`harness/`)
 
-**Goal:** Ship a single native `monica` binary for **macOS, Linux, and Windows** with zero Python runtime dependency in the harness and zero live LSP coupling ([20-cross-platform-harness.md](design/20-cross-platform-harness.md)).
+**Goal:** Ship a single native `gorgon` binary for **Linux, Windows, and macOS** with zero Python runtime dependency in the harness and zero live LSP coupling ([20-cross-platform-harness.md](design/20-cross-platform-harness.md)).
 
 1. **Phase 4A — Stateful Model Server (`src/serve/server.py`):**
-   - 5-endpoint HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind` server over `ModelInterface` (`mlx_backend` on Mac, `cuda_backend` on Linux/Windows).
-2. **Phase 4B — Rust `monica-tools` + `monica-client`:**
-   - Built-in native file/search/edit tools, Docker/Podman API + WASI sandbox drivers, SSE streaming + rewind client, and 3-OS CI (`macos-latest`, `ubuntu-latest`, `windows-latest`).
-3. **Phase 4C — Rust `monica-agent` & Cutover (`#427`, `#428`, `#429`):**
+   - 5-endpoint HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind` server over `ModelInterface` (`cuda_backend` and `mlx_backend`).
+2. **Phase 4B — Rust `gorgon-tools` + `gorgon-client`:**
+   - Built-in native file/search/edit tools, Docker/Podman API + WASI sandbox drivers, SSE streaming + rewind client, and 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`).
+3. **Phase 4C — Rust `gorgon-agent` & Cutover (`#427`, `#428`, `#429`):**
    - Port ReAct loop, compaction, planning, safety gates, and headless benchmark runner; retire `swift/Sources/MonicaLSP/` and Python `src/agent/` + `src/runtime/sandbox.py`.
-4. **Phase 4D — Rust `monica-tok`:**
-   - Port BPE + FIM/SPM packer to Rust, verify macOS/Linux/Windows byte-identity `cmp` parity, and retire `swift/Sources/MonicaTokenizer/`.
+4. **Phase 4D — Rust `gorgon-tok`:**
+   - Port BPE + FIM/SPM packer to Rust, verify Linux/Windows/macOS byte-identity `cmp` parity, and retire `swift/Sources/MonicaTokenizer/`.
 
 ---
 
@@ -105,6 +105,6 @@ flowchart LR
    - Measure real **Soft-MTP** speculative acceptance rate and speedup on code benchmarks (`#446`).
 2. **Full Benchmark Battery (`#426`, `#428`, `#436`, `#437`):**
    - **Code quality:** HumanEval-TS, RepoBench, FIM, `code_recall.py`, `code_needle.py` (64k–256k), and autonomous multi-turn agent harness tasks.
-   - **Local hardware win (`docs/benchmarks.md`):** Measure real tok/s, TTFT, and peak RAM across Apple Silicon (M1–M4), Linux CUDA, and Windows CUDA/CPU under both FP16/BF16 and W4+KV8.
+   - **Local hardware win (`docs/benchmarks.md`):** Measure real tok/s, TTFT, and peak RAM across Linux CUDA, Windows CUDA/CPU, and MLX backends under both FP16/BF16 and W4+KV8.
 3. **Cross-Platform Release Gate:**
-   - Rust `monica` binary passes E2E agent smoke tests against the live stateful server on macOS, Linux, and Windows.
+   - Rust `gorgon` binary passes E2E agent smoke tests against the live stateful server on Linux, Windows, and macOS.

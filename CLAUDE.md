@@ -4,12 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A from-scratch, **TypeScript-first Mamba-2 Hybrid Mixture-of-Experts (MoE)** code model
-(Python training/RLVR behind one hardware seam) paired with a planned **cross-platform Rust
-agent harness** (`harness/` — macOS, Linux, Windows). See [`docs/roadmap.md`](docs/roadmap.md)
-for the end-to-end execution lifecycle, [`docs/design/README.md`](docs/design/README.md) for
-design specs (including Engram `19`, Rust harness `20`, P0/P1 upgrades `21`, and Option C GDN-2
-`22`), and `openspec/config.yaml` for spec-driven change workflows.
+**Gorgon** is a from-scratch, **TypeScript-first Mamba-2 Hybrid Mixture-of-Experts (MoE)** code
+model (Python training/RLVR behind one hardware seam supporting CUDA and MLX) paired with a
+planned **cross-platform Rust agent harness** (`harness/` — Linux, Windows, macOS). See
+[`docs/roadmap.md`](docs/roadmap.md) for the end-to-end execution lifecycle,
+[`docs/design/README.md`](docs/design/README.md) for design specs (including Engram `19`, Rust
+harness `20`, P0/P1 upgrades `21`, and Option C GDN-2 `22`), and `openspec/config.yaml` for
+spec-driven change workflows.
 
 **Key standing invariants:**
 - **LSP strictly in RLVR:** `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) runs exclusively during Python/Linux RLVR reward verification — never in live user-facing inference or the Rust harness.
@@ -19,12 +20,12 @@ design specs (including Engram `19`, Rust harness `20`, P0/P1 upgrades `21`, and
 ## Commands
 
 ```bash
-# Install (Apple Silicon — the normal dev environment):
-pip install -e ".[dev,data,mlx]"
-
-# Install (Linux/CUDA host — e.g. RunPod):
+# Install (Linux/CUDA host — primary training backend; CPU-only supported for conformance):
 pip install -e ".[dev,data,cuda]"          # base CUDA backend (pure-PyTorch)
 pip install -e ".[dev,data,cuda-fast]"     # + mamba-ssm Triton scan + causal-conv1d (#40)
+
+# Install (optional MLX backend behind the same ModelInterface seam):
+pip install -e ".[dev,data,mlx]"
 
 # Tests (uses the venv at .venv):
 .venv/bin/python -m pytest                                   # full suite

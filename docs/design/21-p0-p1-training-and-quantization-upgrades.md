@@ -4,7 +4,7 @@
 
 **Status:** Adopted design plan (target: implement behind config flags and verify on `code-small-dense` / `code-small-moe` before launching the 50B–70B MVP pretraining run).
 
-This document captures the adopted **P0** (drop-in training, MoE, optimizer, and RLVR upgrades) and **P1** (architecture & quantization upgrades) from the 2025–2026 literature review, mapped directly onto Monica's existing modules.
+This document captures the adopted **P0** (drop-in training, MoE, optimizer, and RLVR upgrades) and **P1** (architecture & quantization upgrades) from the 2025–2026 literature review, mapped directly onto Gorgon's existing modules.
 
 ---
 

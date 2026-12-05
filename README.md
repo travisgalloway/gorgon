@@ -1,14 +1,13 @@
-# Monica — Mamba-2 Hybrid POC
+# Gorgon — Mamba-2 Hybrid MoE Code Model
 
-A proof-of-concept **Mamba-2 hybrid** language model, developed and validated on
-**Apple Silicon with MLX**, architected behind **one hardware seam** so a successful POC
-migrates to **CUDA** for a larger run with minimal rewrite. The current program (**M12**) is a
-from-scratch, **TypeScript-first Mamba-2 hybrid Mixture-of-Experts (MoE) code model**: a mostly
+A from-scratch, **TypeScript-first Mamba-2 hybrid Mixture-of-Experts (MoE)** code model
+architected behind **one hardware seam** supporting both **CUDA** and **MLX** backends, paired
+with a planned cross-platform **Rust agent harness**. The current program (**M12**) uses a mostly
 Mamba-2/SSD backbone with ~12.5% attention layers for cross-file recall and Jamba-style MoE on the
 MLPs, trained on a general multilingual Essential-Web + Stack-v2 corpus with its own byte-level
 BPE and fill-in-the-middle, at two sizes (small ~120M-active/700M-total; large "Large A"
 ~700M-active/3.5B-total, sparse-upcycled from the small dense checkpoint). A **secondary axis**
-studies feeding language-server / static-analysis signal into the model. See
+studies feeding language-server / static-analysis signal into the model during RLVR training. See
 [`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md) and
 [issue #198](https://github.com/travisgalloway/monica/issues/198).
 
@@ -36,17 +35,17 @@ pipeline on object storage + rented GPUs (R2 + RunPod).
 
 ## TL;DR — what is this?
 
-**The model.** Monica is a small language model whose backbone is **Mamba-2**, a
+**The model.** Gorgon is a small language model whose backbone is **Mamba-2**, a
 _state-space model_. Where a normal Transformer re-reads the whole conversation for every
 new word (a cost and memory footprint that grow with length), a state-space model keeps a
 small fixed-size running summary and updates it one token at a time. That means **constant
-memory per generated token and no growing KV cache** — it stays fast and cheap on a local
-Mac, even for long inputs (whole files, long reasoning traces). Pure state-space models are
-weak at _exact_ recall (copying a variable name, quoting a number), so Monica is a
+memory per generated token and no growing KV cache** — it stays fast and memory-efficient on
+local hardware, even for long inputs (whole files, long reasoning traces). Pure state-space models
+are weak at _exact_ recall (copying a variable name, quoting a number), so Gorgon is a
 **hybrid**: it mixes in a _few_ ordinary attention layers (roughly one in eight) to recover
 precise lookup where it matters — math and code.
 
-**How it's built.** Monica is a **code model trained from scratch**. To get strong capability
+**How it's built.** Gorgon is a **code model trained from scratch**. To get strong capability
 per parameter it uses a **Mixture-of-Experts (MoE)**: many small "expert" sub-networks of which
 only a few fire per token, so the model holds a lot of knowledge while staying cheap to run. It's
 **TypeScript-first**, trained with **fill-in-the-middle** (so it learns to complete code from both
@@ -57,15 +56,14 @@ training the big one from zero).
 **The intended process, in order:**
 
 1. **Build the corpus + tokenizer** — a general multilingual code+text mixture (Essential-Web +
-   Stack-v2) and Monica's own byte-level BPE trained on it. The tokenizer is a **native
-   cross-platform Swift** package (`swift/`, #191/#245): Python cleans the corpus, Swift
-   tokenizes+packs it — reading the cleaned Parquet shards **directly** (#247, a minimal
-   pure-Swift reader — no `cleaned.jsonl` round trip needed).
-2. **Build the MoE architecture & harness** — load-balancing router, the CUDA MoE backend,
+   Stack-v2) and Gorgon's own byte-level BPE trained on it. Python cleans the corpus and the
+   native tokenizer packs cleaned Parquet shards directly into `uint16` binary shards.
+2. **Build the MoE architecture & harness** — load-balancing router, the CUDA and MLX backends,
    fill-in-the-middle, a length curriculum, and the evals (bits-per-byte is the primary metric).
 3. **Sweep small designs, then run** — cheaply ablate attention ratio / state size / routing,
    train the small model, then sparse-upcycle to the large one.
-4. **Run it locally** — serve it on Apple Silicon, where the constant-memory design pays off.
+4. **Run it anywhere** — serve it over the stateful HTTP/SSE seam (`CUDA` or `MLX` backends)
+   with the cross-platform Rust harness, where constant-memory SSM state pays off.
 
 Alongside this, a **secondary axis** asks whether feeding a language server's diagnostics into
 generation helps — a validated way to raise type-cleanliness, though (so far) not functional
@@ -121,21 +119,21 @@ docs/usage.md              usage guide   docs/infrastructure.md  cloud runbook  
 
 ## Status
 
-The POC core (M1–M9), CUDA backend, native Swift tokenizer, and agent/sandbox pipelines are
-**code-complete and CI-verified**, with real Apple Silicon MLX benchmarks confirming the
-long-context Mamba-2 win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
+The POC core (M1–M9), CUDA and MLX backends, native tokenizer, and agent/sandbox pipelines are
+**code-complete and CI-verified**, with local hardware benchmarks confirming the long-context
+Mamba-2 win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
 
-1. **Pre-cloud audit fixes (`#440`–`#445`):** Atomic R2 checkpoint upload order, idempotent RunPod launches, GraphQL variable binding, and portable import-guard cleanup.
+1. **Pre-cloud audit fixes (`#440`–`#445`):** Atomic R2 checkpoint upload order, idempotent RunPod launches, GraphQL variable binding, acyclic verifier package, and complete portable import-guard coverage.
 2. **P0/P1 Architecture & Training Upgrades ([`docs/design/21`](docs/design/21-p0-p1-training-and-quantization-upgrades.md), [`19`](docs/design/19-engram-conditional-memory.md), [`22`](docs/design/22-gdn2-phase-hybrid.md)):** GSPO + DAPO dynamic sampling for MoE RLVR, Drop-Upcycling, Global-Batch / Quantile Balancing, Polar Express + MuonClip (`QK-clip`), Engram conditional memory, Quamba2/MambaQuant W4+KV8 rotations, and an optional Phase-Rotated GDN-2 backbone ablation.
-3. **Cross-Platform Rust Harness Pivot ([`docs/design/20`](docs/design/20-cross-platform-harness.md)):** Single native Rust workspace (`harness/`) for **macOS, Linux, and Windows** (`monica-agent`, `monica-tools`, `monica-client`, `monica-tok`) talking to pluggable stateful model servers over streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`. **`src/lsp/` stays strictly in Python RLVR training** (never shipped in the user-facing harness).
+3. **Cross-Platform Rust Harness Pivot ([`docs/design/20`](docs/design/20-cross-platform-harness.md)):** Single native Rust workspace (`harness/`) for **Linux, Windows, and macOS** (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok`) talking to pluggable stateful model servers over streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`. **`src/lsp/` stays strictly in Python RLVR training** (never shipped in the user-facing harness).
 4. **Real Cloud Pretraining & Post-Training (`#424`–`#438`):** Full 50B–70B R2 corpus packing, real multi-GPU CUDA pretraining, SFT + GSPO RLVR + DPO, and full-model E2E verification.
 
 | Milestone | State |
 |---|---|
-| 1–9 Core POC, CUDA & Post-Training | **code-complete & CI-verified** (Apple Silicon MLX benchmarks recorded in `docs/benchmarks.md`) |
+| 1–9 Core POC, CUDA/MLX & Post-Training | **code-complete & CI-verified** (benchmarks recorded in `docs/benchmarks.md`) |
 | 10 Distillation | **dropped 2026-07-19** (code removed `#189`; reserve record in `docs/reserve/10-distillation.md`) |
-| 12 MHM Code Model & Upgrades | **active** — P0/P1 upgrades + audit fixes ahead of real 50B–70B cloud CUDA runs (`#430`–`#436`) |
-| 13 Cross-Platform Rust Harness | **planned** — stateful server seam + Rust `harness/` (`macOS`/`Linux`/`Windows`), retiring `swift/Sources/MonicaLSP/` and Python `src/agent/` |
+| 12 MHM Code Model & Upgrades | **active** — P0/P1 upgrades ahead of real 50B–70B cloud CUDA runs (`#430`–`#436`) |
+| 13 Cross-Platform Rust Harness | **planned** — stateful server seam + Rust `harness/` (`Linux`/`Windows`/`macOS`), retiring legacy `swift/Sources/MonicaLSP/` and Python `src/agent/` |
 
 **Reserve — M10 distillation (dropped 2026-07-19; code removed #189).** The frozen-teacher
 machinery (teacher/student-init/staged-loss modules, manifest parser, sweep table,
@@ -191,15 +189,14 @@ both are portable, the same code runs unchanged on the CUDA backend.
 ## Quickstart
 
 ```bash
-# Apple Silicon (full backend):
-pip install -e ".[dev,data,mlx]"  # the mlx extra installs only on Apple Silicon
-
-# Linux / CUDA host (training backend; runs CPU-only for conformance too):
+# Linux / CUDA host (primary training backend; runs CPU-only for conformance too):
 pip install -e ".[dev,data,cuda]"        # base CUDA backend (pure-PyTorch)
 pip install -e ".[dev,data,cuda-fast]"   # + mamba-ssm Triton scan + causal-conv1d
 
-pytest                            # Mac: full suite (MLX paths included).
-                                  # Linux: MLX-only tests skip (importorskip), not fail.
+# Optional MLX backend (supported behind the same ModelInterface seam):
+pip install -e ".[dev,data,mlx]"
+
+pytest                            # runs portable + installed backend suites (missing backends skip)
 
 # Data pipeline offline smoke (no network/tokenizer):
 python -m src.data.download --dummy --out data/raw --max-docs 2000

@@ -1,14 +1,14 @@
 schema: spec-driven
 
 context: |
-  Monica is a from-scratch Mamba-2 Hybrid MoE code model (Python training/RLVR) paired with a cross-platform Rust agent harness (macOS, Linux, Windows).
+  Gorgon is a from-scratch Mamba-2 Hybrid MoE code model (Python training/RLVR behind CUDA and MLX backends) paired with a cross-platform Rust agent harness (Linux, Windows, macOS).
   Hard architectural invariants:
   - Single hardware seam: portable Python modules above src/model/interface.py MUST NEVER import mlx or torch (enforced by tests/test_import_guard.py).
   - LSP (src/lsp/) is used strictly during Python/Linux RLVR training as reward verifiers, NEVER in live user-facing inference or the Rust harness.
   - Shipping harness (harness/ Rust workspace) must build and pass tests on macOS, Linux, and Windows, communicating with pluggable stateful model servers over streaming HTTP/SSE + O(1) SSM snapshot/rewind.
   - Numerical conformance (forward==step, prefill==decode, doc_boundary, MLX==CUDA) is verified in fp32 at ~1e-4 rel tolerance.
   - Training data is strictly clean-license third-party corpora (no Claude-generated text).
-  - Designs and tasks for harness/ and monica-tok must cover macOS, Linux, and Windows.
+  - Designs and tasks for harness/ and gorgon-tok must cover Linux, Windows, and macOS.
 
 rules:
   proposal:

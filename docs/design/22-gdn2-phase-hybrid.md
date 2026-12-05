@@ -4,7 +4,7 @@
 
 **Status:** Research / future backbone ablation candidate (gated behind a small-rung A/B test on `config/code-small-dense.yaml` against Mamba-2; does not block M12 P0/P1 delivery).
 
-This specification defines **Option C** — a unified recurrent token mixer that uses **Gated DeltaNet-2 (GDN-2)** as the single recurrent backbone and incorporates **Mamba-3's** two highest-leverage mathematical upgrades (**complex/RoPE phase rotation** and **trapezoidal input discretization**) while keeping Monica's architecture to **two** token-mixer primitives (`GDN-2` + sparse `MLA` attention) instead of maintaining three separate recurrent/attention stacks.
+This specification defines **Option C** — a unified recurrent token mixer that uses **Gated DeltaNet-2 (GDN-2)** as the single recurrent backbone and incorporates **Mamba-3's** two highest-leverage mathematical upgrades (**complex/RoPE phase rotation** and **trapezoidal input discretization**) while keeping Gorgon's architecture to **two** token-mixer primitives (`GDN-2` + sparse `MLA` attention) instead of maintaining three separate recurrent/attention stacks.
 
 ---
 
@@ -12,7 +12,7 @@ This specification defines **Option C** — a unified recurrent token mixer that
 
 | Design | Token Mixers | Strengths | Tradeoffs |
 |---|---|---|---|
-| **Mamba-2 + MLA** *(current)* | 2 | Proven on Monica's seam, `mamba-ssm` CUDA + MLX parity, lowest risk. | Scalar decay can saturate on multi-key associative overwriting at 64k–256k. |
+| **Mamba-2 + MLA** *(current)* | 2 | Proven on Gorgon's seam, `mamba-ssm` CUDA + MLX parity, lowest risk. | Scalar decay can saturate on multi-key associative overwriting at 64k–256k. |
 | **Mamba-3 + GDN-2 + MLA** *(Option A)* | 3 | Separate compact SSM + associative delta-rule layers. | High maintenance cost across MLX, CUDA, quantization, and conformance; Mamba-3 lacks mature Metal/CUDA kernels. |
 | **Phase-Rotated GDN-2 + MLA** *(Option C)* | **2** | Captures GDN-2's multi-key associative recall **and** Mamba-3's phase/state-tracking in one recurrent primitive; builds on mature `fla` (CUDA) and `fla-mlx` (Metal) kernels. | Larger per-head matrix state ($d_k \times d_v$) than Mamba-3 MIMO, though still $O(1)$ in sequence length. |
 
@@ -47,7 +47,7 @@ For head state $S_t \in \mathbb{R}^{d_k \times d_v}$ (zeroed on `reset_mask[b, t
 4. **Readout:**
    $$y_t = S_t^\top \tilde{q}_t, \qquad \text{out}_t = W_O \left(\text{RMSNorm}(y_t) \odot \text{SiLU}(g_t)\right)$$
 
-- **Chunkwise parallel prefill:** Uses the standard WY representation for chunkwise parallel GDN scans (chunk size `Q = 64`), matching Monica's existing `chunk_size` convention and `forward == step` parity contract.
+- **Chunkwise parallel prefill:** Uses the standard WY representation for chunkwise parallel GDN scans (chunk size `Q = 64`), matching Gorgon's existing `chunk_size` convention and `forward == step` parity contract.
 
 ---
 
@@ -67,7 +67,7 @@ attn_every: 8                    # 12.5% MLA/GQA (ablate 4 vs 8 for 25% vs 12.5%
 
 ### Recurrent State Footprint (`d_model = 768`, 33 recurrent layers in `code-large-a`)
 - Per layer: `12 heads × 64 × 64 × 4 bytes (fp32)` = **196 KB/layer**.
-- Total across 33 recurrent layers: **~6.48 MB** (constant $O(1)$ at 64k, 128k, and 256k context — virtually identical to Monica's current ~6.23 MB Mamba-2 state).
+- Total across 33 recurrent layers: **~6.48 MB** (constant $O(1)$ at 64k, 128k, and 256k context — virtually identical to Gorgon's current ~6.23 MB Mamba-2 state).
 - Extra per-layer `step()` state: `conv_state` (width 3) + `prev_v` (1 vector if `gdn_use_trapezoidal: true`) + integer `pos_offset` (for RoPE phase).
 
 ---
@@ -77,7 +77,7 @@ attn_every: 8                    # 12.5% MLA/GQA (ablate 4 vs 8 for 25% vs 12.5%
 | Backend | Implementation Path | Notes |
 |---|---|---|
 | **CUDA (`cuda_backend.py`)** | Reference pure-PyTorch chunkwise WY scan (CPU parity) + **`flash-linear-attention` (`fla`)** Triton kernels on GPU | `fla` ships production-tested chunkwise + recurrent Gated DeltaNet kernels; native cuDNN/vLLM support is also emerging. |
-| **Apple Silicon (`mlx_backend.py`)** | Reference MLX chunkwise scan + optional custom `mx.fast.metal_kernel` (following `fla-mlx` block-parallel pattern) | Preserves fp32 `~1e-4` `forward == step` and MLX-vs-CUDA conformance gates. |
+| **MLX (`mlx_backend.py`)** | Reference MLX chunkwise scan + optional custom `mx.fast.metal_kernel` (following `fla-mlx` block-parallel pattern) | Preserves fp32 `~1e-4` `forward == step` and MLX-vs-CUDA conformance gates. |
 | **Quantization (W4+KV8)** | Keep recurrent state `S_t`, decay `alpha_t`, erase/write gates `b_t, w_t`, and `conv1d` in FP16/FP32; apply W4 + outlier rotations to `in_proj` / `out_proj` | Mirrors Quamba2/MambaQuant sensitivity rules in [21-p0-p1-training-and-quantization-upgrades.md](21-p0-p1-training-and-quantization-upgrades.md). |
 
 ---
@@ -87,5 +87,5 @@ attn_every: 8                    # 12.5% MLA/GQA (ablate 4 vs 8 for 25% vs 12.5%
 Run a matched-budget A/B test on `config/code-small-dense.yaml` (`recurrent_mixer: "mamba2"` vs `"gdn2"`):
 1. **Retrieval win:** Measurably higher accuracy on `src/eval/code_needle.py` (multi-key symbol recall at 8k–64k) and `src/eval/code_recall.py`.
 2. **Perplexity parity or win:** Equal or better held-out TypeScript validation **BPB**.
-3. **Local speed floor:** Apple Silicon MLX decode tok/s within **≥ 85%** of Mamba-2 at `L=2048` and faster/higher-accuracy at `L=16k+`.
+3. **Local speed floor:** Local decode tok/s within **≥ 85%** of Mamba-2 at `L=2048` and faster/higher-accuracy at `L=16k+`.
 4. **Conformance:** Passes fp32 `forward == step`, `reset_mask` doc-boundary, and MLX-vs-CUDA parity gates.
