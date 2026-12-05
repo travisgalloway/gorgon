@@ -42,6 +42,17 @@
   "mtp_depth": 0,
   "mtp_loss_weight": 0.3,
   "critic_heads": null,
+  "use_engram": false,
+  "engram_layers": null,
+  "engram_orders": [
+    2,
+    3
+  ],
+  "engram_n_heads": 8,
+  "engram_head_dim": 32,
+  "engram_table_size": 262139,
+  "engram_conv_width": 4,
+  "engram_lr_scale": 4.0,
   "dt_min": 0.001,
   "dt_max": 0.1,
   "dt_init_floor": 0.0001
