@@ -1,6 +1,6 @@
 # Gorgon — SSM / Transformer MoE Hybrid Code Model
 
-A from-scratch, **TypeScript-first SSM / Transformer Mixture-of-Experts (MoE) hybrid** code model
+A from-scratch, **SSM / Transformer Mixture-of-Experts (MoE) hybrid** code model
 architected behind **one hardware seam** supporting both **CUDA** and **MLX** backends, paired
 with a planned cross-platform **Rust agent harness**. The current program (**M12**) uses a mostly
 selective state-space (SSM) backbone with ~12.5% attention layers for cross-file recall and
@@ -48,7 +48,7 @@ and code.
 **How it's built.** Gorgon is a **code model trained from scratch**. To get strong capability
 per parameter it uses a **Mixture-of-Experts (MoE)**: many small "expert" sub-networks of which
 only a few fire per token, so the model holds a lot of knowledge while staying cheap to run. It's
-**TypeScript-first**, trained with **fill-in-the-middle** (so it learns to complete code from both
+**multilingual across programming languages**, trained with **fill-in-the-middle** (so it learns to complete code from both
 sides, not just left-to-right), and comes in two sizes — a small rung and a larger one
 **sparse-upcycled** from it (the small dense model is grown into the big sparse one instead of
 training the big one from zero).

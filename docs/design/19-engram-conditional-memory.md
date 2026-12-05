@@ -4,7 +4,7 @@
 
 **Status:** Proposed design (not yet implemented; gated behind `use_engram: false` until validated by small-rung ablation).
 
-This specification defines an optional **Engram conditional $N$-gram memory** module for Gorgon's Mamba-2 Hybrid MoE (MHM) architecture, adapted from DeepSeek's Engram and the Nenya technical report (2026) for Gorgon's TypeScript-first code model (`d_model = 768`).
+This specification defines an optional **Engram conditional $N$-gram memory** module for Gorgon's SSM / Transformer MoE hybrid architecture, adapted from DeepSeek's Engram and the Nenya technical report (2026) for Gorgon's code model (`d_model = 768`).
 
 ---
 
