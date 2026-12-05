@@ -315,21 +315,44 @@ def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1
 
 def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                          scaler=None, balancer=None,
-                         beta: float = 0.0, kl_estimator: str = "schulman") -> Callable:
-    """Build a GRPO `train_step(model, micro_batches, lr) -> dict`.
+                         beta: float = 0.0, kl_estimator: str = "schulman",
+                         use_gspo: bool = False, eps_low: float = 0.2,
+                         eps_high: float = 0.28) -> Callable:
+    """Build a GRPO / GSPO `train_step(model, micro_batches, lr) -> dict`.
 
-    `micro_batches` is a list of `(inputs, targets, mask, advantages)` (or optionally
-    5-tuples with `ref_logp`): a batch of sampled rollouts (mask = 1 on the generated/
-    completion tokens) and their group-standardized advantages. If `beta > 0.0` and
-    `ref_logp` is provided, penalizes policy divergence from the reference model via KL
-    divergence (#103). The loss is `-mean(advantage * logp) + beta * mean(kl)`.
+    `micro_batches` is a list of `(inputs, targets, mask, advantages)` (optionally
+    5-tuples with `ref_logp`, or 6-tuples `(..., ref_logp, old_logp)` for off-policy
+    GSPO where `ref_logp` may be `None`).
+    - When `use_gspo=False` (default): vanilla GRPO loss `-mean(advantage * logp) + beta * mean(kl)`.
+    - When `use_gspo=True` (#460): GSPO sequence-level length-normalized geometric mean
+      importance ratio `s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))` with asymmetric
+      `clip-higher` bounds `[1 - eps_low, 1 + eps_high]`. When `old_logp` is omitted/`None`,
+      uses `mx.stop_gradient(logp)` (on-policy length-normalized GSPO).
     Accumulation / fp16 scaling / clipping are shared via `_accumulate_and_step`.
     `balancer` (#213) as in `make_train_step`.
     """
+    if use_gspo:
+        if not (0.0 <= eps_low < 1.0):
+            raise ValueError(f"eps_low must be in [0.0, 1.0); got {eps_low}")
+        if not (eps_high >= 0.0):
+            raise ValueError(f"eps_high must be >= 0.0; got {eps_high}")
+
     def loss_fn(model, inputs, targets, mask, advantages, *extra):
         logp = _masked_seq_logprob(model, inputs, targets, mask)     # (B,)
         adv = mx.array(advantages).astype(mx.float32).reshape(-1)    # (B,)
-        loss = -mx.mean(adv * logp)
+        if use_gspo:
+            m = mx.array(mask).astype(mx.float32)
+            seq_lens = mx.maximum(m.sum(axis=-1), 1.0)
+            if len(extra) > 1 and extra[1] is not None:
+                old_lp = mx.array(extra[1]).astype(mx.float32).reshape(-1)
+            else:
+                old_lp = mx.stop_gradient(logp)
+            log_ratio = mx.clip((logp - old_lp) / seq_lens, -20.0, 20.0)
+            ratio = mx.exp(log_ratio)
+            clipped = mx.clip(ratio, 1.0 - eps_low, 1.0 + eps_high)
+            loss = -mx.mean(mx.minimum(ratio * adv, clipped * adv))
+        else:
+            loss = -mx.mean(adv * logp)
         if beta > 0.0 and len(extra) > 0 and extra[0] is not None:
             ref_lp = mx.array(extra[0]).astype(mx.float32).reshape(-1)
             diff = ref_lp - logp

@@ -34,7 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 
-from src.train.grpo import advantage_stats, compute_kl_penalty, group_advantages, kl_stats, reward_stats
+from src.train.grpo import (advantage_stats, compute_kl_penalty, group_advantages,
+                            is_zero_variance_group, kl_stats, reward_stats)
 from src.train.verifiers import (CppVerifier, KotlinVerifier, LspVerifier, MathVerifier,
                                  MemoizedVerifier, RustVerifier, SwiftVerifier,
                                  SympyVerifier, ToolSchemaVerifier,
@@ -43,10 +44,11 @@ from src.train.verifiers import (CppVerifier, KotlinVerifier, LspVerifier, MathV
                                  score_rollouts)
 
 
-def collate_rollouts(rollouts, advantages, ref_logp=None, *, pad_id: int = 0):
-    """Pad a group of (prompt_ids, gen_ids) rollouts into a GRPO micro-batch
-    `(inputs, targets, mask, advantages)` (or 5-tuple with `ref_logp`); mask = 1 on the generated (completion) tokens
-    so the GRPO loss only credits what the model produced."""
+def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None, *, pad_id: int = 0):
+    """Pad a group of (prompt_ids, gen_ids) rollouts into a GRPO/GSPO micro-batch
+    `(inputs, targets, mask, advantages)` (5-tuple with `ref_logp`, or 6-tuple with
+    `ref_logp` and `old_logp`); mask = 1 on the generated (completion) tokens so the
+    loss only credits what the model produced."""
     fulls = [list(p) + list(g) for p, g in rollouts]
     glens = [len(g) for _, g in rollouts]
     L = max(len(f) for f in fulls)
@@ -59,6 +61,9 @@ def collate_rollouts(rollouts, advantages, ref_logp=None, *, pad_id: int = 0):
     inputs, targets = full[:, :-1], full[:, 1:]
     mask = gen_mask[:, 1:]                              # target j is a gen token?
     adv_arr = np.asarray(advantages, dtype=np.float32)
+    if old_logp is not None:
+        ref_arr = np.asarray(ref_logp, dtype=np.float32) if ref_logp is not None else None
+        return inputs, targets, mask, adv_arr, ref_arr, np.asarray(old_logp, dtype=np.float32)
     if ref_logp is not None:
         return inputs, targets, mask, adv_arr, np.asarray(ref_logp, dtype=np.float32)
     return inputs, targets, mask, adv_arr
@@ -124,6 +129,16 @@ def main() -> None:
                     help="track KL penalty diagnostics against reference model (default off)")
     ap.add_argument("--kl-estimator", choices=("schulman", "log_ratio"), default="schulman",
                     help="estimator for KL divergence (default: schulman)")
+    ap.add_argument("--use-gspo", action=argparse.BooleanOptionalAction, default=False,
+                    help="use GSPO sequence-level ratios + asymmetric clip-higher (#460)")
+    ap.add_argument("--gspo-eps-low", type=float, default=0.2,
+                    help="GSPO lower clipping epsilon (default: 0.2)")
+    ap.add_argument("--gspo-eps-high", type=float, default=0.28,
+                    help="GSPO upper clip-higher epsilon (default: 0.28)")
+    ap.add_argument("--dapo-filter", action=argparse.BooleanOptionalAction, default=False,
+                    help="DAPO dynamic sampling: skip zero-variance rollout groups (#460)")
+    ap.add_argument("--normalize-std", action=argparse.BooleanOptionalAction, default=True,
+                    help="standardize group advantages by std (use --no-normalize-std for Dr. GRPO)")
     args = ap.parse_args()
 
     # Fail fast BEFORE any model load — an --reward lsp run with no toolchain
@@ -254,7 +269,10 @@ def main() -> None:
     # backend's make_grpo_train_step (#214).
     balancer = balancer_for_config(cfg)
     grpo_step = backend.make_grpo_train_step(model, opt, balancer=balancer,
-                                            beta=args.beta, kl_estimator=args.kl_estimator)
+                                            beta=args.beta, kl_estimator=args.kl_estimator,
+                                            use_gspo=args.use_gspo,
+                                            eps_low=args.gspo_eps_low,
+                                            eps_high=args.gspo_eps_high)
     attach_balancer(balancer, model)
 
     ref_model = None
@@ -467,6 +485,7 @@ def main() -> None:
         latest_adv_stat = {"mean_adv": 0.0, "mean_abs_adv": 0.0}
         latest_mean_kl = None
         latest_metrics = {"loss": 0.0}
+        n_skipped_zero_var = 0
 
         def write_telemetry() -> None:
             elapsed = time.monotonic() - run_start
@@ -483,6 +502,10 @@ def main() -> None:
                 "mean_abs_adv": float(latest_adv_stat.get("mean_abs_adv", 0.0)),
                 "mean_kl": float(latest_mean_kl) if latest_mean_kl is not None else None,
                 "beta": args.beta,
+                "use_gspo": args.use_gspo,
+                "dapo_filter": args.dapo_filter,
+                "normalize_std": args.normalize_std,
+                "n_skipped_zero_var": n_skipped_zero_var,
             }
             telemetry_path.write_text(json.dumps(t, indent=2), encoding="utf-8")
 
@@ -542,11 +565,19 @@ def main() -> None:
             decoded_completions = [tok.decode(g) for g in batched_gens]
             rewards = score_rollouts(step_reward_fn, decoded_completions, ans_str, executor=executor)
 
-            adv = group_advantages([rewards])[0]            # (K,)
+            if args.dapo_filter and is_zero_variance_group(rewards):
+                n_skipped_zero_var += 1
+                latest_stats = reward_stats(rewards)
+                if args.ckpt_every and step > 0 and step % args.ckpt_every == 0:
+                    model.save(weights_path)
+                continue
+
+            adv = group_advantages([rewards], normalize_std=args.normalize_std)[0]  # (K,)
             adv_stat = advantage_stats(adv)
             latest_adv_stat = adv_stat
 
             ref_logp = None
+            old_logp = None
             mean_kl = None
             if ref_model is not None:
                 from src.model.mlx_train_step import _masked_seq_logprob
@@ -555,11 +586,13 @@ def main() -> None:
                 ref_logp = np_to(ref_lp_arr)
                 pol_lp_arr = _masked_seq_logprob(model, mb_in, mb_tgt, mb_mask)
                 pol_logp = np_to(pol_lp_arr)
+                if args.use_gspo:
+                    old_logp = pol_logp
                 k_stat = kl_stats(pol_logp, ref_logp, estimator=args.kl_estimator)
                 mean_kl = k_stat["mean_kl"]
                 latest_mean_kl = mean_kl
 
-            mb = collate_rollouts(rollouts, adv, ref_logp=ref_logp)
+            mb = collate_rollouts(rollouts, adv, ref_logp=ref_logp, old_logp=old_logp)
             metrics = grpo_step(model, [mb], args.lr)
             latest_metrics = metrics
 
