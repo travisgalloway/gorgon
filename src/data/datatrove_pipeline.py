@@ -28,7 +28,7 @@ is absent.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -161,10 +161,23 @@ def _custom_blocks(thresholds: QualityThresholds = DEFAULT_THRESHOLDS):
                         self.stat_update("formatted_docs")
                 yield doc
 
+    class CodeSyntaxQualityFilter(BaseFilter):
+        """Drop syntactically broken / degenerate CODE using AST + quality heuristics (#469)."""
+        name = "🌳 ast/syntax"
+
+        def filter(self, doc):
+            rec = to_record(doc)
+            from .filters import is_code_record
+            from .ts_clean import code_syntax_quality_ok
+            if not is_code_record(rec):
+                return True
+            return code_syntax_quality_ok(doc.text, lang=rec.lang or "typescript")
+
     return {
         "LicenseFilter": LicenseFilter,
         "QualityFilter": QualityFilter,
         "MinifiedAutogenFilter": MinifiedAutogenFilter,
+        "CodeSyntaxQualityFilter": CodeSyntaxQualityFilter,
         "DecontaminationFilter": DecontaminationFilter,
         "SecretScrubber": SecretScrubber,
         "PrettierFormatter": PrettierFormatter,
@@ -208,6 +221,7 @@ def jsonl_reader(path, *, limit: int = -1, text_key: str = "text",
 
 def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bool = False,
                    drop_minified: bool = False, drop_autogen: bool = False, scrub: bool = False,
+                   code_syntax_filter: bool = False,
                    prettier: bool = False, prettier_argv: Optional[List[str]] = None,
                    decontaminator=None, thresholds: QualityThresholds = DEFAULT_THRESHOLDS,
                    output_filename: str = "${rank}.jsonl.gz",
@@ -223,6 +237,8 @@ def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bo
         steps.append(blocks["LicenseFilter"]())
     if quality:
         steps.append(blocks["QualityFilter"]())
+    if code_syntax_filter:
+        steps.append(blocks["CodeSyntaxQualityFilter"]())
     if drop_minified or drop_autogen:
         steps.append(blocks["MinifiedAutogenFilter"]())
     if scrub:
@@ -355,21 +371,31 @@ def run_minhash_dedup(cleaned_uri, base_uri, *, kind: str = "local", tasks: int 
 
 
 def _download_swh_blob(blob_id: str, src_encoding: str = "utf-8", s3_client=None, s3_fs=None) -> str:
-    """Fetch and gzip-decompress a blob from Software Heritage S3 (#418)."""
+    """Fetch and gzip-decompress a blob from Software Heritage S3 (#418, #469).
+
+    Unifies SWH authentication with `src.data.stack_v2.resolve_swh_s3()` / `download_contents()`
+    so both standalone and datatrove readers use authenticated boto3 requests instead of
+    incompatible anonymous `s3fs` calls. An explicit `s3_fs` may still be injected in tests.
+    """
+    from .stack_v2 import download_contents, resolve_swh_s3
+
     if s3_client is not None:
-        from .stack_v2 import download_contents
         return download_contents(blob_id, src_encoding, s3_client=s3_client)
 
-    import gzip
-    if s3_fs is None:
-        import s3fs
-        s3_fs = s3fs.S3FileSystem(
-            anon=True,
-            client_kwargs={"region_name": "us-east-1", "endpoint_url": "https://s3.amazonaws.com"},
+    if s3_fs is not None:
+        import gzip
+        with s3_fs.open(f"softwareheritage/content/{blob_id}", "rb") as f:
+            body = gzip.decompress(f.read())
+        return body.decode(src_encoding, errors="replace")
+
+    client = resolve_swh_s3()
+    if client is None:
+        raise RuntimeError(
+            "Software Heritage S3 requires authenticated AWS credentials — set "
+            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (and install `boto3`), "
+            "or inject `s3_client` / `s3_fs` explicitly for offline tests."
         )
-    with s3_fs.open(f"softwareheritage/content/{blob_id}", "rb") as f:
-        body = gzip.decompress(f.read())
-    return body.decode(src_encoding, errors="replace")
+    return download_contents(blob_id, src_encoding, s3_client=client)
 
 
 def stack_v2_reader(
@@ -403,13 +429,16 @@ def stack_v2_reader(
             if data:
                 yield from data
 
-            nonlocal s3_fs
+            nonlocal s3_client
             if s3_fs is None and s3_client is None and rows is None:
-                import s3fs
-                self._s3_fs = s3fs.S3FileSystem(
-                    anon=True,
-                    client_kwargs={"region_name": "us-east-1", "endpoint_url": "https://s3.amazonaws.com"},
-                )
+                from .stack_v2 import resolve_swh_s3
+                s3_client = resolve_swh_s3()
+                if s3_client is None:
+                    raise RuntimeError(
+                        "Software Heritage S3 requires authenticated AWS credentials — set "
+                        "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (and install `boto3`), "
+                        "or pass `s3_client`/`rows` explicitly."
+                    )
 
             count = 0
             if rows is not None:
@@ -555,10 +584,21 @@ def essential_web_reader(
     files: Optional[Sequence[str]] = None,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     batch_size: int = 1000,
+    crawls: Optional[Sequence[str]] = None,
+    taxonomy_categories: Optional[Sequence[str]] = None,
+    list_dir=None,
 ):
-    """A Datatrove reader over Essential-Web v1.0 prose corpus (#418)."""
+    """A Datatrove reader over Essential-Web v1.0 multi-crawl 2013-2024 taxonomy corpus (#418, #469)."""
     from datatrove.pipeline.readers.base import BaseReader
     from datatrove.data import Document
+    from .corpus_registry import assert_dataset_allowed
+    from .vocab_sample import _matches_taxonomy, list_essential_web_files
+
+    assert_dataset_allowed("EssentialAI/essential-web-v1.0")
+    wanted_tax = (
+        frozenset(c.strip().lower() for c in taxonomy_categories if c.strip())
+        if taxonomy_categories else None
+    )
 
     class EssentialWebReader(BaseReader):
         name = "🌐 Essential-Web"
@@ -578,6 +618,8 @@ def essential_web_reader(
                         continue
                     if self.limit >= 0 and count >= self.limit:
                         break
+                    if not _matches_taxonomy(row, wanted_tax):
+                        continue
 
                     text = row.get("text", "")
                     if not text or not text.strip():
@@ -590,6 +632,7 @@ def essential_web_reader(
                             "source": "essential-web",
                             "lang": "en",
                             "license": "odc-by",
+                            "domain": "web_prose",
                             "is_code": False,
                             "url": row.get("url", ""),
                         },
@@ -602,14 +645,10 @@ def essential_web_reader(
 
             import pyarrow.parquet as pq
             import fsspec
-            from .vocab_sample import ESSENTIAL_WEB_DIR
 
-            target_files = list(files) if files else None
-            if not target_files:
-                fs_hf = fsspec.filesystem("hf")
-                target_files = sorted(
-                    p for p in fs_hf.ls(ESSENTIAL_WEB_DIR, detail=False) if p.endswith(".parquet")
-                )
+            target_files = list(files) if files else list_essential_web_files(
+                crawls=crawls, list_dir=list_dir,
+            )
 
             shard_files = target_files[rank::world_size] if world_size > 1 else target_files
             for pf_path in shard_files:
@@ -625,7 +664,10 @@ def essential_web_reader(
                     self.stat_update(f"open_failed_{type(e).__name__}")
                     continue
 
-                col_candidates = [c for c in ("id", "text", "url") if c in pf.schema.names]
+                col_candidates = [
+                    c for c in ("id", "text", "url", "eai_taxonomy", "taxonomy", "category", "categories", "domain")
+                    if c in pf.schema.names
+                ]
                 for batch in pf.iter_batches(batch_size=batch_size, columns=col_candidates):
                     if self.limit >= 0 and count >= self.limit:
                         break
@@ -633,6 +675,8 @@ def essential_web_reader(
                     for row in batch_rows:
                         if self.limit >= 0 and count >= self.limit:
                             break
+                        if not _matches_taxonomy(row, wanted_tax):
+                            continue
                         text = row.get("text", "")
                         if not text or not text.strip():
                             continue
@@ -645,6 +689,7 @@ def essential_web_reader(
                                 "source": "essential-web",
                                 "lang": "en",
                                 "license": "odc-by",
+                                "domain": "web_prose",
                                 "is_code": False,
                                 "url": row.get("url", ""),
                             },
@@ -1474,7 +1519,36 @@ def run_tokenization_packing(
     tok_bin = Path(tokenize_bin) if tokenize_bin else find_monica_tokenize()
     tok_json = Path(tokenizer_path) if tokenizer_path else find_default_tokenizer()
 
-    # 3. Execute monica-tokenize pack
+    # 3. Extract per-document text + domain tags in a single pass from `local_cleaned_file` (#469)
+    # Skipping blank lines and empty-text rows consistently keeps `.domains` aligned 1:1 with
+    # `.bounds` across both Swift `monica-tokenize` and the Python fallback packer (and avoids
+    # re-iterating single-pass `docs` generators).
+    from src.data.shard import emit_domains_from_bounds, pack_sequences
+    doc_domains: List[str] = []
+    docs_list: List[str] = []
+    if local_cleaned_file and Path(local_cleaned_file).is_file():
+        with open(local_cleaned_file, "r", encoding="utf-8") as rf:
+            for line in rf:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                    text_val = obj.get("text", "") if isinstance(obj, dict) else str(obj)
+                    md = (obj.get("metadata") or {}) if isinstance(obj, dict) else {}
+                    dom = (
+                        obj.get("domain") or md.get("domain")
+                        or obj.get("source") or md.get("source")
+                        or obj.get("lang") or md.get("lang")
+                        or "unknown"
+                    ) if isinstance(obj, dict) else "unknown"
+                except Exception:
+                    text_val = line
+                    dom = "unknown"
+                if text_val:
+                    docs_list.append(text_val)
+                    doc_domains.append(str(dom))
+
+    # 3b. Execute monica-tokenize pack
     if tok_bin is not None and tok_bin.exists() and tok_json is not None and tok_json.exists():
         cmd = [
             str(tok_bin), "pack",
@@ -1496,23 +1570,15 @@ def run_tokenization_packing(
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"monica-tokenize pack failed: {res.stderr} " + str(res.stdout))
+        emit_domains_from_bounds(staging_dir, doc_domains)
     else:
         # Fallback to python pack_sequences if binary is unavailable
-        from src.data.shard import pack_sequences
         from src.data.tokenize import ByteTokenizer
         tok = ByteTokenizer()
-        docs_list = []
-        if local_cleaned_file and Path(local_cleaned_file).exists():
-            with open(local_cleaned_file, "r", encoding="utf-8") as rf:
-                for line in rf:
-                    if line.strip():
-                        try:
-                            docs_list.append(json.loads(line).get("text", ""))
-                        except Exception:
-                            docs_list.append(line)
-        tokenized = [tok.encode(d) for d in docs_list if d]
+        tokenized = [tok.encode(d) for d in docs_list]
         pack_sequences(tokenized, staging_dir, seq_len=seq_len,
-                       shard_size_mb=shard_size_mb, tokenizer="code")
+                       shard_size_mb=shard_size_mb, tokenizer="code",
+                       doc_domains=doc_domains)
 
     # 4. Read raw manifest emitted by pack
     raw_manifest_path = staging_dir / "manifest.json"
@@ -1521,6 +1587,10 @@ def run_tokenization_packing(
     raw_manifest = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
 
     # 5. Document total token count (>50B tokens) in enriched manifest
+    extra_meta = {"destination_uri": shards_out_str}
+    if raw_manifest.get("has_domains"):
+        extra_meta["has_domains"] = True
+        extra_meta["domain_map"] = raw_manifest.get("domain_map", {})
     manifest = generate_tokenization_manifest(
         str(staging_dir),
         shards=raw_manifest.get("shards", []),
@@ -1535,7 +1605,7 @@ def run_tokenization_packing(
         fim_rate=fim_rate,
         fim_seed=fim_seed,
         clean_manifest=clean_manifest_data,
-        extra_metadata={"destination_uri": shards_out_str},
+        extra_metadata=extra_meta,
     )
 
     # 6. Upload packed shards to Cloudflare R2 / destination if requested
@@ -1543,4 +1613,305 @@ def run_tokenization_packing(
         written_files = upload_dir(staging_dir, shards_out_str)
         manifest["uploaded_files"] = [f for f in written_files]
 
+    return manifest
+
+
+# --------------------------------------------------------------------------- #
+# 2026 Clean-License Stage A (Base Pretraining) & Stage B (WSD Annealing) (#469)
+# --------------------------------------------------------------------------- #
+
+def iter_weighted_blend(
+    weighted_iterables: Sequence[Tuple[float, Iterable[Any]]],
+    *,
+    seed: int = 42,
+    limit: int = -1,
+) -> Iterator[Any]:
+    """Deterministically sample items across multiple iterables by relative weight (#469).
+
+    Uses a seeded PRNG (`random.Random(seed)`) and drops exhausted iterables until all
+    sources are drained or `limit` items have been yielded. Pure stdlib — works with or
+    without `datatrove` installed.
+    """
+    import random
+
+    active: List[Tuple[float, Iterator[Any]]] = [
+        (float(w), iter(it)) for w, it in weighted_iterables if float(w) > 0
+    ]
+    if not active:
+        return
+    rng = random.Random(seed)
+    yielded = 0
+    while active and (limit < 0 or yielded < limit):
+        weights = [w for w, _ in active]
+        total_w = sum(weights)
+        pick = rng.random() * total_w
+        acc = 0.0
+        chosen_idx = len(active) - 1
+        for i, w in enumerate(weights):
+            acc += w
+            if pick <= acc:
+                chosen_idx = i
+                break
+        try:
+            item = next(active[chosen_idx][1])
+            yielded += 1
+            yield item
+        except StopIteration:
+            active.pop(chosen_idx)
+
+
+def _extract_text_from_row(row: Dict[str, Any]) -> str:
+    """Extract normalized document text across 2026 pretrain/anneal/QA dataset schemas."""
+    for key in ("text", "content", "code", "body"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    # Reasoning / QA / instruction schemas (e.g. FOLIO, ProofWriter, MuSR, OpenCodeInstruct, SmolTalk2)
+    messages = row.get("messages") or row.get("conversations")
+    if isinstance(messages, list) and messages:
+        parts = []
+        for m in messages:
+            if isinstance(m, dict):
+                role = m.get("role") or m.get("from") or "user"
+                content = m.get("content") or m.get("value") or ""
+                if content:
+                    parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+        if parts:
+            return "\n".join(parts)
+    prompt = row.get("prompt") or row.get("question") or row.get("problem") or row.get("premises") or ""
+    answer = row.get("response") or row.get("solution") or row.get("answer") or row.get("output") or row.get("conclusion") or ""
+    if prompt and answer:
+        return f"{prompt}\n\n{answer}"
+    return str(prompt or answer or "")
+
+
+def iter_source_records(
+    spec,
+    *,
+    limit: int = -1,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    streaming: bool = True,
+) -> Iterator[Record]:
+    """Stream normalized `Record`s for one `corpus_registry.SourceSpec` (#469).
+
+    Enforces `assert_dataset_allowed(spec.dataset)` before touching remote or local data.
+    When `rows` is provided, iterates those fixture dicts offline with zero network access.
+    """
+    from .corpus_registry import assert_dataset_allowed
+
+    assert_dataset_allowed(spec.dataset)
+
+    if rows is None:
+        if spec.dataset == "upstream/official-docs":
+            return
+        from datasets import load_dataset
+        if spec.subset:
+            rows = load_dataset(spec.dataset, spec.subset, split=spec.split, streaming=streaming)
+        else:
+            rows = load_dataset(spec.dataset, split=spec.split, streaming=streaming)
+
+    count = 0
+    for row in rows:
+        if limit >= 0 and count >= limit:
+            break
+        text = _extract_text_from_row(row)
+        if not text or not text.strip():
+            continue
+        lang = str(row.get("lang") or row.get("language") or ("typescript" if spec.is_code else "en")).lower()
+        lic = str(row.get("license") or spec.license).lower()
+        meta = {
+            "domain": spec.domain,
+            "slice": spec.slice_name,
+            "dataset": spec.dataset,
+            "is_code": spec.is_code,
+        }
+        if "repo_name" in row:
+            meta["repo"] = row["repo_name"]
+        if "path" in row:
+            meta["path"] = row["path"]
+        yield Record(text=text, source=spec.name, lang=lang, license=lic, meta=meta)
+        count += 1
+
+
+def build_stage_blend_records(
+    stage: str = "base",
+    *,
+    rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    limit: int = -1,
+    seed: int = 42,
+    streaming: bool = True,
+) -> Iterator[Record]:
+    """Yield weighted `Record`s for Stage A (`base`) or Stage B (`anneal`) (#469)."""
+    from .corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND, validate_blend_specs
+
+    if stage == "base":
+        specs = BASE_PRETRAIN_BLEND
+    elif stage == "anneal":
+        specs = WSD_ANNEAL_BLEND
+    else:
+        raise ValueError(f"Unknown corpus stage {stage!r}; expected 'base' or 'anneal'")
+
+    validate_blend_specs(specs)
+
+    weighted_iters: List[Tuple[float, Iterable[Record]]] = []
+    for spec in specs:
+        if rows_by_source is not None:
+            src_rows = rows_by_source.get(spec.name)
+            if src_rows is None:
+                continue
+            weighted_iters.append((spec.weight, iter_source_records(spec, rows=src_rows)))
+        else:
+            weighted_iters.append((spec.weight, iter_source_records(spec, streaming=streaming)))
+
+    yield from iter_weighted_blend(weighted_iters, seed=seed, limit=limit)
+
+
+def weighted_blend_reader(
+    weighted_readers: Sequence[Tuple[float, Any]],
+    *,
+    seed: int = 42,
+    limit: int = -1,
+):
+    """A datatrove BaseReader that blends multiple readers by weight (#469)."""
+    from datatrove.pipeline.readers.base import BaseReader
+
+    class WeightedBlendReader(BaseReader):
+        name = "⚖️ WeightedBlend"
+
+        def __init__(self, limit: int = -1, skip: int = 0):
+            super().__init__(limit=limit, skip=skip)
+            self.limit = limit
+
+        def run(self, data=None, rank: int = 0, world_size: int = 1):
+            if data:
+                yield from data
+            streams = [(w, r.run(None, rank=rank, world_size=world_size)) for w, r in weighted_readers]
+            for doc in iter_weighted_blend(streams, seed=seed + rank, limit=self.limit):
+                self.stat_update("documents")
+                yield doc
+
+    return WeightedBlendReader(limit=limit)
+
+
+def stage_blend_reader(
+    stage: str = "base",
+    *,
+    rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    limit: int = -1,
+    seed: int = 42,
+    streaming: bool = True,
+):
+    """A datatrove BaseReader over Stage A (`base`) or Stage B (`anneal`) 2026 clean blends (#469)."""
+    from datatrove.pipeline.readers.base import BaseReader
+    from datatrove.data import Document
+
+    class StageBlendReader(BaseReader):
+        name = f"🌊 Stage-{stage}"
+
+        def __init__(self, limit: int = -1, skip: int = 0):
+            super().__init__(limit=limit, skip=skip)
+            self.limit = limit
+
+        def run(self, data=None, rank: int = 0, world_size: int = 1):
+            if data:
+                yield from data
+            yielded = 0
+            for idx, rec in enumerate(
+                build_stage_blend_records(
+                    stage=stage,
+                    rows_by_source=rows_by_source,
+                    limit=-1,
+                    seed=seed,
+                    streaming=streaming,
+                )
+            ):
+                if world_size > 1 and (idx % world_size) != rank:
+                    continue
+                if self.limit >= 0 and yielded >= self.limit:
+                    break
+                md = dict(rec.meta)
+                md.update({"source": rec.source, "lang": rec.lang, "license": rec.license})
+                doc = Document(text=rec.text, id=f"{stage}/{rec.source}/{idx}", metadata=md)
+                self.update_doc_stats(doc)
+                self.stat_update("documents")
+                yielded += 1
+                yield doc
+
+    return StageBlendReader(limit=limit)
+
+
+def build_stage_shards(
+    stage: str,
+    out_dir: str | Path,
+    *,
+    rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    decontaminator=None,
+    seq_len: int = 64,
+    shard_size_mb: int = 1,
+    tokenizer=None,
+    seed: int = 42,
+    limit: int = -1,
+    quality: bool = True,
+    license_filter: bool = True,
+    code_syntax_filter: bool = True,
+    scrub: bool = True,
+) -> dict:
+    """Build clean, decontaminated, packed Stage A (`base`) or Stage B (`anneal`) shards with `.domains` (#469).
+
+    Runs entirely above the hardware seam (no `mlx`/`torch`, no mandatory `datatrove`),
+    emitting `.bin`, `.bounds`, `.domains`, and `manifest.json` in `out_dir`.
+    """
+    import json
+    from .filters import FilterStats, filter_record, is_code_record
+    from .shard import pack_sequences
+    from .tokenize import ByteTokenizer, M12Tokenizer
+    from .ts_clean import code_syntax_quality_ok
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    tok = tokenizer if tokenizer is not None else M12Tokenizer()
+    fstats = FilterStats()
+    dropped_syntax = 0
+    dropped_decontam = 0
+
+    kept_records: List[Record] = []
+    for rec in build_stage_blend_records(stage=stage, rows_by_source=rows_by_source, limit=limit, seed=seed):
+        filtered = filter_record(
+            rec,
+            min_chars=1,
+            quality=quality,
+            license_filter=license_filter,
+            drop_minified=True,
+            drop_autogen=True,
+            scrub=scrub,
+            stats=fstats,
+        )
+        if filtered is None:
+            continue
+        if code_syntax_filter and is_code_record(filtered):
+            if not code_syntax_quality_ok(filtered.text, lang=filtered.lang or "typescript"):
+                dropped_syntax += 1
+                continue
+        if decontaminator is not None and decontaminator.contaminated(filtered.text):
+            dropped_decontam += 1
+            continue
+        kept_records.append(filtered)
+
+    token_docs = [tok.encode(r.text) for r in kept_records]
+    doc_domains = [str((r.meta or {}).get("domain", "unknown")) for r in kept_records]
+    tok_name = "m12" if isinstance(tok, M12Tokenizer) else ("byte" if isinstance(tok, ByteTokenizer) else "custom")
+
+    manifest = pack_sequences(
+        token_docs,
+        out_path,
+        seq_len=seq_len,
+        shard_size_mb=shard_size_mb,
+        tokenizer=tok_name,
+        doc_domains=doc_domains,
+    )
+    manifest["stage"] = stage
+    manifest["filter_stats"] = fstats.as_dict()
+    manifest["dropped_syntax"] = dropped_syntax
+    manifest["dropped_decontam"] = dropped_decontam
+    (out_path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

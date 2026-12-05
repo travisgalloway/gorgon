@@ -57,16 +57,17 @@ def find_monica_tokenize(explicit: str | Path | None = None) -> Path | None:
 
 
 def find_default_tokenizer(explicit: str | Path | None = None) -> Path | None:
-    """Locate default MHM tokenizer vocabulary (preferring 32k/49k MHM vocabs)."""
+    """Locate default M12 tokenizer vocabulary (preferring 49,152-vocab M12 artifacts, #469)."""
     if explicit:
         p = Path(explicit)
         return p if p.exists() else None
     candidates = [
-        REPO_ROOT / "data" / "tokenizer" / "vocab-32768.json",
-        REPO_ROOT / "configs" / "tokenizer" / "vocab.json",
-        Path.home() / "monica-data" / "vocab-sweep-251-half" / "tok" / "vocab-32768.json",
-        Path.home() / "monica-data" / "vocab-sweep-251" / "tok" / "vocab-32768.json",
+        REPO_ROOT / "data" / "tokenizer" / "vocab-49152.json",
+        REPO_ROOT / "configs" / "tokenizer" / "vocab-49152.json",
         Path.home() / "monica-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
+        Path.home() / "monica-data" / "vocab-sweep-251" / "tok" / "vocab-49152.json",
+        REPO_ROOT / "configs" / "tokenizer" / "vocab.json",
+        REPO_ROOT / "data" / "tokenizer" / "vocab-32768.json",
     ]
     for c in candidates:
         if c.exists():
@@ -75,9 +76,9 @@ def find_default_tokenizer(explicit: str | Path | None = None) -> Path | None:
     if tok_bin is not None:
         fixture = REPO_ROOT / "swift" / "Fixtures" / "parity-corpus.jsonl"
         if fixture.exists():
-            out_tok = REPO_ROOT / "data" / "tokenizer" / "vocab-32768.json"
+            out_tok = REPO_ROOT / "data" / "tokenizer" / "vocab-49152.json"
             out_tok.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([str(tok_bin), "train", "--in", str(fixture), "--out", str(out_tok), "--vocab-size", "32768"], check=True)
+            subprocess.run([str(tok_bin), "train", "--in", str(fixture), "--out", str(out_tok), "--vocab-size", "49152"], check=True)
             if out_tok.exists():
                 return out_tok
     return None
@@ -924,6 +925,8 @@ def main() -> None:
                     help="deterministic seed for FIM transformations (default 42)")
     ap.add_argument("--r2-sync", default=None,
                     help="destination Cloudflare R2 / S3 URI to mirror packed shards (docs/infrastructure.md)")
+    ap.add_argument("--stage", choices=("base", "anneal", "both"), default=None,
+                    help="2026 clean-license curriculum stage: base (Stage A), anneal (Stage B WSD), or both (#469)")
     ap.add_argument("--out", required=True,
                     help="output directory prefix (writes <out>/cleaned, <out>/cleaned.jsonl)")
     ap.add_argument("--limit", type=int, default=-1, help="max docs to read (-1 = no cap)")
@@ -948,7 +951,7 @@ def main() -> None:
     ap.add_argument("--pack", action="store_true",
                     help="tokenize and pack cleaned docs into .bin + .bounds + manifest.json shards")
     ap.add_argument("--tokenizer", default=None,
-                    help="path to tokenizer.json / vocab-32768.json for monica-tokenize pack")
+                    help="path to tokenizer.json / vocab-49152.json for monica-tokenize pack")
     ap.add_argument("--shards-out", default=None,
                     help="output directory for packed shards (default: <out>/shards)")
     ap.add_argument("--seq-len", type=int, default=8192,
@@ -960,6 +963,34 @@ def main() -> None:
     ap.add_argument("--tokenize-bin", default=None,
                     help="path to monica-tokenize binary")
     args = ap.parse_args()
+
+    if args.stage:
+        from src.data import datatrove_pipeline as dt
+        from src.data.tokenize import M12Tokenizer, load_m12_tokenizer
+
+        decon = None
+        if args.decontam or args.decontam_file:
+            decon = dt.load_eval_decontaminator(
+                blocklist_path=args.decontam_file or (REPO_ROOT / "eval_sets/decontam/blocklist.txt")
+            )
+        tok = load_m12_tokenizer(args.tokenizer) if args.tokenizer else M12Tokenizer()
+        stages = ("base", "anneal") if args.stage == "both" else (args.stage,)
+        for st in stages:
+            stage_out = Path(args.out) / st if args.stage == "both" else Path(args.out)
+            manifest = dt.build_stage_shards(
+                st,
+                stage_out,
+                decontaminator=decon,
+                seq_len=args.seq_len,
+                shard_size_mb=args.shard_size_mb,
+                tokenizer=tok,
+                limit=args.limit,
+                quality=args.quality,
+                license_filter=args.license_filter,
+                scrub=args.scrub,
+            )
+            print(f"Stage {st} completed -> {stage_out} ({manifest.get('n_tokens', 0)} tokens, domains={manifest.get('has_domains')})")
+        return
 
     if args.extract_raw or args.source == "pretrain-extract":
         from src.data import datatrove_pipeline as dt

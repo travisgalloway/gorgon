@@ -49,7 +49,13 @@ def test_source_list_covers_the_builtin_and_external_sets():
     names = mod.all_source_names()
     assert "ts_error_injection" in names and "humaneval_ts" in names
     assert "code_recall" in names and "code_needle" in names
+    assert "gsm8k" in names and "math" in names
     assert "external:safim" in names
+    assert "external:multipl-e-humaneval-ts" in names
+    assert "external:multipl-e-mbpp-ts" in names
+    assert "external:repobench" in names
+    assert "external:livecodebench" in names
+    assert "external:multi-swe-bench" in names
 
 
 def test_blocklist_is_byte_reproducible(tmp_path):

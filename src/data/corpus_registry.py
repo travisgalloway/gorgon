@@ -1,0 +1,303 @@
+"""Central 2026 clean-license corpus registry and hard-exclusion enforcement (#469).
+
+Single source of truth for:
+- Hard-excluded datasets (Claude-contaminated trajectories & license-restricted/non-commercial splits).
+- Multi-language Stack-v2 configuration (TypeScript anchor + 7 secondary languages).
+- Stage A (Base Pretraining, ~85-88%) and Stage B (WSD Annealing, final 12-15%) curriculum blends.
+- Canonical domain-to-uint8 ID mapping for `.domains` shard sidecars.
+
+ABOVE THE SEAM — pure Python stdlib only, zero `mlx`/`torch` or heavy data dependencies
+(guarded by `tests/test_import_guard.py`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Mapping, Sequence, Tuple
+
+
+#: Hard-excluded dataset identifiers (lowercased) mapped to exclusion category + reason.
+#: Every corpus, SFT, reasoning, and RLVR loader MUST call `assert_dataset_allowed()`
+#: before downloading or iterating rows.
+HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
+    # Claude-contaminated trajectory sets
+    "swe-bench/swe-smith-trajectories": (
+        "claude_contaminated",
+        "contains Claude-generated agent trajectories",
+    ),
+    "swe-smith-trajectories": (
+        "claude_contaminated",
+        "contains Claude-generated agent trajectories",
+    ),
+    "swe-gym/swe-gym-trajectories": (
+        "claude_contaminated",
+        "contains Claude-generated agent trajectories",
+    ),
+    "swe-gym-trajectories": (
+        "claude_contaminated",
+        "contains Claude-generated agent trajectories",
+    ),
+    "swe-gym": (
+        "claude_contaminated",
+        "SWE-Gym trajectories are Claude-contaminated",
+    ),
+    "r2e-gym/r2e-gym-trajectories": (
+        "claude_contaminated",
+        "contains Claude-generated agent trajectories",
+    ),
+    "r2e-gym-trajectories": (
+        "claude_contaminated",
+        "contains Claude-generated agent trajectories",
+    ),
+    "r2e-gym": (
+        "claude_contaminated",
+        "R2E-Gym trajectories are Claude-contaminated",
+    ),
+    # License-restricted / non-commercial splits
+    "allenai/llama-3.1-tulu-3-8b-preference-mixture": (
+        "license_restricted",
+        "Llama 3.1 Community License restricted",
+    ),
+    "llama-3.1-tulu-3-8b-preference-mixture": (
+        "license_restricted",
+        "Llama 3.1 Community License restricted",
+    ),
+    "allenai/tulu-3-sft-mixture": (
+        "license_restricted",
+        "contains non-commercial / unverified sub-splits",
+    ),
+    "tulu-3-sft-mixture": (
+        "license_restricted",
+        "contains non-commercial / unverified sub-splits",
+    ),
+    "facebook/natural_reasoning": (
+        "license_restricted",
+        "CC-BY-NC-4.0 non-commercial license",
+    ),
+    "natural_reasoning": (
+        "license_restricted",
+        "CC-BY-NC-4.0 non-commercial license",
+    ),
+    "logiqa2": (
+        "license_restricted",
+        "CC-BY-NC-SA-4.0 non-commercial license",
+    ),
+    "logiqa 2.0": (
+        "license_restricted",
+        "CC-BY-NC-SA-4.0 non-commercial license",
+    ),
+    "logiqa-2.0": (
+        "license_restricted",
+        "CC-BY-NC-SA-4.0 non-commercial license",
+    ),
+    "nvidia/nemotron-cc-v2": (
+        "license_restricted",
+        "gated training-only terms",
+    ),
+    "nemotron-cc-v2": (
+        "license_restricted",
+        "gated training-only terms",
+    ),
+    "nvidia/nemotron-cc-math-v1": (
+        "license_restricted",
+        "gated training-only terms",
+    ),
+    "nemotron-cc-math-v1": (
+        "license_restricted",
+        "gated training-only terms",
+    ),
+}
+
+#: Substring markers that always indicate a forbidden trajectory dataset.
+_FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
+    ("swe-smith-trajectories", "claude_contaminated", "contains Claude-generated agent trajectories"),
+    ("swe-gym", "claude_contaminated", "SWE-Gym trajectories are Claude-contaminated"),
+    ("r2e-gym", "claude_contaminated", "R2E-Gym trajectories are Claude-contaminated"),
+    ("llama-3.1-tulu-3", "license_restricted", "Llama 3.1 Community License restricted"),
+    ("tulu-3-sft-mixture", "license_restricted", "contains non-commercial / unverified sub-splits"),
+    ("natural_reasoning", "license_restricted", "CC-BY-NC-4.0 non-commercial license"),
+    ("logiqa 2.0", "license_restricted", "CC-BY-NC-SA-4.0 non-commercial license"),
+    ("logiqa-2.0", "license_restricted", "CC-BY-NC-SA-4.0 non-commercial license"),
+    ("nemotron-cc-v2", "license_restricted", "gated training-only terms"),
+    ("nemotron-cc-math-v1", "license_restricted", "gated training-only terms"),
+)
+
+
+def check_dataset_exclusion(dataset_id: str) -> Tuple[str, str] | None:
+    """Return `(category, reason)` if `dataset_id` is hard-excluded, else `None`."""
+    norm = (dataset_id or "").strip().lower()
+    if not norm:
+        return None
+    if norm in HARD_EXCLUDED_DATASETS:
+        return HARD_EXCLUDED_DATASETS[norm]
+    for needle, category, reason in _FORBIDDEN_SUBSTRINGS:
+        if needle in norm:
+            return (category, reason)
+    return None
+
+
+def assert_dataset_allowed(dataset_id: str) -> None:
+    """Raise `ValueError` if `dataset_id` is on the hard-exclusion list."""
+    hit = check_dataset_exclusion(dataset_id)
+    if hit is not None:
+        category, reason = hit
+        raise ValueError(
+            f"Dataset {dataset_id!r} is hard-excluded ({category}): {reason}"
+        )
+
+
+#: Multi-language Stack-v2 configs: (HF config / directory name, normalized Record.lang).
+STACK_V2_LANGUAGES: Tuple[Tuple[str, str], ...] = (
+    ("TypeScript", "typescript"),
+    ("Python", "python"),
+    ("Rust", "rust"),
+    ("Go", "go"),
+    ("Java", "java"),
+    ("C++", "cpp"),
+    ("SQL", "sql"),
+    ("Bash", "bash"),
+)
+
+STACK_V2_CONFIG_TO_LANG: Dict[str, str] = dict(STACK_V2_LANGUAGES)
+
+#: Canonical uint8 domain IDs written into `.domains` shard sidecars and `manifest.json`.
+DOMAIN_IDS: Dict[str, int] = {
+    "unknown": 0,
+    "code": 1,
+    "code_docs": 2,
+    "web_prose": 3,
+    "math_reasoning": 4,
+    "sft_qa": 5,
+    "official_docs": 6,
+}
+
+#: Reverse lookup from uint8 ID to domain name.
+ID_TO_DOMAIN: Dict[int, str] = {v: k for k, v in DOMAIN_IDS.items()}
+
+
+def domain_id_for(domain: str | int | None) -> int:
+    """Normalize a domain name or integer to its canonical uint8 ID (0..255)."""
+    if domain is None:
+        return DOMAIN_IDS["unknown"]
+    if isinstance(domain, int):
+        if 0 <= domain <= 255:
+            return domain
+        raise ValueError(f"domain id out of uint8 range [0, 255]: {domain}")
+    key = str(domain).strip().lower()
+    if key in DOMAIN_IDS:
+        return DOMAIN_IDS[key]
+    # Map common source/lang aliases to canonical domain buckets.
+    if key in ("typescript", "python", "rust", "go", "java", "cpp", "c++", "sql", "bash", "stack-v2", "stack-edu"):
+        return DOMAIN_IDS["code"]
+    if key in ("fineweb", "fineweb-edu", "finewiki", "essential-web", "dolma3", "en", "prose"):
+        return DOMAIN_IDS["web_prose"]
+    if key in ("finemath", "megamath", "math", "logic", "folio", "proofwriter", "musr", "reasoning"):
+        return DOMAIN_IDS["math_reasoning"]
+    if key in ("docs", "architecture", "stackexchange", "peps", "irc"):
+        return DOMAIN_IDS["code_docs"]
+    if key in ("sft", "qa", "instruct", "opencodeinstruct", "smoltalk2", "dolci"):
+        return DOMAIN_IDS["sft_qa"]
+    return DOMAIN_IDS["unknown"]
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    """Declarative specification for one clean-license corpus source."""
+
+    name: str
+    dataset: str
+    license: str
+    domain: str
+    slice_name: str
+    weight: float
+    subset: str | None = None
+    split: str = "train"
+    is_code: bool = False
+
+
+#: Stage A — Base Pretraining (~85-88% of tokens).
+#: Slice weights sum to 1.0:
+#:   filtered_repo_code (0.45) + code_web_docs (0.10) + recent_web_prose (0.28) + math_logic (0.17)
+BASE_PRETRAIN_SLICE_WEIGHTS: Dict[str, float] = {
+    "filtered_repo_code": 0.45,
+    "code_web_docs": 0.10,
+    "recent_web_prose": 0.28,
+    "math_logic": 0.17,
+}
+
+BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
+    # Filtered & Repo Code (45%)
+    SourceSpec("stack-edu", "HuggingFaceTB/stack-edu", "odc-by", "code", "filtered_repo_code", 0.22, is_code=True),
+    SourceSpec("stack-v2-dedup", "bigcode/the-stack-v2-dedup", "permissive", "code", "filtered_repo_code", 0.18, is_code=True),
+    SourceSpec("common-pile-stackv2-edu", "common-pile/stackv2_edu_filtered", "odc-by", "code", "filtered_repo_code", 0.05, is_code=True),
+    # Code Web, Docs & Architecture (10%)
+    SourceSpec("opc-fineweb-code", "OpenCoder-LLM/opc-fineweb-code-corpus", "odc-by", "code_docs", "code_web_docs", 0.04, is_code=False),
+    SourceSpec("common-pile-stackexchange", "common-pile/stackexchange_filtered", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.02, is_code=False),
+    SourceSpec("common-pile-peps", "common-pile/python_enhancement_proposals_filtered", "cc0-1.0", "code_docs", "code_web_docs", 0.01, is_code=False),
+    SourceSpec("common-pile-ubuntu-irc", "common-pile/ubuntu_irc", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.01, is_code=False),
+    SourceSpec("official-docs", "upstream/official-docs", "mit", "official_docs", "code_web_docs", 0.02, is_code=False),
+    # Recent Web & English Prose (28%)
+    SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.08, subset="CC-MAIN-2025-26"),
+    SourceSpec("fineweb-edu", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "recent_web_prose", 0.07),
+    SourceSpec("essential-web", "EssentialAI/essential-web-v1.0", "odc-by", "web_prose", "recent_web_prose", 0.05),
+    SourceSpec("finewiki", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "recent_web_prose", 0.02),
+    SourceSpec("dolma3", "allenai/dolma3_mix-6T", "odc-by", "web_prose", "recent_web_prose", 0.04),
+    SourceSpec("common-pile-comma", "common-pile/comma_v0.1_training_dataset", "odc-by", "web_prose", "recent_web_prose", 0.02),
+    # Math, Logic & English Reasoning (17%)
+    SourceSpec("finemath", "HuggingFaceTB/finemath", "odc-by", "math_reasoning", "math_logic", 0.06, subset="finemath-3plus"),
+    SourceSpec("megamath", "LLM360/MegaMath", "odc-by", "math_reasoning", "math_logic", 0.05),
+    SourceSpec("cosmopedia-v2", "HuggingFaceTB/cosmopedia-v2", "apache-2.0", "math_reasoning", "math_logic", 0.03),
+    SourceSpec("folio", "yale-nlp/FOLIO", "mit", "math_reasoning", "math_logic", 0.01),
+    SourceSpec("proofwriter", "tasksource/proofwriter", "cc-by-4.0", "math_reasoning", "math_logic", 0.01),
+    SourceSpec("musr", "TAUR-Lab/MuSR", "cc-by-4.0", "math_reasoning", "math_logic", 0.01),
+)
+
+#: Stage B — WSD Mid-Training / Annealing (final 12-15% of tokens).
+#: Slice weights sum to 1.0:
+#:   anneal_code (0.45) + anneal_web_anchor (0.20) + anneal_math_reasoning (0.20) + anneal_sft_qa (0.15)
+WSD_ANNEAL_SLICE_WEIGHTS: Dict[str, float] = {
+    "anneal_code": 0.45,
+    "anneal_web_anchor": 0.20,
+    "anneal_math_reasoning": 0.20,
+    "anneal_sft_qa": 0.15,
+}
+
+WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
+    # Top-tier repo-DAG packed code (45%)
+    SourceSpec("stack-edu-anneal", "HuggingFaceTB/stack-edu", "odc-by", "code", "anneal_code", 0.25, is_code=True),
+    SourceSpec("official-docs-anneal", "upstream/official-docs", "mit", "official_docs", "anneal_code", 0.10, is_code=False),
+    SourceSpec("opc-annealing", "OpenCoder-LLM/opc-annealing-corpus", "odc-by", "code", "anneal_code", 0.10, is_code=True),
+    # High-purity web & docs forgetting anchor (20%)
+    SourceSpec("fineweb-edu-anneal", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "anneal_web_anchor", 0.08),
+    SourceSpec("finewiki-anneal", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "anneal_web_anchor", 0.06),
+    SourceSpec("essential-web-stem", "EssentialAI/essential-web-v1.0", "odc-by", "web_prose", "anneal_web_anchor", 0.06),
+    # FineMath-4+ + open non-Claude reasoning traces (20%)
+    SourceSpec("finemath-4plus", "HuggingFaceTB/finemath", "odc-by", "math_reasoning", "anneal_math_reasoning", 0.08, subset="finemath-4plus"),
+    SourceSpec("openr1-math-220k", "open-r1/OpenR1-Math-220k", "apache-2.0", "math_reasoning", "anneal_math_reasoning", 0.06),
+    SourceSpec("openthoughts3", "open-thoughts/OpenThoughts3-1.2M", "apache-2.0", "math_reasoning", "anneal_math_reasoning", 0.06),
+    # Clean QA & code instruction formatting (15%)
+    SourceSpec("opencodeinstruct", "nvidia/OpenCodeInstruct", "cc-by-4.0", "sft_qa", "anneal_sft_qa", 0.06),
+    SourceSpec("smoltalk2-qwen", "HuggingFaceTB/smoltalk2", "apache-2.0", "sft_qa", "anneal_sft_qa", 0.05),
+    SourceSpec("dolci-instruct-sft", "allenai/Dolci-Instruct-SFT", "odc-by", "sft_qa", "anneal_sft_qa", 0.04),
+)
+
+#: Approved direct upstream official documentation sources.
+UPSTREAM_OFFICIAL_DOCS: Tuple[Tuple[str, str, str], ...] = (
+    ("typescript-website", "https://github.com/microsoft/TypeScript-Website", "mit"),
+    ("mdn-content", "https://github.com/mdn/content", "cc-by-sa-4.0"),
+    ("rust-book", "https://github.com/rust-lang/book", "apache-2.0"),
+    ("kubernetes-website", "https://github.com/kubernetes/website", "cc-by-4.0"),
+    ("python-docs", "https://github.com/python/cpython", "psfl"),
+    ("rfcs", "https://www.rfc-editor.org", "ietf-trust"),
+)
+
+
+def validate_blend_specs(specs: Sequence[SourceSpec]) -> None:
+    """Validate that every source in a blend passes hard-exclusion and weights sum to ~1.0."""
+    for spec in specs:
+        assert_dataset_allowed(spec.dataset)
+        if spec.weight <= 0:
+            raise ValueError(f"Blend source {spec.name!r} has non-positive weight {spec.weight}")
+    total = sum(s.weight for s in specs)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"Blend weights must sum to 1.0, got {total:.6f}")

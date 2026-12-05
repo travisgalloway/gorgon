@@ -271,3 +271,61 @@ def test_build_corpus_cli_tokenize_pack_options():
     assert "--tokenize-pack" in res.stdout
     assert "--from-cleaned" in res.stdout
     assert "--target-tokens" in res.stdout
+    assert "--stage" in res.stdout
+
+
+def test_run_tokenization_packing_domains_alignment_with_generator_and_empty_rows(tmp_path):
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.shard import open_shard, open_shard_domains
+
+    def _gen():
+        yield {"text": "", "domain": "unknown"}
+        yield {"text": "export const alpha = 1;\n" * 6, "domain": "code"}
+        yield {"text": "Natural language prose about distributed consensus.\n" * 6, "domain": "web_prose"}
+
+    out_dir = tmp_path / "gen_shards"
+    m = run_tokenization_packing(
+        docs=_gen(),
+        shards_out_uri=out_dir,
+        tokenize_bin=str(tmp_path / "missing_bin"),  # force Python fallback path
+        seq_len=32,
+        shard_size_mb=1,
+        r2_upload=False,
+    )
+    assert m["has_domains"] is True
+    shard_name = m["shards"][0]["name"]
+    toks, bnds = open_shard(out_dir, shard_name)
+    doms = open_shard_domains(out_dir, shard_name)
+    assert doms is not None and len(doms) == len(toks) == len(bnds)
+    assert DOMAIN_IDS["code"] in set(int(x) for x in doms)
+    assert DOMAIN_IDS["web_prose"] in set(int(x) for x in doms)
+
+
+def test_pack_sequences_and_atomic_emit_domains_sidecar(tmp_path):
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.shard import open_shard, open_shard_domains, pack_atomic, pack_sequences
+
+    docs = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]]
+    domains = ["code", "web_prose", "math_reasoning", "sft_qa"]
+
+    out_seq = tmp_path / "seq_shards"
+    m_seq = pack_sequences(docs, out_seq, seq_len=8, shard_size_mb=1, doc_domains=domains)
+    assert m_seq["has_domains"] is True
+    assert m_seq["domain_map"]["code"] == DOMAIN_IDS["code"]
+    toks, bnds = open_shard(out_seq, "part-00000")
+    doms = open_shard_domains(out_seq, "part-00000")
+    assert doms is not None
+    assert len(doms) == len(toks) == len(bnds) == 16
+    assert doms.dtype == np.uint8
+    assert list(doms[:4]) == [DOMAIN_IDS["code"]] * 4
+    assert list(doms[4:8]) == [DOMAIN_IDS["web_prose"]] * 4
+    assert list(doms[8:12]) == [DOMAIN_IDS["math_reasoning"]] * 4
+    assert list(doms[12:16]) == [DOMAIN_IDS["sft_qa"]] * 4
+
+    out_atom = tmp_path / "atom_shards"
+    m_atom = pack_atomic(docs[:2], out_atom, seq_len=8, shard_size_mb=1, doc_domains=domains[:2])
+    assert m_atom["has_domains"] is True
+    toks_a, bnds_a = open_shard(out_atom, "part-00000")
+    doms_a = open_shard_domains(out_atom, "part-00000")
+    assert doms_a is not None
+    assert len(doms_a) == len(toks_a) == len(bnds_a) == 8

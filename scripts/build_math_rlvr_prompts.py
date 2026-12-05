@@ -126,6 +126,9 @@ def main() -> None:
     ap.add_argument("--out-manifest", type=Path, default=None)
     ap.add_argument("--gsm8k-path", type=Path, default=DEFAULT_GSM8K_PATH)
     ap.add_argument("--math-path", type=Path, default=DEFAULT_MATH_PATH)
+    ap.add_argument("--source", nargs="+", default=None,
+                    help="2026 clean-license RLVR math sources (dapo_math_17k, deepscaler; #469)")
+    ap.add_argument("--max-per-source", type=int, default=None)
     ap.add_argument("--val-fraction", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -134,10 +137,17 @@ def main() -> None:
     out_val = args.out_val or (args.out_dir / "val.jsonl")
     out_manifest = args.out_manifest or (args.out_dir / "manifest.json")
 
-    records = load_math_records(gsm8k_path=args.gsm8k_path, math_path=args.math_path)
+    if args.source:
+        import sys
+        sys.path.insert(0, str(_REPO_ROOT))
+        from src.data.rlvr_sources import iter_rlvr_sources
+        records = list(iter_rlvr_sources(args.source, max_per_source=args.max_per_source))
+        sources = list(args.source)
+    else:
+        records = load_math_records(gsm8k_path=args.gsm8k_path, math_path=args.math_path)
+        sources = [str(args.gsm8k_path.resolve().relative_to(_REPO_ROOT)), str(args.math_path.resolve().relative_to(_REPO_ROOT))]
     train, val = split_records(records, seed=args.seed, val_fraction=args.val_fraction)
 
-    sources = [str(args.gsm8k_path.resolve().relative_to(_REPO_ROOT)), str(args.math_path.resolve().relative_to(_REPO_ROOT))]
     manifest = build_manifest(train, val, seed=args.seed, val_fraction=args.val_fraction,
                               sources=sources)
 

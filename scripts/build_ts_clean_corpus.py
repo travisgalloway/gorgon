@@ -107,7 +107,8 @@ def iter_jsonl_records(path) -> Iterator[Record]:
 # --------------------------------------------------------------------------- #
 def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
                  threshold: float = 0.8, prettier_runner: Optional[PrettierRunner] = None,
-                 tsc_runner: Optional[TscRunner] = None, ignore_module_resolution: bool = True,
+                 tsc_runner: Optional[TscRunner] = None, use_ast_clean: bool = False,
+                 ignore_module_resolution: bool = True,
                  dedup_stats=None, clean_stats=None) -> dict:
     """Stage 2 (near-dedup) -> Stage 3 (prettier) -> Stage 4 (LSP-clean filter) ->
     Stage 5 (write cleaned text as JSONL). Writes `<out_dir>/cleaned.jsonl` and
@@ -128,7 +129,7 @@ def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
     records *whether* it ran, in the manifest's `prettier_applied`/`tsc_clean_applied`.
     """
     from src.data.dedup import DedupStats, near_dedup
-    from src.data.ts_clean import CleanRateStats, tsc_clean
+    from src.data.ts_clean import CleanRateStats, code_syntax_and_quality_clean, tsc_clean
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -148,15 +149,18 @@ def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
     else:
         formatted = deduped
 
-    # Stage 4: the LSP-clean filter (pass-through, unfiltered, when skipped -- the
-    # acceptance-critical clean-rate below is then honestly recorded as unavailable
-    # rather than a fabricated 100%).
+    # Stage 4: code clean filter — AST/syntax + quality heuristics (#469) or explicit legacy tsc.
     if tsc_runner is not None:
         cleaned = list(tsc_clean(formatted, tsc_runner=tsc_runner,
                                  ignore_module_resolution=ignore_module_resolution,
                                  stats=clean_stats))
+        clean_applied = True
+    elif use_ast_clean:
+        cleaned = list(code_syntax_and_quality_clean(formatted, stats=clean_stats))
+        clean_applied = True
     else:
         cleaned = formatted
+        clean_applied = False
 
     # Stage 5: write the cleaned corpus as {"text": ...} JSONL for the Swift packer.
     cleaned_path = out_dir / "cleaned.jsonl"
@@ -174,9 +178,8 @@ def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
         "dedup": dedup_stats.as_dict(),
         "prettier_applied": prettier_runner is not None,
         "tsc_clean_applied": tsc_runner is not None,
-        # The acceptance-critical LSP-clean filter rate -- null when Stage 4 was skipped
-        # (no tsc toolchain), never a stand-in number.
-        "clean_rate": clean_stats.as_dict() if tsc_runner is not None else None,
+        "ast_clean_applied": bool(use_ast_clean and tsc_runner is None),
+        "clean_rate": clean_stats.as_dict() if clean_applied else None,
         "n_cleaned_docs": len(cleaned),
         "cleaned_jsonl": cleaned_path.name,
         "seq_len": seq_len,
@@ -204,6 +207,8 @@ def main() -> int:
     ap.add_argument("--threshold", type=float, default=0.8,
                     help="MinHash-LSH near-dedup Jaccard threshold")
     ap.add_argument("--no-prettier", action="store_true", help="skip Stage 3 (prettier)")
+    ap.add_argument("--legacy-tsc", action="store_true",
+                    help="use legacy isolated-file tsc_clean instead of default AST/quality filter (#469)")
     ap.add_argument("--dataset", default="bigcode/the-stack-v2-dedup")
     ap.add_argument("--config", default="TypeScript")
     ap.add_argument("--from-jsonl", type=Path, default=None,
@@ -248,20 +253,24 @@ def main() -> int:
             print(f"Stage 3 SKIPPED: no prettier toolchain resolvable (run `npm install` in "
                  f"{SET_DIR}); passing records through unformatted.")
 
-    # --- Stage 4 toolchain resolution. ---
+    # --- Stage 4 code clean resolution (default: AST/quality filter, #469; opt-in --legacy-tsc). ---
     tsc_runner = None
-    tsc_argv = resolve_tsc()
-    if tsc_argv is not None:
-        tsc_runner = TscRunner(tsc_argv)
-    else:
-        print(f"Stage 4 SKIPPED: no node/tsc toolchain resolvable (run `npm install` in "
-             f"{SET_DIR}); the LSP-clean filter rate will be recorded as null.")
+    use_ast_clean = not args.legacy_tsc
+    if args.legacy_tsc:
+        tsc_argv = resolve_tsc()
+        if tsc_argv is not None:
+            tsc_runner = TscRunner(tsc_argv)
+        else:
+            print(f"Stage 4 SKIPPED: no node/tsc toolchain resolvable (run `npm install` in "
+                  f"{SET_DIR}); the LSP-clean filter rate will be recorded as null.")
 
     out_dir = args.out
     try:
         manifest = run_pipeline(records, out_dir, seq_len=args.seq_len,
                                 threshold=args.threshold,
-                                prettier_runner=prettier_runner, tsc_runner=tsc_runner)
+                                prettier_runner=prettier_runner,
+                                tsc_runner=tsc_runner,
+                                use_ast_clean=use_ast_clean)
     finally:
         if tsc_runner is not None:
             tsc_runner.close()

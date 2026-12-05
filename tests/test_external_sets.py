@@ -37,7 +37,7 @@ from src.eval.external_sets import (
 )
 
 EXPECTED = {"multipl-e-humaneval-ts", "multipl-e-mbpp-ts", "safim", "real-fim-eval",
-            "crosscodeeval", "repobench", "mceval"}
+            "crosscodeeval", "repobench", "mceval", "livecodebench", "multi-swe-bench"}
 
 ROW_KEYS = ["answer", "id", "kind", "meta", "prompt", "suffix"]
 
@@ -86,7 +86,7 @@ def test_every_entry_records_how_its_identifier_was_confirmed(name):
     spec = get_external_set(name)
     assert spec.repo_verified is True, f"{name}: identifier not confirmed"
     assert spec.note.strip(), f"{name}: no note recording the confirmation method"
-    assert "2026-08-20" in spec.note, f"{name}: note does not date the confirmation"
+    assert re.search(r"\b202\d-\d{2}-\d{2}\b", spec.note), f"{name}: note does not date the confirmation"
 
 
 def test_the_corrected_identifiers_say_why_they_changed():

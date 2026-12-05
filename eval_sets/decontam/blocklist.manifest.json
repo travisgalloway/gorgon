@@ -2,8 +2,8 @@
   "allow_network": false,
   "blocklist": "blocklist.txt",
   "min_words": 13,
-  "n_lines": 447,
-  "sha256": "01223d5cd5a1d207f9be2a78d4e9be3b5618f6a530870af4384e1b4d5ea2f52c",
+  "n_lines": 485,
+  "sha256": "90dee6b17ae16ceb9f2c5b377dbc02580e0e9424bc8e36cd3022eaac7bad83e0",
   "sources": {
     "code_needle": {
       "fixture_only": true,
@@ -23,50 +23,71 @@
       "fixture_only": true,
       "n_lines": 12,
       "n_records": 6,
-      "revision": null,
+      "revision": "41f916e35cc48bcca5dc369664f931afd9ffa22f",
       "source": "eval_sets/external/crosscodeeval/fixture.jsonl"
+    },
+    "external:livecodebench": {
+      "fixture_only": true,
+      "n_lines": 3,
+      "n_records": 3,
+      "revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+      "source": "eval_sets/external/livecodebench/fixture.jsonl"
     },
     "external:mceval": {
       "fixture_only": true,
-      "n_lines": 0,
+      "n_lines": 6,
       "n_records": 6,
-      "revision": null,
+      "revision": "c4767fec950de7decd487a40a4dab2795df4a094",
       "source": "eval_sets/external/mceval/fixture.jsonl"
+    },
+    "external:multi-swe-bench": {
+      "fixture_only": true,
+      "n_lines": 3,
+      "n_records": 3,
+      "revision": "56ff018c04a38e27ada1e9d0a6d5839a51f88f0d",
+      "source": "eval_sets/external/multi-swe-bench/fixture.jsonl"
     },
     "external:multipl-e-humaneval-ts": {
       "fixture_only": true,
       "n_lines": 6,
       "n_records": 6,
-      "revision": null,
+      "revision": "28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
       "source": "eval_sets/external/multipl-e-humaneval-ts/fixture.jsonl"
     },
     "external:multipl-e-mbpp-ts": {
       "fixture_only": true,
       "n_lines": 6,
       "n_records": 6,
-      "revision": null,
+      "revision": "28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
       "source": "eval_sets/external/multipl-e-mbpp-ts/fixture.jsonl"
     },
     "external:real-fim-eval": {
       "fixture_only": true,
       "n_lines": 0,
       "n_records": 6,
-      "revision": null,
+      "revision": "a36062544c7ed6c4e5ffb8dad8536fc7777e1f36",
       "source": "eval_sets/external/real-fim-eval/fixture.jsonl"
     },
     "external:repobench": {
       "fixture_only": true,
       "n_lines": 0,
       "n_records": 6,
-      "revision": null,
+      "revision": "8a7cf0c8942cc1aa066bf261839650ac55a2ff79",
       "source": "eval_sets/external/repobench/fixture.jsonl"
     },
     "external:safim": {
       "fixture_only": true,
       "n_lines": 0,
       "n_records": 6,
-      "revision": null,
+      "revision": "be132cc15372e90b6f03a608e77f2d940e384edb",
       "source": "eval_sets/external/safim/fixture.jsonl"
+    },
+    "gsm8k": {
+      "fixture_only": true,
+      "n_lines": 19,
+      "n_records": 10,
+      "revision": null,
+      "source": "eval_sets/math/gsm8k.jsonl"
     },
     "humaneval_ts": {
       "fixture_only": true,
@@ -74,6 +95,13 @@
       "n_records": 159,
       "revision": null,
       "source": "eval_sets/humaneval_ts/humaneval_ts.jsonl"
+    },
+    "math": {
+      "fixture_only": true,
+      "n_lines": 7,
+      "n_records": 10,
+      "revision": null,
+      "source": "eval_sets/math/math.jsonl"
     },
     "ts_error_injection": {
       "fixture_only": true,

@@ -34,6 +34,7 @@ including 183 `tests/test_*.py` + `conftest.py` + 2 Swift native runners).
 | DATA-11 | `test_vocab_sample.py` | none | none | fetch/filter/tagging, hermetic | `scripts/vocab_sweep.py` (the driver) has zero test references |
 | DATA-12 | `test_curriculum.py`, `test_swift_fim.py` | CI FIM-pack steps (`swift-macos`/`swift-linux`) | CI `swift-parity` FIM-shard byte-diff | length-curriculum stage boundaries | none |
 | DATA-13 | `test_repo_graph.py`, `test_repo_packing.py` | `test_m12_tokenization_packing.py` | none | TS/Python import-graph extraction, DAG construction and topological-sort packing, `<\|repo_name\|>`/`<\|file_sep\|>` delimiters | no CI job runs the packing path end to end |
+| DATA-14 | `test_filters.py`, `test_vocab_sample.py`, `test_stack_v2.py`, `test_build_ts_clean_corpus.py`, `test_tokenization_packing.py`, `test_sft_sources.py`, `test_reasoning_sft.py`, `test_build_decontam_blocklist.py`, `test_external_sets.py` | `test_data_pipeline.py`, `test_instruct_sft.py` | `test_data_pipeline.py::test_e2e_sample_base_and_anneal_with_real_decontam_blocklist` | hard-exclusion registry (non-Claude & license-restricted), multi-crawl Essential-Web taxonomy, 8-lang Stack-v2 + unified SWH auth, AST/quality code clean, expanded SecretScrubber, M12 49,152-vocab SFT/pack wiring, `.domains` sidecars, Stage A/B blends, 2026 SFT/RLVR/Docker-only SWE loaders, rebuilt multi-benchmark decontam blocklist | live HF/R2 multi-TB downloads are offline-mocked in CI by design |
 
 ## Native tokenizer
 

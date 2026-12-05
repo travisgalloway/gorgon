@@ -21,10 +21,16 @@ import json
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional
 
+from .corpus_registry import assert_dataset_allowed
+
 # Source -> license, for the clean-license accounting (CC-BY-SA flagged share-alike).
 SOURCE_LICENSES = {"oasst1": "apache-2.0", "flan": "apache-2.0",
                    "dolly": "cc-by-sa-3.0", "handauthored": "cc0", "ultrachat": "mit",
-                   "architecture": "cc0", "code": "cc0"}
+                   "architecture": "cc0", "code": "cc0",
+                   "opencodeinstruct": "cc-by-4.0",
+                   "smoltalk2_qwen": "apache-2.0",
+                   "nemotron_post_training": "cc-by-4.0",
+                   "dolci_instruct_sft": "odc-by"}
 
 
 def _tag(messages: List[dict], source: str) -> dict:
@@ -356,6 +362,140 @@ def code_records(max_examples: Optional[int] = None) -> Iterator[dict]:
         yield _tag([dict(m) for m in messages], "code")
 
 
+def _normalize_chat_messages(row: dict) -> Optional[List[dict]]:
+    """Normalize standard chat or prompt/response rows into `[{role, content}, ...]`."""
+    raw = row.get("messages") or row.get("conversations")
+    if isinstance(raw, list) and raw:
+        role_map = {"human": "user", "user": "user", "gpt": "assistant",
+                    "assistant": "assistant", "system": "system"}
+        msgs: List[dict] = []
+        for turn in raw:
+            if not isinstance(turn, dict):
+                continue
+            role = role_map.get(str(turn.get("role") or turn.get("from") or "").strip().lower())
+            content = (turn.get("content") or turn.get("value") or "").strip()
+            if role and content:
+                msgs.append({"role": role, "content": content})
+        if len(msgs) >= 2 and msgs[-1]["role"] == "assistant":
+            return msgs
+    prompt = (row.get("input") or row.get("prompt") or row.get("instruction") or row.get("question") or "").strip()
+    reply = (row.get("output") or row.get("response") or row.get("solution") or row.get("answer") or "").strip()
+    if prompt and reply:
+        return [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}]
+    return None
+
+
+def load_opencodeinstruct(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `nvidia/OpenCodeInstruct` (CC-BY-4.0) coding instruction rows (#469)."""
+    dataset = "nvidia/OpenCodeInstruct"
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        msgs = _normalize_chat_messages(row)
+        if not msgs:
+            continue
+        yield _tag(msgs, "opencodeinstruct")
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def _is_qwen_smoltalk2_row(row: dict, split: str) -> bool:
+    """Return True iff the SmolTalk2 row/split is from an approved Qwen split and not Claude."""
+    values = [str(row[k]).lower() for k in ("split", "source", "subset", "model", "generator") if row.get(k) is not None]
+    if any("claude" in v or "anthropic" in v for v in values):
+        return False
+    if any("qwen" in v for v in values):
+        return True
+    if not values:
+        return "qwen" in (split or "").lower()
+    return False
+
+
+def load_smoltalk2_qwen(
+    split: str = "qwen3_32b_sft",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `HuggingFaceTB/smoltalk2` strictly restricted to approved Qwen splits (#469)."""
+    dataset = "HuggingFaceTB/smoltalk2"
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        if "qwen" not in split.lower():
+            raise ValueError(f"SmolTalk2 split {split!r} is not an approved Qwen split")
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        if not _is_qwen_smoltalk2_row(row, split):
+            continue
+        msgs = _normalize_chat_messages(row)
+        if not msgs:
+            continue
+        yield _tag(msgs, "smoltalk2_qwen")
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_nemotron_post_training(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `nvidia/Nemotron-Post-Training-Dataset` strictly filtered to `cc-by-4.0` (#469)."""
+    dataset = "nvidia/Nemotron-Post-Training-Dataset"
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        lic = str(row.get("license") or "").strip().lower()
+        if lic != "cc-by-4.0":
+            continue
+        msgs = _normalize_chat_messages(row)
+        if not msgs:
+            continue
+        yield _tag(msgs, "nemotron_post_training")
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_dolci_instruct_sft(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `allenai/Dolci-Instruct-SFT` (ODC-By) instruction rows (#469)."""
+    dataset = "allenai/Dolci-Instruct-SFT"
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        msgs = _normalize_chat_messages(row)
+        if not msgs:
+            continue
+        yield _tag(msgs, "dolci_instruct_sft")
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
 # --------------------------------------------------------------------------- #
 # Aggregator + CLI
 # --------------------------------------------------------------------------- #
@@ -367,6 +507,10 @@ _LOADERS = {
     "ultrachat": lambda n: load_ultrachat(max_examples=n),
     "architecture": lambda n: architecture_records(max_examples=n),
     "code": lambda n: code_records(max_examples=n),
+    "opencodeinstruct": lambda n: load_opencodeinstruct(max_examples=n),
+    "smoltalk2_qwen": lambda n: load_smoltalk2_qwen(max_examples=n),
+    "nemotron_post_training": lambda n: load_nemotron_post_training(max_examples=n),
+    "dolci_instruct_sft": lambda n: load_dolci_instruct_sft(max_examples=n),
 }
 
 
@@ -374,6 +518,7 @@ def iter_clean_sft(sources: Iterable[str], max_per_source: Optional[int] = None,
                    ) -> Iterator[dict]:
     """Concatenate chat rows from the named clean-license sources."""
     for name in sources:
+        assert_dataset_allowed(name)
         if name not in _LOADERS:
             raise ValueError(f"unknown SFT source {name!r} (have {sorted(_LOADERS)})")
         yield from _LOADERS[name](max_per_source)

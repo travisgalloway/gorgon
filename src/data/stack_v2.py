@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import gzip
 import os
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .corpus import Record
+from .corpus_registry import STACK_V2_LANGUAGES, assert_dataset_allowed
 from .filters import license_ok, normalize_license
 
 #: The public Software Heritage content bucket (unauthenticated reads are NOT possible —
@@ -130,6 +131,8 @@ def iter_stack_v2_ts(*, limit: int = -1, streaming: bool = True, s3_client=None,
             f"config={config!r} but lang is still the \"typescript\" default — pass "
             f"lang= explicitly (e.g. lang={config.lower()!r}) so records aren't mislabeled")
 
+    assert_dataset_allowed(dataset)
+
     if rows is None:
         from datasets import load_dataset
 
@@ -153,3 +156,42 @@ def iter_stack_v2_ts(*, limit: int = -1, streaming: bool = True, s3_client=None,
             continue
         n += 1
         yield record
+
+
+def iter_stack_v2_multilang(
+    *,
+    languages: Sequence[Tuple[str, str]] = STACK_V2_LANGUAGES,
+    limit_per_lang: int = -1,
+    streaming: bool = True,
+    s3_client=None,
+    dataset: str = "bigcode/the-stack-v2-dedup",
+    rows_by_config: Optional[Mapping[str, Iterable[Dict[str, Any]]]] = None,
+) -> Iterator[Record]:
+    """Stream permissively-licensed ``Record``s across all configured Stack-v2 languages (#469).
+
+    Defaults to the 8-language 2026 coding set: TypeScript (anchor), Python, Rust, Go,
+    Java, C++, SQL, and Bash. Uses the same authenticated SWH S3 client path across all
+    languages and supports ``rows_by_config`` for offline fixture tests.
+    """
+    assert_dataset_allowed(dataset)
+    if rows_by_config is None and s3_client is None:
+        s3_client = resolve_swh_s3()
+        if s3_client is None:
+            raise RuntimeError(
+                "no Software Heritage S3 client resolvable — set AWS_ACCESS_KEY_ID / "
+                "AWS_SECRET_ACCESS_KEY (and install the `stack-v2` extra), or pass "
+                "s3_client=/rows_by_config= explicitly for offline use"
+            )
+    for config_name, lang_tag in languages:
+        lang_rows = rows_by_config.get(config_name) if rows_by_config is not None else None
+        if rows_by_config is not None and lang_rows is None:
+            continue
+        yield from iter_stack_v2_ts(
+            limit=limit_per_lang,
+            streaming=streaming,
+            s3_client=s3_client,
+            dataset=dataset,
+            config=config_name,
+            lang=lang_tag,
+            rows=lang_rows,
+        )

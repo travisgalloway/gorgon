@@ -154,3 +154,59 @@ def test_build_corpus_with_filters_drops_planted_bad_doc(tmp_path):
     from src.data.corpus import read_shards
     kept = list(read_shards(tmp_path / "cleaned"))
     assert len(kept) == 1 and stats.dropped_quality == 1
+
+
+def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
+    from src.data.corpus_registry import (
+        BASE_PRETRAIN_BLEND,
+        HARD_EXCLUDED_DATASETS,
+        WSD_ANNEAL_BLEND,
+        assert_dataset_allowed,
+        validate_blend_specs,
+    )
+
+    for ds in HARD_EXCLUDED_DATASETS:
+        with pytest.raises(ValueError, match="hard-excluded"):
+            assert_dataset_allowed(ds)
+
+    for approved in (
+        "HuggingFaceTB/stack-edu",
+        "nvidia/OpenCodeInstruct",
+        "open-thoughts/OpenThoughts3-1.2M",
+        "agentica-org/DeepCoder-Preview-Dataset",
+    ):
+        assert_dataset_allowed(approved)
+
+    validate_blend_specs(BASE_PRETRAIN_BLEND)
+    validate_blend_specs(WSD_ANNEAL_BLEND)
+
+
+def test_scrub_secrets_redacts_ips_jwts_and_sk_keys():
+    from src.data.filters import scrub_secrets
+
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    text = (
+        "host=192.168.1.42 ipv6=2001:0db8:85a3:0000:0000:8a2e:0370:7334 "
+        f"bearer={jwt} "
+        "openai=sk-proj-abc123DEF456ghi789JKL012 "
+        "anthropic=sk-ant-api03-XYZ9876543210abcdef"
+    )
+    out, n = scrub_secrets(text)
+    assert n == 5
+    assert "192.168.1.42" not in out
+    assert "2001:0db8" not in out
+    assert jwt not in out
+    assert "sk-proj-" not in out
+    assert "sk-ant-" not in out
+    assert out.count("[IP_ADDRESS]") == 2
+    assert "[JWT]" in out
+    assert out.count("[API_KEY]") == 2
+
+    # Benign code and semver strings must remain untouched.
+    benign = "const version = 'v1.2.3.4'; std::vector<int> xs; const x = 3.14;"
+    out_b, n_b = scrub_secrets(benign)
+    assert out_b == benign and n_b == 0
+
+    # Compressed IPv6 forms must also be scrubbed.
+    out_v6, n_v6 = scrub_secrets("link=fe80::1 host=2001:db8::8a2e:370:7334")
+    assert n_v6 == 2 and out_v6.count("[IP_ADDRESS]") == 2

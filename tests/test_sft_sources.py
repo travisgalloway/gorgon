@@ -110,3 +110,41 @@ def test_architecture_records_are_clean_and_cover_system_design():
         assert r["messages"][1]["role"] == "assistant"
         assert len(r["messages"][1]["content"]) > 100
 
+
+def test_2026_clean_sft_loaders_enforce_qwen_and_cc_by_4_filters():
+    from src.data.sft_sources import (
+        load_dolci_instruct_sft,
+        load_nemotron_post_training,
+        load_opencodeinstruct,
+        load_smoltalk2_qwen,
+    )
+
+    oci = list(load_opencodeinstruct(rows=[
+        {"input": "Write reverse(xs) in TS", "output": "export const reverse = <T>(xs: T[]) => [...xs].reverse();"},
+    ]))
+    assert len(oci) == 1 and oci[0]["source"] == "opencodeinstruct" and oci[0]["license"] == "cc-by-4.0"
+
+    smol = list(load_smoltalk2_qwen(rows=[
+        {"split": "qwen3_32b_sft", "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]},
+        {"source": "smol-magpie-ultra", "model": "Qwen3-32B", "messages": [{"role": "user", "content": "Yo"}, {"role": "assistant", "content": "Hey"}]},
+        {"split": "qwen3_sft", "model": "claude-3.5-sonnet", "messages": [{"role": "user", "content": "No"}, {"role": "assistant", "content": "Blocked"}]},
+        {"split": "llama3_70b_sft", "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Nope"}]},
+    ]))
+    assert len(smol) == 2 and [r["messages"][1]["content"] for r in smol] == ["Hello", "Hey"]
+
+    import pytest
+    from src.data.sft_sources import iter_clean_sft
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(iter_clean_sft(["allenai/tulu-3-sft-mixture"]))
+
+    nemo = list(load_nemotron_post_training(rows=[
+        {"license": "cc-by-4.0", "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]},
+        {"license": "cc-by-nc-4.0", "messages": [{"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"}]},
+    ]))
+    assert len(nemo) == 1 and nemo[0]["license"] == "cc-by-4.0"
+
+    dolci = list(load_dolci_instruct_sft(rows=[
+        {"messages": [{"role": "user", "content": "Explain RAII"}, {"role": "assistant", "content": "Resource Acquisition Is Initialization."}]},
+    ]))
+    assert len(dolci) == 1 and dolci[0]["source"] == "dolci_instruct_sft" and dolci[0]["license"] == "odc-by"
+
