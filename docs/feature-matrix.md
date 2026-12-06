@@ -97,6 +97,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-13 | A person can train with Polar Express polynomial orthogonalization and MuonClip QK-clip | n/a | n/a | done | n/a | Shipped | #457 | design/21 |
 | TRAIN-14 | A person can balance MoE experts with global-batch count sync and exact quantile / PID updates | done | done | done | n/a | Shipped | #458 | design/21 |
 | TRAIN-15 | A person can sparse-upcycle with Drop-Upcycling partial FFN re-initialization | done | n/a | n/a | n/a | Shipped | #459 | design/21 |
+| TRAIN-16 | A person can orchestrate DP-sharded multi-GPU pretraining with async R2 preemption sync, WSD cosine decay, and canonical weight consolidation ‡ | done | done | done | n/a | Shipped | #430, #431, #432 | design/16 |
 
 ## Post-training
 

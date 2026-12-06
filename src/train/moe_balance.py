@@ -57,6 +57,7 @@ class MoEBalancer:
         self._integral: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
         self._prev_error: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
         self._acc_loads: list | None = None
+        self.frozen: bool = False
 
     def accumulate(self, micro_loads: list) -> None:
         """Accumulate per-micro-batch expert load counts across a global batch (#458).
@@ -102,6 +103,8 @@ class MoEBalancer:
         `grad_checkpoint` double-counting harmless (#213 D5).
         """
         self._check_shape(loads, "loads")
+        if self.frozen:
+            return
         for layer_idx, (layer_bias, layer_loads) in enumerate(zip(self.bias, loads)):
             if not layer_loads:
                 continue

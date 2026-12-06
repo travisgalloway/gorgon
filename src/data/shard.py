@@ -21,6 +21,7 @@ Layout per output dir:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from array import array
 from pathlib import Path
@@ -98,13 +99,25 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
     def emit(n_tokens: int) -> None:
         name = f"{prefix}-{state['idx']:05d}"
         toks = np.frombuffer(tok_buf, dtype=dtype, count=n_tokens)
-        toks.tofile(out_dir / f"{name}.bin")
+        bin_path = out_dir / f"{name}.bin"
+        toks.tofile(bin_path)
+        bin_sha256 = hashlib.sha256(memoryview(toks)).hexdigest()
+        bin_size = int(toks.nbytes)
         del toks   # release the exported buffer before resizing tok_buf below
-        (out_dir / f"{name}.bounds").write_bytes(bytes(bnd_buf[:n_tokens]))
+        bounds_bytes = bytes(bnd_buf[:n_tokens])
+        (out_dir / f"{name}.bounds").write_bytes(bounds_bytes)
+        bounds_sha256 = hashlib.sha256(bounds_bytes).hexdigest()
         if dom_buf is not None:
             (out_dir / f"{name}.domains").write_bytes(bytes(dom_buf[:n_tokens]))
         n_seq = n_tokens // seq_len
-        shards.append({"name": name, "n_sequences": n_seq, "n_tokens": n_tokens})
+        shards.append({
+            "name": name,
+            "n_sequences": n_seq,
+            "n_tokens": n_tokens,
+            "size_bytes": bin_size,
+            "sha256": bin_sha256,
+            "bounds_sha256": bounds_sha256,
+        })
         state["idx"] += 1
         state["seqs"] += n_seq
         state["tokens"] += n_tokens
