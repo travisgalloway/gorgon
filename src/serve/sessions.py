@@ -48,10 +48,23 @@ _BYTES_PER = {"fp32": 4, "fp16": 2, "bf16": 2}
 def per_session_state_floats(config: MambaConfig) -> int:
     """Element count of one session's recurrent state (batch=1), from config alone.
 
-    Per layer: a conv window ``(d_conv-1, d_inner)`` plus an SSM state
-    ``(n_heads, head_dim, d_state)``. Uniform across sessions — that uniformity is what
-    makes the memory budget a simple division.
+    For Mamba-2 (`recurrent_mixer == "mamba2"`): per layer, a conv window
+    ``(d_conv-1, d_inner)`` plus an SSM state ``(n_heads, head_dim, d_state)``.
+    For GDN-2 (`recurrent_mixer == "gdn2"`): per recurrent layer, a QKV conv window
+    ``(gdn_conv_width-1, 3*gdn_d_inner)``, matrix state ``(gdn_n_heads, D, D)``,
+    optional trapezoidal ``prev_v`` ``(gdn_d_inner,)``, and scalar ``pos_offset``.
     """
+    if getattr(config, "recurrent_mixer", "mamba2") == "gdn2":
+        n_rec = config.n_layers - config.n_attention_layers - config.n_moe_layers
+        d_gdn = config.gdn_d_inner
+        H, D = config.gdn_n_heads_resolved, config.gdn_head_dim
+        per_layer = (
+            (config.gdn_conv_width - 1) * 3 * d_gdn
+            + H * D * D
+            + (d_gdn if config.gdn_use_trapezoidal else 0)
+            + 1
+        )
+        return n_rec * per_layer
     per_layer = (config.d_conv - 1) * config.d_inner \
         + config.n_heads * config.head_dim * config.d_state
     return config.n_layers * per_layer

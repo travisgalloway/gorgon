@@ -18,7 +18,9 @@ it stays out of `tests/test_import_guard.py`'s portable set.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
+import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -641,6 +643,458 @@ def _rotate_half(x: Array) -> Array:
 def _apply_rope(x: Array, cos: Array, sin: Array) -> Array:
     # x: (B, H, T, Dh); cos/sin: (T, Dh) -> broadcast over (B, H).
     return x * cos[None, None] + _rotate_half(x) * sin[None, None]
+
+
+# --------------------------------------------------------------------------- #
+# Phase-Rotated Trapezoidal GDN-2 (#464, Option C): decoupled erase/write
+# delta-rule recurrent mixer with chunkwise WY parallel scan (+ optional FLA).
+# --------------------------------------------------------------------------- #
+try:
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_GDN
+except Exception:
+    _FLA_GDN = None
+
+
+def _invert_unit_lower_tri(M: Array) -> Array:
+    """Exact inverse of (I + M) for strictly lower-triangular M (..., Q, Q) in fp32.
+
+    Torch mirror of `mlx_backend._invert_unit_lower_tri` using block-recursive
+    Schur complement in O(log Q) batched matmuls with O(1)-bounded intermediates.
+    """
+    Q = M.shape[-1]
+    if Q == 1:
+        return torch.ones_like(M)
+    P = 1 << (Q - 1).bit_length()
+    if P != Q:
+        M_pad = F.pad(M, (0, P - Q, 0, P - Q))
+    else:
+        M_pad = M
+    batch_shape = M_pad.shape[:-2]
+    T_blk = torch.ones(batch_shape + (P, 1, 1), dtype=M.dtype, device=M.device)
+    s = 1
+    while s < P:
+        nb = P // (2 * s)
+        T_pairs = T_blk.reshape(batch_shape + (nb, 2, s, s))
+        T11 = T_pairs[..., 0, :, :]
+        T22 = T_pairs[..., 1, :, :]
+        M21 = torch.stack(
+            [M_pad[..., (2 * i + 1) * s : (2 * i + 2) * s, (2 * i) * s : (2 * i + 1) * s]
+             for i in range(nb)],
+            dim=-3,
+        )
+        T21 = -torch.matmul(torch.matmul(T22, M21), T11)
+        zeros = torch.zeros_like(T11)
+        top = torch.cat([T11, zeros], dim=-1)
+        bot = torch.cat([T21, T22], dim=-1)
+        T_blk = torch.cat([top, bot], dim=-2)
+        s *= 2
+    return T_blk[..., 0, :Q, :Q]
+
+
+def _gdn2_rope_cos_sin_batched(positions: Array, head_dim: int) -> Tuple[Array, Array]:
+    """RoPE cos/sin for batched positions `(B, L)` or `(B,)` in fp32."""
+    half = head_dim // 2
+    inv_freq = torch.exp(
+        -math.log(10000.0)
+        * torch.arange(0, half, dtype=torch.float32, device=positions.device)
+        / half
+    )
+    ang = positions.to(torch.float32)[..., None] * inv_freq
+    cos = torch.cat([torch.cos(ang), torch.cos(ang)], dim=-1)
+    sin = torch.cat([torch.sin(ang), torch.sin(ang)], dim=-1)
+    return cos, sin
+
+
+class GDN2Block(nn.Module):
+    """Phase-Rotated Trapezoidal Gated DeltaNet-2 recurrent block (#464, Option C).
+
+    Torch mirror of `mlx_backend.GDN2Block` with identical submodule names and
+    portable weight layout so MLX<->CUDA weights round-trip cleanly.
+    """
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.config = config
+        self.n_heads = config.gdn_n_heads_resolved
+        self.head_dim = config.gdn_head_dim
+        self.d_gdn = config.gdn_d_inner
+        self.conv_width = config.gdn_conv_width
+        self.use_rope = config.gdn_use_rope_phase
+        self.use_trapezoidal = config.gdn_use_trapezoidal
+
+        self.norm = RMSNorm(config.d_model)
+        self.qkv_proj = nn.Linear(config.d_model, 3 * self.d_gdn, bias=False)
+        self.g_proj = nn.Linear(config.d_model, self.d_gdn, bias=False)
+        self.alpha_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+        self.b_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+        self.w_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+        with torch.no_grad():
+            self.alpha_proj.bias.fill_(2.0)
+            self.b_proj.bias.zero_()
+            self.w_proj.bias.zero_()
+        if self.use_trapezoidal:
+            self.gamma_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+            with torch.no_grad():
+                self.gamma_proj.bias.fill_(-2.0)
+
+        self.conv = nn.Conv1d(
+            3 * self.d_gdn,
+            3 * self.d_gdn,
+            self.conv_width,
+            groups=3 * self.d_gdn,
+            padding=self.conv_width - 1,
+        )
+        self.out_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_gdn, config.d_model, bias=False)
+
+    def _conv_seq(self, qkv: Array, cd) -> Array:
+        c = self.conv
+        if (
+            _CAUSAL_CONV1D is not None
+            and qkv.device.type == "cuda"
+            and self.conv_width in (2, 3, 4)
+        ):
+            w = c.weight.to(cd).squeeze(1)
+            y = _CAUSAL_CONV1D(qkv.transpose(1, 2).to(cd), w, c.bias.to(cd), activation=None)
+            return y.transpose(1, 2)
+        y = F.conv1d(
+            qkv.transpose(1, 2).to(cd),
+            c.weight.to(cd),
+            c.bias.to(cd),
+            c.stride,
+            c.padding,
+            c.dilation,
+            c.groups,
+        )
+        return y.transpose(1, 2)
+
+    def _conv_seq_seg(self, qkv: Array, cd, seg: Array) -> Array:
+        c = self.conv
+        K = self.conv_width
+        B_, L, _ = qkv.shape
+        x = qkv.to(cd)
+        w = c.weight.to(cd)                                  # (3*d_gdn, 1, K)
+        acc = None
+        for k in range(K):
+            shift = K - 1 - k
+            wk = w[:, 0, k]
+            if shift == 0:
+                xs = x
+            elif shift >= L:
+                continue
+            else:
+                xs = F.pad(x[:, : L - shift], (0, 0, shift, 0))
+                same = seg[:, shift:] == seg[:, :-shift]
+                valid = F.pad(same, (shift, 0)).to(cd)
+                xs = xs * valid[..., None]
+            term = xs * wk
+            acc = term if acc is None else acc + term
+        if acc is None:
+            acc = torch.zeros((B_, L, x.shape[-1]), dtype=cd, device=x.device)
+        return acc + c.bias.to(cd)
+
+    def _chunkwise_scan(
+        self,
+        q: Array,
+        k: Array,
+        v_bar: Array,
+        alpha: Array,
+        b: Array,
+        w: Array,
+        seg: Array = None,
+        *,
+        return_state: bool = False,
+    ) -> Tuple[Array, Array]:
+        """Chunkwise WY parallel GDN-2 scan in fp32 (with opt-in FLA CUDA fast path)."""
+        if (
+            _FLA_GDN is not None
+            and q.is_cuda
+            and seg is None
+            and os.environ.get("MONICA_ENABLE_FLA") == "1"
+            and bool((b >= 1e-2).all().item())
+        ):
+            g_log = torch.log(alpha.clamp(1e-6, 1.0))
+            v_scaled = (w / b)[..., None] * v_bar
+            fla_kwargs: Dict[str, Any] = {
+                "g": g_log,
+                "beta": b,
+                "scale": 1.0,
+                "output_final_state": return_state,
+            }
+            if "head_first" in inspect.signature(_FLA_GDN).parameters:
+                fla_kwargs["head_first"] = False
+            y_fla, S_fla = _FLA_GDN(q, k, v_scaled, **fla_kwargs)
+            if S_fla is None:
+                S_fla = torch.zeros(
+                    (q.shape[0], self.n_heads, self.head_dim, self.head_dim),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
+            return y_fla.to(torch.float32), S_fla.to(torch.float32)
+
+        B_, L, H, D = q.shape
+        dev = q.device
+        Q = self.config.chunk_size or 64
+        if L < Q:
+            Q = 1 << (L - 1).bit_length()
+        rem = L % Q
+        pad_len = (Q - rem) if rem else 0
+        if pad_len:
+            q = F.pad(q, (0, 0, 0, 0, 0, pad_len))
+            k = F.pad(k, (0, 0, 0, 0, 0, pad_len))
+            v_bar = F.pad(v_bar, (0, 0, 0, 0, 0, pad_len))
+            alpha = torch.cat(
+                [alpha, torch.ones((B_, pad_len, H), dtype=torch.float32, device=dev)], dim=1
+            )
+            b = F.pad(b, (0, 0, 0, pad_len))
+            w = F.pad(w, (0, 0, 0, pad_len))
+            if seg is not None:
+                seg = torch.cat(
+                    [seg, torch.full((B_, pad_len), -1, dtype=seg.dtype, device=dev)], dim=1
+                )
+
+        L_pad = L + pad_len
+        n_chunks = L_pad // Q
+        q_c = q.reshape(B_, n_chunks, Q, H, D).permute(0, 3, 1, 2, 4)
+        k_c = k.reshape(B_, n_chunks, Q, H, D).permute(0, 3, 1, 2, 4)
+        v_c = v_bar.reshape(B_, n_chunks, Q, H, D).permute(0, 3, 1, 2, 4)
+        g_c = torch.log(alpha.clamp(1e-6, 1.0)).reshape(B_, n_chunks, Q, H).permute(0, 3, 1, 2)
+        b_c = b.reshape(B_, n_chunks, Q, H).permute(0, 3, 1, 2)
+        w_c = w.reshape(B_, n_chunks, Q, H).permute(0, 3, 1, 2)
+
+        idx_q = torch.arange(Q, device=dev)
+        tril_strict = idx_q[:, None] > idx_q[None, :]
+        tril_inc = idx_q[:, None] >= idx_q[None, :]
+        zero_f = torch.zeros((), dtype=torch.float32, device=dev)
+
+        if seg is None:
+            Gamma = torch.cumsum(g_c, dim=-1)
+            decay_diff = Gamma[..., :, None] - Gamma[..., None, :]
+            exp_diff_strict = torch.where(
+                tril_strict, torch.exp(decay_diff.clamp(-60.0, 0.0)), zero_f
+            )
+            exp_diff_inc = torch.where(
+                tril_inc, torch.exp(decay_diff.clamp(-60.0, 0.0)), zero_f
+            )
+            kk = torch.matmul(k_c, k_c.transpose(-1, -2))
+            M = (b_c[..., :, None] * exp_diff_strict) * kk
+            T = _invert_unit_lower_tri(M)
+            exp_Gamma = torch.exp(Gamma)
+            Uv_all = torch.matmul(T, w_c[..., :, None] * v_c)
+            Wk_all = torch.matmul(T, (b_c * exp_Gamma)[..., :, None] * k_c)
+            qk = torch.matmul(q_c, k_c.transpose(-1, -2))
+            A_all = qk * exp_diff_inc
+            end_decay = torch.exp((Gamma[..., -1:] - Gamma).clamp(-60.0, 0.0))
+            k_end = k_c * end_decay[..., :, None]
+            q_scaled = q_c * exp_Gamma[..., :, None]
+            chunk_decay = torch.exp(Gamma[..., -1])
+
+            S = torch.zeros((B_, H, D, D), dtype=torch.float32, device=dev)
+            ys = []
+            for c_idx in range(n_chunks):
+                U = Uv_all[:, :, c_idx] - torch.matmul(Wk_all[:, :, c_idx], S)
+                y_c = torch.matmul(q_scaled[:, :, c_idx], S) + torch.matmul(A_all[:, :, c_idx], U)
+                ys.append(y_c)
+                S = (
+                    chunk_decay[:, :, c_idx][..., None, None] * S
+                    + torch.matmul(k_end[:, :, c_idx].transpose(-1, -2), U)
+                )
+            y_out = torch.stack(ys, dim=2)
+        else:
+            seg_c = seg.reshape(B_, n_chunks, Q)
+            same_seg = seg_c[:, :, :, None] == seg_c[:, :, None, :]
+            mask_strict = (same_seg & tril_strict)[:, None]
+            mask_inc = (same_seg & tril_inc)[:, None]
+            Gamma = torch.matmul(mask_inc.to(torch.float32), g_c[..., :, None])[..., 0]
+            decay_diff = Gamma[..., :, None] - Gamma[..., None, :]
+            exp_diff_strict = torch.where(
+                mask_strict, torch.exp(decay_diff.clamp(-60.0, 0.0)), zero_f
+            )
+            exp_diff_inc = torch.where(
+                mask_inc, torch.exp(decay_diff.clamp(-60.0, 0.0)), zero_f
+            )
+            kk = torch.matmul(k_c, k_c.transpose(-1, -2))
+            M = (b_c[..., :, None] * exp_diff_strict) * kk
+            T = _invert_unit_lower_tri(M)
+            Uv_all = torch.matmul(T, w_c[..., :, None] * v_c)
+            qk = torch.matmul(q_c, k_c.transpose(-1, -2))
+            A_all = qk * exp_diff_inc
+            end_same = (seg_c == seg_c[:, :, -1:])[:, None].to(torch.float32)
+            end_decay = torch.exp((Gamma[..., -1:] - Gamma).clamp(-60.0, 0.0)) * end_same
+            k_end = k_c * end_decay[..., :, None]
+
+            S = torch.zeros((B_, H, D, D), dtype=torch.float32, device=dev)
+            prev_last_seg = torch.full((B_,), -2, dtype=seg.dtype, device=dev)
+            ys = []
+            for c_idx in range(n_chunks):
+                sc = seg_c[:, c_idx]
+                cont = (sc == prev_last_seg[:, None])[:, None, :].to(torch.float32)
+                exp_Gamma_in = torch.exp(Gamma[:, :, c_idx]) * cont
+                Wk = torch.matmul(
+                    T[:, :, c_idx],
+                    (b_c[:, :, c_idx] * exp_Gamma_in)[..., :, None] * k_c[:, :, c_idx],
+                )
+                U = Uv_all[:, :, c_idx] - torch.matmul(Wk, S)
+                y_c = (
+                    torch.matmul(q_c[:, :, c_idx] * exp_Gamma_in[..., :, None], S)
+                    + torch.matmul(A_all[:, :, c_idx], U)
+                )
+                ys.append(y_c)
+                S = (
+                    exp_Gamma_in[..., -1][..., None, None] * S
+                    + torch.matmul(k_end[:, :, c_idx].transpose(-1, -2), U)
+                )
+                prev_last_seg = sc[:, -1]
+            y_out = torch.stack(ys, dim=2)
+
+        y_out = y_out.permute(0, 2, 3, 1, 4).reshape(B_, L_pad, H, D)[:, :L]
+        return y_out, S
+
+    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False):
+        if return_state and seg_ids is not None:
+            raise NotImplementedError("GDN2Block.forward_prefill does not support seg_ids")
+        B_, L, _ = x.shape
+        H, D = self.n_heads, self.head_dim
+        cd = _DTYPES[self.config.precision]
+        dev = x.device
+        xn = self.norm(x)
+
+        qkv_pre = _linear(self.qkv_proj, xn, cd)
+        g_gate = _linear(self.g_proj, xn, cd)
+        alpha = torch.sigmoid(_f32(_linear(self.alpha_proj, xn, cd)))
+        b = 2.0 * torch.sigmoid(_f32(_linear(self.b_proj, xn, cd)))
+        w = 2.0 * torch.sigmoid(_f32(_linear(self.w_proj, xn, cd)))
+        gamma = (
+            torch.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
+        )
+
+        if seg_ids is None:
+            qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+        else:
+            qkv_conv = self._conv_seq_seg(qkv_pre, cd, seg_ids)
+        qkv = _f32(_silu(qkv_conv))
+        q, k, v = torch.chunk(qkv, 3, dim=-1)
+        q = q.reshape(B_, L, H, D)
+        k = k.reshape(B_, L, H, D)
+        v = v.reshape(B_, L, H, D)
+
+        q = q / torch.sqrt(torch.sum(q * q, dim=-1, keepdim=True) + 1e-6)
+        k = k / torch.sqrt(torch.sum(k * k, dim=-1, keepdim=True) + 1e-6)
+
+        if self.use_rope:
+            idx = torch.arange(L, dtype=torch.int32, device=dev)[None, :].expand(B_, L)
+            if seg_ids is None:
+                pos = idx
+            else:
+                is_start = torch.cat(
+                    [torch.ones((B_, 1), dtype=torch.bool, device=dev), seg_ids[:, 1:] != seg_ids[:, :-1]],
+                    dim=1,
+                )
+                doc_start = torch.cummax(
+                    torch.where(is_start, idx, torch.zeros_like(idx)), dim=1
+                ).values
+                pos = idx - doc_start
+            cos, sin = _gdn2_rope_cos_sin_batched(pos, D)
+            cos = cos[:, :, None, :]
+            sin = sin[:, :, None, :]
+            q = q * cos + _rotate_half(q) * sin
+            k = k * cos + _rotate_half(k) * sin
+
+        if self.use_trapezoidal:
+            v_prev = F.pad(v[:, :-1], (0, 0, 0, 0, 1, 0))
+            if seg_ids is not None:
+                same_prev = torch.cat(
+                    [torch.zeros((B_, 1), dtype=torch.bool, device=dev), seg_ids[:, 1:] == seg_ids[:, :-1]],
+                    dim=1,
+                )
+                v_prev = v_prev * same_prev[:, :, None, None].to(torch.float32)
+            v_bar = (1.0 - gamma[..., None]) * v + gamma[..., None] * v_prev
+        else:
+            v_bar = v
+
+        y, S_last = self._chunkwise_scan(
+            q, k, v_bar, alpha, b, w, seg=seg_ids, return_state=return_state
+        )
+        y = self.out_norm(y).reshape(B_, L, self.d_gdn)
+        y = _cast(y, cd) * _silu(g_gate)
+        out = x + _linear(self.out_proj, y, cd)
+        if not return_state:
+            return out
+        conv_state = _conv_window(qkv_pre, self.conv_width)
+        prev_v_state = (
+            v[:, -1] if self.use_trapezoidal else torch.zeros((B_, 0), dtype=torch.float32, device=dev)
+        )
+        pos_state = torch.full((B_,), L, dtype=torch.int32, device=dev)
+        return out, (conv_state, S_last, prev_v_state, pos_state)
+
+    def forward(self, x: Array, seg_ids: Array = None) -> Array:
+        return self._run_seq(x, seg_ids, return_state=False)
+
+    forward_seq = forward
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+        return self._run_seq(x, seg_ids, return_state=True)
+
+    def step(self, x: Array, state: State, *, reset_mask: Array = None) -> Tuple[Array, State]:
+        conv_state, S_state, prev_v, pos_offset = state
+        B_ = x.shape[0]
+        H, D = self.n_heads, self.head_dim
+        cd = _DTYPES[self.config.precision]
+
+        if reset_mask is not None:
+            rm = torch.as_tensor(reset_mask, dtype=torch.bool, device=x.device).reshape(B_)
+            conv_state = torch.where(rm[:, None, None], torch.zeros_like(conv_state), conv_state)
+            S_state = torch.where(rm[:, None, None, None], torch.zeros_like(S_state), S_state)
+            if self.use_trapezoidal:
+                prev_v = torch.where(rm[:, None, None], torch.zeros_like(prev_v), prev_v)
+            pos_offset = torch.where(rm, torch.zeros_like(pos_offset), pos_offset)
+
+        xn = self.norm(x)
+        qkv_pre = _linear(self.qkv_proj, xn, cd)
+        g_gate = _linear(self.g_proj, xn, cd)
+        alpha = torch.sigmoid(_f32(_linear(self.alpha_proj, xn, cd)))
+        b = 2.0 * torch.sigmoid(_f32(_linear(self.b_proj, xn, cd)))
+        w = 2.0 * torch.sigmoid(_f32(_linear(self.w_proj, xn, cd)))
+        gamma = (
+            torch.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
+        )
+
+        window = torch.cat([conv_state, qkv_pre[:, None, :]], dim=1)
+        wk = self.conv.weight[:, 0, :].t()                   # (K, 3*d_gdn)
+        conv_out = torch.sum(window.to(cd) * wk.to(cd)[None], dim=1) + self.conv.bias.to(cd)
+        qkv = _f32(_silu(conv_out))
+        q, k, v = torch.chunk(qkv, 3, dim=-1)
+        q = q.reshape(B_, H, D)
+        k = k.reshape(B_, H, D)
+        v = v.reshape(B_, H, D)
+
+        q = q / torch.sqrt(torch.sum(q * q, dim=-1, keepdim=True) + 1e-6)
+        k = k / torch.sqrt(torch.sum(k * k, dim=-1, keepdim=True) + 1e-6)
+
+        if self.use_rope:
+            cos, sin = _gdn2_rope_cos_sin_batched(pos_offset, D)
+            cos = cos[:, None, :]
+            sin = sin[:, None, :]
+            q = q * cos + _rotate_half(q) * sin
+            k = k * cos + _rotate_half(k) * sin
+
+        if self.use_trapezoidal:
+            v_bar = (1.0 - gamma[..., None]) * v + gamma[..., None] * prev_v
+            new_prev_v = v
+        else:
+            v_bar = v
+            new_prev_v = prev_v
+
+        S_hat = alpha[..., None, None] * _f32(S_state)
+        Sk = torch.sum(S_hat * k[..., :, None], dim=-2)
+        u = w[..., None] * v_bar - b[..., None] * Sk
+        S_new = S_hat + k[..., :, None] * u[..., None, :]
+        y = torch.sum(S_new * q[..., :, None], dim=-2)
+
+        y = self.out_norm(y).reshape(B_, self.d_gdn)
+        y = _cast(y, cd) * _silu(g_gate)
+        out = x + _linear(self.out_proj, y, cd)
+        return out, (window[:, 1:], S_new, new_prev_v, pos_offset + 1)
 
 
 def _softmax_lastdim(scores: Array) -> Array:
@@ -1880,7 +2334,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             self._forward_compute = torch.compile(self._forward_compute)
 
     def _make_layer(self, i: int):
-        """Attention -> MoE -> Mamba precedence, mirroring `mlx_backend.MLXMambaModel.
+        """Attention -> MoE -> recurrent mixer precedence, mirroring `mlx_backend.MLXMambaModel.
         _make_layer` (and `MambaConfig.is_moe_layer`'s own attention-takes-precedence
         rule)."""
         if self.config.is_attention_layer(i):
@@ -1888,6 +2342,8 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if self.config.is_moe_layer(i):
             return MoEBlock(self.config, self._device,
                             ep_size=self._ep_size, ep_rank=self._ep_rank)
+        if self.config.recurrent_mixer == "gdn2":
+            return GDN2Block(self.config)
         return MambaBlock(self.config)
 
     @staticmethod
@@ -2198,7 +2654,10 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             new_state = []
             for layer, st in zip(self.layers, state):
                 self._fsdp_unshard(layer)     # see _fsdp_unshard's docstring (#271)
-                h, st2 = layer.step(h, st)
+                if isinstance(layer, GDN2Block):
+                    h, st2 = layer.step(h, st, reset_mask=reset_mask)
+                else:
+                    h, st2 = layer.step(h, st)
                 new_state.append(st2)
             h_norm = self.norm_f(h)
             logits = self._head(h_norm)
@@ -2218,7 +2677,10 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 h, est = eblk.step(h, engram_indices, engram_convs[e_idx], reset_mask=reset_mask)
                 new_engram_convs.append(est)
             self._fsdp_unshard(layer)
-            h, st2 = layer.step(h, st)
+            if isinstance(layer, GDN2Block):
+                h, st2 = layer.step(h, st, reset_mask=reset_mask)
+            else:
+                h, st2 = layer.step(h, st)
             new_layer_states.append(st2)
         h_norm = self.norm_f(h)
         logits = self._head(h_norm)
@@ -2319,7 +2781,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 e_idx = self._engram_layer_map.get(i)
                 if e_idx is not None:
                     h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices)
-            if not self.config.is_attention_layer(i) and not self.config.is_moe_layer(i):
+            if isinstance(layer, MambaBlock):
                 out.append((i, layer.mixing_matrix(h).mean(dim=1)))     # head-average -> (B,L,L)
             h = self._layer_forward(layer, h)
         return out
@@ -2393,7 +2855,18 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 return (z, z)
             if c.is_moe_layer(i):
                 z = torch.zeros((batch_size, 0), device=dev)
-                return (z, z)                     # keeps clone_state's (a, b) unpack valid
+                return (z, z)                     # keeps tuple structure valid
+            if c.recurrent_mixer == "gdn2":
+                Hg, Dg, dg = c.gdn_n_heads_resolved, c.gdn_head_dim, c.gdn_d_inner
+                conv_s = torch.zeros((batch_size, c.gdn_conv_width - 1, 3 * dg), dtype=torch.float32, device=dev)
+                S_s = torch.zeros((batch_size, Hg, Dg, Dg), dtype=torch.float32, device=dev)
+                prev_v = (
+                    torch.zeros((batch_size, Hg, Dg), dtype=torch.float32, device=dev)
+                    if c.gdn_use_trapezoidal
+                    else torch.zeros((batch_size, 0), dtype=torch.float32, device=dev)
+                )
+                pos_s = torch.zeros((batch_size,), dtype=torch.int32, device=dev)
+                return (conv_s, S_s, prev_v, pos_s)
             return (torch.zeros((batch_size, k - 1, di), device=dev),
                     torch.zeros((batch_size, H, P, N), device=dev))
         layer_states = [layer_state(i) for i in range(self.config.n_layers)]
@@ -2420,11 +2893,11 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if self._use_engram:
             layer_states, engram_hist, engram_convs = state
             return (
-                [(conv.clone(), ssm.clone()) for (conv, ssm) in layer_states],
+                [tuple(t.clone() for t in st) for st in layer_states],
                 engram_hist.clone(),
                 [c.clone() for c in engram_convs],
             )
-        return [(conv.clone(), ssm.clone()) for (conv, ssm) in state]
+        return [tuple(t.clone() for t in st) for st in state]
 
     def save(self, path: str) -> None:
         from ..train.checkpoint import save_weights

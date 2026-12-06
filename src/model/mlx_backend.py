@@ -524,6 +524,388 @@ def _apply_rope(x: Array, cos: Array, sin: Array) -> Array:
     return x * cos + _rotate_half(x) * sin
 
 
+# --------------------------------------------------------------------------- #
+# Phase-Rotated Trapezoidal GDN-2 (#464, Option C): decoupled erase/write
+# delta-rule recurrent mixer with chunkwise WY parallel scan.
+# --------------------------------------------------------------------------- #
+def _invert_unit_lower_tri(M: Array) -> Array:
+    """Exact inverse of (I + M) for strictly lower-triangular M (..., Q, Q) in fp32.
+
+    Uses block-recursive Schur complement in O(log Q) batched matmuls. Every
+    intermediate matrix is a sub-block of (I + M)^{-1} itself, staying O(1)-bounded
+    (avoiding Neumann-series M^k overflow when keys align and b -> 2).
+    """
+    Q = M.shape[-1]
+    if Q == 1:
+        return mx.ones_like(M)
+    P = 1 << (Q - 1).bit_length()
+    if P != Q:
+        pad = [(0, 0)] * (M.ndim - 2) + [(0, P - Q), (0, P - Q)]
+        M_pad = mx.pad(M, pad)
+    else:
+        M_pad = M
+    batch_shape = M_pad.shape[:-2]
+    T_blk = mx.ones(batch_shape + (P, 1, 1), dtype=M.dtype)
+    s = 1
+    while s < P:
+        nb = P // (2 * s)
+        T_pairs = T_blk.reshape(batch_shape + (nb, 2, s, s))
+        T11 = T_pairs[..., 0, :, :]
+        T22 = T_pairs[..., 1, :, :]
+        M21 = mx.stack(
+            [M_pad[..., (2 * i + 1) * s : (2 * i + 2) * s, (2 * i) * s : (2 * i + 1) * s]
+             for i in range(nb)],
+            axis=-3,
+        )
+        T21 = -mx.matmul(mx.matmul(T22, M21), T11)
+        zeros = mx.zeros_like(T11)
+        top = mx.concatenate([T11, zeros], axis=-1)
+        bot = mx.concatenate([T21, T22], axis=-1)
+        T_blk = mx.concatenate([top, bot], axis=-2)
+        s *= 2
+    return T_blk[..., 0, :Q, :Q]
+
+
+def _gdn2_rope_cos_sin_batched(positions: Array, head_dim: int) -> Tuple[Array, Array]:
+    """RoPE cos/sin for batched positions `(B, L)` or `(B,)` in fp32."""
+    half = head_dim // 2
+    inv_freq = mx.exp(-math.log(10000.0) * mx.arange(0, half, dtype=mx.float32) / half)
+    ang = positions.astype(mx.float32)[..., None] * inv_freq
+    cos = mx.concatenate([mx.cos(ang), mx.cos(ang)], axis=-1)
+    sin = mx.concatenate([mx.sin(ang), mx.sin(ang)], axis=-1)
+    return cos, sin
+
+
+class GDN2Block(nn.Module):
+    """Phase-Rotated Trapezoidal Gated DeltaNet-2 recurrent block (#464, Option C).
+
+    Drop-in for `MambaBlock`: same `forward_seq`, `forward_prefill`, and `step`
+    interface, plus per-batch `reset_mask` support on `step`.
+    """
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.config = config
+        self.n_heads = config.gdn_n_heads_resolved
+        self.head_dim = config.gdn_head_dim
+        self.d_gdn = config.gdn_d_inner
+        self.conv_width = config.gdn_conv_width
+        self.use_rope = config.gdn_use_rope_phase
+        self.use_trapezoidal = config.gdn_use_trapezoidal
+
+        self.norm = RMSNorm(config.d_model)
+        self.qkv_proj = nn.Linear(config.d_model, 3 * self.d_gdn, bias=False)
+        self.g_proj = nn.Linear(config.d_model, self.d_gdn, bias=False)
+        self.alpha_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+        self.b_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+        self.w_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+        # Positive decay bias (~0.88 retention), unit erase/write bias (b0=w0=1.0).
+        self.alpha_proj.bias = mx.full((self.n_heads,), 2.0)
+        self.b_proj.bias = mx.zeros((self.n_heads,))
+        self.w_proj.bias = mx.zeros((self.n_heads,))
+        if self.use_trapezoidal:
+            self.gamma_proj = nn.Linear(config.d_model, self.n_heads, bias=True)
+            self.gamma_proj.bias = mx.full((self.n_heads,), -2.0)
+
+        self.conv = nn.Conv1d(
+            3 * self.d_gdn,
+            3 * self.d_gdn,
+            self.conv_width,
+            groups=3 * self.d_gdn,
+            padding=self.conv_width - 1,
+        )
+        self.out_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_gdn, config.d_model, bias=False)
+
+    def _conv_seq(self, qkv: Array, cd) -> Array:
+        if cd == mx.float32:
+            return self.conv(qkv)
+        c = self.conv
+        y = mx.conv1d(qkv.astype(cd), c.weight.astype(cd),
+                      c.stride, c.padding, c.dilation, c.groups)
+        return y + c.bias.astype(cd)
+
+    def _conv_seq_seg(self, qkv: Array, cd, seg: Array) -> Array:
+        c = self.conv
+        K = self.conv_width
+        B_, L, _ = qkv.shape
+        x = qkv.astype(cd)
+        w = c.weight.astype(cd)
+        acc = None
+        for k in range(K):
+            shift = K - 1 - k
+            wk = w[:, k, 0]
+            if shift == 0:
+                xs = x
+            elif shift >= L:
+                continue
+            else:
+                xs = mx.pad(x[:, : L - shift], [(0, 0), (shift, 0), (0, 0)])
+                same = seg[:, shift:] == seg[:, :-shift]
+                valid = mx.pad(same, [(0, 0), (shift, 0)]).astype(cd)
+                xs = xs * valid[..., None]
+            term = xs * wk
+            acc = term if acc is None else acc + term
+        if acc is None:
+            acc = mx.zeros((B_, L, x.shape[-1]), dtype=cd)
+        return acc + c.bias.astype(cd)
+
+    def _chunkwise_scan(
+        self,
+        q: Array,
+        k: Array,
+        v_bar: Array,
+        alpha: Array,
+        b: Array,
+        w: Array,
+        seg: Array = None,
+    ) -> Tuple[Array, Array]:
+        """Chunkwise WY parallel GDN-2 scan in fp32.
+
+        Inputs:
+          q, k, v_bar: (B, L, H, D) fp32
+          alpha, b, w: (B, L, H) fp32
+          seg: optional (B, L) int
+        Returns:
+          y: (B, L, H, D) fp32
+          S: (B, H, D, D) fp32 carry-out state at position L-1
+        """
+        B_, L, H, D = q.shape
+        Q = self.config.chunk_size or 64
+        if L < Q:
+            Q = 1 << (L - 1).bit_length()
+        rem = L % Q
+        pad_len = (Q - rem) if rem else 0
+        if pad_len:
+            q = mx.pad(q, [(0, 0), (0, pad_len), (0, 0), (0, 0)])
+            k = mx.pad(k, [(0, 0), (0, pad_len), (0, 0), (0, 0)])
+            v_bar = mx.pad(v_bar, [(0, 0), (0, pad_len), (0, 0), (0, 0)])
+            # Identity on padded steps: alpha=1, b=0, w=0 -> S unchanged.
+            alpha = mx.concatenate([alpha, mx.ones((B_, pad_len, H), dtype=mx.float32)], axis=1)
+            b = mx.pad(b, [(0, 0), (0, pad_len), (0, 0)])
+            w = mx.pad(w, [(0, 0), (0, pad_len), (0, 0)])
+            if seg is not None:
+                seg = mx.concatenate([seg, mx.full((B_, pad_len), -1, dtype=seg.dtype)], axis=1)
+
+        L_pad = L + pad_len
+        n_chunks = L_pad // Q
+        # Transpose to (B, H, n_chunks, Q, ...)
+        q_c = q.reshape(B_, n_chunks, Q, H, D).transpose(0, 3, 1, 2, 4)
+        k_c = k.reshape(B_, n_chunks, Q, H, D).transpose(0, 3, 1, 2, 4)
+        v_c = v_bar.reshape(B_, n_chunks, Q, H, D).transpose(0, 3, 1, 2, 4)
+        g_c = mx.log(mx.clip(alpha, 1e-6, 1.0)).reshape(B_, n_chunks, Q, H).transpose(0, 3, 1, 2)
+        b_c = b.reshape(B_, n_chunks, Q, H).transpose(0, 3, 1, 2)
+        w_c = w.reshape(B_, n_chunks, Q, H).transpose(0, 3, 1, 2)
+
+        idx_q = mx.arange(Q)
+        tril_strict = idx_q[:, None] > idx_q[None, :]        # (Q, Q)
+        tril_inc = idx_q[:, None] >= idx_q[None, :]          # (Q, Q)
+
+        if seg is None:
+            Gamma = mx.cumsum(g_c, axis=-1)                  # (B, H, C, Q)
+            decay_diff = Gamma[..., :, None] - Gamma[..., None, :]
+            exp_diff_strict = mx.where(tril_strict, mx.exp(mx.clip(decay_diff, -60.0, 0.0)), 0.0)
+            exp_diff_inc = mx.where(tril_inc, mx.exp(mx.clip(decay_diff, -60.0, 0.0)), 0.0)
+            kk = mx.matmul(k_c, k_c.transpose(0, 1, 2, 4, 3))    # (B, H, C, Q, Q)
+            M = (b_c[..., :, None] * exp_diff_strict) * kk
+            T = _invert_unit_lower_tri(M)                        # (B, H, C, Q, Q)
+            exp_Gamma = mx.exp(Gamma)                            # (B, H, C, Q)
+            Uv_all = mx.matmul(T, w_c[..., :, None] * v_c)       # (B, H, C, Q, D)
+            Wk_all = mx.matmul(T, (b_c * exp_Gamma)[..., :, None] * k_c)
+            qk = mx.matmul(q_c, k_c.transpose(0, 1, 2, 4, 3))
+            A_all = qk * exp_diff_inc                            # (B, H, C, Q, Q)
+            end_decay = mx.exp(mx.clip(Gamma[..., -1:] - Gamma, -60.0, 0.0))
+            k_end = k_c * end_decay[..., :, None]                # (B, H, C, Q, D)
+            q_scaled = q_c * exp_Gamma[..., :, None]             # (B, H, C, Q, D)
+            chunk_decay = mx.exp(Gamma[..., -1])                 # (B, H, C)
+
+            S = mx.zeros((B_, H, D, D), dtype=mx.float32)
+            ys = []
+            for c_idx in range(n_chunks):
+                U = Uv_all[:, :, c_idx] - mx.matmul(Wk_all[:, :, c_idx], S)
+                y_c = mx.matmul(q_scaled[:, :, c_idx], S) + mx.matmul(A_all[:, :, c_idx], U)
+                ys.append(y_c)
+                S = (
+                    chunk_decay[:, :, c_idx][..., None, None] * S
+                    + mx.matmul(k_end[:, :, c_idx].transpose(0, 1, 3, 2), U)
+                )
+            y_out = mx.stack(ys, axis=2)                         # (B, H, C, Q, D)
+        else:
+            seg_c = seg.reshape(B_, n_chunks, Q)                 # (B, C, Q)
+            same_seg = seg_c[:, :, :, None] == seg_c[:, :, None, :]  # (B, C, Q, Q)
+            mask_strict = (same_seg & tril_strict)[:, None]      # (B, 1, C, Q, Q)
+            mask_inc = (same_seg & tril_inc)[:, None]            # (B, 1, C, Q, Q)
+            Gamma = mx.matmul(mask_inc.astype(mx.float32), g_c[..., :, None])[..., 0]
+            decay_diff = Gamma[..., :, None] - Gamma[..., None, :]
+            exp_diff_strict = mx.where(mask_strict, mx.exp(mx.clip(decay_diff, -60.0, 0.0)), 0.0)
+            exp_diff_inc = mx.where(mask_inc, mx.exp(mx.clip(decay_diff, -60.0, 0.0)), 0.0)
+            kk = mx.matmul(k_c, k_c.transpose(0, 1, 2, 4, 3))
+            M = (b_c[..., :, None] * exp_diff_strict) * kk
+            T = _invert_unit_lower_tri(M)
+            Uv_all = mx.matmul(T, w_c[..., :, None] * v_c)
+            qk = mx.matmul(q_c, k_c.transpose(0, 1, 2, 4, 3))
+            A_all = qk * exp_diff_inc
+            end_same = (seg_c == seg_c[:, :, -1:])[:, None].astype(mx.float32)
+            end_decay = mx.exp(mx.clip(Gamma[..., -1:] - Gamma, -60.0, 0.0)) * end_same
+            k_end = k_c * end_decay[..., :, None]
+
+            S = mx.zeros((B_, H, D, D), dtype=mx.float32)
+            prev_last_seg = mx.full((B_,), -2, dtype=seg.dtype)
+            ys = []
+            for c_idx in range(n_chunks):
+                sc = seg_c[:, c_idx]                             # (B, Q)
+                cont = (sc == prev_last_seg[:, None])[:, None, :].astype(mx.float32)  # (B, 1, Q)
+                exp_Gamma_in = mx.exp(Gamma[:, :, c_idx]) * cont
+                Wk = mx.matmul(T[:, :, c_idx], (b_c[:, :, c_idx] * exp_Gamma_in)[..., :, None] * k_c[:, :, c_idx])
+                U = Uv_all[:, :, c_idx] - mx.matmul(Wk, S)
+                y_c = mx.matmul(q_c[:, :, c_idx] * exp_Gamma_in[..., :, None], S) + mx.matmul(A_all[:, :, c_idx], U)
+                ys.append(y_c)
+                S = (
+                    exp_Gamma_in[..., -1][..., None, None] * S
+                    + mx.matmul(k_end[:, :, c_idx].transpose(0, 1, 3, 2), U)
+                )
+                prev_last_seg = sc[:, -1]
+            y_out = mx.stack(ys, axis=2)
+
+        y_out = y_out.transpose(0, 2, 3, 1, 4).reshape(B_, L_pad, H, D)[:, :L]
+        return y_out, S
+
+    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False):
+        if return_state and seg_ids is not None:
+            raise NotImplementedError("GDN2Block.forward_prefill does not support seg_ids")
+        B_, L, _ = x.shape
+        H, D = self.n_heads, self.head_dim
+        cd = _DTYPES[self.config.precision]
+        xn = self.norm(x)
+
+        qkv_pre = _linear(self.qkv_proj, xn, cd)                 # (B, L, 3*d_gdn)
+        g_gate = _linear(self.g_proj, xn, cd)                    # (B, L, d_gdn)
+        alpha = mx.sigmoid(_f32(_linear(self.alpha_proj, xn, cd)))
+        b = 2.0 * mx.sigmoid(_f32(_linear(self.b_proj, xn, cd)))
+        w = 2.0 * mx.sigmoid(_f32(_linear(self.w_proj, xn, cd)))
+        gamma = mx.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
+
+        seg = mx.array(seg_ids) if seg_ids is not None else None
+        if seg is None:
+            qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+        else:
+            qkv_conv = self._conv_seq_seg(qkv_pre, cd, seg)
+        qkv = _f32(_silu(qkv_conv))
+        q, k, v = mx.split(qkv, 3, axis=-1)
+        q = q.reshape(B_, L, H, D)
+        k = k.reshape(B_, L, H, D)
+        v = v.reshape(B_, L, H, D)
+
+        # Per-head L2 normalization on q, k (spectral stability of delta-rule).
+        q = q / mx.sqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6)
+        k = k / mx.sqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+
+        if self.use_rope:
+            if seg is None:
+                pos = mx.broadcast_to(mx.arange(L, dtype=mx.int32)[None, :], (B_, L))
+            else:
+                idx = mx.broadcast_to(mx.arange(L, dtype=mx.int32)[None, :], (B_, L))
+                is_start = mx.concatenate(
+                    [mx.ones((B_, 1), dtype=mx.bool_), seg[:, 1:] != seg[:, :-1]], axis=1
+                )
+                doc_start = mx.cummax(mx.where(is_start, idx, 0), axis=1)
+                pos = idx - doc_start
+            cos, sin = _gdn2_rope_cos_sin_batched(pos, D)        # (B, L, D)
+            cos = cos[:, :, None, :]
+            sin = sin[:, :, None, :]
+            q = q * cos + _rotate_half(q) * sin
+            k = k * cos + _rotate_half(k) * sin
+
+        if self.use_trapezoidal:
+            v_prev = mx.pad(v[:, :-1], [(0, 0), (1, 0), (0, 0), (0, 0)])
+            if seg is not None:
+                same_prev = mx.concatenate(
+                    [mx.zeros((B_, 1), dtype=mx.bool_), seg[:, 1:] == seg[:, :-1]], axis=1
+                )
+                v_prev = v_prev * same_prev[:, :, None, None].astype(mx.float32)
+            v_bar = (1.0 - gamma[..., None]) * v + gamma[..., None] * v_prev
+        else:
+            v_bar = v
+
+        y, S_last = self._chunkwise_scan(q, k, v_bar, alpha, b, w, seg=seg)
+        y = self.out_norm(y).reshape(B_, L, self.d_gdn)
+        y = _cast(y, cd) * _silu(g_gate)
+        out = x + _linear(self.out_proj, y, cd)
+        if not return_state:
+            return out
+        conv_state = _conv_window(qkv_pre, self.conv_width)
+        prev_v_state = v[:, -1] if self.use_trapezoidal else mx.zeros((B_, 0), dtype=mx.float32)
+        pos_state = mx.full((B_,), L, dtype=mx.int32)
+        return out, (conv_state, S_last, prev_v_state, pos_state)
+
+    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
+        return self._run_seq(x, seg_ids, return_state=False)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+        return self._run_seq(x, seg_ids, return_state=True)
+
+    def step(self, x: Array, state: State, *, reset_mask: Array = None) -> Tuple[Array, State]:
+        conv_state, S_state, prev_v, pos_offset = state
+        B_ = x.shape[0]
+        H, D = self.n_heads, self.head_dim
+        cd = _DTYPES[self.config.precision]
+
+        if reset_mask is not None:
+            rm = mx.array(reset_mask, dtype=mx.bool_).reshape(B_)
+            conv_state = mx.where(rm[:, None, None], mx.zeros_like(conv_state), conv_state)
+            S_state = mx.where(rm[:, None, None, None], mx.zeros_like(S_state), S_state)
+            if self.use_trapezoidal:
+                prev_v = mx.where(rm[:, None, None], mx.zeros_like(prev_v), prev_v)
+            pos_offset = mx.where(rm, mx.zeros_like(pos_offset), pos_offset)
+
+        xn = self.norm(x)
+        qkv_pre = _linear(self.qkv_proj, xn, cd)                 # (B, 3*d_gdn)
+        g_gate = _linear(self.g_proj, xn, cd)                    # (B, d_gdn)
+        alpha = mx.sigmoid(_f32(_linear(self.alpha_proj, xn, cd)))   # (B, H)
+        b = 2.0 * mx.sigmoid(_f32(_linear(self.b_proj, xn, cd)))     # (B, H)
+        w = 2.0 * mx.sigmoid(_f32(_linear(self.w_proj, xn, cd)))     # (B, H)
+        gamma = mx.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
+
+        window = mx.concatenate([conv_state, qkv_pre[:, None, :]], axis=1)  # (B, K, 3*d_gdn)
+        wk = self.conv.weight[:, :, 0].T                                    # (K, 3*d_gdn)
+        conv_out = (mx.sum(window.astype(cd) * wk.astype(cd)[None], axis=1)
+                    + self.conv.bias.astype(cd))
+        qkv = _f32(_silu(conv_out))
+        q, k, v = mx.split(qkv, 3, axis=-1)
+        q = q.reshape(B_, H, D)
+        k = k.reshape(B_, H, D)
+        v = v.reshape(B_, H, D)
+
+        q = q / mx.sqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6)
+        k = k / mx.sqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+
+        if self.use_rope:
+            cos, sin = _gdn2_rope_cos_sin_batched(pos_offset, D)  # (B, D)
+            cos = cos[:, None, :]
+            sin = sin[:, None, :]
+            q = q * cos + _rotate_half(q) * sin
+            k = k * cos + _rotate_half(k) * sin
+
+        if self.use_trapezoidal:
+            v_bar = (1.0 - gamma[..., None]) * v + gamma[..., None] * prev_v
+            new_prev_v = v
+        else:
+            v_bar = v
+            new_prev_v = prev_v
+
+        S_hat = alpha[..., None, None] * _f32(S_state)            # (B, H, D, D)
+        # S_hat^T @ k -> (B, H, D)
+        Sk = mx.sum(S_hat * k[..., :, None], axis=-2)
+        u = w[..., None] * v_bar - b[..., None] * Sk              # (B, H, D)
+        S_new = S_hat + k[..., :, None] * u[..., None, :]         # (B, H, D, D)
+        y = mx.sum(S_new * q[..., :, None], axis=-2)              # (B, H, D)
+
+        y = self.out_norm(y).reshape(B_, self.d_gdn)
+        y = _cast(y, cd) * _silu(g_gate)
+        out = x + _linear(self.out_proj, y, cd)
+        return out, (window[:, 1:], S_new, new_prev_v, pos_offset + 1)
+
+
 def _softmax_lastdim(scores: Array) -> Array:
     scores = scores - mx.max(scores, axis=-1, keepdims=True)
     w = mx.exp(scores)
@@ -1606,6 +1988,8 @@ class MLXMambaModel(ModelInterface, nn.Module):
             return AttentionBlock(config)
         if config.is_moe_layer(i):
             return MoEBlock(config)
+        if config.recurrent_mixer == "gdn2":
+            return GDN2Block(config)
         return MambaBlock(config)
 
     def _head(self, h: Array) -> Array:
@@ -1766,7 +2150,10 @@ class MLXMambaModel(ModelInterface, nn.Module):
         if not self._use_engram:
             new_state = []
             for layer, st in zip(self.layers, state):
-                h, st2 = layer.step(h, st)
+                if isinstance(layer, GDN2Block):
+                    h, st2 = layer.step(h, st, reset_mask=reset_mask)
+                else:
+                    h, st2 = layer.step(h, st)
                 new_state.append(st2)
             h_norm = self.norm_f(h)
             logits = self._head(h_norm)
@@ -1786,7 +2173,10 @@ class MLXMambaModel(ModelInterface, nn.Module):
                     h, engram_idx_list, engram_convs[e_idx], reset_mask=reset_mask
                 )
                 new_engram_convs.append(est)
-            h, st2 = layer.step(h, st)
+            if isinstance(layer, GDN2Block):
+                h, st2 = layer.step(h, st, reset_mask=reset_mask)
+            else:
+                h, st2 = layer.step(h, st)
             new_layer_states.append(st2)
         h_norm = self.norm_f(h)
         logits = self._head(h_norm)
@@ -1917,7 +2307,7 @@ class MLXMambaModel(ModelInterface, nn.Module):
             # The defect is upstream and unfixed; see
             # `docs/design/14-inference-engine.md` §"MLX 0.32.0 buffer reuse (#298)".
             mx.eval(h)
-            if not self.config.is_attention_layer(i) and not self.config.is_moe_layer(i):
+            if isinstance(layer, MambaBlock):
                 m = layer.mixing_matrix(h).mean(axis=1)    # head-average -> (B,L,L)
                 out.append((i, m))
             h = layer_fn(h)
@@ -1990,7 +2380,18 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 return (z, z)
             if c.is_moe_layer(i):
                 z = mx.zeros((batch_size, 0))     # MoE FFN is stateless; placeholder pair
-                return (z, z)                     # (keeps clone_state's (a, b) unpack valid)
+                return (z, z)                     # (keeps tuple structure valid)
+            if c.recurrent_mixer == "gdn2":
+                Hg, Dg, dg = c.gdn_n_heads_resolved, c.gdn_head_dim, c.gdn_d_inner
+                conv_s = mx.zeros((batch_size, c.gdn_conv_width - 1, 3 * dg), dtype=mx.float32)
+                S_s = mx.zeros((batch_size, Hg, Dg, Dg), dtype=mx.float32)
+                prev_v = (
+                    mx.zeros((batch_size, Hg, Dg), dtype=mx.float32)
+                    if c.gdn_use_trapezoidal
+                    else mx.zeros((batch_size, 0), dtype=mx.float32)
+                )
+                pos_s = mx.zeros((batch_size,), dtype=mx.int32)
+                return (conv_s, S_s, prev_v, pos_s)
             return (mx.zeros((batch_size, k - 1, di)), mx.zeros((batch_size, H, P, N)))
         layer_states = [layer_state(i) for i in range(self.config.n_layers)]
         if not self._use_engram:
@@ -2015,8 +2416,8 @@ class MLXMambaModel(ModelInterface, nn.Module):
         # an independent snapshot: later `step`s allocate new arrays rather than mutate.
         if self._use_engram:
             layer_states, engram_hist, engram_convs = state
-            return ([(conv, ssm) for (conv, ssm) in layer_states], engram_hist, list(engram_convs))
-        return [(conv, ssm) for (conv, ssm) in state]
+            return ([tuple(st) for st in layer_states], engram_hist, list(engram_convs))
+        return [tuple(st) for st in state]
 
     def save(self, path: str) -> None:
         from ..train.checkpoint import save_weights

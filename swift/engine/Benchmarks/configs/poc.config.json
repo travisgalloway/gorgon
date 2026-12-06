@@ -54,6 +54,12 @@
   "engram_table_size": 262139,
   "engram_conv_width": 4,
   "engram_lr_scale": 4.0,
+  "recurrent_mixer": "mamba2",
+  "gdn_n_heads": null,
+  "gdn_head_dim": 64,
+  "gdn_use_rope_phase": true,
+  "gdn_use_trapezoidal": true,
+  "gdn_conv_width": 4,
   "dt_min": 0.001,
   "dt_max": 0.1,
   "dt_init_floor": 0.0001
