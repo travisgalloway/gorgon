@@ -353,7 +353,9 @@ def test_curriculum_payload_carries_stage_seq_len_and_cumulative_tokens(tmp_path
     assert [p["tokens"] for p in steps] == [
         32, 64, 96, 128, 160, 192, 224, 256, 288, 320]
     assert result["tokens_seen"] == 4 * 32 + 6 * 32
-    assert set(result) == {"step", "data_state", "tokens_seen"}
+    assert set(result) == {"step", "data_state", "tokens_seen", "stopped_early", "stop_reason"}
+    assert result["stopped_early"] is False
+    assert result["stop_reason"] is None
     assert result["step"] == curriculum.total_steps
 
 

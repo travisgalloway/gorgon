@@ -177,6 +177,8 @@ def build_replay_loader_factory(
     *,
     seed: int = 0,
     shuffle: bool = True,
+    dp_rank: int = 0,
+    dp_size: int = 1,
 ) -> Callable[[int, int], Any]:
     """Construct a loader factory `(seq_len, batch_size) -> ReplayLoader` for replay data.
 
@@ -190,7 +192,8 @@ def build_replay_loader_factory(
         for domain, shards in sorted(domain_shards.items()):
             for shard_path in shards:
                 loaders.append(PackedLoader(shard_path, seq_len=seq_len, batch_size=batch_size,
-                                            shuffle=shuffle, seed=seed))
+                                            shuffle=shuffle, seed=seed,
+                                            dp_rank=dp_rank, dp_size=dp_size))
         return ReplayLoader(loaders, seed=seed)
 
     return factory

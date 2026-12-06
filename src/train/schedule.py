@@ -82,6 +82,7 @@ class WSDSchedule:
     total_steps: int
     decay_steps: int
     min_lr_ratio: float = 0.1  # floor as a fraction of base_lr; never 0
+    decay_shape: str = "sqrt"  # "sqrt" (1 - sqrt(p)) or "cosine" (0.5 * (1 + cos(pi * p)))
 
     def __post_init__(self) -> None:
         # Fail fast on misconfiguration that would yield negative/increasing LRs.
@@ -97,6 +98,10 @@ class WSDSchedule:
             raise ValueError("warmup_steps + decay_steps must be <= total_steps")
         if not 0 < self.min_lr_ratio <= 1:
             raise ValueError("min_lr_ratio must be in (0, 1]")
+        if self.decay_shape not in ("sqrt", "cosine"):
+            raise ValueError(
+                f"unknown decay_shape {self.decay_shape!r} (expected 'sqrt' or 'cosine')"
+            )
 
     @property
     def decay_start(self) -> int:
@@ -124,9 +129,12 @@ class WSDSchedule:
             # Stable plateau at base_lr, between warmup and the decay window.
             return self.base_lr
 
-        # 1-sqrt decay from base_lr down to floor (WSD standard; cheap re-decay).
+        # Decay from base_lr down to floor: 1-sqrt (WSD default) or cosine (#432).
         progress = min(1.0, (step - self.decay_start) / max(1, self.decay_steps))
-        factor = 1.0 - math.sqrt(progress)
+        if self.decay_shape == "cosine":
+            factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+        else:
+            factor = 1.0 - math.sqrt(progress)
         return floor + (self.base_lr - floor) * factor
 
 
@@ -134,12 +142,16 @@ def make_schedule(cfg) -> Schedule:
     """Build a schedule from a duck-typed config (e.g. `TrainConfig`).
 
     Reads only `lr_schedule`, `base_lr`, `warmup_steps`, `total_steps`, and (for
-    WSD) `decay_frac`; does not import `TrainConfig` to avoid a circular import
-    (`loop.py` imports from this module).
+    WSD) `decay_frac` and `decay_shape`; does not import `TrainConfig` to avoid a
+    circular import (`loop.py` imports from this module).
     """
     if cfg.lr_schedule == "cosine":
         return CosineSchedule(cfg.base_lr, cfg.warmup_steps, cfg.total_steps)
     if cfg.lr_schedule == "wsd":
         decay_steps = max(1, int(round(cfg.decay_frac * cfg.total_steps)))
-        return WSDSchedule(cfg.base_lr, cfg.warmup_steps, cfg.total_steps, decay_steps)
+        decay_shape = getattr(cfg, "decay_shape", "sqrt")
+        return WSDSchedule(
+            cfg.base_lr, cfg.warmup_steps, cfg.total_steps, decay_steps,
+            decay_shape=decay_shape,
+        )
     raise ValueError(f"unknown lr_schedule {cfg.lr_schedule!r} (expected 'cosine' or 'wsd')")

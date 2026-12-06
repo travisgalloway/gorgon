@@ -42,6 +42,8 @@ class TrainConfig:
     seed: int = 0
     lr_schedule: str = "cosine"
     decay_frac: float = 0.2
+    decay_shape: str = "sqrt"  # #432: "sqrt" (WSD default) or "cosine"
+    freeze_router_bias_at_decay: bool = False  # #430/#223: freeze MoE bias updates during WSD decay
     moe_diag_every: int = 0  # #217: steps between MoE routing diagnostic passes, 0 = off.
     decay_replay_ratio: float = 0.0  # #364: WSD decay-phase replay ratio (0.0 = off)
     replay_data_dir: Optional[str] = None  # #364: directory with replay shards
@@ -88,6 +90,8 @@ def train(
     replay_loader_factory: Optional[Callable[[int, int], Any]] = None,
     start_data_state: Optional[dict] = None,
     ignore_data_state: bool = False,
+    balancer: Optional[Any] = None,
+    stop_guard: Optional[Any] = None,
 ) -> dict:
     """Run the training loop. `train_step` and the optimizer live in the backend.
 
@@ -159,6 +163,8 @@ def train(
     t0 = time.perf_counter()
     tokens_since_log = 0
     last_stage = None
+    stopped_early = False
+    stop_reason: Optional[str] = None
 
     while step < cfg.total_steps:
         stage = curriculum.stage_at(step)
@@ -172,6 +178,10 @@ def train(
                  "seq_len": stage.seq_len, "batch_size": stage.batch_size,
                  "tokens_per_step": stage.tokens_per_step(cfg.grad_accum)})
         last_stage = stage.index
+
+        if balancer is not None and cfg.freeze_router_bias_at_decay:
+            phase = schedule.phase_at(step) if hasattr(schedule, "phase_at") else None
+            balancer.frozen = (cfg.lr_schedule == "wsd" and phase == "decay")
 
         micro = list(islice(stream, cfg.grad_accum))
         if not micro:
@@ -199,16 +209,36 @@ def train(
             if moe_diag and cfg.moe_diag_every and step % cfg.moe_diag_every == 0:
                 payload.update(moe_diag(model))
             log(payload)
+            if stop_guard is not None:
+                stop_guard.heartbeat(step=step + 1, tokens_seen=tokens_seen, status="running")
             t0 = time.perf_counter()
             tokens_since_log = 0
 
         step += 1
+        saved_this_step = False
         if on_checkpoint and step % cfg.ckpt_every == 0:
             # Fired after the increment, when the stream has consumed exactly
             # step*grad_accum micro-batches — i.e. it is positioned at the START of
             # step `step`, matching the `step` written into the same bundle.
             on_checkpoint(step, stream.state_dict())
+            saved_this_step = True
+        if stop_guard is not None and stop_guard.should_stop():
+            stopped_early = True
+            stop_reason = stop_guard.stop_reason
+            if on_checkpoint and not saved_this_step:
+                on_checkpoint(step, stream.state_dict())
+            stop_guard.heartbeat(step=step, tokens_seen=tokens_seen, status="preempted")
+            break
         if step >= cfg.total_steps:
             break
 
-    return {"step": step, "data_state": stream.state_dict(), "tokens_seen": tokens_seen}
+    if stop_guard is not None and not stopped_early:
+        stop_guard.heartbeat(step=step, tokens_seen=tokens_seen, status="completed")
+
+    return {
+        "step": step,
+        "data_state": stream.state_dict(),
+        "tokens_seen": tokens_seen,
+        "stopped_early": stopped_early,
+        "stop_reason": stop_reason,
+    }

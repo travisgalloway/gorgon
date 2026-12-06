@@ -210,3 +210,57 @@ def test_store_save_leaves_no_temp_files(tmp_path):
     stray = [p.name for p in (tmp_path / "resume" / "slot-a").iterdir()
              if p.name.endswith((".tmp", ".swap")) or p.name.startswith(".tmp-")]
     assert stray == [], f"unexpected temp files: {stray}"
+
+
+def test_packed_loader_dp_rank_sharding_disjoint_and_resumable(tmp_path):
+    """#430: DP-sharded PackedLoader yields disjoint chunks whose union covers the dataset."""
+    from src.data.loader import PackedLoader
+    from src.data.pack import pack_ids
+
+    # 12 chunks of stride (seq_len + 1) = 9 -> 108 tokens, each chunk uniquely identifiable
+    seq_len = 8
+    stride = seq_len + 1
+    n_chunks = 12
+    tokens = np.arange(n_chunks * stride, dtype=np.uint16)
+    bin_path = tmp_path / "train.bin"
+    pack_ids(tokens, bin_path)
+
+    full = PackedLoader(bin_path, seq_len=seq_len, batch_size=2, shuffle=True, seed=42)
+    r0 = PackedLoader(bin_path, seq_len=seq_len, batch_size=2, shuffle=True, seed=42, dp_rank=0, dp_size=2)
+    r1 = PackedLoader(bin_path, seq_len=seq_len, batch_size=2, shuffle=True, seed=42, dp_rank=1, dp_size=2)
+
+    assert len(full) == 6
+    assert len(r0) == 3
+    assert len(r1) == 3
+
+    full_starts = {int(row[0]) for x, _ in full.epoch(reseed=42) for row in x}
+    r0_batches = list(r0.epoch(reseed=42))
+    r1_batches = list(r1.epoch(reseed=42))
+    r0_starts = {int(row[0]) for x, _ in r0_batches for row in x}
+    r1_starts = {int(row[0]) for x, _ in r1_batches for row in x}
+
+    assert r0_starts.isdisjoint(r1_starts)
+    assert r0_starts | r1_starts == full_starts
+
+    # skip_batches on DP rank matches tail of full epoch for that rank
+    r1_resumed = list(r1.epoch(reseed=42, skip_batches=1))
+    assert len(r1_resumed) == len(r1_batches) - 1
+    for (ax, ay), (bx, by) in zip(r1_batches[1:], r1_resumed):
+        assert np.array_equal(ax, bx)
+        assert np.array_equal(ay, by)
+
+    with pytest.raises(ValueError, match="dp_size"):
+        PackedLoader(bin_path, seq_len=seq_len, batch_size=2, dp_size=0)
+    with pytest.raises(ValueError, match="dp_rank"):
+        PackedLoader(bin_path, seq_len=seq_len, batch_size=2, dp_rank=2, dp_size=2)
+
+    # Non-divisible n_chunks=11 with dp_size=2: equal epoch length and disjoint across 2 epochs
+    odd_bin = tmp_path / "odd.bin"
+    pack_ids(np.arange(11 * stride, dtype=np.uint16), odd_bin)
+    o0 = PackedLoader(odd_bin, seq_len=seq_len, batch_size=2, shuffle=True, seed=9, dp_rank=0, dp_size=2)
+    o1 = PackedLoader(odd_bin, seq_len=seq_len, batch_size=2, shuffle=True, seed=9, dp_rank=1, dp_size=2)
+    assert len(o0) == len(o1) == 2
+    for ep in range(2):
+        s0 = {int(row[0]) for x, _ in o0.epoch(reseed=9 + ep) for row in x}
+        s1 = {int(row[0]) for x, _ in o1.epoch(reseed=9 + ep) for row in x}
+        assert s0.isdisjoint(s1)
