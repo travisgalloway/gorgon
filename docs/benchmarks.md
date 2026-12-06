@@ -135,6 +135,31 @@ Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX
 - The fused decode kernels (`fused_conv_step` + `fused_ssm_recurrence`) deliver a consistent **+8.9% to +18.8% decode throughput gain** and **4.2%–12.4% lower peak memory** across both `poc-small.yaml` and `code-small-dense.yaml`, exceeding the `≥ 5%` retention threshold with fp32 `~1e-4` parity.
 - Note: the fused chunked prefill kernel (`fused_chunked_ssd_scan`) is currently slower than MLX's native matmul-based einsums on M1 Pro at `L <= 1024` (and includes first-call Metal JIT overhead at `L = 512`), whereas decode and peak memory are clear wins. `MONICA_DISABLE_METAL_FAST=1` remains available for A/B regression checks.
 
+### Phase-Rotated Trapezoidal GDN-2 (Option C) vs Mamba-2 A/B gate (`#464`)
+
+Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX `0.32.2`) via `.venv/bin/python scripts/eval_gdn2_ablation.py --mode all` (`docs/design/22-gdn2-phase-hybrid.md` §5).
+
+#### Apple Silicon throughput & state footprint (`config/code-small-dense.yaml`, `bf16`, 56 layers)
+
+`mamba2` (`232.1M` params, fused Metal decode enabled) vs `gdn2` (`209.9M` params, `gdn_n_heads=12`, `gdn_head_dim=64`, `gdn_use_rope_phase=true`, `gdn_use_trapezoidal=true`, unfused pure-MLX scan):
+
+| Context Length | Mamba-2 Prefill (tok/s) | GDN-2 Prefill (tok/s) | Mamba-2 Decode (tok/s) | GDN-2 Decode (tok/s) | GDN-2 / Mamba-2 Decode | Mamba-2 State (MB) | GDN-2 State (MB) | Provenance |
+|---|---|---|---|---|---|---|---|---|
+| 512 | 3,289.6 | 2,454.0 | 49.46 | 41.02 | 82.93% | 16.734 | 17.654 | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| 1024 | 3,126.0 | 2,629.8 | 49.94 | 40.11 | 80.32% | 27.234 | 28.154 | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+| 2048 | 2,912.5 | 2,506.0 | 46.63 | 38.09 | 81.69% | 48.234 | 49.154 | **developer Apple Silicon** (M1 Pro, MLX 0.32.2) |
+
+#### Matched-budget training & recall ablation (`config/toy-hybrid.yaml`, 50 steps, `seq_len=256`, offline TypeScript corpus)
+
+| Arm | Params | Val BPB (held-out TS) | `code_recall` Top-1 | `code_recall` MRR | `code_recall` Tok Acc | `code_needle` Tok Acc | `code_needle` Exact |
+|---|---|---|---|---|---|---|---|
+| `mamba2` | 109,232 | **2.1976** | 0.6667 | 0.8333 | 0.7778 | 0.0417 | 0.0000 |
+| `gdn2` | 93,000 | 2.4973 (+0.2997) | **1.0000** | **1.0000** (+0.1667) | **0.9333** | 0.0069 | 0.0000 |
+
+**Decision (#464): FREEZE MVP ON MAMBA-2 (`recurrent_mixer: "mamba2"` remains default); RETAIN `recurrent_mixer: "gdn2"` as a verified Option C research backbone.**
+- **Why Mamba-2 stays the MVP default:** Unfused pure-MLX GDN-2 achieves **81.69%** of fused-Metal Mamba-2 decode throughput at `L=2048` (below the `≥ 85%` local decode speed floor in `docs/design/22-gdn2-phase-hybrid.md` §5) and trails on small-budget held-out BPB (`+0.2997`).
+- **Why GDN-2 is retained:** GDN-2 passes all fp32 conformance gates (`forward == step`, `prefill == decode`, `reset_mask`, `seg_ids`, portable `safetensors` round-trip), keeps constant $O(1)$ recurrent state footprint (+0.92 MB over Mamba-2 across 33 layers), and demonstrates a clear associative-recall gain (`code_recall` MRR `1.000` vs `0.833`). Re-evaluating GDN-2 for post-MVP promotion requires a fused Metal decode kernel and a full-scale CUDA GPU training run on real packed TypeScript shards at 8k–64k context.
+
 ## Scale MoE pretraining runs (M12: #222 small MoE, #223 Large A)
 
 Training throughput targets and cloud execution modeling for the scale MoE milestones.

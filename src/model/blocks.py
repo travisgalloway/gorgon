@@ -232,6 +232,15 @@ class MambaConfig:
     engram_conv_width: int = 4                  # causal depthwise conv kernel width (0 disables)
     engram_lr_scale: float = 4.0                # 3x-5x base AdamW LR for sparse engram_tables
 
+    # --- Phase-Rotated Trapezoidal GDN-2 recurrent mixer (#464, Option C) ---
+    # "mamba2" (default, byte-identical to pre-#464) | "gdn2" (Gated DeltaNet-2).
+    recurrent_mixer: str = "mamba2"
+    gdn_n_heads: Optional[int] = None           # None -> max(1, d_model // gdn_head_dim)
+    gdn_head_dim: int = 64                      # per-head d_k = d_v = D (state is D x D)
+    gdn_use_rope_phase: bool = True             # RoPE phase rotation on L2-normed q, k
+    gdn_use_trapezoidal: bool = True            # 2-tap trapezoidal write blend on v
+    gdn_conv_width: int = 4                     # short causal depthwise conv on (q, k, v)
+
     def __post_init__(self):
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
@@ -363,6 +372,33 @@ class MambaConfig:
         conv = (d_model + d_model * (self.engram_conv_width + 1)) if self.engram_conv_width > 0 else 0
         return tables + proj + norms + conv
 
+    # --- GDN-2 derived params (#464) ---
+    @property
+    def gdn_n_heads_resolved(self) -> int:
+        if self.gdn_n_heads is not None:
+            return int(self.gdn_n_heads)
+        return max(1, self.d_model // self.gdn_head_dim)
+
+    @property
+    def gdn_d_inner(self) -> int:
+        return self.gdn_n_heads_resolved * self.gdn_head_dim
+
+    def _gdn2_layer_params(self) -> int:
+        d_model = self.d_model
+        H = self.gdn_n_heads_resolved
+        D = self.gdn_head_dim
+        d_gdn = H * D
+        n_scalar_gates = 4 if self.gdn_use_trapezoidal else 3   # alpha, b, w (+ gamma)
+        return (
+            d_model                                             # pre-block RMSNorm
+            + 3 * d_gdn * d_model                               # qkv_proj (bias-free)
+            + d_gdn * d_model                                   # g_proj (bias-free)
+            + n_scalar_gates * (H * d_model + H)                # alpha/b/w/(gamma) proj + bias
+            + 3 * d_gdn * (self.gdn_conv_width + 1)             # depthwise conv weight + bias
+            + D                                                 # per-head out_norm (RMSNorm)
+            + d_gdn * d_model                                   # out_proj (bias-free)
+        )
+
     def parameter_breakdown(self) -> dict:
         """Closed-form trainable-parameter count, broken out by named term.
 
@@ -385,7 +421,7 @@ class MambaConfig:
         dt_rank = self.dt_rank_resolved
         N = self.d_state
 
-        per_layer = (
+        mamba_per_layer = (
             d_model                                  # pre-block RMSNorm weight
             + 2 * d_inner * d_model                  # in_proj
             + d_inner * (self.d_conv + 1)            # depthwise conv weight + bias
@@ -394,6 +430,7 @@ class MambaConfig:
             + 2 * n_heads                            # A_log + D (scalar per head)
             + d_inner * d_model                      # out_proj
         )
+        per_layer = self._gdn2_layer_params() if self.recurrent_mixer == "gdn2" else mamba_per_layer
 
         n_attn = self.n_attention_layers
         n_moe = self.n_moe_layers
@@ -448,7 +485,7 @@ class MambaConfig:
                 self.d_model                      # norm_h
                 + self.d_model                    # norm_e
                 + 2 * self.d_model * self.d_model # proj
-                + per_layer                       # lightweight hybrid layer (Mamba)
+                + mamba_per_layer                 # lightweight hybrid layer (Mamba)
                 + self.d_model                    # norm_f
             )
             bd["mtp"] = self.mtp_depth * mtp_block_params
@@ -754,6 +791,33 @@ class MambaConfig:
             if (not isinstance(self.engram_lr_scale, (int, float)) or isinstance(self.engram_lr_scale, bool)
                     or not math.isfinite(self.engram_lr_scale) or self.engram_lr_scale <= 0.0):
                 raise ValueError(f"engram_lr_scale={self.engram_lr_scale} must be a finite float > 0.0")
+        if self.recurrent_mixer not in ("mamba2", "gdn2"):
+            raise ValueError(
+                f"unknown recurrent_mixer {self.recurrent_mixer!r} (expected 'mamba2' or 'gdn2')"
+            )
+        if self.recurrent_mixer == "gdn2":
+            if not isinstance(self.gdn_use_rope_phase, bool):
+                raise ValueError(
+                    f"gdn_use_rope_phase must be a bool, got {type(self.gdn_use_rope_phase).__name__}"
+                )
+            if not isinstance(self.gdn_use_trapezoidal, bool):
+                raise ValueError(
+                    f"gdn_use_trapezoidal must be a bool, got {type(self.gdn_use_trapezoidal).__name__}"
+                )
+            if (not isinstance(self.gdn_head_dim, int) or isinstance(self.gdn_head_dim, bool)
+                    or self.gdn_head_dim <= 0):
+                raise ValueError(f"gdn_head_dim={self.gdn_head_dim} must be a positive integer")
+            if self.gdn_use_rope_phase and self.gdn_head_dim % 2 != 0:
+                raise ValueError(
+                    f"gdn_head_dim={self.gdn_head_dim} must be even when gdn_use_rope_phase=True"
+                )
+            if self.gdn_n_heads is not None:
+                if (not isinstance(self.gdn_n_heads, int) or isinstance(self.gdn_n_heads, bool)
+                        or self.gdn_n_heads <= 0):
+                    raise ValueError(f"gdn_n_heads={self.gdn_n_heads} must be a positive integer or None")
+            if (not isinstance(self.gdn_conv_width, int) or isinstance(self.gdn_conv_width, bool)
+                    or self.gdn_conv_width < 1):
+                raise ValueError(f"gdn_conv_width={self.gdn_conv_width} must be an integer >= 1")
 
     def to_dict(self) -> dict:
         return asdict(self)
