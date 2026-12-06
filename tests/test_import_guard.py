@@ -96,6 +96,8 @@ PORTABLE_MODULES = [
     "src.train.critic_train",
     "src.train.schedule",
     "src.train.checkpoint",
+    "src.train.consolidate",
+    "src.train.preemption",
     "src.train.loss_scale",
     "src.train.moe_balance",
     "src.train.parallel",

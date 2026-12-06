@@ -139,5 +139,99 @@ def test_upload_dir_aborts_before_latest_on_payload_failure(tmp_path, monkeypatc
     assert not fs.exists(f"{root.rstrip('/')}/LATEST")
 
 
+def test_verify_shard_manifest_valid_missing_and_corrupted(tmp_path):
+    """#430: pack_sequences records SHA-256 digests and verify_shard_manifest catches corruption."""
+    from src.data.r2_sync import verify_shard_manifest
+    from src.data.shard import pack_sequences
+
+    shard_dir = tmp_path / "shards"
+    docs = [[1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]]
+    manifest = pack_sequences(docs, shard_dir, seq_len=8, shard_size_mb=1)
+    assert manifest["shards"][0]["sha256"]
+    assert manifest["shards"][0]["bounds_sha256"]
+    assert manifest["shards"][0]["size_bytes"] == 32
+
+    summary = verify_shard_manifest(shard_dir)
+    assert summary["n_shards"] == 1
+    assert summary["total_tokens"] == 16
+    assert summary["verified_checksums"] == 1
+
+    # Corrupt 1 byte in the .bin shard -> SHA-256 mismatch
+    bin_path = shard_dir / "part-00000.bin"
+    raw = bytearray(bin_path.read_bytes())
+    raw[0] ^= 0xFF
+    bin_path.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_shard_manifest(shard_dir)
+
+    # Delete the .bin shard -> FileNotFoundError
+    bin_path.unlink()
+    with pytest.raises(FileNotFoundError, match="Missing shard binary"):
+        verify_shard_manifest(shard_dir)
+
+
+def test_download_dir_if_exists_missing_vs_populated(tmp_path):
+    """#431: Fresh-pod startup returns [] on empty/missing remote prefix and downloads when present."""
+    from src.data.r2_sync import download_dir_if_exists
+
+    dst_empty = tmp_path / "empty_out"
+    assert download_dir_if_exists("memory://nonexistent-prefix-431", dst_empty) == []
+    assert not dst_empty.exists()
+
+    src = tmp_path / "src_ckpt"
+    src.mkdir()
+    (src / "LATEST").write_text("slot-a\n")
+    (src / "slot-a").mkdir()
+    (src / "slot-a" / "resume_meta.json").write_text('{"step": 5}')
+    upload_dir(src, "memory://populated-prefix-431")
+
+    dst_pop = tmp_path / "pop_out"
+    got = download_dir_if_exists("memory://populated-prefix-431", dst_pop)
+    assert len(got) == 2
+    assert (dst_pop / "LATEST").read_text() == "slot-a\n"
+
+
+def test_background_checkpoint_sync_coalesces_and_propagates_errors(tmp_path):
+    """#431: BackgroundCheckpointSync coalesces rapid submissions and propagates worker errors."""
+    import threading
+    from src.data.r2_sync import BackgroundCheckpointSync
+
+    gate = threading.Event()
+    started = threading.Event()
+    uploaded: list[str] = []
+
+    def slow_upload(local_dir, dst_uri):
+        uploaded.append(str(local_dir))
+        if len(uploaded) == 1:
+            started.set()
+            gate.wait(timeout=5.0)
+        return [dst_uri]
+
+    d1, d2, d3 = tmp_path / "s1", tmp_path / "s2", tmp_path / "s3"
+    for d in (d1, d2, d3):
+        d.mkdir()
+
+    with BackgroundCheckpointSync("memory://bg-coalesce", upload_fn=slow_upload) as sync:
+        sync.submit(d1)
+        assert started.wait(timeout=5.0)
+        # Submit d2 then d3 while d1 is still in flight -> d2 is coalesced away
+        sync.submit(d2)
+        sync.submit(d3)
+        gate.set()
+        sync.wait_idle()
+        assert sync.completed_uploads == 2
+
+    assert uploaded == [str(d1), str(d3)]
+
+    # Error propagation on close
+    def failing_upload(local_dir, dst_uri):
+        raise OSError("R2 503 transient failure")
+
+    sync_err = BackgroundCheckpointSync("memory://bg-err", upload_fn=failing_upload)
+    sync_err.submit(d1)
+    with pytest.raises(OSError, match="R2 503 transient failure"):
+        sync_err.close(drain=True)
+
+
 
 

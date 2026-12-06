@@ -22,7 +22,12 @@ class PackedLoader:
     def __init__(self, packed_path: Union[Path, str, Sequence[Union[Path, str]]],
                  seq_len: int, batch_size: int,
                  shuffle: bool = True, seed: int = 0, drop_last: bool = True,
-                 vocab_size: Optional[int] = None):
+                 vocab_size: Optional[int] = None,
+                 dp_rank: int = 0, dp_size: int = 1):
+        if dp_size < 1:
+            raise ValueError(f"dp_size must be >= 1, got {dp_size}")
+        if not (0 <= dp_rank < dp_size):
+            raise ValueError(f"dp_rank must be in [0, {dp_size}), got {dp_rank}")
         self.path = Path(packed_path) if isinstance(packed_path, (str, Path)) else [Path(p) for p in packed_path]
         self.data = open_packed(packed_path)
         self.n_tokens = int(self.data.shape[0])      # full packed token count (all tokens)
@@ -34,6 +39,8 @@ class PackedLoader:
         self.shuffle = shuffle
         self.drop_last = drop_last
         self.vocab_size = vocab_size
+        self.dp_rank = int(dp_rank)
+        self.dp_size = int(dp_size)
         self.rng = np.random.default_rng(seed)
 
         # Non-overlapping chunks of length seq_len+1 (extra token = shift target).
@@ -43,6 +50,14 @@ class PackedLoader:
             raise ValueError(
                 f"packed file {self.path} too small for one chunk: {self.data.shape[0]} tokens "
                 f"< stride {self.stride} (seq_len={self.seq_len} + 1)"
+            )
+        # Truncate to an even multiple of dp_size so every DP rank has identical epoch
+        # length and stays aligned on reseed boundaries across multi-epoch runs.
+        self.rank_chunks = self.n_chunks // self.dp_size
+        if self.rank_chunks == 0:
+            raise ValueError(
+                f"packed file {self.path} has only {self.n_chunks} chunk(s), "
+                f"too few for dp_size={self.dp_size} (each rank needs >= 1 chunk)"
             )
 
     def close(self) -> None:
@@ -57,8 +72,8 @@ class PackedLoader:
         return np.asarray(self.data[start: start + self.stride], dtype=np.int64)
 
     def __len__(self) -> int:
-        full = self.n_chunks // self.batch_size
-        return full if self.drop_last else (self.n_chunks + self.batch_size - 1) // self.batch_size
+        full = self.rank_chunks // self.batch_size
+        return full if self.drop_last else (self.rank_chunks + self.batch_size - 1) // self.batch_size
 
     def epoch(self, reseed: Optional[int] = None,
               skip_batches: int = 0) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -74,6 +89,9 @@ class PackedLoader:
         order = np.arange(self.n_chunks)
         if self.shuffle:
             self.rng.shuffle(order)
+        if self.dp_size > 1:
+            usable = self.rank_chunks * self.dp_size
+            order = order[:usable][self.dp_rank::self.dp_size]
         if skip_batches:
             order = order[skip_batches * self.batch_size:]
 

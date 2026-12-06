@@ -87,6 +87,7 @@ including 183 `tests/test_*.py` + `conftest.py` + 2 Swift native runners).
 | TRAIN-13 | `test_cuda_muon.py` | `test_cuda_muon.py` (`make_train_step` QK-clip) | none | Polar Express BF16 orthogonality vs NS-5, decoupled weight decay, Moonlight RMS scaling, `_record_qk_max` causal/`seg_ids`, MHA & MLA QK-clip trigger/no-op/disabled | CPU-torch gated in CI `cuda-cpu` |
 | TRAIN-14 | `test_moe_balance.py` | `test_cuda_moe_balance.py` | none | global-batch accumulation, distributed `load_reduce` hook, `sign` byte-identity, `quantile` & `pid` skewed-domain balancing + PID `state_dict` round-trip | driver checkpoint/resume restores `bias` from portable weights; PID `integral`/`prev_error` warm-start from zero on resume |
 | TRAIN-15 | `test_upcycle.py` | none | none | `--drop-reinit-frac 0.0` byte-identity, same-seed determinism, routed-expert symmetry breaking, shared-expert preservation, bounds validation | none |
+| TRAIN-16 | `test_r2_sync.py`, `test_checkpoint.py`, `test_preemption_and_consolidation.py` | `test_preemption_and_consolidation.py` (simulated SIGTERM + R2 restore + cross-backend consolidation) | none | DP-rank shard disjointness/resume, SHA-256 manifest verification, WSD cosine decay + router-bias freeze, coalescing async R2 sync + error propagation, SIGTERM/budget preemption guard, strict `check_weight_keys` consolidation | real multi-GPU 50B–70B CUDA run on RunPod/R2 not executed in CI (`‡`) |
 
 ## Post-training
 

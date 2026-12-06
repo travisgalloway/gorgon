@@ -1,28 +1,16 @@
-"""FSDP2 + expert-parallel `torchrun` entry point (#271) — the CUDA-only twin of
-`scripts/train.py`, for a distributed run.
+"""FSDP2 + expert-parallel `torchrun` entry point (#271, #430, #431) — the CUDA-only twin
+of `scripts/train.py`, for production multi-GPU distributed pretraining.
 
     torchrun --standalone --nproc_per_node=N scripts/train_dist.py \\
-        --config config/toy-moe-dist.yaml --data <fresh toy split> --ep-size E \\
-        --out runs/toy-moe-dist --total-steps 20
+        --config config/code-large-a.yaml --data data/shards --ep-size E \\
+        --out runs/mvp --total-tokens 50_000_000_000 \\
+        --lr-schedule wsd --decay-frac 0.2 --decay-shape cosine \\
+        --freeze-router-bias-at-decay \\
+        --r2-ckpt-uri s3://monica-training/ckpt/mvp
 
 `N` ranks split into `dp_size = N // ep_size` data-parallel FSDP2 replicas, each an
 `ep_size`-way expert-parallel shard (`ParallelConfig`, `src/train/parallel.py`).
 `ep_size` must divide both `N` and the config's `n_experts`.
-
-Deliberately a SEPARATE script from `scripts/train.py`, not a `--distributed` flag
-bolted onto it: `scripts/train.py`'s single-GPU path stays byte-identical (it never
-imports `torch.distributed`), and this script owns the process-group lifecycle
-(`init_distributed`/`shutdown`) end to end. It constructs the model directly via
-`CUDAMambaModel(cfg, ep_size=..., ep_rank=...)` rather than going through
-`src.model.backend.get_backend`'s single-rank factory closures, which have no notion of
-a process group or an EP shard.
-
-CUDA-only in practice (see `.claude/plans/issue-271.md`'s host-constraint note): this
-module imports `torch` and the CUDA backend directly at module scope, matching
-`cuda_backend.py`/`cuda_train_step.py`'s own seam placement — it is NOT meant to be
-imported on an MLX host. It runs on CPU/gloo too (every `[GLOO-SIM]` test in
-`tests/test_cuda_distributed.py`, and this script's own manual `--nproc_per_node=2` CPU
-check), which is what makes the mechanism provable without a GPU.
 """
 
 from __future__ import annotations
@@ -35,7 +23,12 @@ def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, default=Path("config/toy-moe-dist.yaml"))
-    ap.add_argument("--data", type=Path, required=True, help="dir with train.bin/val.bin")
+    ap.add_argument("--data", type=Path, required=True,
+                    help="dir with train.bin/val.bin or sharded manifest.json/part-*.bin")
+    ap.add_argument("--data-uri", type=str, default=None,
+                    help="optional remote fsspec/R2 URI to bootstrap --data on rank 0 if empty")
+    ap.add_argument("--verify-manifest", action="store_true",
+                    help="verify shard manifest.json SHA-256 checksums on rank 0 before training")
     ap.add_argument("--out", type=Path, default=Path("runs/dist"))
     ap.add_argument("--ep-size", type=int, default=1,
                     help="expert-parallel degree; must divide both --nproc_per_node "
@@ -47,26 +40,59 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--base-lr", type=float, default=3e-4)
     ap.add_argument("--warmup-steps", type=int, default=None)
+    ap.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="cosine")
+    ap.add_argument("--decay-frac", type=float, default=0.2,
+                    help="WSD: fraction of total_steps spent decaying")
+    ap.add_argument("--decay-shape", choices=("sqrt", "cosine"), default="sqrt",
+                    help="WSD decay curve shape ('sqrt' default or 'cosine' per #432)")
+    ap.add_argument("--decay-replay-ratio", type=float, default=0.0,
+                    help="WSD decay-phase general-knowledge replay ratio (0.0 = off)")
+    ap.add_argument("--replay-data-dir", type=Path, default=None,
+                    help="directory with general-knowledge replay shards")
+    ap.add_argument("--freeze-router-bias-at-decay", action="store_true",
+                    help="freeze MoE Load-Free Balancing bias updates during WSD decay phase")
+    ap.add_argument("--curriculum", type=str, default=None,
+                    help="length curriculum (#216): 'until_frac:seq_len[:batch_size],...'")
+    ap.add_argument("--ignore-data-state", action="store_true",
+                    help="discard saved dataloader position on resume (escape hatch)")
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--log-every", type=int, default=1)
     ap.add_argument("--eval-every", type=int, default=0,
-                    help="0 disables periodic val eval (default here, unlike "
-                         "scripts/train.py — a toy distributed smoke run cares about "
-                         "'did it train and checkpoint', not a val curve)")
+                    help="0 disables periodic val eval")
     ap.add_argument("--ckpt-every", type=int, default=10)
     ap.add_argument("--reshard-after-forward", action="store_true",
                     help="ZeRO-3-equivalent (default: ZeRO-2, keep params materialized "
                          "after forward — see cuda_distributed.wrap_backbone)")
     ap.add_argument("--resume", type=Path, default=None)
+    ap.add_argument("--init", type=Path, default=None,
+                    help="portable base weights (.safetensors) to initialize from (ignored on resume)")
+    ap.add_argument("--r2-ckpt-uri", type=str, default=None,
+                    help="remote fsspec/R2 URI for startup checkpoint restore and async background sync")
+    ap.add_argument("--heartbeat-file", type=Path, default=None,
+                    help="lifecycle heartbeat JSON path (default: <out>/heartbeat.json)")
+    ap.add_argument("--max-budget-usd", type=float, default=None,
+                    help="optional cumulative USD budget ceiling for cooperative stop + checkpoint")
+    ap.add_argument("--hourly-rate-usd", type=float, default=0.0,
+                    help="instance hourly USD rate used to estimate spend against --max-budget-usd")
+    ap.add_argument("--max-runtime-seconds", type=float, default=None,
+                    help="optional wall-clock runtime ceiling in seconds")
     ap.add_argument("--seed", type=int, default=0)
     return ap.parse_args()
+
+
+def _resolve_train_data_path(data_dir: Path) -> Path:
+    """Resolve either monolithic `<data>/train.bin` or sharded `<data>` directory."""
+    monolithic = data_dir / "train.bin"
+    if monolithic.is_file():
+        return monolithic
+    return data_dir
 
 
 def main() -> None:
     args = _parse_args()
 
-    import numpy as np
     import torch
+    import torch.distributed as dist
 
     from src.model.blocks import load_config
     from src.model.cuda_backend import CUDAMambaModel
@@ -78,22 +104,85 @@ def main() -> None:
         gather_portable_state_dict, save_resume_dcp, load_resume_dcp, has_resume_dcp,
     )
     from src.data.loader import PackedLoader
+    from src.data.r2_sync import (
+        BackgroundCheckpointSync,
+        download_dir_if_exists,
+        verify_shard_manifest,
+    )
     from src.train.parallel import ParallelConfig
     from src.train.moe_balance import attach_balancer, balancer_for_config
+    from src.train.curriculum import build_curriculum
+    from src.train.replay import build_replay_loader_factory
     from src.train.loop import TrainConfig, train
     from src.train.logging import JsonlLogger
-    from src.train.checkpoint import CheckpointStore, save_weights
+    from src.train.checkpoint import (
+        CheckpointStore,
+        check_weight_keys,
+        load_weights_dict,
+        save_weights,
+    )
+    from src.train.preemption import PreemptionGuard
 
     init_distributed()
     rank, world_size = get_rank(), get_world_size()
+    bg_sync: BackgroundCheckpointSync | None = None
+    had_error = False
+
+    def _dist_flag_any(local_flag: bool) -> bool:
+        if world_size <= 1 or not dist.is_initialized():
+            return local_flag
+        reduce_dev = "cuda" if dist.get_backend() == "nccl" else "cpu"
+        flag = torch.tensor([1 if local_flag else 0], dtype=torch.int32, device=reduce_dev)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(int(flag.item()) > 0)
+
     try:
         cfg = load_config(str(args.config))
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
                               n_experts=cfg.n_experts if cfg.n_moe_layers else None)
+        dp_rank = rank // pcfg.ep_size
+
+        out = args.out
+        if is_primary():
+            out.mkdir(parents=True, exist_ok=True)
+            if args.data_uri and (not args.data.exists() or not any(args.data.iterdir())):
+                got = download_dir_if_exists(args.data_uri, args.data)
+                print(f"[data] bootstrapped {len(got)} file(s) from {args.data_uri} -> {args.data}")
+            if args.verify_manifest:
+                summary = verify_shard_manifest(args.data)
+                print(
+                    f"[data] verified {summary['n_shards']} shard(s), "
+                    f"{summary['total_tokens']:,} tokens, "
+                    f"{summary['verified_checksums']} sha256 checksum(s)"
+                )
+        barrier()
+
+        resume_root = str(args.resume) if args.resume is not None else str(out / "resume")
+        if is_primary() and args.r2_ckpt_uri and not has_resume_dcp(resume_root):
+            restored = download_dir_if_exists(args.r2_ckpt_uri, resume_root)
+            if restored:
+                print(f"[resume] pulled {len(restored)} file(s) from {args.r2_ckpt_uri} -> {resume_root}")
+        barrier()
 
         torch.manual_seed(args.seed)   # identical seed on every rank: same init pre-shard
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = CUDAMambaModel(cfg, device=device, ep_size=pcfg.ep_size, ep_rank=rank % pcfg.ep_size)
+
+        resuming = has_resume_dcp(resume_root)
+        if args.init is not None:
+            if resuming:
+                if is_primary():
+                    print(f"[init] ignoring --init {args.init}: active resume bundle at {resume_root}")
+            else:
+                init_sd = load_weights_dict(str(args.init))
+                local_expected = model._portable_state_dict()
+                if pcfg.ep_size > 1:
+                    init_sd = {k: v for k, v in init_sd.items()
+                               if k in local_expected or k.startswith("moe_route_bias.")}
+                check_weight_keys(init_sd, local_expected, where=f"--init:{args.init}")
+                model._load_portable(init_sd)
+                if is_primary():
+                    print(f"[init] loaded portable base weights from {args.init}")
 
         mesh = build_mesh(dp_size=pcfg.dp_size, ep_size=pcfg.ep_size)
         wrap_backbone(model, mesh["dp"], reshard_after_forward=args.reshard_after_forward)
@@ -101,13 +190,38 @@ def main() -> None:
             model.set_ep_group(ep_group(mesh))
 
         base_lr = args.base_lr
-        muon_params, adam_params = [], []
+
+        def _adamw_groups(named_params):
+            regular, engram_params = [], []
+            for name, p in named_params:
+                if name.startswith("engram_blocks."):
+                    engram_params.append(p)
+                else:
+                    regular.append(p)
+            if not engram_params:
+                return [{"params": regular, "lr": base_lr}]
+            lr_scale = float(getattr(cfg, "engram_lr_scale", 5.0))
+            groups = []
+            if regular:
+                groups.append({"params": regular, "lr": base_lr})
+            groups.append({
+                "params": engram_params,
+                "lr": base_lr * lr_scale,
+                "weight_decay": 0.0,
+                "engram_lr_scale": lr_scale,
+            })
+            return groups
+
         if cfg.optimizer == "muon":
             from src.model.blocks import is_muon_param
+            muon_params, adam_named = [], []
             for name, p in model.named_parameters():
-                (muon_params if is_muon_param(name, p.ndim) else adam_params).append(p)
+                if is_muon_param(name, p.ndim):
+                    muon_params.append(p)
+                else:
+                    adam_named.append((name, p))
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
-            adam = torch.optim.AdamW(adam_params, lr=base_lr) if adam_params else None
+            adam = torch.optim.AdamW(_adamw_groups(adam_named), lr=base_lr) if adam_named else None
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
                          momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
                          weight_decay=cfg.muon_weight_decay,
@@ -115,17 +229,50 @@ def main() -> None:
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:
-            opt = torch.optim.AdamW(model.parameters(), lr=base_lr)
+            opt = torch.optim.AdamW(_adamw_groups(model.named_parameters()), lr=base_lr)
 
         balancer = balancer_for_config(cfg)
         load_reduce = make_load_reduce_fn() if world_size > 1 else None
         train_step = make_train_step(model, opt, grad_clip=args.grad_clip,
                                      balancer=balancer, load_reduce=load_reduce)
 
-        train_path = args.data / "train.bin"
-        train_loader = PackedLoader(train_path, cfg.seq_len, args.batch_size,
-                                    shuffle=True, seed=args.seed)
-        val_loader = None
+        train_path = _resolve_train_data_path(args.data)
+
+        def loader_factory(seq_len: int, batch_size: int) -> PackedLoader:
+            return PackedLoader(
+                train_path, seq_len, batch_size,
+                shuffle=True, seed=args.seed,
+                dp_rank=dp_rank, dp_size=pcfg.dp_size,
+            )
+
+        curriculum = None
+        if args.curriculum:
+            per_dp_tokens = (
+                max(1, args.total_tokens // pcfg.dp_size)
+                if args.total_tokens is not None else None
+            )
+            curriculum = build_curriculum(
+                args.curriculum, base_seq_len=cfg.seq_len, base_batch_size=args.batch_size,
+                grad_accum=args.grad_accum, total_tokens=per_dp_tokens,
+                total_steps=args.total_steps,
+            )
+            total_steps = curriculum.total_steps
+            train_loader = loader_factory(curriculum.stages[0].seq_len, curriculum.stages[0].batch_size)
+        else:
+            train_loader = loader_factory(cfg.seq_len, args.batch_size)
+            global_tokens_per_step = args.batch_size * cfg.seq_len * args.grad_accum * pcfg.dp_size
+            total_steps = (args.total_steps if args.total_steps is not None
+                           else max(1, args.total_tokens // global_tokens_per_step))
+
+        replay_loader_factory = None
+        if args.replay_data_dir is not None:
+            replay_loader_factory = build_replay_loader_factory(
+                args.replay_data_dir,
+                seed=args.seed,
+                dp_rank=dp_rank,
+                dp_size=pcfg.dp_size,
+            )
+
         val_eval = None
         if args.eval_every:
             from src.eval.val_loss import evaluate
@@ -134,60 +281,118 @@ def main() -> None:
             np_to = lambda a: a.detach().to("cpu").numpy()   # noqa: E731
             val_eval = lambda m: evaluate(m, val_loader, to_numpy=np_to)   # noqa: E731
 
-        total_steps = (args.total_steps if args.total_steps is not None
-                       else max(1, args.total_tokens // (args.batch_size * cfg.seq_len
-                                                          * args.grad_accum)))
         warmup = args.warmup_steps if args.warmup_steps is not None else max(1, total_steps // 100)
-
-        out = args.out
-        if is_primary():
-            out.mkdir(parents=True, exist_ok=True)
-        barrier()
-        resume_root = str(args.resume) if args.resume is not None else str(out / "resume")
         store = CheckpointStore(resume_root)
 
         start_step = 0
-        if has_resume_dcp(resume_root):
+        start_data_state = None
+        if resuming:
             meta = load_resume_dcp(model, opt, resume_root, ep_size=pcfg.ep_size)
             start_step = int(meta["step"])
+            start_data_state = meta.get("data_state")
             if is_primary():
                 print(f"[resume] from step {start_step} (world_size={world_size}, "
                      f"ep_size={pcfg.ep_size})")
         attach_balancer(balancer, model)
 
+        if is_primary() and args.r2_ckpt_uri:
+            bg_sync = BackgroundCheckpointSync(args.r2_ckpt_uri)
+
         logger = JsonlLogger(str(out / "metrics.jsonl"), append=(start_step > 0)) \
             if is_primary() else (lambda payload: None)
 
         def on_checkpoint(step: int, data_state=None) -> None:
-            save_resume_dcp(model, opt, resume_root, step=step, world_size=world_size,
-                            ep_size=pcfg.ep_size)
+            sync_err: BaseException | None = None
+            if bg_sync is not None:
+                # Ensure no in-flight background upload is reading the inactive slot before save.
+                try:
+                    bg_sync.wait_idle()
+                except BaseException as exc:  # noqa: BLE001
+                    sync_err = exc
+            if _dist_flag_any(sync_err is not None):
+                if sync_err is not None:
+                    raise sync_err
+                raise RuntimeError("Rank 0 background checkpoint sync failed before checkpointing")
+            barrier()
+            save_resume_dcp(
+                model, opt, resume_root, step=step, world_size=world_size,
+                ep_size=pcfg.ep_size, extra={"data_state": data_state},
+            )
             sd = gather_portable_state_dict(model, ep_process_group=(
                 ep_group(mesh) if pcfg.ep_size > 1 else None))
-            store.save(step=step, loss_scale_state=None,
-                      weights_serializer=lambda p: save_weights(sd, p, config=cfg),
-                      optimizer_serializer=lambda p: None,   # optimizer state lives in DCP above
-                      is_primary=is_primary(), barrier=barrier, rank=rank)
+            store.save(
+                step=step, loss_scale_state=None,
+                weights_serializer=lambda p: save_weights(sd, p, config=cfg),
+                optimizer_serializer=lambda p: None,   # optimizer state lives in DCP above
+                data_state=data_state,
+                is_primary=is_primary(), barrier=barrier, rank=rank,
+            )
+            if bg_sync is not None:
+                bg_sync.submit(resume_root)
 
-        tcfg = TrainConfig(total_steps=total_steps, base_lr=base_lr, warmup_steps=warmup,
-                           grad_accum=args.grad_accum, grad_clip=args.grad_clip,
-                           log_every=args.log_every, eval_every=(args.eval_every or total_steps + 1),
-                           ckpt_every=args.ckpt_every, out_dir=str(out), seed=args.seed)
+        hb_path = (args.heartbeat_file or (out / "heartbeat.json")) if is_primary() else None
+        tcfg = TrainConfig(
+            total_steps=total_steps, base_lr=base_lr, warmup_steps=warmup,
+            grad_accum=args.grad_accum, grad_clip=args.grad_clip,
+            log_every=args.log_every, eval_every=(args.eval_every or total_steps + 1),
+            ckpt_every=args.ckpt_every, out_dir=str(out), seed=args.seed,
+            lr_schedule=args.lr_schedule, decay_frac=args.decay_frac,
+            decay_shape=args.decay_shape,
+            freeze_router_bias_at_decay=args.freeze_router_bias_at_decay,
+            decay_replay_ratio=args.decay_replay_ratio,
+            replay_data_dir=str(args.replay_data_dir) if args.replay_data_dir is not None else None,
+        )
 
         if is_primary():
             print(f"[dist] world_size={world_size} dp_size={pcfg.dp_size} "
-                 f"ep_size={pcfg.ep_size} rank={rank} total_steps={total_steps}")
+                  f"ep_size={pcfg.ep_size} rank={rank} total_steps={total_steps} "
+                  f"schedule={args.lr_schedule}({args.decay_shape})")
 
-        result = train(model, train_loader, tcfg, train_step, val_eval=val_eval,
-                       logger=logger, on_checkpoint=on_checkpoint, start_step=start_step)
+        with PreemptionGuard(
+            heartbeat_path=hb_path,
+            max_budget_usd=args.max_budget_usd,
+            hourly_rate_usd=args.hourly_rate_usd,
+            max_runtime_seconds=args.max_runtime_seconds,
+            distributed_reduce=_dist_flag_any,
+        ) as stop_guard:
+            result = train(
+                model, train_loader, tcfg, train_step, val_eval=val_eval,
+                logger=logger, on_checkpoint=on_checkpoint, start_step=start_step,
+                curriculum=curriculum,
+                loader_factory=loader_factory if curriculum is not None else None,
+                replay_loader_factory=replay_loader_factory,
+                start_data_state=start_data_state,
+                ignore_data_state=args.ignore_data_state,
+                balancer=balancer,
+                stop_guard=stop_guard,
+            )
 
-        if total_steps % tcfg.ckpt_every != 0:
-            on_checkpoint(total_steps, result.get("data_state"))
+        final_step = int(result["step"])
+        if not result.get("stopped_early") and final_step % tcfg.ckpt_every != 0:
+            on_checkpoint(final_step, result.get("data_state"))
         if is_primary():
-            print(f"[done] step={total_steps} tokens={result['tokens_seen']} "
-                 f"metrics={out / 'metrics.jsonl'}")
+            status = f"preempted({result.get('stop_reason')})" if result.get("stopped_early") else "done"
+            print(f"[{status}] step={final_step} tokens={result['tokens_seen']} "
+                  f"metrics={out / 'metrics.jsonl'}")
+    except BaseException:
+        had_error = True
+        raise
     finally:
-        barrier()
-        shutdown()
+        try:
+            close_err: BaseException | None = None
+            if bg_sync is not None:
+                try:
+                    bg_sync.close(drain=not had_error, raise_on_error=not had_error)
+                except BaseException as exc:  # noqa: BLE001
+                    close_err = exc
+            if not had_error:
+                if _dist_flag_any(close_err is not None):
+                    if close_err is not None:
+                        raise close_err
+                    raise RuntimeError("Rank 0 final background checkpoint sync failed")
+                barrier()
+        finally:
+            shutdown()
 
 
 if __name__ == "__main__":
