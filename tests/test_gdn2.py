@@ -117,10 +117,17 @@ def test_muon_param_taxonomy_for_gdn2():
 # --------------------------------------------------------------------------- #
 # 2. MLX backend conformance (parameter count, parity, reset_mask, seg_ids)
 # --------------------------------------------------------------------------- #
+def _require_mlx_backend():
+    if os.environ.get("MONICA_REQUIRE_BOTH_BACKENDS") == "1":
+        return get_backend("mlx")
+    pytest.importorskip("mlx")
+    return get_backend("mlx")
+
+
 @pytest.mark.parametrize("use_trap", [True, False])
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_mlx_gdn2_parameter_breakdown_exact(use_trap, hybrid):
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     cfg = _make_gdn2_cfg(
         n_layers=4,
         gdn_use_trapezoidal=use_trap,
@@ -139,7 +146,7 @@ def test_mlx_gdn2_parameter_breakdown_exact(use_trap, hybrid):
 @pytest.mark.parametrize("use_trap", [True, False])
 @pytest.mark.parametrize("seq_len", [5, 16, 21])
 def test_mlx_gdn2_forward_step_and_prefill_decode_parity(use_rope, use_trap, seq_len):
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     backend.seed(42)
     cfg = _make_gdn2_cfg(
         n_layers=2,
@@ -160,7 +167,7 @@ def test_mlx_gdn2_forward_step_and_prefill_decode_parity(use_rope, use_trap, seq
 
 
 def test_mlx_gdn2_hybrid_parity():
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     backend.seed(7)
     cfg = _make_gdn2_cfg(
         n_layers=4,
@@ -179,7 +186,7 @@ def test_mlx_gdn2_hybrid_parity():
 
 @pytest.mark.parametrize("doc_lens", [[8, 8], [5, 7, 6]])
 def test_mlx_gdn2_doc_boundary_isolation(doc_lens):
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     backend.seed(11)
     cfg = _make_gdn2_cfg(n_layers=2, chunk_size=8, gdn_use_rope_phase=True, gdn_use_trapezoidal=True)
     model = backend.model_cls(cfg)
@@ -202,7 +209,7 @@ def test_mlx_gdn2_doc_boundary_isolation(doc_lens):
 
 
 def test_mlx_gdn2_step_reset_mask_and_clone_state():
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     backend.seed(19)
     cfg = _make_gdn2_cfg(n_layers=2, chunk_size=8, gdn_use_rope_phase=True, gdn_use_trapezoidal=True)
     model = backend.model_cls(cfg)
@@ -235,7 +242,7 @@ def test_mlx_gdn2_step_reset_mask_and_clone_state():
 
 
 def test_mlx_gdn2_conv_width_1_and_prefill_seg_ids_guard():
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     backend.seed(29)
     cfg = _make_gdn2_cfg(n_layers=2, gdn_conv_width=1, chunk_size=8)
     model = backend.model_cls(cfg)
@@ -252,7 +259,7 @@ def test_mlx_gdn2_conv_width_1_and_prefill_seg_ids_guard():
 
 
 def test_mlx_gdn2_portable_checkpoint_roundtrip_and_train_step(tmp_path: Path):
-    backend = get_backend("mlx")
+    backend = _require_mlx_backend()
     backend.seed(23)
     cfg = _make_gdn2_cfg(n_layers=2, chunk_size=8)
     model = backend.model_cls(cfg)
@@ -290,7 +297,7 @@ def _require_cuda_backend():
 
 def test_cuda_gdn2_conformance_and_mlx_parity(tmp_path: Path):
     cuda = _require_cuda_backend()
-    mlx = get_backend("mlx")
+    mlx = _require_mlx_backend()
 
     cfg = _make_gdn2_cfg(
         n_layers=3,
