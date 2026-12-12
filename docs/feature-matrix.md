@@ -107,7 +107,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | POST-2 | A person can run DPO | done | done | done | n/a | Shipped | — | design/11 |
 | POST-3 | A person can run GRPO/RLVR against a verifier reward | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439 | design/11 |
 | POST-4 | A person can generate on-policy preference pairs | done | done | n/a | n/a | Shipped | — | design/11 |
-| POST-5 | A person can train RLVR with GSPO sequence-level ratios and DAPO dynamic sampling | none | none | none | n/a | Planned | #460 | design/21 |
+| POST-5 | A person can train RLVR with GSPO (`3e-4 / 4e-4`), SAPO soft gating, Rollout Routing Replay (R3) + FP32 router guard, train-vs-rollout KL telemetry, and DAPO dynamic sampling | done | done | done | n/a | Shipped | #460, #488 | design/21, design/24 |
 
 ## Serving
 
@@ -192,7 +192,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | AGENT-2 | A person can run staged context compaction (soft elision, hard summarization) on a long agent session | done | n/a | n/a | n/a | Shipped | #350 | design/17 |
 | AGENT-3 | A person can run the agent loop under deterministic safety gates (read-before-write, post-edit diagnostics, workspace containment) | done | n/a | n/a | n/a | Shipped | #351 | design/17 |
 | AGENT-4 | A person can drive the agent loop with capability-adaptive planning scaffolding | done | n/a | n/a | n/a | Shipped | #352 | design/17 |
-| AGENT-5 | A person can execute agent tools and RLVR verifiers inside a containerized sandbox | done | n/a | n/a | n/a | Shipped | #353 | design/18 |
+| AGENT-5 | A person can execute agent tools and RLVR verifiers inside a containerized sandbox with read-only test-harness mounting outside the writable workspace | done | n/a | n/a | n/a | Shipped | #353, #488 | design/18, design/24 |
 | AGENT-6 | A person can give the agent loop native web tools (web_search, fetch_web_page) with SSRF guards | done | n/a | n/a | n/a | Shipped | #366, #367, #368 | design/17 |
 | AGENT-7 | A person can run an autonomous coding-agent benchmark harness (POC and MVP runs) ‡ | done | n/a | n/a | n/a | Shipped | #371 | design/17 |
 

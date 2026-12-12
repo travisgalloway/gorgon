@@ -34,7 +34,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 
-from src.train.grpo import (advantage_stats, compute_kl_penalty, group_advantages,
+from src.train.grpo import (DEFAULT_GSPO_EPS_HIGH, DEFAULT_GSPO_EPS_LOW,
+                            DEFAULT_SAPO_TAU_NEG, DEFAULT_SAPO_TAU_POS,
+                            advantage_stats, align_rollout_routing_for_training,
+                            compute_kl_penalty, group_advantages,
                             is_zero_variance_group, kl_stats, reward_stats)
 from src.train.verifiers import (CppVerifier, KotlinVerifier, LspVerifier, MathVerifier,
                                  MemoizedVerifier, RustVerifier, SwiftVerifier,
@@ -44,11 +47,12 @@ from src.train.verifiers import (CppVerifier, KotlinVerifier, LspVerifier, MathV
                                  score_rollouts)
 
 
-def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None, *, pad_id: int = 0):
-    """Pad a group of (prompt_ids, gen_ids) rollouts into a GRPO/GSPO micro-batch
-    `(inputs, targets, mask, advantages)` (5-tuple with `ref_logp`, or 6-tuple with
-    `ref_logp` and `old_logp`); mask = 1 on the generated (completion) tokens so the
-    loss only credits what the model produced."""
+def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None,
+                     replay_routing=None, *, pad_id: int = 0):
+    """Pad a group of (prompt_ids, gen_ids) rollouts into a GRPO/GSPO/SAPO micro-batch
+    `(inputs, targets, mask, advantages)` (5-tuple with `ref_logp`, 6-tuple with
+    `ref_logp` and `old_logp`, or 7-tuple adding `replay_routing` for R3); mask = 1 on
+    the generated (completion) tokens so the loss only credits what the model produced."""
     fulls = [list(p) + list(g) for p, g in rollouts]
     glens = [len(g) for _, g in rollouts]
     L = max(len(f) for f in fulls)
@@ -61,6 +65,10 @@ def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None, *, pad_
     inputs, targets = full[:, :-1], full[:, 1:]
     mask = gen_mask[:, 1:]                              # target j is a gen token?
     adv_arr = np.asarray(advantages, dtype=np.float32)
+    if replay_routing is not None:
+        ref_arr = np.asarray(ref_logp, dtype=np.float32) if ref_logp is not None else None
+        old_arr = np.asarray(old_logp, dtype=np.float32) if old_logp is not None else None
+        return inputs, targets, mask, adv_arr, ref_arr, old_arr, replay_routing
     if old_logp is not None:
         ref_arr = np.asarray(ref_logp, dtype=np.float32) if ref_logp is not None else None
         return inputs, targets, mask, adv_arr, ref_arr, np.asarray(old_logp, dtype=np.float32)
@@ -130,16 +138,27 @@ def main() -> None:
     ap.add_argument("--kl-estimator", choices=("schulman", "log_ratio"), default="schulman",
                     help="estimator for KL divergence (default: schulman)")
     ap.add_argument("--use-gspo", action=argparse.BooleanOptionalAction, default=False,
-                    help="use GSPO sequence-level ratios + asymmetric clip-higher (#460)")
-    ap.add_argument("--gspo-eps-low", type=float, default=0.2,
-                    help="GSPO lower clipping epsilon (default: 0.2)")
-    ap.add_argument("--gspo-eps-high", type=float, default=0.28,
-                    help="GSPO upper clip-higher epsilon (default: 0.28)")
+                    help="use GSPO sequence-level ratios + asymmetric clip-higher (#460/#488)")
+    ap.add_argument("--gspo-eps-low", type=float, default=DEFAULT_GSPO_EPS_LOW,
+                    help=f"GSPO lower clipping epsilon (default: {DEFAULT_GSPO_EPS_LOW})")
+    ap.add_argument("--gspo-eps-high", type=float, default=DEFAULT_GSPO_EPS_HIGH,
+                    help=f"GSPO upper clip-higher epsilon (default: {DEFAULT_GSPO_EPS_HIGH})")
+    ap.add_argument("--use-sapo", action=argparse.BooleanOptionalAction, default=False,
+                    help="use SAPO smooth asymmetric soft-gated policy objective (#488)")
+    ap.add_argument("--sapo-tau-pos", type=float, default=DEFAULT_SAPO_TAU_POS,
+                    help=f"SAPO positive-advantage temperature (default: {DEFAULT_SAPO_TAU_POS})")
+    ap.add_argument("--sapo-tau-neg", type=float, default=DEFAULT_SAPO_TAU_NEG,
+                    help=f"SAPO negative-advantage temperature (default: {DEFAULT_SAPO_TAU_NEG})")
+    ap.add_argument("--use-r3", action=argparse.BooleanOptionalAction, default=False,
+                    help="enable Rollout Routing Replay (R3) for MoE RLVR stability (#488)")
     ap.add_argument("--dapo-filter", action=argparse.BooleanOptionalAction, default=False,
                     help="DAPO dynamic sampling: skip zero-variance rollout groups (#460)")
     ap.add_argument("--normalize-std", action=argparse.BooleanOptionalAction, default=True,
                     help="standardize group advantages by std (use --no-normalize-std for Dr. GRPO)")
     args = ap.parse_args()
+
+    if args.use_gspo and args.use_sapo:
+        ap.error("--use-gspo and --use-sapo are mutually exclusive")
 
     # Fail fast BEFORE any model load — an --reward lsp run with no toolchain
     # should not pay the checkpoint-load cost only to die on step 0's first reward.
@@ -272,7 +291,10 @@ def main() -> None:
                                             beta=args.beta, kl_estimator=args.kl_estimator,
                                             use_gspo=args.use_gspo,
                                             eps_low=args.gspo_eps_low,
-                                            eps_high=args.gspo_eps_high)
+                                            eps_high=args.gspo_eps_high,
+                                            use_sapo=args.use_sapo,
+                                            sapo_tau_pos=args.sapo_tau_pos,
+                                            sapo_tau_neg=args.sapo_tau_neg)
     attach_balancer(balancer, model)
 
     ref_model = None
@@ -501,8 +523,19 @@ def main() -> None:
                 "mean_adv": float(latest_adv_stat.get("mean_adv", 0.0)),
                 "mean_abs_adv": float(latest_adv_stat.get("mean_abs_adv", 0.0)),
                 "mean_kl": float(latest_mean_kl) if latest_mean_kl is not None else None,
+                "train_rollout_kl": (
+                    float(latest_metrics["train_rollout_kl"])
+                    if "train_rollout_kl" in latest_metrics
+                    else None
+                ),
                 "beta": args.beta,
                 "use_gspo": args.use_gspo,
+                "gspo_eps_low": args.gspo_eps_low,
+                "gspo_eps_high": args.gspo_eps_high,
+                "use_sapo": args.use_sapo,
+                "sapo_tau_pos": args.sapo_tau_pos,
+                "sapo_tau_neg": args.sapo_tau_neg,
+                "use_r3": args.use_r3,
                 "dapo_filter": args.dapo_filter,
                 "normalize_std": args.normalize_std,
                 "n_skipped_zero_var": n_skipped_zero_var,
@@ -533,32 +566,52 @@ def main() -> None:
             step_reward_fn = (partial(verifier.reward, prompt=prompt_text, **extra_kwargs)
                               if verifier is not None else reward_fn)
             # Batched rollout generation: parallel prefill + concurrent decode across group_size
+            r3_active = bool(
+                args.use_r3
+                and hasattr(model, "moe_blocks")
+                and model.moe_blocks()
+                and cfg.top_k < cfg.n_experts
+            )
+            recorded_routing = None
             p_batch = mx.repeat(mx.array([int(t) for t in prompt_ids])[None], args.group_size, axis=0)
-            logits, state = model.prefill(p_batch, last_only=True)
-            batched_gens = [[] for _ in range(args.group_size)]
-            finished = [False] * args.group_size
-            rngs = [np.random.default_rng(int(rng.integers(1 << 30))) for _ in range(args.group_size)]
+            if r3_active:
+                model.pop_moe_recorded_routing()
+                model.set_moe_routing_record(True)
+            try:
+                logits, state = model.prefill(p_batch, last_only=True)
+                batched_gens = [[] for _ in range(args.group_size)]
+                rollout_logp = np.zeros(args.group_size, dtype=np.float64)
+                finished = [False] * args.group_size
+                rngs = [np.random.default_rng(int(rng.integers(1 << 30))) for _ in range(args.group_size)]
 
-            logits_np = np_to(logits)
-            for _ in range(args.max_new_tokens):
-                next_tokens = []
-                all_done = True
-                for k in range(args.group_size):
-                    if finished[k]:
-                        next_tokens.append(eos or 0)
-                        continue
-                    tk = sample(logits_np[k], temperature=args.temperature, top_k=args.top_k, rng=rngs[k])
-                    batched_gens[k].append(tk)
-                    if (eos is not None and tk == eos) or (eos_set and tk in eos_set):
-                        finished[k] = True
-                        next_tokens.append(tk)
-                    else:
-                        all_done = False
-                        next_tokens.append(tk)
-                if all_done:
-                    break
-                logits, state = model.step(mx.array(next_tokens), state)
                 logits_np = np_to(logits)
+                for _ in range(args.max_new_tokens):
+                    next_tokens = []
+                    all_done = True
+                    for k in range(args.group_size):
+                        if finished[k]:
+                            next_tokens.append(eos or 0)
+                            continue
+                        row = np.asarray(logits_np[k], dtype=np.float64).reshape(-1)
+                        tk = sample(logits_np[k], temperature=args.temperature, top_k=args.top_k, rng=rngs[k])
+                        row_max = float(row.max())
+                        lse = row_max + float(np.log(np.exp(row - row_max).sum()))
+                        rollout_logp[k] += float(row[tk] - lse)
+                        batched_gens[k].append(tk)
+                        if (eos is not None and tk == eos) or (eos_set and tk in eos_set):
+                            finished[k] = True
+                            next_tokens.append(tk)
+                        else:
+                            all_done = False
+                            next_tokens.append(tk)
+                    if all_done:
+                        break
+                    logits, state = model.step(mx.array(next_tokens), state)
+                    logits_np = np_to(logits)
+            finally:
+                if r3_active:
+                    model.set_moe_routing_record(False)
+                    recorded_routing = model.pop_moe_recorded_routing()
 
             rollouts = [(prompt_ids, g or [eos or 0]) for g in batched_gens]
             ans_str = str(prob.get("answer") if prob.get("answer") is not None else prob.get("solution", ""))
@@ -579,20 +632,28 @@ def main() -> None:
             ref_logp = None
             old_logp = None
             mean_kl = None
+            replay_routing = None
+            mb_in, mb_tgt, mb_mask, _ = collate_rollouts(rollouts, adv)
+            if r3_active and recorded_routing:
+                replay_routing = align_rollout_routing_for_training(
+                    recorded_routing, seq_len=mb_in.shape[1], top_k=cfg.top_k
+                )
+            if args.use_gspo or args.use_sapo or args.use_r3:
+                old_logp = rollout_logp.astype(np.float32)
             if ref_model is not None:
                 from src.model.mlx_train_step import _masked_seq_logprob
-                mb_in, mb_tgt, mb_mask, _ = collate_rollouts(rollouts, adv)
-                ref_lp_arr = _masked_seq_logprob(ref_model, mb_in, mb_tgt, mb_mask)
-                ref_logp = np_to(ref_lp_arr)
                 pol_lp_arr = _masked_seq_logprob(model, mb_in, mb_tgt, mb_mask)
                 pol_logp = np_to(pol_lp_arr)
-                if args.use_gspo:
-                    old_logp = pol_logp
+                ref_lp_arr = _masked_seq_logprob(ref_model, mb_in, mb_tgt, mb_mask)
+                ref_logp = np_to(ref_lp_arr)
                 k_stat = kl_stats(pol_logp, ref_logp, estimator=args.kl_estimator)
                 mean_kl = k_stat["mean_kl"]
                 latest_mean_kl = mean_kl
 
-            mb = collate_rollouts(rollouts, adv, ref_logp=ref_logp, old_logp=old_logp)
+            mb = collate_rollouts(
+                rollouts, adv, ref_logp=ref_logp, old_logp=old_logp,
+                replay_routing=replay_routing,
+            )
             metrics = grpo_step(model, [mb], args.lr)
             latest_metrics = metrics
 

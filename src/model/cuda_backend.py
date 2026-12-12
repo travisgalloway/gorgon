@@ -1542,6 +1542,11 @@ class MoEBlock(nn.Module):
         # for the same reason as `_load_counts`: absent from `state_dict()`, moved by `.to()`.
         self.register_buffer("_entropy_sum", torch.zeros(()), persistent=False)
         self._n_routed = 0
+        # #488 Rollout Routing Replay (R3): record rollout topk_ids during prefill/step
+        # and replay them during training forward while keeping router softmax grads live.
+        self._record_routing: bool = False
+        self._recorded_routing: List[np.ndarray] = []
+        self._replay_topk_ids: Optional[Array] = None
 
     def set_route_bias(self, vec) -> None:
         """Set the per-expert selection bias (#213) — `vec` a `list[float]` of length
@@ -1580,6 +1585,41 @@ class MoEBlock(nn.Module):
         self._entropy_sum.zero_()
         self._n_routed = 0
         return {"load": load, "entropy": (total / n) if n else None, "n_tokens": int(n)}
+
+    def set_routing_record(self, flag: bool) -> None:
+        """Enable/disable recording of top_k expert indices during rollout (#488 R3)."""
+        self._record_routing = bool(flag)
+
+    def pop_recorded_routing(self) -> List[np.ndarray]:
+        """Return and clear recorded rollout top_k expert indices (`int32` numpy arrays)."""
+        recorded = self._recorded_routing
+        self._recorded_routing = []
+        return recorded
+
+    def set_replay_routing(self, topk_ids: Optional[np.ndarray]) -> None:
+        """Set or clear replayed top_k expert indices for training forward (#488 R3)."""
+        if topk_ids is None:
+            self._replay_topk_ids = None
+            return
+        arr = np.asarray(topk_ids, dtype=np.int64)
+        if arr.ndim < 1 or arr.shape[-1] != self.config.top_k:
+            raise ValueError(
+                f"replay topk_ids must end with top_k={self.config.top_k}; got shape {arr.shape}"
+            )
+        if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) >= self.config.n_experts):
+            raise ValueError(
+                f"replay topk_ids values must lie in [0, {self.config.n_experts}); "
+                f"got range [{int(arr.min())}, {int(arr.max())}]"
+            )
+        if arr.size > 0 and self.config.top_k > 1:
+            sorted_ids = np.sort(arr, axis=-1)
+            if np.any(sorted_ids[..., 1:] == sorted_ids[..., :-1]):
+                raise ValueError(
+                    "replay topk_ids must contain unique expert IDs per token"
+                )
+        self._replay_topk_ids = torch.as_tensor(
+            arr, dtype=torch.long, device=self.router.weight.device
+        )
 
     @contextlib.contextmanager
     def _fp8_ctx(self):
@@ -1743,7 +1783,9 @@ class MoEBlock(nn.Module):
     def _moe(self, xn: Array) -> Array:
         cd = _DTYPES[self.config.precision]
         E, k = self.config.n_experts, self.config.top_k
-        logits = _f32(_linear(self.router, xn, cd))          # (..., E) — route in fp32
+        # #488 FP32 router projection guard: promote both activations and router weights
+        # to fp32 BEFORE the linear matmul regardless of `config.precision` (bf16/fp16).
+        logits = F.linear(_f32(xn), _f32(self.router.weight))  # (..., E) — strictly fp32
         probs = F.softmax(logits, dim=-1)                    # UNBIASED — always the gate weight
 
         if self._count_loads:
@@ -1757,18 +1799,35 @@ class MoEBlock(nn.Module):
                 self._n_routed += int(probs.numel() // E)
 
         if k < E:                                             # keep EXACTLY top_k per token
-            # Loss-Free-Balancing (#213 D2): when active, rank by the BIASED selection
-            # score `logits + route_bias` (LOGIT space); the gate weight below stays
-            # `probs` (unbiased) regardless. Unbiased: rank by `probs`, NOT `logits` —
-            # softmax can collide two distinct fp32 logits into one prob, so the two
-            # tie-break differently; this must mirror `mlx_backend.py:694` literally.
-            sel = (logits + self._route_bias) if self._bias_active else probs
-            # `stable=True` is the WHOLE tie-break contract: verified to match MLX's
-            # `argsort(argsort(-x)) < k` double-argsort on every tested tie pattern.
-            # `torch.topk` is DISQUALIFIED — it diverges from that on ties (see the
-            # explicit negative test in tests/test_cuda_moe.py).
-            order = torch.argsort(-sel, dim=-1, stable=True)       # descending rank
-            topk_ids, _ = torch.sort(order[..., :k], dim=-1)       # ascending: dense-order sum
+            replaying = self._replay_topk_ids is not None
+            if replaying:
+                expected_shape = (*xn.shape[:-1], k)
+                if tuple(self._replay_topk_ids.shape) != expected_shape:
+                    raise ValueError(
+                        f"replay topk_ids shape {tuple(self._replay_topk_ids.shape)} "
+                        f"does not match expected {expected_shape}"
+                    )
+                topk_ids = self._replay_topk_ids
+                if topk_ids.device != xn.device:
+                    topk_ids = topk_ids.to(xn.device)
+            else:
+                # Loss-Free-Balancing (#213 D2): when active, rank by the BIASED selection
+                # score `logits + route_bias` (LOGIT space); the gate weight below stays
+                # `probs` (unbiased) regardless. Unbiased: rank by `probs`, NOT `logits` —
+                # softmax can collide two distinct fp32 logits into one prob, so the two
+                # tie-break differently; this must mirror `mlx_backend.py` literally.
+                sel = (logits + self._route_bias) if self._bias_active else probs
+                # `stable=True` is the WHOLE tie-break contract: verified to match MLX's
+                # `argsort(argsort(-x)) < k` double-argsort on every tested tie pattern.
+                # `torch.topk` is DISQUALIFIED — it diverges from that on ties (see the
+                # explicit negative test in tests/test_cuda_moe.py).
+                order = torch.argsort(-sel, dim=-1, stable=True)       # descending rank
+                topk_ids, _ = torch.sort(order[..., :k], dim=-1)       # ascending: dense-order sum
+
+            if self._record_routing:
+                self._recorded_routing.append(
+                    topk_ids.detach().to(torch.int32).cpu().numpy()
+                )
 
             if self._count_loads:
                 # Per-expert load bookkeeping for the balancer (#213), detached from the
@@ -1784,7 +1843,10 @@ class MoEBlock(nn.Module):
             with self._fp8_ctx():                          # expert GEMMs only (#214/#240)
                 if self._use_gather:
                     gate_kept = torch.gather(probs, -1, topk_ids)
-                    gate_kept = gate_kept / gate_kept.sum(-1, keepdim=True)
+                    denom = gate_kept.sum(-1, keepdim=True)
+                    if replaying:
+                        denom = torch.clamp(denom, min=1e-12)
+                    gate_kept = gate_kept / denom
                     if self.ep_size > 1:
                         y = self._moe_gather_ep(xn, cd, topk_ids, gate_kept)
                     else:
@@ -1793,7 +1855,10 @@ class MoEBlock(nn.Module):
                     mask = torch.zeros_like(probs, dtype=torch.bool)
                     mask.scatter_(-1, topk_ids, True)
                     gate = torch.where(mask, probs, torch.zeros_like(probs))
-                    gate = gate / gate.sum(-1, keepdim=True)   # renormalize the kept gates
+                    denom = gate.sum(-1, keepdim=True)
+                    if replaying:
+                        denom = torch.clamp(denom, min=1e-12)
+                    gate = gate / denom   # renormalize the kept gates
                     y = self._moe_dense(xn, cd, gate)
         else:
             with self._fp8_ctx():
@@ -2815,6 +2880,31 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         contract. This is the ONLY pop the train step performs; `pop_moe_load()` must
         not also be called for the same step."""
         return [block.pop_routing_stats() for block in self.moe_blocks()]
+
+    def set_moe_routing_record(self, flag: bool) -> None:
+        """Enable/disable rollout top_k routing recording on every MoE block (#488 R3)."""
+        for block in self.moe_blocks():
+            block.set_routing_record(flag)
+
+    def pop_moe_recorded_routing(self) -> List[List[np.ndarray]]:
+        """Return and clear recorded rollout top_k routing per MoE layer (#488 R3)."""
+        return [block.pop_recorded_routing() for block in self.moe_blocks()]
+
+    def set_moe_replay_routing(
+        self, routing: Optional[Sequence[Optional[np.ndarray]]]
+    ) -> None:
+        """Set or clear per-layer replay top_k routing on every MoE block (#488 R3)."""
+        blocks = self.moe_blocks()
+        if routing is None:
+            for block in blocks:
+                block.set_replay_routing(None)
+            return
+        if len(routing) != len(blocks):
+            raise ValueError(
+                f"got {len(routing)} replay routing arrays for {len(blocks)} MoE layers."
+            )
+        for block, layer_ids in zip(blocks, routing):
+            block.set_replay_routing(layer_ids)
 
     def attention_blocks(self) -> List[AttentionBlock]:
         """Hybrid attention blocks in layer order (for MuonClip QK-clip, #457)."""

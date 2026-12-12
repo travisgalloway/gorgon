@@ -1245,6 +1245,11 @@ class MoEBlock(nn.Module):
         # stepped. Gated by the SAME `_count_loads` flag, for the same lazy-graph reason.
         self._entropy_sum = mx.zeros(())
         self._n_routed = 0            # plain int: a static shape count, no graph
+        # #488 Rollout Routing Replay (R3): leading underscore keeps `_replay_topk_ids`
+        # excluded from `parameters()`/`trainable_parameters()` via `valid_parameter_filter`.
+        self._record_routing: bool = False
+        self._recorded_routing: List[np.ndarray] = []
+        self._replay_topk_ids: Optional[Array] = None
 
     def set_route_bias(self, vec) -> None:
         """Set the per-expert selection bias (Loss-Free-Balancing, #213) — `vec` a
@@ -1303,6 +1308,39 @@ class MoEBlock(nn.Module):
         self._n_routed = 0
         return {"load": load, "entropy": (total / n) if n else None, "n_tokens": int(n)}
 
+    def set_routing_record(self, flag: bool) -> None:
+        """Enable/disable recording of top_k expert indices during rollout (#488 R3)."""
+        self._record_routing = bool(flag)
+
+    def pop_recorded_routing(self) -> List[np.ndarray]:
+        """Return and clear recorded rollout top_k expert indices (`int32` numpy arrays)."""
+        recorded = self._recorded_routing
+        self._recorded_routing = []
+        return recorded
+
+    def set_replay_routing(self, topk_ids: Optional[np.ndarray]) -> None:
+        """Set or clear replayed top_k expert indices for training forward (#488 R3)."""
+        if topk_ids is None:
+            self._replay_topk_ids = None
+            return
+        arr = np.asarray(topk_ids, dtype=np.int32)
+        if arr.ndim < 1 or arr.shape[-1] != self.config.top_k:
+            raise ValueError(
+                f"replay topk_ids must end with top_k={self.config.top_k}; got shape {arr.shape}"
+            )
+        if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) >= self.config.n_experts):
+            raise ValueError(
+                f"replay topk_ids values must lie in [0, {self.config.n_experts}); "
+                f"got range [{int(arr.min())}, {int(arr.max())}]"
+            )
+        if arr.size > 0 and self.config.top_k > 1:
+            sorted_ids = np.sort(arr, axis=-1)
+            if np.any(sorted_ids[..., 1:] == sorted_ids[..., :-1]):
+                raise ValueError(
+                    "replay topk_ids must contain unique expert IDs per token"
+                )
+        self._replay_topk_ids = mx.array(arr, dtype=mx.int32)
+
     def _moe_dense(self, xn: Array, cd, gate: Array) -> Array:
         outs = mx.stack([e(xn, cd) for e in self.experts], axis=-2)   # (..., E, d_model)
         return mx.sum(gate[..., None] * _f32(outs), axis=-2)    # combine in fp32
@@ -1347,7 +1385,9 @@ class MoEBlock(nn.Module):
     def _moe(self, xn: Array) -> Array:
         cd = _DTYPES[self.config.precision]
         E, k = self.config.n_experts, self.config.top_k
-        logits = _f32(_linear(self.router, xn, cd))          # (..., E) — route in fp32
+        # #488 FP32 router projection guard: promote both activations and router weights
+        # to fp32 BEFORE the linear matmul regardless of `config.precision` (bf16/fp16).
+        logits = _f32(xn) @ _f32(self.router.weight).T       # (..., E) — strictly fp32
         probs = mx.softmax(logits, axis=-1)                  # UNBIASED — always the gate weight
         if self._count_loads:
             # #217: mean per-token entropy of the UNBIASED gate distribution, the
@@ -1368,19 +1408,37 @@ class MoEBlock(nn.Module):
             self._entropy_sum = self._entropy_sum + mx.stop_gradient(mx.sum(ent))
             self._n_routed += int(probs.size // E)
         if k < E:                                            # keep EXACTLY top_k per token
-            # Loss-Free-Balancing (#213 D2): when active, rank by the BIASED selection
-            # score `logits + route_bias`; the gate weight below stays `probs` (unbiased).
-            # The bias steers ROUTING only, never the combination weight — biasing the gate
-            # would be a different (and wrong) algorithm. Bias is added in LOGIT space, and
-            # ranking by logits is order-identical to ranking by probs (softmax is monotone
-            # per row and preserves ties), so a zero bias does not perturb routing.
-            if self._bias_active:
-                sel = logits + self._route_bias
+            replaying = self._replay_topk_ids is not None
+            if replaying:
+                expected_shape = (*xn.shape[:-1], k)
+                if tuple(self._replay_topk_ids.shape) != expected_shape:
+                    raise ValueError(
+                        f"replay topk_ids shape {tuple(self._replay_topk_ids.shape)} "
+                        f"does not match expected {expected_shape}"
+                    )
+                topk_ids = mx.stop_gradient(self._replay_topk_ids)
+                if self._count_loads or not self._use_gather:
+                    mask = mx.any(
+                        topk_ids[..., None] == mx.arange(E, dtype=topk_ids.dtype), axis=-2
+                    )
             else:
-                sel = probs
-            order = mx.stop_gradient(mx.argsort(-sel, axis=-1))
-            ranks = mx.stop_gradient(mx.argsort(order, axis=-1))
-            mask = ranks < k
+                # Loss-Free-Balancing (#213 D2): when active, rank by the BIASED selection
+                # score `logits + route_bias`; the gate weight below stays `probs` (unbiased).
+                # The bias steers ROUTING only, never the combination weight — biasing the gate
+                # would be a different (and wrong) algorithm. Bias is added in LOGIT space, and
+                # ranking by logits is order-identical to ranking by probs (softmax is monotone
+                # per row and preserves ties), so a zero bias does not perturb routing.
+                if self._bias_active:
+                    sel = logits + self._route_bias
+                else:
+                    sel = probs
+                order = mx.stop_gradient(mx.argsort(-sel, axis=-1))
+                ranks = mx.stop_gradient(mx.argsort(order, axis=-1))
+                mask = ranks < k
+                if self._use_gather or self._record_routing:
+                    topk_ids = mx.stop_gradient(mx.sort(order[..., :k], axis=-1))
+            if self._record_routing:
+                self._recorded_routing.append(np.array(topk_ids, dtype=np.int32))
             if self._count_loads:
                 # Per-expert load bookkeeping for the balancer: how many tokens (summed
                 # over every non-expert axis) this forward routed to each expert, detached
@@ -1392,15 +1450,20 @@ class MoEBlock(nn.Module):
                 self._load_counts = self._load_counts + mx.stop_gradient(
                     mx.sum(mask.astype(mx.float32), axis=axes))
             if self._use_gather:
-                topk_ids = mx.stop_gradient(mx.sort(order[..., :k], axis=-1))
                 flat_probs = probs.reshape(-1, E)
                 flat_ids = topk_ids.reshape(-1, k)
                 flat_gate = mx.take_along_axis(flat_probs, flat_ids, axis=-1)
-                flat_gate = flat_gate / mx.sum(flat_gate, axis=-1, keepdims=True)
+                denom = mx.sum(flat_gate, axis=-1, keepdims=True)
+                if replaying:
+                    denom = mx.maximum(denom, 1e-12)
+                flat_gate = flat_gate / denom
                 y = self._moe_gather(xn, cd, topk_ids, flat_gate)
             else:
                 gate = mx.where(mask, probs, mx.zeros_like(probs))
-                gate = gate / mx.sum(gate, axis=-1, keepdims=True)   # renormalize the kept gates
+                denom = mx.sum(gate, axis=-1, keepdims=True)
+                if replaying:
+                    denom = mx.maximum(denom, 1e-12)
+                gate = gate / denom   # renormalize the kept gates
                 y = self._moe_dense(xn, cd, gate)
         else:
             y = self._moe_dense(xn, cd, probs)            # softmax already sums to 1
@@ -2362,6 +2425,31 @@ class MLXMambaModel(ModelInterface, nn.Module):
         as well, so `pop_moe_load()` must not also be called for the same step.
         """
         return [block.pop_routing_stats() for block in self.moe_blocks()]
+
+    def set_moe_routing_record(self, flag: bool) -> None:
+        """Enable/disable rollout top_k routing recording on every MoE block (#488 R3)."""
+        for block in self.moe_blocks():
+            block.set_routing_record(flag)
+
+    def pop_moe_recorded_routing(self) -> List[List[np.ndarray]]:
+        """Return and clear recorded rollout top_k routing per MoE layer (#488 R3)."""
+        return [block.pop_recorded_routing() for block in self.moe_blocks()]
+
+    def set_moe_replay_routing(
+        self, routing: Optional[Sequence[Optional[np.ndarray]]]
+    ) -> None:
+        """Set or clear per-layer replay top_k routing on every MoE block (#488 R3)."""
+        blocks = self.moe_blocks()
+        if routing is None:
+            for block in blocks:
+                block.set_replay_routing(None)
+            return
+        if len(routing) != len(blocks):
+            raise ValueError(
+                f"got {len(routing)} replay routing arrays for {len(blocks)} MoE layers."
+            )
+        for block, layer_ids in zip(blocks, routing):
+            block.set_replay_routing(layer_ids)
 
     def init_state(self, batch_size: int) -> State:
         c = self.config

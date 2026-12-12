@@ -51,6 +51,8 @@ def test_sandbox_config_defaults():
     assert config.image == "python:3.12-slim"
     assert config.engine == "docker"
     assert config.container_workdir == "/workspace"
+    assert config.test_harness_dir is None
+    assert config.container_test_dir == "/tests"
     assert config.timeout_s == 30.0
     assert config.cpu_limit == 2.0
     assert config.memory_limit == "2g"
@@ -165,6 +167,109 @@ def test_container_sandbox_podman_engine(tmp_path: Path):
     )
     args = sandbox.build_run_args(["ls"])
     assert args[0] == "podman"
+
+
+def test_container_sandbox_test_harness_ro_mount_ephemeral_and_persistent(tmp_path: Path):
+    """Verify test_harness_dir is always mounted :ro outside writable workspace (#488)."""
+    ws = tmp_path / "workspace"
+    tests = tmp_path / "harness_tests"
+    ws.mkdir()
+    tests.mkdir()
+
+    sandbox = ContainerSandbox(
+        engine="docker",
+        workspace_dir=ws,
+        container_workdir="/workspace",
+        test_harness_dir=tests,
+        container_test_dir="/tests",
+        read_only=False,
+    )
+    run_args = sandbox.build_run_args(["pytest", "/tests"])
+    mounts = [run_args[i + 1] for i, tok in enumerate(run_args) if tok == "-v"]
+    assert f"{ws.resolve()}:/workspace:rw" in mounts
+    assert f"{tests.resolve()}:/tests:ro" in mounts
+
+    # Persistent container start() also mounts workspace :rw and test_harness :ro
+    persistent_sb = ContainerSandbox(
+        engine="docker",
+        workspace_dir=ws,
+        test_harness_dir=tests,
+        read_only=False,
+        persistent=True,
+    )
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="cid\n", stderr="")) as mock_run:
+        persistent_sb.start()
+        start_args = mock_run.call_args[0][0]
+        start_mounts = [start_args[i + 1] for i, tok in enumerate(start_args) if tok == "-v"]
+        assert f"{ws.resolve()}:/workspace:rw" in start_mounts
+        assert f"{tests.resolve()}:/tests:ro" in start_mounts
+        persistent_sb.stop()
+
+    # test_harness_dir=None emits only workspace mount
+    no_tests_sb = ContainerSandbox(engine="docker", workspace_dir=ws, read_only=False)
+    no_tests_args = no_tests_sb.build_run_args(["ls"])
+    no_tests_mounts = [no_tests_args[i + 1] for i, tok in enumerate(no_tests_args) if tok == "-v"]
+    assert no_tests_mounts == [f"{ws.resolve()}:/workspace:rw"]
+
+    # Empty-string test_harness_dir="" behaves identically to None (no mount)
+    empty_tests_sb = ContainerSandbox(
+        engine="docker", workspace_dir=ws, test_harness_dir="", read_only=False
+    )
+    assert empty_tests_sb.test_harness_dir is None
+    empty_tests_args = empty_tests_sb.build_run_args(["ls"])
+    empty_tests_mounts = [
+        empty_tests_args[i + 1] for i, tok in enumerate(empty_tests_args) if tok == "-v"
+    ]
+    assert empty_tests_mounts == [f"{ws.resolve()}:/workspace:rw"]
+
+
+@pytest.mark.parametrize(
+    "container_workdir,container_test_dir",
+    [
+        ("/workspace", "tests"),                # relative test dir
+        ("/workspace", "/workspace"),           # identical container path
+        ("/workspace", "/workspace/tests"),     # test dir nested inside workdir
+        ("/workspace/sub", "/workspace"),       # workdir nested inside test dir
+        ("/workspace", "/"),                    # root contains workdir
+        ("/workspace", "/workspace/../workspace"),  # normalized overlap
+    ],
+)
+def test_container_sandbox_rejects_overlapping_container_test_paths(
+    tmp_path: Path, container_workdir: str, container_test_dir: str
+):
+    ws = tmp_path / "ws"
+    tests = tmp_path / "tests"
+    ws.mkdir()
+    tests.mkdir()
+    with pytest.raises(ValueError):
+        ContainerSandbox(
+            workspace_dir=ws,
+            container_workdir=container_workdir,
+            test_harness_dir=tests,
+            container_test_dir=container_test_dir,
+        )
+
+
+def test_container_sandbox_rejects_overlapping_host_test_paths(tmp_path: Path):
+    ws = tmp_path / "ws"
+    nested_tests = ws / "tests"
+    ws.mkdir()
+    nested_tests.mkdir()
+
+    # Identical host directory
+    with pytest.raises(ValueError):
+        ContainerSandbox(workspace_dir=ws, test_harness_dir=ws)
+    # Test harness nested inside writable workspace
+    with pytest.raises(ValueError):
+        ContainerSandbox(workspace_dir=ws, test_harness_dir=nested_tests)
+    # Workspace nested inside test harness
+    with pytest.raises(ValueError):
+        ContainerSandbox(workspace_dir=nested_tests, test_harness_dir=ws)
+    # Symlink hiding test harness inside workspace
+    symlink_tests = tmp_path / "symlink_tests"
+    symlink_tests.symlink_to(nested_tests)
+    with pytest.raises(ValueError):
+        ContainerSandbox(workspace_dir=ws, test_harness_dir=symlink_tests)
 
 
 # --------------------------------------------------------------------------- #

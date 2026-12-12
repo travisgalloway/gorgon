@@ -7,18 +7,18 @@ Define the portable RLVR policy-optimization objective and reward-shaping contra
 ## Requirements
 
 ### Requirement: GSPO Sequence-Level Importance Ratios and Asymmetric Clip-Higher Objective
-The RLVR objective SHALL compute sequence-level length-normalized geometric mean importance ratios $s_i(\theta) = \exp((\log \pi_\theta(y_i \mid x) - \log \pi_{\text{old}}(y_i \mid x)) / \max(|y_i|, 1))$ with bounded log-ratio exponentiation and apply asymmetric clipping bounds $[1 - \epsilon_{\text{low}}, 1 + \epsilon_{\text{high}}]$ (default $\epsilon_{\text{low}} = 0.2$, $\epsilon_{\text{high}} = 0.28$) to the pessimistic clipped surrogate objective $-\text{mean}(\min(s_i \hat{A}_i, \text{clip}(s_i, 1 - \epsilon_{\text{low}}, 1 + \epsilon_{\text{high}}) \hat{A}_i))$ plus optional KL regularization.
+The RLVR objective SHALL compute length-normalized geometric mean sequence importance ratios $s_i(\theta) = \exp((\log \pi_\theta(y_i \mid x) - \log \pi_{\text{old}}(y_i \mid x)) / \max(|y_i|, 1))$ with bounded exponentiation and apply tight asymmetric clipping $[1 - \epsilon_{\text{low}}, 1 + \epsilon_{\text{high}}]$ (default $\epsilon_{\text{low}} = 3\times 10^{-4}$, $\epsilon_{\text{high}} = 4\times 10^{-4}$) to the pessimistic surrogate plus optional KL regularization.
 
 #### Scenario: Length-normalized geometric mean ratio matches analytical formula
 - **WHEN** policy sequence log-probabilities, old-policy sequence log-probabilities, and positive completion token lengths are supplied
 - **THEN** each sequence's importance ratio equals $\exp((\log p_i - \log p_{\text{old}, i}) / |y_i|)$ and stays invariant under uniform scaling of both log-probability delta and sequence length
 
 #### Scenario: Asymmetric clip-higher preserves upper exploration headroom while capping lower drift
-- **WHEN** a sequence has positive advantage and ratio $s_i = 1.25$ under default bounds $\epsilon_{\text{low}} = 0.2, \epsilon_{\text{high}} = 0.28$
-- **THEN** the ratio is NOT clipped (unlike symmetric $\epsilon = 0.2$), whereas a ratio $s_i = 1.35$ with positive advantage IS clipped to $1.28$ and a ratio $s_i = 0.70$ with negative advantage IS clipped to $0.80$
+- **WHEN** sequences have positive advantage with ratios $s_0 = 1.00035$ and $s_1 = 1.00060$, and negative advantage with ratio $s_2 = 0.99950$, under default bounds $\epsilon_{\text{low}} = 3\times 10^{-4}, \epsilon_{\text{high}} = 4\times 10^{-4}$
+- **THEN** $s_0 = 1.00035$ is NOT clipped (unlike symmetric $\epsilon = 3\times 10^{-4}$), whereas $s_1 = 1.00060$ with positive advantage IS clipped to $1.00040$ and $s_2 = 0.99950$ with negative advantage IS clipped to $0.99970$
 
 #### Scenario: Invalid clipping bounds are rejected
-- **WHEN** `eps_low < 0.0`, `eps_low >= 1.0`, or `eps_high < 0.0` is provided
+- **WHEN** `eps_low < 0.0`, `eps_low >= 1.0`, or `eps_high < 0.0` (or NaN) is provided
 - **THEN** a `ValueError` is raised before computing the objective
 
 #### Scenario: CUDA and MLX GSPO training steps match portable reference and remain stable on MoE models
@@ -50,3 +50,51 @@ Static analysis, LSP, and linter rewards SHALL be strictly gated behind function
 #### Scenario: Passed execution combines functional reward with weighted static quality
 - **WHEN** two rollouts both pass functional execution (`exec_reward >= pass_threshold`) with different static/LSP scores and `static_weight > 0`
 - **THEN** both receive their execution reward plus `static_weight * static_reward`, ranking the cleaner passing solution strictly higher
+
+### Requirement: SAPO Smooth Asymmetric Soft-Gated Policy Objective
+The RLVR objective SHALL support an opt-in Soft Adaptive Policy Optimization (SAPO) mode that replaces hard clipping with a smooth asymmetric temperature-controlled soft gate $f(s_i; \tau_i) = \frac{4}{\tau_i}\sigma(\tau_i(s_i - 1))$ where $\tau_i = \tau_{\text{pos}}$ for $\hat{A}_i > 0$ and $\tau_i = \tau_{\text{neg}}$ for $\hat{A}_i \le 0$ (defaults $\tau_{\text{pos}} = 1.0$, $\tau_{\text{neg}} = 1.05$).
+
+#### Scenario: On-policy SAPO gate derivative equals unity and decays smoothly off-policy
+- **WHEN** a sequence has ratio $s_i = 1.0$ under valid positive temperatures $\tau_{\text{pos}}, \tau_{\text{neg}}$
+- **THEN** the analytical derivative $\partial f / \partial s_i$ equals $1.0$, and as $|s_i - 1|$ increases the derivative decays smoothly into $(0, 1)$ without abrupt zeroing
+
+#### Scenario: Asymmetric temperatures attenuate negative-advantage drift faster than positive-advantage drift
+- **WHEN** two sequences have equal off-policy ratio deviation $|s_i - 1| > 0$ with opposite advantage signs under $\tau_{\text{neg}} > \tau_{\text{pos}}$
+- **THEN** the negative-advantage sequence has a strictly smaller effective gate gradient weight than the positive-advantage sequence
+
+#### Scenario: Invalid SAPO temperatures or mutually exclusive objective flags are rejected
+- **WHEN** `tau_pos <= 0`, `tau_neg <= 0`, non-finite temperatures, or both `use_gspo=True` and `use_sapo=True` are provided
+- **THEN** a `ValueError` is raised before computing the objective
+
+#### Scenario: CUDA and MLX SAPO training steps match portable reference
+- **WHEN** `make_grpo_train_step` is configured with `use_sapo=True` on either the CUDA/PyTorch or MLX backend
+- **THEN** the initial step loss matches the portable numpy SAPO reference within `1e-4` relative tolerance and updates policy parameters with finite gradients
+
+### Requirement: FP32 MoE Router Projection Guard
+MoE routing layers on both CUDA/PyTorch and MLX backends SHALL compute router logits strictly in FP32 precision regardless of the model's configured compute precision (`fp32`, `bf16`, or `fp16`).
+
+#### Scenario: Low-precision compute mode preserves FP32 router logits
+- **WHEN** a MoE block runs under `bf16` or `fp16` precision on CUDA/PyTorch or MLX
+- **THEN** router logits are computed by promoting both normalized hidden activations and router weights to FP32 prior to the linear projection and match a direct FP32 matrix multiplication within `1e-5` relative tolerance
+
+### Requirement: Rollout Routing Replay (R3) with Live Router Gradients
+MoE models on both CUDA/PyTorch and MLX backends SHALL support recording discrete top-$k$ expert selections during rollout generation and replaying those selections during training forward passes while keeping gradients live through the router softmax gate weights.
+
+#### Scenario: Replayed routing overrides live top-k selection while preserving router weight gradients
+- **WHEN** an explicit rollout top-$k$ expert selection differing from the current policy's top-$k$ selection is supplied for replay during a training forward and backward pass
+- **THEN** expert dispatch uses the replayed expert indices, output matches the replayed-expert combination, and the router weight receives finite non-zero gradients
+
+#### Scenario: Multi-step synthetic MoE RLVR with R3 maintains bounded train-vs-rollout KL and prevents routing collapse
+- **WHEN** a multi-step synthetic MoE RLVR loop records rollout top-$k$ routing during `prefill` and `step` decode and replays aligned routing during training steps
+- **THEN** train-vs-rollout KL remains finite and bounded, all parameters remain finite, and no MoE layer collapses to a single expert
+
+#### Scenario: Replay routing state is cleared after each training step even on error
+- **WHEN** a training step executes with replay routing enabled (or raises an exception during the step)
+- **THEN** replay routing state on all MoE layers is cleared upon exit so subsequent inference or training passes revert to normal dynamic routing
+
+### Requirement: Train-vs-Rollout KL Telemetry
+The RLVR training pipeline SHALL compute and report train-vs-rollout KL divergence telemetry comparing training-pass sequence log-probabilities against rollout-pass sequence log-probabilities whenever rollout log-probabilities are supplied.
+
+#### Scenario: Train-vs-rollout KL telemetry reports zero for identical distributions and non-negative divergence under drift
+- **WHEN** training-pass and rollout-pass log-probabilities are identical, and when they diverge
+- **THEN** the Schulman KL telemetry reports `0.0` for identical inputs and finite non-negative mean/max KL values when distributions diverge
