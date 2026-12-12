@@ -216,6 +216,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | CONF-4 | A person can prove prefill and decode agree | done | done | done | done | Shipped | — | design/03 |
 | CONF-5 | A person can prove a quantized model stays in tolerance | done | done | n/a | done | Shipped | #196 | design/03 |
 | CONF-6 | A person can prove backward Jacobian causality, cross-doc backward isolation, `grad_checkpoint` `p.grad` exactness, and CUDA↔MLX backward parity | done | done | done | n/a | Shipped | #481 | design/23 |
+| CONF-7 | A person can prove Stage 2 step-0 init health, CUDA `dt_bias` timescales, overfit-one-batch convergence across all active toggles, and μP width-sweep / Wortsman LR-sensitivity telemetry | done | done | done | n/a | Shipped | #483 | design/23 |
 
 ## Operations
 
