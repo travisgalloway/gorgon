@@ -122,7 +122,7 @@ class MambaConfig:
     # kernels (#40) graph-break inductor around them (safe).
     torch_compile: Optional[bool] = None
 
-    # --- hybrid attention (#67) ---
+    # --- hybrid attention (#67, #489) ---
     # Make the model a Mamba-2 HYBRID: every Nth block is a causal multi-head
     # attention block INSTEAD OF a Mamba block (n_layers unchanged). Pure SSMs lag on
     # exact copying / in-context retrieval; a few attention layers (Jamba pattern ~1
@@ -136,6 +136,23 @@ class MambaConfig:
     # Heads for the attention blocks. None => d_model // 64 (so attn_head_dim ~= 64).
     # Must divide d_model. Unused when attn_every is None and attn_layers is None.
     n_attn_heads: Optional[int] = None
+    # Grouped-Query Attention (GQA) KV head count (#489). None => n_attn_heads_resolved
+    # (standard MHA, backward-compatible default). When < n_attn_heads_resolved, must
+    # divide n_attn_heads_resolved cleanly.
+    n_kv_heads: Optional[int] = None
+    # Per-head RMSNorm on Q and K before RoPE (#489). False = OFF (default).
+    attn_qk_norm: bool = False
+    # Query-dependent SDPA Output Gating (#489, NeurIPS 2025 arXiv:2505.06708):
+    # multiplies post-SDPA output by sigmoid(g_proj(x_n)) in fp32 before o_proj.
+    # False = OFF (default).
+    attn_output_gate: bool = False
+
+    # --- block composition mode (#489) ---
+    # "sequential" (default, byte-identical): each layer i is a single sublayer
+    #   (AttentionBlock, MoEBlock, GDN2Block, or MambaBlock).
+    # "paired": each layer i is a PairedBlock(mixer, moe) with a 1:1 mixer:FFN ratio
+    #   (including a trailing MoE sublayer after every attention layer).
+    block_mode: str = "sequential"
 
     # --- Multi-Head Latent Attention (#355) ---
     # Low-rank key-value latent compression (DeepSeek-style) for hybrid attention layers.
@@ -300,6 +317,13 @@ class MambaConfig:
         return max(1, self.d_model // 64)
 
     @property
+    def n_kv_heads_resolved(self) -> int:
+        """Key/value head count for GQA (#489). Defaults to `n_attn_heads_resolved` (MHA)."""
+        if self.n_kv_heads is not None:
+            return int(self.n_kv_heads)
+        return self.n_attn_heads_resolved
+
+    @property
     def attn_head_dim(self) -> int:
         """Attention head width. qkv project d_model -> n_attn_heads * attn_head_dim,
         with attn_head_dim = d_model // n_attn_heads (so d_attn == d_model)."""
@@ -337,13 +361,20 @@ class MambaConfig:
         return int(self.moe_d_ff) if self.moe_d_ff is not None else self.d_inner
 
     def is_moe_layer(self, i: int) -> bool:
-        """True if block `i` is a sparse-MoE FFN block. Attention takes precedence, so a
-        layer the hybrid claims is never also MoE."""
+        """True if block `i` has a sparse-MoE FFN sublayer.
+
+        In paired mode (`block_mode == "paired"`), every layer pairs its mixer with a
+        trailing MoE sublayer (1:1 mixer:FFN). In sequential mode, attention takes
+        precedence, so a layer the hybrid claims is never also MoE."""
+        if self.block_mode == "paired":
+            return 0 <= i < self.n_layers
         return (bool(self.moe_every) and (i + 1) % self.moe_every == 0
                 and not self.is_attention_layer(i))
 
     @property
     def n_moe_layers(self) -> int:
+        if self.block_mode == "paired":
+            return self.n_layers
         if not self.moe_every:
             return 0
         return sum(self.is_moe_layer(i) for i in range(self.n_layers))
@@ -434,16 +465,22 @@ class MambaConfig:
 
         n_attn = self.n_attention_layers
         n_moe = self.n_moe_layers
-        n_mamba = self.n_layers - n_attn - n_moe
+        if self.block_mode == "paired":
+            # Paired mode (#489): every layer has a mixer (recurrent or attention) AND a
+            # trailing MoE sublayer (1:1 mixer:FFN).
+            n_mamba = self.n_layers - n_attn
+        else:
+            n_mamba = self.n_layers - n_attn - n_moe
 
         bd = {
             "embedding": self.vocab_size * d_model,
             "layers": n_mamba * per_layer,
             "final_norm": d_model,
         }
-        # Hybrid (#67): attention blocks REPLACE that many Mamba blocks. Each is a
-        # pre-norm + bias-free qkv (d_model -> 3*d_attn) + bias-free o_proj
-        # (d_attn -> d_model); d_attn = n_attn_heads * attn_head_dim = d_model.
+        # Hybrid (#67, #489): attention blocks REPLACE that many Mamba mixers. Each is a
+        # pre-norm + bias-free qkv (d_model -> (d_attn + 2*d_kv)) + optional per-head
+        # QK-Norm (2 * Dh) + optional SDPA output gate g_proj (d_model -> d_attn) +
+        # bias-free o_proj (d_attn -> d_model); d_attn = n_attn_heads * attn_head_dim.
         if n_attn:
             d_attn = self.n_attn_heads_resolved * self.attn_head_dim
             if self.use_mla:
@@ -459,9 +496,17 @@ class MambaConfig:
                     + d_model * d_attn
                     + d_model * (H * dr)
                     + d_attn * d_model
+                    + (d_model * d_attn if self.attn_output_gate else 0)
                 )
             else:
-                attn_per_layer = d_model + 3 * d_model * d_attn + d_attn * d_model
+                d_kv = self.n_kv_heads_resolved * self.attn_head_dim
+                attn_per_layer = (
+                    d_model
+                    + (d_attn + 2 * d_kv) * d_model
+                    + d_attn * d_model
+                    + (2 * self.attn_head_dim if self.attn_qk_norm else 0)
+                    + (d_model * d_attn if self.attn_output_gate else 0)
+                )
             bd["attention"] = n_attn * attn_per_layer
         # MoE (#53): sparse-FFN blocks REPLACE that many Mamba blocks. Each is a pre-norm
         # + a bias-free router (d_model -> n_experts) + n_experts SwiGLU experts (gate, up:
@@ -645,6 +690,37 @@ class MambaConfig:
                         f"n_attn_heads={nah} must divide d_model={self.d_model} "
                         "(attn_head_dim = d_model // n_attn_heads)."
                     )
+        if self.block_mode not in ("sequential", "paired"):
+            raise ValueError(
+                f"unknown block_mode {self.block_mode!r} (expected 'sequential' or 'paired')"
+            )
+        if not isinstance(self.attn_qk_norm, bool):
+            raise ValueError(
+                f"attn_qk_norm must be a bool, got {type(self.attn_qk_norm).__name__}"
+            )
+        if self.use_mla and self.attn_qk_norm:
+            raise ValueError("attn_qk_norm=True is not supported with use_mla=True")
+        if not isinstance(self.attn_output_gate, bool):
+            raise ValueError(
+                f"attn_output_gate must be a bool, got {type(self.attn_output_gate).__name__}"
+            )
+        if self.n_kv_heads is not None:
+            if not isinstance(self.n_kv_heads, int) or isinstance(self.n_kv_heads, bool) or self.n_kv_heads <= 0:
+                raise ValueError(f"n_kv_heads={self.n_kv_heads} must be a positive integer or None")
+            nah = self.n_attn_heads_resolved
+            if self.n_kv_heads > nah:
+                raise ValueError(
+                    f"n_kv_heads={self.n_kv_heads} cannot exceed n_attn_heads={nah}"
+                )
+            if nah % self.n_kv_heads != 0:
+                raise ValueError(
+                    f"n_kv_heads={self.n_kv_heads} must divide n_attn_heads={nah}"
+                )
+            if self.use_mla and self.n_kv_heads != nah:
+                raise ValueError(
+                    f"n_kv_heads={self.n_kv_heads} != n_attn_heads={nah} is incompatible "
+                    "with use_mla=True (MLA already compresses KV via w_dkv)"
+                )
         if self.moe_impl not in ("auto", "dense", "gather"):
             raise ValueError(
                 f"unknown moe_impl {self.moe_impl!r} (expected one of auto, dense, gather)"
@@ -654,15 +730,21 @@ class MambaConfig:
         if self.n_shared_experts > 0 and self.n_moe_layers == 0:
             raise ValueError(
                 f"n_shared_experts={self.n_shared_experts} requires an MoE model "
-                "(set moe_every so at least one layer is MoE); a shared expert with no "
-                "routed MoE block to attach it to is meaningless."
+                "(set moe_every or block_mode='paired' so at least one layer is MoE); "
+                "a shared expert with no routed MoE block to attach it to is meaningless."
             )
-        if self.moe_every is not None:
-            if self.moe_every <= 0:
+        if self.block_mode == "paired" and self.moe_every is not None and self.moe_every != 1:
+            raise ValueError(
+                f"moe_every={self.moe_every} is incompatible with block_mode='paired' "
+                "(every paired layer has a trailing MoE sublayer; omit moe_every or set it to 1)."
+            )
+        if self.moe_every is not None or self.block_mode == "paired":
+            if self.moe_every is not None and self.moe_every <= 0:
                 raise ValueError("moe_every must be a positive int or None")
             if self.n_experts < 1:
                 raise ValueError(
-                    f"n_experts={self.n_experts} must be >= 1 when moe_every is set."
+                    f"n_experts={self.n_experts} must be >= 1 when MoE is enabled "
+                    "(moe_every set or block_mode='paired')."
                 )
             if not (1 <= self.top_k <= self.n_experts):
                 raise ValueError(

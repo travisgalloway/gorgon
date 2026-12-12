@@ -1,0 +1,48 @@
+# Small-rung v2 backbone ablation — Arm B (#489):
+# From-scratch paired [Phase-GDN-2 + MoE] with 3:1 Gated GQA (6Q / 2KV,
+# QK-Norm + SDPA Output Gate). ~9.45M total / ~4.14M active params (byte-level vocab=256).
+
+block_mode: paired
+recurrent_mixer: gdn2
+
+d_model: 192
+n_layers: 8            # 6 Phase-GDN-2 + 2 Gated GQA (layers 3, 7) -> 3:1 ratio
+d_state: 16
+expand: 2
+d_conv: 4
+head_dim: 32
+dt_rank: auto
+
+gdn_n_heads: 6         # 6 * 32 = 192
+gdn_head_dim: 32
+gdn_use_rope_phase: true
+gdn_use_trapezoidal: true
+gdn_conv_width: 4
+
+attn_every: 4
+n_attn_heads: 6        # attn_head_dim = 32
+n_kv_heads: 2          # 3:1 GQA
+attn_qk_norm: true
+attn_output_gate: true
+
+n_experts: 8
+top_k: 2
+n_shared_experts: 1
+moe_d_ff: 192
+moe_balance_rate: 0.001
+
+vocab_size: 256
+seq_len: 128
+tie_embeddings: true
+
+precision: fp32
+chunk_size: null
+grad_checkpoint: false
+
+muon_rms_scale: true
+muon_weight_decay: 0.1
+qk_clip_threshold: 100.0
+
+dt_min: 0.001
+dt_max: 0.1
+dt_init_floor: 0.0001

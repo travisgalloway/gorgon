@@ -290,14 +290,15 @@ def moe_routing_metrics(stats: list) -> dict:
 def balancer_for_config(cfg) -> "MoEBalancer | None":
     """Map a `MambaConfig` to the `MoEBalancer` its training driver needs, or `None`.
 
-    `None` when MoE is off entirely (`moe_every` unset, or it selects no layer) OR when
-    `moe_balance_rate` is unset — the latter is the OFF switch: balancing stays off and
-    the router path stays byte-identical to pre-#213 behavior (see `MoEBlock._moe`).
+    `None` when MoE is off entirely (`n_moe_layers == 0`, i.e. neither `moe_every` nor
+    `block_mode="paired"` selects any MoE layer) OR when `moe_balance_rate` is unset —
+    the latter is the OFF switch: balancing stays off and the router path stays
+    byte-identical to pre-#213 behavior (see `MoEBlock._moe`).
     Single source of truth for the config->balancer wiring, kept here (above the seam)
     so it is unit-testable without a backend — parallels `scaler_for_precision`. See the
     training drivers (`scripts/train.py` et al.) for how it is consumed.
     """
-    if cfg.moe_every is None or cfg.n_moe_layers == 0:
+    if cfg.n_moe_layers == 0:
         return None
     if cfg.moe_balance_rate is None:
         return None

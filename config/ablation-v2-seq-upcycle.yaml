@@ -1,0 +1,41 @@
+# Small-rung v2 backbone ablation — Arm C (#489):
+# Sequential baseline (Drop-Upcycled r=0.5 from matched dense source) matching
+# config/code-large-a.yaml's sequential 7:1 Mamba-2 (d_state=16) : MHA + moe_every=3 layout.
+# ~9.15M total / ~4.73M active params (byte-level vocab=256).
+
+block_mode: sequential
+recurrent_mixer: mamba2
+
+d_model: 192
+n_layers: 16           # 2 MHA (layers 7, 15) + 5 MoE + 9 Mamba-2
+d_state: 16
+expand: 2
+d_conv: 4
+head_dim: 32           # 384 / 32 = 12 Mamba-2 heads
+dt_rank: auto
+
+attn_every: 8
+n_attn_heads: 6
+
+moe_every: 3
+n_experts: 8
+top_k: 2
+n_shared_experts: 1
+moe_d_ff: 256
+moe_balance_rate: 0.001
+
+vocab_size: 256
+seq_len: 128
+tie_embeddings: true
+
+precision: fp32
+chunk_size: null
+grad_checkpoint: false
+
+muon_rms_scale: true
+muon_weight_decay: 0.1
+qk_clip_threshold: 100.0
+
+dt_min: 0.001
+dt_max: 0.1
+dt_init_floor: 0.0001

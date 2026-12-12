@@ -1,0 +1,66 @@
+# Gorgon v2 paired [Mixer + MoE] production backbone (#489):
+#   ~4.84B total / ~1.14B active backbone parameters (excluding 271.6M Engram tables;
+#   ~5.11B total / ~1.14B active including Engram).
+#
+# Research basis (docs/design/24-architecture-research-review.md):
+#   - 1:1 paired [Mixer + MoE] blocks with a trailing MoE FFN after every mixer
+#     (including the final attention layer, layer 27).
+#   - 6:1 Mamba-2 (d_state=128) : Gated GQA (16Q / 4KV, per-head QK-Norm, SDPA Output Gate).
+#   - 32 top-4 routed + 1 shared SwiGLU MoE (moe_d_ff=1024, Loss-Free Balancing).
+#   - Engram conditional N-gram memory at layers [2, 14] (#461).
+#   - Moonlight / MuonClip optimizer defaults (#487).
+
+block_mode: paired
+recurrent_mixer: mamba2
+
+d_model: 1536          # d_inner = expand * d_model = 3072
+n_layers: 28           # 28 paired [Mixer + MoE] layers: 24 Mamba-2 + 4 Gated GQA
+d_state: 128           # SSM state width N (per head, Granite 4.0 / Nemotron-H parity)
+expand: 2              # d_inner = 3072
+d_conv: 4
+head_dim: 64           # Mamba-2/SSD: 3072/64 = 48 heads (scalar A per head)
+dt_rank: auto          # ceil(1536 / 16) = 96
+
+# Hybrid Gated GQA attention: 6:1 Mamba-2 : Attention (layers 6, 13, 20, 27)
+attn_every: 7
+n_attn_heads: 16       # attn_head_dim = 1536 / 16 = 96
+n_kv_heads: 4          # 4:1 GQA (4 KV heads -> 4x KV-cache reduction vs MHA)
+attn_qk_norm: true     # per-head RMSNorm on Q and K before RoPE
+attn_output_gate: true # SDPA Output Gating (NeurIPS 2025, arXiv:2505.06708)
+
+# Sparse MoE (attached to every paired layer: 1:1 mixer:FFN)
+n_experts: 32          # 32 routed experts per layer
+top_k: 4               # top-4 routing per token
+n_shared_experts: 1    # 1 shared expert (DeepSeek-V2/V3 form)
+moe_d_ff: 1024         # SwiGLU expert hidden width
+moe_balance_rate: 0.001 # Loss-Free-Balancing active
+
+# Engram conditional N-gram memory (#461, arXiv:2601.07372)
+use_engram: true
+engram_layers: [2, 14]
+engram_orders: [2, 3]
+engram_n_heads: 8
+engram_head_dim: 32
+engram_table_size: 262139
+engram_conv_width: 4
+engram_lr_scale: 4.0
+
+# Native cross-platform tokenizer (#191/#245/#251, uint16 packing)
+vocab_size: 49152
+seq_len: 2048
+tie_embeddings: true
+
+precision: bf16
+chunk_size: null
+grad_checkpoint: true
+
+# Muon / Moonlight & MuonClip defaults (#487, arXiv:2502.16982 / arXiv:2507.20534)
+optimizer: muon
+muon_rms_scale: true
+muon_weight_decay: 0.1
+qk_clip_threshold: 100.0
+
+# dt-projection bias init (load-bearing — identical across the config family)
+dt_min: 0.001
+dt_max: 0.1
+dt_init_floor: 0.0001
