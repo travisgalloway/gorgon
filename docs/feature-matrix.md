@@ -215,6 +215,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | CONF-3 | A person can prove document boundaries are respected | done | done | done | n/a | Shipped | — | design/03 |
 | CONF-4 | A person can prove prefill and decode agree | done | done | done | done | Shipped | — | design/03 |
 | CONF-5 | A person can prove a quantized model stays in tolerance | done | done | n/a | done | Shipped | #196 | design/03 |
+| CONF-6 | A person can prove backward Jacobian causality, cross-doc backward isolation, `grad_checkpoint` `p.grad` exactness, and CUDA↔MLX backward parity | done | done | done | n/a | Shipped | #481 | design/23 |
 
 ## Operations
 
