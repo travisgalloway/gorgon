@@ -39,6 +39,11 @@ precision: fp32
 chunk_size: null
 grad_checkpoint: true
 
+# Muon / Moonlight & MuonClip defaults (#487, arXiv:2502.16982 / arXiv:2507.20534)
+muon_rms_scale: true
+muon_weight_decay: 0.1
+qk_clip_threshold: 100.0
+
 # dt-projection bias init (load-bearing — identical across the config family)
 dt_min: 0.001
 dt_max: 0.1

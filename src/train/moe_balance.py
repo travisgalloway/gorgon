@@ -183,6 +183,29 @@ class MoEBalancer:
             out.append(sum((f - mean) ** 2 for f in fracs) / n)
         return out
 
+    @staticmethod
+    def load_violations(loads: list) -> tuple[list[float], list[float]]:
+        """Per-layer relative load violations `(max_vios, min_vios)` (#487).
+
+        For each layer with positive total load T and mean load c_mean = T / E:
+            MaxVio = (max(c) - c_mean) / c_mean >= 0
+            MinVio = (c_mean - min(c)) / c_mean >= 0
+        so `MaxVio + MinVio == (max(c) - min(c)) / c_mean` is the normalized load span.
+        A layer with zero total load reports `(0.0, 0.0)`.
+        """
+        max_vios: list[float] = []
+        min_vios: list[float] = []
+        for layer_loads in loads:
+            total = sum(layer_loads)
+            if total <= 0 or not layer_loads:
+                max_vios.append(0.0)
+                min_vios.append(0.0)
+                continue
+            mean = total / len(layer_loads)
+            max_vios.append((max(layer_loads) - mean) / mean)
+            min_vios.append((mean - min(layer_loads)) / mean)
+        return max_vios, min_vios
+
     def state_dict(self) -> dict:
         out: dict = {"bias": self.biases()}
         if self.mode == "pid":
@@ -225,20 +248,24 @@ class MoEBalancer:
 
 
 def moe_routing_metrics(stats: list) -> dict:
-    """Flat, JSON-serializable per-step routing metrics from `pop_moe_routing_stats()` (#217).
+    """Flat, JSON-serializable per-step routing metrics from `pop_moe_routing_stats()` (#217, #487).
 
     `stats` is one dict per MoE layer: `{"load", "entropy", "n_tokens"}`. Emits
 
       moe_util_var                 max over layers  (UNCHANGED key + meaning)
       moe_util_var_per_layer       list[float]
+      moe_max_vio                  max MaxVio over layers
+      moe_first_layer_max_vio      (max(c) - mean) / mean on the first MoE layer
+      moe_first_layer_min_vio      (mean - min(c)) / mean on the first MoE layer
+      moe_first_layer_load_span    (max(c) - min(c)) / mean on the first MoE layer
       moe_router_entropy           mean over layers (nats)
       moe_router_entropy_per_layer list[float]
 
-    Each pair is emitted ONLY when it was actually observed — a layer set with zero total
-    routed load reports NO `moe_util_var` (0.0 would read as "perfectly balanced" rather
-    than "no signal", the BLIND failure), and layers with `entropy is None` (counting off,
-    or k==E with counting off) contribute no entropy key. So an un-instrumented step emits
-    exactly what it emits today: nothing.
+    Each group is emitted ONLY when it was actually observed — a layer set with zero total
+    routed load reports NO `moe_util_var` or violation keys (0.0 would read as "perfectly
+    balanced" rather than "no signal", the BLIND failure), and layers with `entropy is None`
+    (counting off, or k==E with counting off) contribute no entropy key. So an
+    un-instrumented step emits exactly what it emits today: nothing.
     """
     out: dict = {}
     loads = [s["load"] for s in stats]
@@ -246,6 +273,12 @@ def moe_routing_metrics(stats: list) -> dict:
         var_per_layer = MoEBalancer.utilization_variance(loads)
         out["moe_util_var"] = max(var_per_layer)
         out["moe_util_var_per_layer"] = var_per_layer
+        max_vios, min_vios = MoEBalancer.load_violations(loads)
+        out["moe_max_vio"] = max(max_vios)
+        if loads and sum(loads[0]) > 0:
+            out["moe_first_layer_max_vio"] = max_vios[0]
+            out["moe_first_layer_min_vio"] = min_vios[0]
+            out["moe_first_layer_load_span"] = max_vios[0] + min_vios[0]
     entropies = [s["entropy"] for s in stats]
     observed = [e for e in entropies if e is not None]
     if observed:

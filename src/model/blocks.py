@@ -837,7 +837,7 @@ def load_config(path: Union[str, Path]) -> MambaConfig:
 # Pure str/int logic, no backend import, so it lives above the seam and is shared by
 # the (below-seam) CUDA optimizer construction and the portable taxonomy test.
 _MUON_EXCLUDE_EXACT = {"embedding.weight", "lm_head.weight"}
-_MUON_EXCLUDE_SUFFIX = (".router.weight", ".dt_proj.weight")
+_MUON_EXCLUDE_SUFFIX = (".router.weight", ".dt_proj.weight", ".in_proj.weight", ".x_proj.weight")
 
 
 def is_engram_table_param(name: str) -> bool:
@@ -851,12 +851,14 @@ def is_engram_table_param(name: str) -> bool:
 
 def is_muon_param(name: str, ndim: int) -> bool:
     """True if the named parameter (given its `named_parameters()` dotted name and
-    `.ndim`) is a Muon candidate: 2D hidden weight matrices (Mamba in/out/x_proj,
-    attention qkv/o_proj, MoE expert gate/up/down, Engram w_k/w_v), EXCLUDING the
-    embedding, LM head, router, dt_proj (the dt-bias init is load-bearing — see
-    `dt_min`/`dt_max` above), and sparse Engram tables (`engram_tables`). Everything
-    else (1D norms/biases/A_log/D, 3D conv weights, and the excluded 2D matrices)
-    stays on AdamW.
+    `.ndim`) is a Muon candidate: 2D hidden weight matrices (Mamba `out_proj`,
+    attention `qkv`/`o_proj` and MLA projections, MoE routed/shared expert
+    `gate`/`up`/`down`, Engram `w_k`/`w_v`), EXCLUDING Mamba `in_proj` and `x_proj`
+    (per *Muon Meets Mamba*, arXiv:2608.03941, #487 — fused heterogeneous SSM input
+    channels degrade under Muon orthogonalization), the embedding, LM head, router,
+    `dt_proj` (the dt-bias init is load-bearing — see `dt_min`/`dt_max` above), and
+    sparse Engram tables (`engram_tables`). Everything else (1D norms/biases/A_log/D,
+    3D conv weights, and the excluded 2D matrices) stays on AdamW.
     """
     if ndim != 2:
         return False
