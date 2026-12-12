@@ -115,28 +115,52 @@ def _segsum(x: Array) -> Array:
     return mx.where(mask, seg, mx.array(float("-inf"), dtype=seg.dtype))
 
 
-def _chunk_seg_mask(seg_ids: Array, B: int, Q: int, nc: int, pad: int) -> Array:
-    """Boundary mask for the SSD inter-chunk decay matrix (#68).
-
-    Doc boundaries are chunk-aligned, so each length-Q scan chunk is single-document. The
-    inter-chunk recurrence carries each chunk's final state into later chunks; this mask
-    zeros that carry across documents, so SSM state can't bleed past a packed boundary. The
-    intra-chunk block needs no mask (single-document by construction) and chunk 0 already
-    gets a zero entering state from the decay matrix's lower-triangular structure.
-
-    `seg_ids` (B, L) document ids -> (B, nc+1, nc+1): entry [i, c] keeps the decay from
-    state c (chunk c-1's final; c=0 is the zero initial state) into entering chunk i iff
-    they share a document.
-    """
+def _pad_seg_chunks(seg_ids: Array, B: int, Q: int, nc: int, pad: int) -> Array:
+    """Pad `seg_ids` (B, L) to Lp = nc * Q with trailing doc id and reshape to (B, nc, Q)."""
     seg = mx.array(seg_ids)
     if pad:
         seg = mx.concatenate([seg, mx.broadcast_to(seg[:, -1:], (B, pad))], axis=1)
-    seg_chunks = seg.reshape(B, nc, Q)[:, :, 0]                  # (B, nc) doc id per chunk
-    sentinel_a = mx.full((B, 1), -1, dtype=seg_chunks.dtype)     # zero-state column
-    sentinel_b = mx.full((B, 1), -2, dtype=seg_chunks.dtype)     # dropped output row
-    src = mx.concatenate([sentinel_a, seg_chunks], axis=1)       # state c axis
-    out = mx.concatenate([seg_chunks, sentinel_b], axis=1)       # entering-chunk i axis
-    return (out[:, :, None] == src[:, None, :])                  # (B, nc+1, nc+1) bool
+    return seg.reshape(B, nc, Q)
+
+
+def _chunk_seg_mask(seg_ids: Array, B: int, Q: int, nc: int, pad: int) -> Array:
+    """Boundary mask for the SSD inter-chunk decay matrix (#68, #482).
+
+    Supports both chunk-aligned and arbitrary mid-chunk unaligned document boundaries:
+    state c (chunk m = c - 1's final state; c = 0 is the zero initial state) carries
+    into entering chunk z (0 <= z < nc) iff m < z, every chunk boundary in [m, z - 1]
+    preserves the document id (`seg_last[t] == seg_first[t + 1]`), and every strictly
+    intermediate chunk k in (m, z) is single-document (monolithic).
+
+    `seg_ids` (B, L) document ids -> (B, nc+1, nc+1) bool.
+    """
+    seg_c = _pad_seg_chunks(seg_ids, B, Q, nc, pad)             # (B, nc, Q)
+    seg_first = seg_c[:, :, 0]                                  # (B, nc)
+    seg_last = seg_c[:, :, -1]                                  # (B, nc)
+    mono = mx.all(seg_c == seg_c[:, :, :1], axis=-1)            # (B, nc) bool
+
+    if nc > 1:
+        edge_break = (seg_last[:, :-1] != seg_first[:, 1:]).astype(mx.int32)
+        edge_csum = mx.concatenate(
+            [mx.zeros((B, 1), dtype=mx.int32), mx.cumsum(edge_break, axis=1)],
+            axis=1,
+        )                                                       # (B, nc)
+    else:
+        edge_csum = mx.zeros((B, 1), dtype=mx.int32)
+
+    chunk_break = mx.logical_not(mono).astype(mx.int32)         # (B, nc)
+    mono_csum = mx.concatenate(
+        [mx.zeros((B, 1), dtype=mx.int32), mx.cumsum(chunk_break, axis=1)],
+        axis=1,
+    )                                                           # (B, nc+1)
+
+    same_edge = edge_csum[:, :, None] == edge_csum[:, None, :]          # (B, nc, nc)
+    same_mono = mono_csum[:, :nc, None] == mono_csum[:, None, 1:]       # (B, nc, nc)
+    idx = mx.arange(nc)
+    lower = idx[:, None] > idx[None, :]                                 # (nc, nc): z > m
+    inner = same_edge & same_mono & lower[None, :, :]                   # (B, nc, nc)
+
+    return mx.pad(inner, [(0, 0), (0, 1), (1, 0)])                      # (B, nc+1, nc+1) bool
 
 
 class SelectiveSSM(nn.Module):
@@ -226,10 +250,9 @@ class SelectiveSSM(nn.Module):
         if return_state and seg_ids is not None:
             raise NotImplementedError(
                 "parallel(..., return_state=True) does not support seg_ids: "
-                "_chunk_seg_mask marks the entering-chunk axis's last row with the -2 "
-                "sentinel (no source chunk carries it), so row nc of decay_chunk is masked "
-                "to all zeros — precisely because S_enter drops it. The carry-out would "
-                "silently read as zeros. See ModelInterface.prefill.")
+                "_chunk_seg_mask leaves row nc (the carry-out row) of decay_chunk "
+                "masked to all zeros — precisely because S_enter drops it — so the "
+                "carry-out would silently read as zeros. See ModelInterface.prefill.")
         H, P, N = self.config.n_heads, self.config.head_dim, self.config.d_state
         Q = self.config.chunk_size or 64
         cd = _DTYPES[self.config.precision]
@@ -261,20 +284,27 @@ class SelectiveSSM(nn.Module):
             use_fused = return_state and is_metal_fast_available()
         else:
             use_fused = fused and is_metal_fast_available()
-        if use_fused:
-            seg_mask = _chunk_seg_mask(seg_ids, B_, Q, nc, pad) if seg_ids is not None else None
+        if use_fused and seg_ids is None:
             return fused_chunked_ssd_scan(
                 Xc=Xc, Bc=Bc, Cc=Cc, gc=gc, Acum=Acum, X=X, D=self.D,
                 B=B_, L=L, Lp=Lp, nc=nc, H=H, P=P, Q=Q, N=N, d_inner=d_inner,
-                cd=cd, seg_mask=seg_mask, return_state=return_state, segsum_fn=_segsum,
+                cd=cd, seg_mask=None, return_state=return_state, segsum_fn=_segsum,
             )
+
+        seg_c = _pad_seg_chunks(seg_ids, B_, Q, nc, pad) if seg_ids is not None else None
 
         # 1) intra-chunk diagonal block (attention-like, within each chunk)
         Lmask = mx.exp(_segsum(gc))                          # (B,H,nc,Q,Q)
         CB = mx.einsum("bcin,bcjn->bcij", Cc, Bc)            # (B,nc,Q,Q)
+        if seg_c is not None:
+            intra_mask = (seg_c[:, :, :, None] == seg_c[:, :, None, :]).astype(CB.dtype)
+            CB = CB * intra_mask
         Ydiag = mx.einsum("bhcij,bcij,bcjhp->bcihp", Lmask, CB, Xc)
         # 2) each chunk's final state, from that chunk's inputs only
         decay_end = mx.exp(Acum[..., -1:] - Acum)            # (B,H,nc,Q)
+        if seg_c is not None:
+            end_mask = (seg_c == seg_c[:, :, -1:])[:, None, :, :].astype(decay_end.dtype)
+            decay_end = decay_end * end_mask
         states = mx.einsum("bhcj,bcjhp,bcjn->bchpn", decay_end, Xc, Bc)
         # 3) inter-chunk recurrence over the nc chunk-states. The canonical SSD form
         # (Dao & Gu) does this as a matmul against an (nc+1, nc+1) decay matrix rather
@@ -286,13 +316,16 @@ class SelectiveSSM(nn.Module):
             [mx.zeros((B_, 1, H, P, N), dtype=states.dtype), states], axis=1)
         chunk_tot = mx.pad(Acum[..., -1], [(0, 0), (0, 0), (1, 0)])   # (B,H,nc+1)
         decay_chunk = mx.exp(_segsum(chunk_tot))                      # (B,H,nc+1,nc+1)
-        if seg_ids is not None:                                       # #68: cross-doc reset
+        if seg_ids is not None:                                       # #68/#482: cross-doc reset
             seg_mask = _chunk_seg_mask(seg_ids, B_, Q, nc, pad)       # (B,nc+1,nc+1) bool
             decay_chunk = decay_chunk * seg_mask[:, None].astype(decay_chunk.dtype)
         new_states = mx.einsum("bhzc,bchpn->bzhpn", decay_chunk, states)
         S_enter = new_states[:, :-1]                                  # (B,nc,H,P,N)
         # 4) off-diagonal output: entering state decayed to each position
         out_decay = mx.exp(Acum)                                      # (B,H,nc,Q)
+        if seg_c is not None:
+            enter_mask = (seg_c == seg_c[:, :, :1])[:, None, :, :].astype(out_decay.dtype)
+            out_decay = out_decay * enter_mask
         Yoff = mx.einsum("bcin,bchpn,bhci->bcihp", Cc, S_enter, out_decay)
 
         Y = (Ydiag + Yoff).reshape(B_, Lp, H, P)[:, :L]             # (B,L,H,P)

@@ -83,14 +83,22 @@ def test_fused_chunked_scan_return_state():
     assert np.allclose(_np(carry_fused), _np(carry_gen), rtol=1e-4, atol=1e-5), f"diff_c={diff_c:.3e}"
 
 
-def test_fused_chunked_scan_with_seg_ids():
-    """Packing-aware document boundaries: cross-document state reset holds under fused scan."""
+@pytest.mark.parametrize(
+    "seg_rows",
+    [
+        [[0] * 64 + [1] * 64, [0] * 64 + [1] * 64],
+        [[0] * 37 + [1] * 91, [0] * 25 + [1] * 40 + [2] * 63],
+    ],
+    ids=["chunk-aligned", "unaligned"],
+)
+def test_fused_chunked_scan_with_seg_ids(seg_rows):
+    """Packing-aware document boundaries: cross-document state reset holds under fused=True."""
     mx.random.seed(0)
     cfg = load_config("config/toy.yaml")
     ssm = SelectiveSSM(cfg)
     B, L, di = 2, 128, cfg.d_inner
     x = mx.random.normal((B, L, di)) * 0.1
-    seg_ids = mx.array([[0] * 64 + [1] * 64, [0] * 64 + [1] * 64], dtype=mx.int32)
+    seg_ids = mx.array(seg_rows, dtype=mx.int32)
 
     y_fused = _np(ssm.parallel(x, seg_ids=seg_ids, fused=True))
     y_gen = _np(ssm.parallel(x, seg_ids=seg_ids, fused=False))

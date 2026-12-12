@@ -302,3 +302,90 @@ def test_t5_train_rtol_train_atol_keys_are_not_in_scope():
     #266. Documents the invariant rather than asserting anything about #293 (which this
     repo cannot see yet)."""
     assert "train_rtol" not in PARITY_TOLERANCES and "train_atol" not in PARITY_TOLERANCES
+
+
+# --- T6: Single shared Python <-> Swift tolerance JSON contract (#482, PORTABLE) ------
+
+
+def test_t6_python_matches_shared_parity_tolerances_json_bit_exact():
+    """Bit-exact equality between `config/parity_tolerances.json` and Python modules."""
+    from src.conformance.quant_parity import QUANT_THRESHOLDS
+    from src.conformance.tolerances import (
+        LOWP_TOP1_MIN,
+        PARITY_TOLERANCES_PATH,
+        load_tolerance_contract,
+    )
+
+    assert PARITY_TOLERANCES_PATH.is_file(), f"missing {PARITY_TOLERANCES_PATH}"
+    raw = json.loads(PARITY_TOLERANCES_PATH.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == 1
+
+    expected_bands = {
+        k: (float(v["rtol"]), float(v["atol"]))
+        for k, v in raw["parity_tolerances"].items()
+    }
+    expected_kl = {k: float(v) for k, v in raw["lowp_mean_kl_max"].items()}
+    expected_quant = {
+        int(k): {"top1": float(v["top1"]), "kl": float(v["kl"])}
+        for k, v in raw["quant_thresholds"].items()
+    }
+
+    assert PARITY_TOLERANCES == expected_bands
+    assert LOWP_MEAN_KL_MAX == expected_kl
+    assert LOWP_TOP1_MIN == float(raw["lowp_top1_min"])
+    assert QUANT_THRESHOLDS == expected_quant
+
+    reloaded = load_tolerance_contract(PARITY_TOLERANCES_PATH)
+    assert reloaded["parity_tolerances"] == PARITY_TOLERANCES
+    assert reloaded["lowp_mean_kl_max"] == LOWP_MEAN_KL_MAX
+    assert reloaded["lowp_top1_min"] == LOWP_TOP1_MIN
+    assert reloaded["quant_thresholds"] == QUANT_THRESHOLDS
+
+
+def test_t6_missing_or_malformed_tolerance_contract_fails_loudly(tmp_path: Path):
+    """Anti-BLIND: missing or malformed tolerance JSON must raise, never fall back."""
+    from src.conformance.tolerances import load_tolerance_contract
+
+    with pytest.raises(FileNotFoundError):
+        load_tolerance_contract(tmp_path / "missing.json")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_tolerance_contract(bad_json)
+
+    bad_schema = tmp_path / "bad_schema.json"
+    bad_schema.write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_tolerance_contract(bad_schema)
+
+    bool_schema = tmp_path / "bool_schema.json"
+    bool_schema.write_text(json.dumps({"schema_version": True}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_tolerance_contract(bool_schema)
+
+
+def test_t6_swift_parity_runner_decodes_shared_json_without_hardcoded_tables():
+    """Portable static guard: Swift `monica-parity` decodes `parity_tolerances.json`
+    via `JSONDecoder` and carries no hand-mirrored tolerance literals."""
+    swift_main = REPO_ROOT / "swift" / "engine" / "Sources" / "monica-parity" / "main.swift"
+    assert swift_main.is_file(), f"missing {swift_main}"
+    src = swift_main.read_text(encoding="utf-8")
+
+    assert "parity_tolerances.json" in src
+    assert "MONICA_PARITY_TOLERANCES" in src
+    assert "JSONDecoder().decode(ParityToleranceContract.self" in src
+
+    # Ensure hand-mirrored dictionary/float literals were removed
+    for forbidden in (
+        'let quantThresholds: [Int: (top1: Double, kl: Double)] = [8:',
+        '"fp32": (1e-4, 1e-5)',
+        'let lowpKLMax: [String: Double] = ["fp16":',
+        'let lowpTop1Min: Double = 0.99',
+        'let rtol: Double = 1e-4',
+        'let atol: Double = 1e-5',
+    ):
+        assert forbidden not in src, (
+            f"main.swift still contains hardcoded tolerance literal {forbidden!r}; "
+            "decode from config/parity_tolerances.json instead"
+        )

@@ -592,14 +592,43 @@ class MambaConfig:
         return "adam8bit_fp32" if self.optimizer_8bit else "adamw_fp32"
 
     def validate(self) -> None:
-        if self.n_layers <= 0:
-            raise ValueError(f"n_layers={self.n_layers} must be >= 1")
-        if self.d_model <= 0:
-            raise ValueError(f"d_model={self.d_model} must be >= 1")
+        def _is_int(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool)
+
+        def _is_finite_real(v) -> bool:
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+        if not _is_int(self.n_layers) or self.n_layers <= 0:
+            raise ValueError(f"n_layers={self.n_layers!r} must be a positive integer (>= 1)")
+        if not _is_int(self.d_model) or self.d_model <= 0:
+            raise ValueError(f"d_model={self.d_model!r} must be a positive integer (>= 1)")
+        if not _is_int(self.expand) or self.expand <= 0:
+            raise ValueError(f"expand={self.expand!r} must be a positive integer (>= 1)")
+        if not _is_int(self.vocab_size) or self.vocab_size <= 0:
+            raise ValueError(f"vocab_size={self.vocab_size!r} must be a positive integer (>= 1)")
         if self.vocab_size > (1 << 32):     # max id = vocab_size-1 must fit uint32 (2**32-1)
             raise ValueError(
                 f"vocab_size={self.vocab_size} exceeds the uint32 packing capacity "
                 "(max 2**32 token ids). Token ids would not fit the packed token files."
+            )
+        if not _is_int(self.seq_len) or self.seq_len <= 0:
+            raise ValueError(f"seq_len={self.seq_len!r} must be a positive integer (>= 1)")
+        if self.dt_rank != "auto":
+            if not _is_int(self.dt_rank) or self.dt_rank <= 0:
+                raise ValueError(
+                    f"dt_rank={self.dt_rank!r} must be 'auto' or a positive integer"
+                )
+        for _dt_name, _dt_val in (
+            ("dt_init_floor", self.dt_init_floor),
+            ("dt_min", self.dt_min),
+            ("dt_max", self.dt_max),
+        ):
+            if not _is_finite_real(_dt_val) or _dt_val <= 0.0:
+                raise ValueError(f"{_dt_name}={_dt_val!r} must be a finite float > 0")
+        if not (self.dt_init_floor <= self.dt_min <= self.dt_max):
+            raise ValueError(
+                f"dt bounds must satisfy 0 < dt_init_floor ({self.dt_init_floor}) "
+                f"<= dt_min ({self.dt_min}) <= dt_max ({self.dt_max})"
             )
         if self.precision not in ("fp32", "fp16", "bf16"):
             raise ValueError(f"unknown precision {self.precision!r}")
@@ -619,11 +648,11 @@ class MambaConfig:
             raise ValueError(f"muon_rms_scale must be a bool, got {type(self.muon_rms_scale).__name__}")
         if self.qk_clip_threshold is not None and self.qk_clip_threshold <= 0:
             raise ValueError(f"qk_clip_threshold={self.qk_clip_threshold} must be > 0 or None")
-        if self.chunk_size is not None and self.chunk_size <= 0:
-            raise ValueError("chunk_size must be positive or None")
-        if self.long_ctx_factor < 1.0:
-            raise ValueError("long_ctx_factor must be >= 1.0 (1.0 = off)")
-        if not isinstance(self.d_state, int) or isinstance(self.d_state, bool) or self.d_state <= 0:
+        if self.chunk_size is not None and (not _is_int(self.chunk_size) or self.chunk_size <= 0):
+            raise ValueError("chunk_size must be a positive integer or None")
+        if not _is_finite_real(self.long_ctx_factor) or self.long_ctx_factor < 1.0:
+            raise ValueError("long_ctx_factor must be a finite float >= 1.0 (1.0 = off)")
+        if not _is_int(self.d_state) or self.d_state <= 0:
             raise ValueError(f"d_state={self.d_state} must be a positive integer")
         if self.d_state > 256:
             raise ValueError(
@@ -634,9 +663,9 @@ class MambaConfig:
             raise ValueError(
                 f"d_state={self.d_state} must be aligned (multiple of 8 or power of 2 <= 256)"
             )
-        if self.d_conv < 1:
-            raise ValueError("d_conv must be >= 1")
-        if self.head_dim <= 0 or self.d_inner % self.head_dim != 0:
+        if not _is_int(self.d_conv) or self.d_conv < 1:
+            raise ValueError("d_conv must be an integer >= 1")
+        if not _is_int(self.head_dim) or self.head_dim <= 0 or self.d_inner % self.head_dim != 0:
             raise ValueError(
                 f"head_dim={self.head_dim} must divide d_inner={self.d_inner} "
                 "(d_inner = expand*d_model)."

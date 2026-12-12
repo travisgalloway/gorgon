@@ -58,7 +58,7 @@ real hardware checkpoints and eval artifacts are recorded.
 
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
-| MODEL-1 | A person can build a Mamba-2 hybrid from a config | done | done | done | done | Shipped | — | design/01 |
+| MODEL-1 | A person can build a Mamba-2 hybrid from a config (validated bounds + `jaxtyping`/`beartype` `ModelInterface` seam contracts) | done | done | done | done | Shipped | #482 | design/01, design/23 |
 | MODEL-2 | A person can run the SSD chunked-matmul forward | n/a | done | done | done | Shipped | — | design/02 |
 | MODEL-3 | A person can run the matching one-step recurrence | n/a | done | done | done | Shipped | — | design/02 |
 | MODEL-4 | A person can run the same model on CUDA | n/a | n/a | done | n/a | Shipped | — | design/01 |
@@ -73,7 +73,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-13 | A person can train with sequential Multi-Token Prediction and a speculative head | done | done | done | n/a | Shipped | #356 | design/13 |
 | MODEL-14 | A person can run an architecture ablation sweep and an AR-harness ablation comparison | done | done | done | n/a | Shipped | #219, #200, #201 | design/13 |
 | MODEL-15 | A person gets a fused Metal SSD-scan/conv kernel on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443 | design/14 |
-| MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) | done | done | done | n/a | Shipped | #461 | design/19 |
+| MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) with `uint64` wraparound parity | done | done | done | n/a | Shipped | #461, #482 | design/19, design/23 |
 | MODEL-17 | A person can apply Quamba2 / MambaQuant outlier rotations for W4+KV8 quantization | none | none | none | n/a | Planned | #462 | design/21 |
 | MODEL-18 | A person can train sequential MTP heads with Soft-MTP KL gradient recovery (`mtp_soft_kl_weight`) | done | done | done | n/a | Shipped | #463 | design/21 |
 | MODEL-19 | A person can benchmark the Option C Phase-Rotated Trapezoidal GDN-2 backbone vs Mamba-2 | done | done | done | n/a | Shipped | #464 | design/22 |
@@ -166,7 +166,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | ENGINE-1 | A person gets Swift logits provably identical to Python/MLX † | n/a | done | n/a | done | Shipped | #166 | design/14 |
 | ENGINE-2 | A person can benchmark prefill/decode/memory natively | n/a | n/a | n/a | done | Shipped | #170 | benchmarks |
 | ENGINE-3 | A person can run an MoE model in the Swift engine | n/a | n/a | n/a | done | Shipped | #265 | design/14 |
-| ENGINE-4 | A person gets a stated fp16/bf16 parity contract in Swift | n/a | n/a | n/a | done | Shipped | #266 | design/14 |
+| ENGINE-4 | A person gets a stated fp16/bf16 parity contract shared between Python and Swift (`config/parity_tolerances.json`) | n/a | n/a | n/a | done | Shipped | #266, #482 | design/14, design/23 |
 | ENGINE-5 | A person can read mixing matrices and hidden states in Swift | n/a | n/a | n/a | done | Shipped | — | design/14 |
 | ENGINE-6 | A person gets Swift/MLX parity gated at real poc scale † | n/a | done | n/a | done | Shipped | #267 | design/14 |
 | ENGINE-7 | A person can round-trip a checkpoint Swift to Python | done | done | n/a | done | Shipped | #196 | design/14 |
@@ -212,7 +212,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | CONF-1 | A person can prove forward and step agree | done | done | done | done | Shipped | — | design/03 |
 | CONF-2 | A person can prove MLX and CUDA agree numerically | done | done | done | n/a | Shipped | #303, #315, #322 | design/03 |
-| CONF-3 | A person can prove document boundaries are respected | done | done | done | n/a | Shipped | — | design/03 |
+| CONF-3 | A person can prove document boundaries are respected (chunk-aligned, unaligned mid-chunk, and `L % chunk_size != 0`) | done | done | done | n/a | Shipped | #68, #482 | design/03, design/23 |
 | CONF-4 | A person can prove prefill and decode agree | done | done | done | done | Shipped | — | design/03 |
 | CONF-5 | A person can prove a quantized model stays in tolerance | done | done | n/a | done | Shipped | #196 | design/03 |
 | CONF-6 | A person can prove backward Jacobian causality, cross-doc backward isolation, `grad_checkpoint` `p.grad` exactness, and CUDA↔MLX backward parity | done | done | done | n/a | Shipped | #481 | design/23 |

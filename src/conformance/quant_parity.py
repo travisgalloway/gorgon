@@ -16,11 +16,11 @@ from typing import Optional
 
 import numpy as np
 
+from .tolerances import load_tolerance_contract
+
 # int8 is expected to be nearly lossless; int4 tolerates real but bounded drift.
-QUANT_THRESHOLDS = {
-    8: {"top1": 0.99, "kl": 1e-3},
-    4: {"top1": 0.95, "kl": 5e-2},
-}
+# Loaded from the shared Python/Swift JSON contract (`config/parity_tolerances.json`, #482).
+QUANT_THRESHOLDS: dict[int, dict[str, float]] = load_tolerance_contract()["quant_thresholds"]
 
 
 def _log_softmax_f64(logits: np.ndarray) -> np.ndarray:

@@ -271,23 +271,55 @@ def _segsum(x: Array) -> Array:
     return seg.masked_fill(~mask, float("-inf"))
 
 
-def _chunk_seg_mask(seg_ids: Array, B: int, Q: int, nc: int, pad: int) -> Array:
-    """Boundary mask for the SSD inter-chunk decay matrix (#68) — torch port of the MLX
-    helper. Doc boundaries are chunk-aligned, so each length-Q chunk is single-document;
-    this masks the inter-chunk state carry so SSM state can't bleed past a packed boundary.
-
-    `seg_ids` (B, L) document ids -> (B, nc+1, nc+1) bool: entry [i, c] keeps the decay from
-    state c (chunk c-1's final; c=0 is the zero initial state) into entering chunk i iff
-    they share a document. Sentinels: -1 the zero-state column, -2 the dropped-output row."""
+def _pad_seg_chunks(seg_ids: Array, B: int, Q: int, nc: int, pad: int) -> Array:
+    """Pad `seg_ids` (B, L) to Lp = nc * Q with trailing doc id and reshape to (B, nc, Q)."""
     seg = seg_ids
     if pad:
         seg = torch.cat([seg, seg[:, -1:].expand(B, pad)], dim=1)
-    seg_chunks = seg.reshape(B, nc, Q)[:, :, 0]                  # (B, nc) doc id per chunk
-    sentinel_a = torch.full((B, 1), -1, dtype=seg_chunks.dtype, device=seg_chunks.device)
-    sentinel_b = torch.full((B, 1), -2, dtype=seg_chunks.dtype, device=seg_chunks.device)
-    src = torch.cat([sentinel_a, seg_chunks], dim=1)            # state c axis
-    out = torch.cat([seg_chunks, sentinel_b], dim=1)           # entering-chunk i axis
-    return out[:, :, None] == src[:, None, :]                   # (B, nc+1, nc+1) bool
+    return seg.reshape(B, nc, Q)
+
+
+def _chunk_seg_mask(seg_ids: Array, B: int, Q: int, nc: int, pad: int) -> Array:
+    """Boundary mask for the SSD inter-chunk decay matrix (#68, #482).
+
+    Supports both chunk-aligned and arbitrary mid-chunk unaligned document boundaries:
+    state c (chunk m = c - 1's final state; c = 0 is the zero initial state) carries
+    into entering chunk z (0 <= z < nc) iff m < z, every chunk boundary in [m, z - 1]
+    preserves the document id (`seg_last[t] == seg_first[t + 1]`), and every strictly
+    intermediate chunk k in (m, z) is single-document (monolithic).
+
+    `seg_ids` (B, L) document ids -> (B, nc+1, nc+1) bool.
+    """
+    seg_c = _pad_seg_chunks(seg_ids, B, Q, nc, pad)             # (B, nc, Q)
+    dev = seg_c.device
+    seg_first = seg_c[:, :, 0]                                  # (B, nc)
+    seg_last = seg_c[:, :, -1]                                  # (B, nc)
+    mono = (seg_c == seg_c[:, :, :1]).all(dim=-1)               # (B, nc) bool
+
+    if nc > 1:
+        edge_break = (seg_last[:, :-1] != seg_first[:, 1:]).to(torch.int32)
+        edge_csum = torch.cat(
+            [torch.zeros((B, 1), dtype=torch.int32, device=dev), torch.cumsum(edge_break, dim=1)],
+            dim=1,
+        )                                                       # (B, nc)
+    else:
+        edge_csum = torch.zeros((B, 1), dtype=torch.int32, device=dev)
+
+    chunk_break = (~mono).to(torch.int32)                       # (B, nc)
+    mono_csum = torch.cat(
+        [torch.zeros((B, 1), dtype=torch.int32, device=dev), torch.cumsum(chunk_break, dim=1)],
+        dim=1,
+    )                                                           # (B, nc+1)
+
+    same_edge = edge_csum[:, :, None] == edge_csum[:, None, :]          # (B, nc, nc) [b, z, m]
+    same_mono = mono_csum[:, :nc, None] == mono_csum[:, None, 1:]       # (B, nc, nc) [b, z, m]
+    idx = torch.arange(nc, device=dev)
+    lower = idx[:, None] > idx[None, :]                                 # (nc, nc): z > m
+    inner = same_edge & same_mono & lower[None, :, :]                   # (B, nc, nc)
+
+    mask = torch.zeros((B, nc + 1, nc + 1), dtype=torch.bool, device=dev)
+    mask[:, :nc, 1:] = inner
+    return mask
 
 
 class SelectiveSSM(nn.Module):
@@ -366,10 +398,9 @@ class SelectiveSSM(nn.Module):
         if return_state and seg_ids is not None:
             raise NotImplementedError(
                 "parallel(..., return_state=True) does not support seg_ids: "
-                "_chunk_seg_mask marks the entering-chunk axis's last row with the -2 "
-                "sentinel, so row nc of decay_chunk is masked to all zeros — precisely "
-                "because S_enter drops it. The carry-out would silently read as zeros. "
-                "See ModelInterface.prefill.")
+                "_chunk_seg_mask leaves row nc (the carry-out row) of decay_chunk "
+                "masked to all zeros — precisely because S_enter drops it — so the "
+                "carry-out would silently read as zeros. See ModelInterface.prefill.")
         H, P, N = self.config.n_heads, self.config.head_dim, self.config.d_state
         Q = self.config.chunk_size or 64
         cd = _DTYPES[self.config.precision]
@@ -420,12 +451,20 @@ class SelectiveSSM(nn.Module):
         Cc = Cm.reshape(B_, nc, Q, N)
         Acum = torch.cumsum(gc, dim=-1)                      # (B,H,nc,Q)
 
+        seg_c = _pad_seg_chunks(seg_ids, B_, Q, nc, pad) if seg_ids is not None else None
+
         # 1) intra-chunk diagonal block (attention-like, within each chunk)
         Lmask = torch.exp(_segsum(gc))                       # (B,H,nc,Q,Q)
         CB = torch.einsum("bcin,bcjn->bcij", Cc, Bc)         # (B,nc,Q,Q)
+        if seg_c is not None:
+            intra_mask = (seg_c[:, :, :, None] == seg_c[:, :, None, :]).to(CB.dtype)
+            CB = CB * intra_mask
         Ydiag = torch.einsum("bhcij,bcij,bcjhp->bcihp", Lmask, CB, Xc)
         # 2) each chunk's final state, from that chunk's inputs only
         decay_end = torch.exp(Acum[..., -1:] - Acum)         # (B,H,nc,Q)
+        if seg_c is not None:
+            end_mask = (seg_c == seg_c[:, :, -1:])[:, None, :, :].to(decay_end.dtype)
+            decay_end = decay_end * end_mask
         states = torch.einsum("bhcj,bcjhp,bcjn->bchpn", decay_end, Xc, Bc)
         # 3) inter-chunk recurrence over the nc chunk-states, as a matmul against an
         # (nc+1, nc+1) decay matrix (Dao & Gu SSD form): O(nc^2) but nc is small.
@@ -433,13 +472,16 @@ class SelectiveSSM(nn.Module):
             [states.new_zeros((B_, 1, H, P, N)), states], dim=1)
         chunk_tot = F.pad(Acum[..., -1], (1, 0))             # (B,H,nc+1)
         decay_chunk = torch.exp(_segsum(chunk_tot))          # (B,H,nc+1,nc+1)
-        if seg_ids is not None:                              # #68: cross-doc reset
+        if seg_ids is not None:                              # #68/#482: cross-doc reset
             seg_mask = _chunk_seg_mask(seg_ids, B_, Q, nc, pad)   # (B,nc+1,nc+1) bool
             decay_chunk = decay_chunk * seg_mask[:, None].to(decay_chunk.dtype)
         new_states = torch.einsum("bhzc,bchpn->bzhpn", decay_chunk, states)
         S_enter = new_states[:, :-1]                         # (B,nc,H,P,N)
         # 4) off-diagonal output: entering state decayed to each position
         out_decay = torch.exp(Acum)                          # (B,H,nc,Q)
+        if seg_c is not None:
+            enter_mask = (seg_c == seg_c[:, :, :1])[:, None, :, :].to(out_decay.dtype)
+            out_decay = out_decay * enter_mask
         Yoff = torch.einsum("bcin,bchpn,bhci->bcihp", Cc, S_enter, out_decay)
 
         Y = (Ydiag + Yoff).reshape(B_, Lp, H, P)[:, :L]      # (B,L,H,P)

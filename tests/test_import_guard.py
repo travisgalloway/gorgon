@@ -31,6 +31,7 @@ import pytest
 
 PORTABLE_MODULES = [
     "src.model.interface",
+    "src.model.contracts",
     "src.model.blocks",
     "src.model.engram",
     "src.model.backend",

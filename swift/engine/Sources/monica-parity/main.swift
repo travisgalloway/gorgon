@@ -19,36 +19,91 @@ import MLX
 import MLXNN
 import MonicaEngine
 
-// The fp32 gate's constants — UNCHANGED by #168/#266. A fixture's `meta.json` MAY carry
-// its own `rtol`/`atol` (the #168/#266 hook); absent, every comparison below defaults to
-// these exact values, so the pre-#168 fixtures behave byte-for-byte as before.
-let rtol: Double = 1e-4
-let atol: Double = 1e-5
+// Shared Python <-> Swift parity tolerance contract (`config/parity_tolerances.json`, #482).
+// Single source of truth for elementwise bands, low-precision KL/top-1 gates, and
+// quantized-vs-fp thresholds. Fails loudly (exit 1) if missing or malformed (anti-BLIND).
+struct ElementwiseBandSpec: Decodable {
+    let rtol: Double
+    let atol: Double
+}
 
-// #168: the quantized-vs-fp statistical gate, mirroring
-// `src/conformance/quant_parity.QUANT_THRESHOLDS` exactly (int8 nearly lossless, int4
-// tolerates real but bounded drift).
-let quantThresholds: [Int: (top1: Double, kl: Double)] = [8: (0.99, 1e-3), 4: (0.95, 5e-2)]
+struct QuantThresholdSpec: Decodable {
+    let top1: Double
+    let kl: Double
+}
 
-// #266: the precision -> elementwise-band table, hand-mirroring
-// `src/conformance.tolerances.PARITY_TOLERANCES` (Swift cannot import Python, so
-// `tests/test_lowp_parity_band.py`'s T5 is the structural guard against the two tables
-// drifting apart — it walks every checked-in fixture and re-derives the RESOLVED band
-// for the 8 pre-#266 fixtures, asserting it is unchanged). fp32's entry is
-// BYTE-IDENTICAL to the bare `rtol`/`atol` constants above.
-let precisionBands: [String: (rtol: Double, atol: Double)] = [
-    "fp32": (1e-4, 1e-5),
-    "fp16": (4e-3, 3e-2),
-    "bf16": (3e-2, 2.5e-1),
-]
+struct ParityToleranceContract: Decodable {
+    let schema_version: Int
+    let parity_tolerances: [String: ElementwiseBandSpec]
+    let lowp_mean_kl_max: [String: Double]
+    let lowp_top1_min: Double
+    let quant_thresholds: [String: QuantThresholdSpec]
+}
 
-// #266: the load-bearing low-precision distributional tier — mirrors
-// `src/conformance.tolerances.LOWP_MEAN_KL_MAX`/`LOWP_TOP1_MIN`. fp32 has no entry: its
-// elementwise band above IS the load-bearing gate (see tolerances.py's derivation,
-// including why this is calibrated on the WORST of three toy configs — toy-moe.yaml —
-// rather than toy.yaml alone).
-let lowpKLMax: [String: Double] = ["fp16": 9e-7, "bf16": 6e-5]
-let lowpTop1Min: Double = 0.99
+func resolveParityTolerancesURL() -> URL? {
+    let fm = FileManager.default
+    if let env = ProcessInfo.processInfo.environment["MONICA_PARITY_TOLERANCES"], !env.isEmpty {
+        // Explicit override must fail loudly if missing — never silently fall back.
+        return URL(fileURLWithPath: env)
+    }
+    let fromSource = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()   // Sources/monica-parity/
+        .deletingLastPathComponent()   // Sources/
+        .deletingLastPathComponent()   // swift/engine/
+        .deletingLastPathComponent()   // swift/
+        .deletingLastPathComponent()   // repo root
+        .appendingPathComponent("config")
+        .appendingPathComponent("parity_tolerances.json")
+    if fm.fileExists(atPath: fromSource.path) { return fromSource }
+    let cwd = URL(fileURLWithPath: "config/parity_tolerances.json")
+    if fm.fileExists(atPath: cwd.path) { return cwd }
+    return nil
+}
+
+func loadParityToleranceContract() -> ParityToleranceContract {
+    guard let url = resolveParityTolerancesURL() else {
+        fputs("ERROR: missing shared parity tolerance contract config/parity_tolerances.json "
+            + "(set MONICA_PARITY_TOLERANCES or run from repo)\n", stderr)
+        exit(1)
+    }
+    do {
+        let data = try Data(contentsOf: url)
+        let contract = try JSONDecoder().decode(ParityToleranceContract.self, from: data)
+        guard contract.schema_version == 1 else {
+            fputs("ERROR: unsupported parity_tolerances.json schema_version=\(contract.schema_version) "
+                + "(expected 1) at \(url.path)\n", stderr)
+            exit(1)
+        }
+        guard contract.parity_tolerances["fp32"] != nil else {
+            fputs("ERROR: parity_tolerances.json missing required 'fp32' entry at \(url.path)\n", stderr)
+            exit(1)
+        }
+        return contract
+    } catch {
+        fputs("ERROR: failed to decode parity tolerance contract at \(url.path): \(error)\n", stderr)
+        exit(1)
+    }
+}
+
+let toleranceContract = loadParityToleranceContract()
+let precisionBands: [String: (rtol: Double, atol: Double)] = Dictionary(
+    uniqueKeysWithValues: toleranceContract.parity_tolerances.map { ($0.key, ($0.value.rtol, $0.value.atol)) }
+)
+let rtol: Double = precisionBands["fp32"]!.rtol
+let atol: Double = precisionBands["fp32"]!.atol
+let lowpKLMax: [String: Double] = toleranceContract.lowp_mean_kl_max
+let lowpTop1Min: Double = toleranceContract.lowp_top1_min
+let quantThresholds: [Int: (top1: Double, kl: Double)] = {
+    var out: [Int: (top1: Double, kl: Double)] = [:]
+    for (k, v) in toleranceContract.quant_thresholds {
+        guard let bits = Int(k) else {
+            fputs("ERROR: invalid integer bit-width key '\(k)' in quant_thresholds\n", stderr)
+            exit(1)
+        }
+        out[bits] = (v.top1, v.kl)
+    }
+    return out
+}()
 
 var failures: [String] = []
 // #266: per-precision fixture counts, for the final summary line (which can no longer

@@ -251,6 +251,13 @@ class SandboxedCodeVerifier:
             "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
+            # Isolate sandboxed pytest from host pytest11 entry-point plugins
+            # (e.g., jaxtyping pulls in numpy/OpenBLAS at startup, whose thread-pool
+            # virtual mappings trip Linux RLIMIT_AS before candidate code runs).
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
             "NODE_NO_WARNINGS": "1",
             "HOME": str(cwd),
             "TMPDIR": str(cwd),
