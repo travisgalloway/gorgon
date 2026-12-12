@@ -2493,6 +2493,9 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         self._ep_size = int(ep_size)
         self._ep_rank = int(ep_rank)
         self.embedding = nn.Embedding(config.vocab_size, config.d_model)
+        # Match MLX nn.Embedding's N(0, 1/sqrt(d_model)) init (#483): PyTorch's default
+        # N(0, 1) blows up tied-embedding logits by O(d_model) at step 0 (loss_0 >> ln(V)).
+        nn.init.normal_(self.embedding.weight, mean=0.0, std=1.0 / math.sqrt(config.d_model))
         # Hybrid (#67): attention blocks replace Mamba blocks at the gated positions;
         # MoE (#53/#214): sparse-FFN blocks replace Mamba blocks at their gated positions
         # (attention takes precedence on a collision, matching `is_moe_layer`).

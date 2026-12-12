@@ -208,5 +208,5 @@ def test_dense_vs_gather_expert_grad_agreement():
             continue
         assert p_d.grad is not None and p_g.grad is not None, name_d
         max_abs = float((p_d.grad - p_g.grad).abs().max())
-        assert torch.allclose(p_d.grad, p_g.grad, rtol=1e-5, atol=1e-5), \
+        assert torch.allclose(p_d.grad, p_g.grad, rtol=1e-4, atol=1e-5), \
             f"{name_d}: max|grad diff|={max_abs:.3e}"

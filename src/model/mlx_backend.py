@@ -985,6 +985,31 @@ class AttentionBlock(nn.Module):
         if self.use_output_gate:
             self.g_proj = nn.Linear(config.d_model, d_attn, bias=False)
         self.o_proj = nn.Linear(d_attn, config.d_model, bias=False)
+        # Opt-in MuonClip / telemetry QK-clip max pre-softmax logit tracking (#483,
+        # mirrors cuda_backend.AttentionBlock). Strictly opt-in via
+        # `set_qk_clip_tracking(True)` so lazy MLX graphs never accumulate unboundedly
+        # when `config.qk_clip_threshold is not None`. Leading underscore keeps
+        # `_qk_max_logits` excluded from `parameters()` via `nn.Module.valid_parameter_filter`.
+        self._track_qk_max: bool = False
+        self._qk_max_logits: Optional[Array] = None
+
+    def set_qk_clip_tracking(self, flag: bool) -> None:
+        self._track_qk_max = bool(flag)
+        if not self._track_qk_max:
+            self._qk_max_logits = None
+
+    def pop_qk_max_logits(self) -> Optional[Array]:
+        out = self._qk_max_logits
+        self._qk_max_logits = None
+        return out
+
+    def _record_qk_max_scores(self, scores: Array) -> None:
+        """Record per-head max pre-softmax causal attention logit from masked `scores`."""
+        head_max = mx.max(mx.stop_gradient(scores), axis=(0, 2, 3))
+        if self._qk_max_logits is None:
+            self._qk_max_logits = head_max
+        else:
+            self._qk_max_logits = mx.maximum(self._qk_max_logits, head_max)
 
     @property
     def W_DKV(self):
@@ -1076,6 +1101,8 @@ class AttentionBlock(nn.Module):
             allow = causal[None] & same
             scores = mx.where(allow[:, None], scores, mx.array(float("-inf"), dtype=scores.dtype))
 
+        if self._track_qk_max:
+            self._record_qk_max_scores(scores)
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
@@ -1177,6 +1204,8 @@ class AttentionBlock(nn.Module):
             allow = causal[None] & same                      # (B,L,L)
             scores = mx.where(allow[:, None], scores,
                               mx.array(float("-inf"), dtype=scores.dtype))
+        if self._track_qk_max:
+            self._record_qk_max_scores(scores)
         out = _softmax_lastdim(scores) @ v_attn              # (B,H,L,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
@@ -2563,6 +2592,22 @@ class MLXMambaModel(ModelInterface, nn.Module):
             )
         for block, layer_ids in zip(blocks, routing):
             block.set_replay_routing(layer_ids)
+
+    def attention_blocks(self) -> List[AttentionBlock]:
+        """Hybrid attention blocks in layer order (mirrors CUDAMambaModel, #483)."""
+        out: List[AttentionBlock] = []
+        for layer in self.layers:
+            mixer = layer.mixer if isinstance(layer, PairedBlock) else layer
+            if isinstance(mixer, AttentionBlock):
+                out.append(mixer)
+        return out
+
+    def set_qk_clip_tracking(self, flag: bool) -> None:
+        for block in self.attention_blocks():
+            block.set_qk_clip_tracking(flag)
+
+    def pop_attention_max_logits(self) -> List[Optional[Array]]:
+        return [block.pop_qk_max_logits() for block in self.attention_blocks()]
 
     def init_state(self, batch_size: int) -> State:
         c = self.config
