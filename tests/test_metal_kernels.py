@@ -13,6 +13,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
+from src.conformance.grad_parity import compare_param_grads
 from src.model.blocks import load_config
 from src.model.mlx_backend import MLXMambaModel, SelectiveSSM, MambaBlock, _silu, _cast, _DTYPES
 from src.model.metal_kernels import (
@@ -191,5 +192,110 @@ def test_model_prefill_and_step_parity():
 
     diff = float(np.abs(_np(logits_prefill) - logits_step).max())
     assert np.allclose(_np(logits_prefill), logits_step, rtol=1e-4, atol=1e-5), f"max diff={diff:.3e}"
+
+
+def test_metal_fast_toggle_preserves_mlx_backward_grads(monkeypatch):
+    """#481: Toggling MONICA_DISABLE_METAL_FAST preserves MLX training backward p.grad
+    within fp32 conformance tolerance (guards inference-only Metal boundary)."""
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+    from src.model import metal_kernels
+
+    mx.random.seed(0)
+    cfg = load_config("config/toy.yaml")
+    model = MLXMambaModel(cfg)
+    tokens = np.random.default_rng(7).integers(0, cfg.vocab_size, size=(2, 32)).astype(np.int32)
+    ids = mx.array(tokens)
+    tgt = mx.array(tokens[:, 1:])
+
+    def _run_grads():
+        def loss_fn(m):
+            logits = m.forward(ids)
+            return mx_nn.losses.cross_entropy(logits[:, :-1, :], tgt, reduction="mean")
+
+        loss, grads = mx_nn.value_and_grad(model, loss_fn)(model)
+        mx.eval(loss, grads)
+        return {k: np.array(v) for k, v in tree_flatten(grads)}
+
+    assert metal_kernels.is_metal_fast_available() is True
+    grads_enabled = _run_grads()
+
+    monkeypatch.setenv("MONICA_DISABLE_METAL_FAST", "1")
+    monkeypatch.setattr(metal_kernels, "_METAL_FAST_DISABLED", True)
+    assert metal_kernels.is_metal_fast_available() is False
+    grads_disabled = _run_grads()
+
+    res = compare_param_grads(
+        grads_enabled,
+        grads_disabled,
+        context="metal-fast-toggle-backward",
+    )
+    assert res["ok"] and res["n_nonzero"] > 0
+
+
+def test_selective_ssm_parallel_backward_matches_cuda(tmp_path):
+    """#481: SelectiveSSM.parallel backward (input grad + every parameter p.grad) on
+    Apple Silicon MLX matches CUDA/torch within fp32 tolerance."""
+    torch = pytest.importorskip("torch")
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = load_config("config/toy.yaml")
+    torch.manual_seed(0)
+    cuda_m = CUDAMambaModel(cfg)
+    weights_path = str(tmp_path / "ssm_bw.safetensors")
+    cuda_m.save(weights_path)
+    mlx_m = MLXMambaModel(cfg)
+    mlx_m.load(weights_path)
+
+    cuda_ssm = cuda_m.layers[0].ssm
+    mlx_ssm = mlx_m.layers[0].ssm
+
+    rng = np.random.default_rng(11)
+    B, L, di = 2, 32, cfg.d_inner
+    x_np = (rng.normal(size=(B, L, di)) * 0.1).astype(np.float32)
+    w_np = rng.normal(size=(B, L, di)).astype(np.float32)
+
+    # CUDA/torch backward
+    cuda_ssm.zero_grad(set_to_none=True)
+    x_th = torch.tensor(x_np, dtype=torch.float32, requires_grad=True)
+    w_th = torch.tensor(w_np, dtype=torch.float32)
+    y_th = cuda_ssm.parallel(x_th)
+    loss_th = (y_th * w_th).mean()
+    loss_th.backward()
+    dx_th = x_th.grad.detach().cpu().numpy()
+    pgrads_th = {
+        name: p.grad.detach().cpu().numpy()
+        for name, p in cuda_ssm.named_parameters()
+        if p.requires_grad
+    }
+
+    # MLX backward (both parameter grads and input grad)
+    x_mx = mx.array(x_np)
+    w_mx = mx.array(w_np)
+
+    def _loss_params(ssm):
+        return mx.mean(ssm.parallel(x_mx) * w_mx)
+
+    def _loss_input(x_in):
+        return mx.mean(mlx_ssm.parallel(x_in) * w_mx)
+
+    loss_mx, grads_mx = mx_nn.value_and_grad(mlx_ssm, _loss_params)(mlx_ssm)
+    dx_mx = mx.grad(_loss_input)(x_mx)
+    mx.eval(loss_mx, grads_mx, dx_mx)
+    pgrads_mx = {k: np.array(v) for k, v in tree_flatten(grads_mx)}
+    dx_mx_np = np.array(dx_mx)
+
+    assert float(np.max(np.abs(dx_mx_np))) > 0.0
+    assert np.allclose(dx_mx_np, dx_th, rtol=1e-4, atol=1e-5), (
+        f"SelectiveSSM.parallel dL/dx drift: max|diff|={np.max(np.abs(dx_mx_np - dx_th)):.3e}"
+    )
+    res = compare_param_grads(
+        pgrads_mx,
+        pgrads_th,
+        context="SelectiveSSM.parallel/mlx-vs-cuda",
+    )
+    assert res["ok"] and res["n_nonzero"] > 0
 
 

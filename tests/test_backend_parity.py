@@ -39,6 +39,7 @@ except ImportError:
 
 from src.model.blocks import load_config
 from src.conformance.backend_parity import check_backend_parity
+from src.conformance.grad_parity import compare_param_grads
 
 CFG = "config/toy.yaml"
 
@@ -61,6 +62,12 @@ CROSS_BACKEND_TESTS = (
     "test_critic_heads_backend_parity_mlx_vs_torch",
     "test_backend_parity_paired_mamba2_gated_gqa",
     "test_backend_parity_paired_gdn2_gated_gqa",
+    "test_backend_grad_parity_mamba2",
+    "test_backend_grad_parity_hybrid_mla",
+    "test_backend_grad_parity_moe",
+    "test_backend_grad_parity_engram",
+    "test_backend_grad_parity_paired_gdn2_gated_gqa",
+    "test_backend_grad_parity_seg_ids_grad_checkpoint",
 )
 
 
@@ -89,6 +96,56 @@ def _mlx_np(a):
 
 def _torch_np(a):
     return a.detach().cpu().numpy()
+
+
+def _torch_param_grads(model, tokens, seg_ids=None):
+    """Run next-token CE backward on CUDAMambaModel and return canonicalized numpy grads.
+
+    Aligns PyTorch depthwise `*.conv.weight` `(out, 1, k)` to MLX `(out, k, 1)` via
+    `.transpose(1, 2)` — mirroring `_portable_state_dict()`.
+    """
+    import torch.nn.functional as F
+
+    model.zero_grad(set_to_none=True)
+    logits = model.forward(tokens, seg_ids)
+    tgt = torch.as_tensor(tokens[:, 1:], dtype=torch.long)
+    loss = F.cross_entropy(
+        logits[:, :-1, :].reshape(-1, logits.shape[-1]),
+        tgt.reshape(-1),
+    )
+    loss.backward()
+    grads = {}
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        g = (
+            p.grad.detach().cpu().numpy()
+            if p.grad is not None
+            else np.zeros_like(p.detach().cpu().numpy())
+        )
+        if name.endswith(".conv.weight") and g.ndim == 3:
+            g = g.transpose(0, 2, 1)
+        grads[name] = g
+    return grads
+
+
+def _mlx_param_grads(model, tokens, seg_ids=None):
+    """Run next-token CE backward on MLXMambaModel and return numpy grads."""
+    import mlx.core as mx
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+
+    ids = mx.array(tokens)
+    tgt = mx.array(tokens[:, 1:])
+    seg = mx.array(seg_ids) if seg_ids is not None else None
+
+    def loss_fn(m):
+        logits = m.forward(ids, seg)
+        return mx_nn.losses.cross_entropy(logits[:, :-1, :], tgt, reduction="mean")
+
+    loss, grads = mx_nn.value_and_grad(model, loss_fn)(model)
+    mx.eval(loss, grads)
+    return {k: np.array(v) for k, v in tree_flatten(grads)}
 
 
 @requires_both_backends
@@ -594,6 +651,244 @@ def test_parity_harness_torch_self(tmp_path):
                                       to_numpy_a=_torch_np, to_numpy_b=_torch_np,
                                       rtol=1e-4, atol=1e-5)
     assert result["ok"], result
+
+
+# ── #481: Cross-backend CUDA <-> MLX fp32 per-parameter backward parity ─────
+
+
+@requires_both_backends
+def test_backend_grad_parity_mamba2(tmp_path):
+    """Mamba-2 SSD: identical portable weights -> fp32 per-param p.grad agrees CUDA<->MLX."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = load_config(CFG)
+    torch.manual_seed(0)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "mamba2_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=24, seed=3)
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens),
+        _torch_param_grads(cuda_m, tokens),
+        context="grad-parity/mamba2",
+    )
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_grad_parity_hybrid_mla(tmp_path):
+    """Hybrid + MLA: identical portable weights -> fp32 per-param p.grad agrees CUDA<->MLX."""
+    import dataclasses
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = dataclasses.replace(load_config("config/toy-hybrid.yaml"), use_mla=True)
+    cfg.validate()
+    torch.manual_seed(1)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "hybrid_mla_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=24, seed=5)
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens),
+        _torch_param_grads(cuda_m, tokens),
+        context="grad-parity/hybrid-mla",
+    )
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_grad_parity_moe(tmp_path):
+    """Interleaved MoE: identical portable weights -> fp32 per-param p.grad agrees CUDA<->MLX."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = load_config("config/toy-moe.yaml")
+    torch.manual_seed(2)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "moe_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=24, seed=7)
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens),
+        _torch_param_grads(cuda_m, tokens),
+        context="grad-parity/moe",
+    )
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_grad_parity_engram(tmp_path):
+    """Engram (active w_v & conv.bias): fp32 per-param p.grad agrees CUDA<->MLX."""
+    import dataclasses
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    base = load_config(CFG)
+    cfg = dataclasses.replace(
+        base,
+        n_layers=4,
+        attn_every=2,
+        chunk_size=8,
+        use_engram=True,
+        engram_layers=[1, 3],
+        engram_orders=[2, 3],
+        engram_n_heads=4,
+        engram_head_dim=8,
+        engram_table_size=257,
+        engram_conv_width=4,
+    )
+    cfg.validate()
+
+    torch.manual_seed(3)
+    src = CUDAMambaModel(cfg)
+    with torch.no_grad():
+        for blk in src.engram_blocks:
+            blk.w_v.weight.normal_(0.0, 0.1)
+            blk.conv.bias.normal_(0.0, 0.05)
+    path = str(tmp_path / "engram_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    Q = cfg.chunk_size
+    assert Q > 3
+    tokens = _tokens(cfg, B=2, L=2 * Q, seed=13)
+    seg = np.array(
+        [[0] * Q + [1] * Q, [0] * (Q - 3) + [1] * (Q + 3)],
+        dtype=np.int32,
+    )
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens, seg),
+        _torch_param_grads(cuda_m, tokens, seg),
+        context="grad-parity/engram",
+    )
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_grad_parity_paired_gdn2_gated_gqa(tmp_path):
+    """Paired [Option C GDN-2 + MoE] + Gated GQA: fp32 per-param p.grad agrees CUDA<->MLX."""
+    from src.model.blocks import MambaConfig
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = MambaConfig(
+        block_mode="paired",
+        recurrent_mixer="gdn2",
+        d_model=64,
+        n_layers=4,
+        head_dim=16,
+        gdn_n_heads=4,
+        gdn_head_dim=16,
+        gdn_use_rope_phase=True,
+        gdn_use_trapezoidal=True,
+        gdn_conv_width=4,
+        attn_every=2,
+        n_attn_heads=4,
+        n_kv_heads=2,
+        attn_qk_norm=True,
+        attn_output_gate=True,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=64,
+        vocab_size=128,
+        seq_len=32,
+        precision="fp32",
+    )
+    cfg.validate()
+
+    torch.manual_seed(17)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "paired_gdn2_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=17)
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens),
+        _torch_param_grads(cuda_m, tokens),
+        context="grad-parity/paired-gdn2-gated-gqa",
+    )
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_grad_parity_seg_ids_grad_checkpoint(tmp_path):
+    """Packed seg_ids with grad_checkpoint=True: fp32 per-param p.grad agrees CUDA<->MLX."""
+    import dataclasses
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = dataclasses.replace(
+        load_config("config/toy-hybrid.yaml"),
+        chunk_size=8,
+        grad_checkpoint=True,
+    )
+    cfg.validate()
+
+    torch.manual_seed(21)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "seg_ckpt_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    Q = cfg.chunk_size
+    assert Q > 3
+    tokens = _tokens(cfg, B=2, L=2 * Q, seed=21)
+    seg = np.array(
+        [[0] * Q + [1] * Q, [0] * (Q - 3) + [1] * (Q + 3)],
+        dtype=np.int32,
+    )
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens, seg),
+        _torch_param_grads(cuda_m, tokens, seg),
+        context="grad-parity/seg-ids-grad-checkpoint",
+    )
+    assert res["ok"], res
+
+
+@pytest.mark.skipif(not HAVE_TORCH, reason="needs torch")
+def test_grad_parity_harness_torch_self(tmp_path):
+    """Runnable without mlx (Linux `cuda-cpu`): two identical torch instances pass
+    `compare_param_grads` (exercises `_torch_param_grads` + `grad_parity` on CPU)."""
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = load_config(CFG)
+    torch.manual_seed(0)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "torch_self_grad.safetensors")
+    src.save(path)
+
+    a = CUDAMambaModel(cfg); a.load(path)
+    b = CUDAMambaModel(cfg); b.load(path)
+
+    tokens = _tokens(cfg, B=2, L=24, seed=9)
+    res = compare_param_grads(
+        _torch_param_grads(a, tokens),
+        _torch_param_grads(b, tokens),
+        context="grad-parity/torch-self",
+    )
+    assert res["ok"], res
 
 
 # ── #303 guards: the gate must be observable, not merely present ──────────────

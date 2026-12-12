@@ -155,6 +155,7 @@ PORTABLE_MODULES = [
     "src.conformance.doc_boundary_parity",
     "src.conformance.prefill_decode_parity",
     "src.conformance.quant_parity",
+    "src.conformance.grad_parity",
     "src.conformance.tolerances",
     "src.conformance.fixture_digest",
     "src.serve.sessions",
