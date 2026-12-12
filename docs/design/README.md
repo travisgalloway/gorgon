@@ -91,6 +91,10 @@ Every claim here is sourced from a docstring or config comment in the code, with
     backbone ablation candidate fusing GDN-2's decoupled erase/write delta rule with Mamba-3's
     complex/RoPE phase rotation and trapezoidal discretization behind a 2-mixer (`GDN-2` + `MLA`)
     architecture.
+23. [Model architecture verification strategy](23-model-verification-strategy.md) — 4-stage
+    empirical verification ladder (autograd/causality & FSDP2/EP grad parity, step-0/$\mu$P
+    coordinate checks, Parity/$S_5$ state-tracking synthetics, 3-point IsoFLOP gates) paired with
+    lightweight non-Lean formal tools (`Quint`, `Kani`, `jaxtyping`, `Hypothesis`, `Herbie`; `#480`–`#485`).
 
 > **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/monica/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a
@@ -133,3 +137,4 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Cross-platform harness | **Rust workspace (`harness/`) + stateful HTTP/SSE seam** | single static binary for Linux/Windows/macOS (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok`); $O(1)$ SSM `snapshot`/`rewind` over pluggable servers | `docs/design/20-cross-platform-harness.md` |
 | P0/P1 model & training upgrades | **GSPO, Drop-Upcycling, Quantile Balancing, Polar Express + MuonClip, Engram, Quamba2 W4+KV8, Soft-MTP** | 2025–2026 drop-in upgrades adopted before the 50B–70B MVP pretraining run | `docs/design/19-engram-conditional-memory.md`, `docs/design/21-p0-p1-training-and-quantization-upgrades.md` |
 | Future backbone candidate | **Option C: Phase-Rotated GDN-2 + MLA** | 2-mixer ablation candidate (`recurrent_mixer: "gdn2"`) gated on small-rung `code_needle.py` win over Mamba-2 | `docs/design/22-gdn2-phase-hybrid.md` |
+| Model verification | **4-stage empirical ladder + Quint / Kani / `jaxtyping` / Hypothesis / Herbie** (no continuous Lean CI mirror) | matches frontier LLM practice; closes autograd/FSDP2/GDN-2/protocol blind spots without theorem-prover CI tax (`#480`–`#485`) | `docs/design/23-model-verification-strategy.md` |

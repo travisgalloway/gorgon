@@ -38,11 +38,12 @@ flowchart LR
 
 **Goal:** Prove numerical parity, zero regressions, and empirical BPB/recall wins on small configs *before* spending cloud GPU budget.
 
-1. **Conformance & Import Guard Gates:**
+1. **Conformance, Autograd & Scaling Verification Gates ([23-model-verification-strategy.md](design/23-model-verification-strategy.md)):**
    - `pytest tests/test_import_guard.py` (portable seam intact).
    - `MONICA_REQUIRE_BOTH_BACKENDS=1 pytest tests/test_backend_parity.py` (fp32 `~1e-4` rel across MLX and CPU torch).
    - `scripts/smoke_test.py` (dense + MoE exact checkpoint resume + eval).
    - Engram & Option C `forward == step` and `reset_mask` document-boundary parity tests.
+   - **Verification backlog (`#480`–`#484`):** FSDP2 & EP backward/loss parity (`#480`), backward Jacobian causality & `grad_checkpoint` / CUDA↔MLX `p.grad` parity (`#481`), `jaxtyping` + Hypothesis config/unaligned-`seg_ids`/`uint64` + shared Python↔Swift tolerance schema (`#482`), step-0 init health + $\mu$P coordinate check + overfit-one-batch gate (`#483`), and Option C GDN-2 Parity/ModArith/$S_5$ state-tracking + $16\times$-context state-norm audit (`#484`).
 2. **Small-Rung Empirical Ablations (`config/code-small-dense.yaml` / `config/code-small-moe.yaml`):**
    - **Engram A/B:** Verify held-out code BPB + `src/eval/code_recall.py` win with `< 2%` local decode regression.
    - **Option C Backbone Ablation ([22-gdn2-phase-hybrid.md](design/22-gdn2-phase-hybrid.md)):** Matched-budget A/B test of `recurrent_mixer: "mamba2"` vs. `"gdn2"` (Phase-Rotated Trapezoidal GDN-2) on `code_needle.py`, `code_recall.py`, val BPB, and MLX tok/s. **Freeze the winning backbone here.**
@@ -86,9 +87,9 @@ flowchart LR
 **Goal:** Ship a single native `gorgon` binary for **Linux, Windows, and macOS** with zero Python runtime dependency in the harness and zero live LSP coupling ([20-cross-platform-harness.md](design/20-cross-platform-harness.md)).
 
 1. **Phase 4A — Stateful Model Server (`src/serve/server.py`):**
-   - 5-endpoint HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind` server over `ModelInterface` (`cuda_backend` and `mlx_backend`).
+   - 5-endpoint HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind` server over `ModelInterface` (`cuda_backend` and `mlx_backend`), verified against a **Quint** state-machine spec (`#485`).
 2. **Phase 4B — Rust `gorgon-tools` + `gorgon-client`:**
-   - Built-in native file/search/edit tools, Docker/Podman API + WASI sandbox drivers, SSE streaming + rewind client, and 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`).
+   - Built-in native file/search/edit tools, Docker/Podman API + WASI sandbox drivers, SSE streaming + rewind client, and 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) with **`cargo kani`** bounded model checking (`#485`).
 3. **Phase 4C — Rust `gorgon-agent` & Cutover (`#427`, `#428`, `#429`):**
    - Port ReAct loop, compaction, planning, safety gates, and headless benchmark runner; retire `swift/Sources/MonicaLSP/` and Python `src/agent/` + `src/runtime/sandbox.py`.
 4. **Phase 4D — Rust `gorgon-tok`:**
