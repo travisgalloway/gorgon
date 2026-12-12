@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import shutil
 import subprocess
 import time
@@ -24,7 +25,7 @@ import types
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Self
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,8 @@ class SandboxConfig:
     engine: str = "docker"  # "docker", "podman", etc.
     workspace_dir: str | Path | None = None
     container_workdir: str = "/workspace"
+    test_harness_dir: str | Path | None = None
+    container_test_dir: str = "/tests"
     timeout_s: float = 30.0
     cpu_limit: float | None = 2.0  # CPU count / quota
     memory_limit: str | None = "2g"  # Memory constraint (e.g. "512m", "2g")
@@ -208,6 +211,8 @@ class ContainerSandbox(SandboxProvider):
         engine: str = "docker",
         workspace_dir: str | Path | None = None,
         container_workdir: str = "/workspace",
+        test_harness_dir: str | Path | None = None,
+        container_test_dir: str = "/tests",
         timeout_s: float = 30.0,
         cpu_limit: float | None = 2.0,
         memory_limit: str | None = "2g",
@@ -226,6 +231,8 @@ class ContainerSandbox(SandboxProvider):
                 engine=engine,
                 workspace_dir=workspace_dir,
                 container_workdir=container_workdir,
+                test_harness_dir=test_harness_dir,
+                container_test_dir=container_test_dir,
                 timeout_s=timeout_s,
                 cpu_limit=cpu_limit,
                 memory_limit=memory_limit,
@@ -240,8 +247,48 @@ class ContainerSandbox(SandboxProvider):
         self.workspace_dir = (
             Path(self.config.workspace_dir).resolve() if self.config.workspace_dir else None
         )
+        self.test_harness_dir = (
+            Path(self.config.test_harness_dir).resolve()
+            if self.config.test_harness_dir
+            else None
+        )
+        self._validate_test_harness_mount()
         self.container_id: str | None = None
         self._is_running: bool = False
+
+    def _validate_test_harness_mount(self) -> None:
+        """Enforce disjoint absolute container and host paths for read-only test harnesses (#488)."""
+        test_raw = self.config.container_test_dir
+        work_raw = self.config.container_workdir
+        if not test_raw or not PurePosixPath(test_raw).is_absolute():
+            raise ValueError(
+                f"container_test_dir must be an absolute POSIX path; got {test_raw!r}"
+            )
+        if not work_raw or not PurePosixPath(work_raw).is_absolute():
+            raise ValueError(
+                f"container_workdir must be an absolute POSIX path; got {work_raw!r}"
+            )
+        norm_work = PurePosixPath(posixpath.normpath(work_raw))
+        norm_test = PurePosixPath(posixpath.normpath(test_raw))
+        if (
+            norm_test == norm_work
+            or norm_test.is_relative_to(norm_work)
+            or norm_work.is_relative_to(norm_test)
+        ):
+            raise ValueError(
+                f"container_test_dir ({norm_test}) must be disjoint from "
+                f"container_workdir ({norm_work})"
+            )
+        if self.workspace_dir is not None and self.test_harness_dir is not None:
+            if (
+                self.test_harness_dir == self.workspace_dir
+                or self.test_harness_dir.is_relative_to(self.workspace_dir)
+                or self.workspace_dir.is_relative_to(self.test_harness_dir)
+            ):
+                raise ValueError(
+                    f"test_harness_dir ({self.test_harness_dir}) must be disjoint from "
+                    f"workspace_dir ({self.workspace_dir})"
+                )
 
     def _resolve_workdir(self, cwd: str | Path | None) -> str:
         """Resolve host working directory to container working directory path."""
@@ -290,6 +337,9 @@ class ContainerSandbox(SandboxProvider):
         if self.workspace_dir is not None:
             mount_mode = "ro" if self.config.read_only else "rw"
             args.extend(["-v", f"{self.workspace_dir}:{self.config.container_workdir}:{mount_mode}"])
+        if self.test_harness_dir is not None:
+            test_mount = posixpath.normpath(self.config.container_test_dir)
+            args.extend(["-v", f"{self.test_harness_dir}:{test_mount}:ro"])
 
         workdir = self._resolve_workdir(cwd)
         args.extend(["-w", workdir])
@@ -345,6 +395,9 @@ class ContainerSandbox(SandboxProvider):
         if self.workspace_dir is not None:
             mount_mode = "ro" if self.config.read_only else "rw"
             args.extend(["-v", f"{self.workspace_dir}:{self.config.container_workdir}:{mount_mode}"])
+        if self.test_harness_dir is not None:
+            test_mount = posixpath.normpath(self.config.container_test_dir)
+            args.extend(["-v", f"{self.test_harness_dir}:{test_mount}:ro"])
 
         workdir = self._resolve_workdir(None)
         args.extend(["-w", workdir])

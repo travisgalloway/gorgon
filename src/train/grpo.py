@@ -18,9 +18,14 @@ on their autodiff graphs.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
+
+DEFAULT_GSPO_EPS_LOW: float = 3e-4
+DEFAULT_GSPO_EPS_HIGH: float = 4e-4
+DEFAULT_SAPO_TAU_POS: float = 1.0
+DEFAULT_SAPO_TAU_NEG: float = 1.05
 
 
 def group_advantages(rewards: np.ndarray, eps: float = 1e-6, *,
@@ -103,10 +108,17 @@ def filter_zero_variance_groups(rewards: np.ndarray, *aligned, atol: float = 1e-
 
 
 def _validate_gspo_bounds(eps_low: float, eps_high: float) -> None:
-    if not (0.0 <= eps_low < 1.0):
-        raise ValueError(f"eps_low must be in [0.0, 1.0); got {eps_low}")
-    if not (eps_high >= 0.0):
-        raise ValueError(f"eps_high must be >= 0.0; got {eps_high}")
+    if not (np.isfinite(eps_low) and 0.0 <= eps_low < 1.0):
+        raise ValueError(f"eps_low must be finite and in [0.0, 1.0); got {eps_low}")
+    if not (np.isfinite(eps_high) and eps_high >= 0.0):
+        raise ValueError(f"eps_high must be finite and >= 0.0; got {eps_high}")
+
+
+def _validate_sapo_temps(tau_pos: float, tau_neg: float) -> None:
+    if not (np.isfinite(tau_pos) and tau_pos > 0.0):
+        raise ValueError(f"tau_pos must be finite and > 0.0; got {tau_pos}")
+    if not (np.isfinite(tau_neg) and tau_neg > 0.0):
+        raise ValueError(f"tau_neg must be finite and > 0.0; got {tau_neg}")
 
 
 def gspo_sequence_ratios(logp: np.ndarray, old_logp: np.ndarray, seq_lens: np.ndarray, *,
@@ -124,7 +136,8 @@ def gspo_sequence_ratios(logp: np.ndarray, old_logp: np.ndarray, seq_lens: np.nd
 
 
 def gspo_clip_stats(ratios: np.ndarray, *,
-                    eps_low: float = 0.2, eps_high: float = 0.28) -> dict:
+                    eps_low: float = DEFAULT_GSPO_EPS_LOW,
+                    eps_high: float = DEFAULT_GSPO_EPS_HIGH) -> dict:
     """Clipping diagnostics for GSPO sequence importance ratios."""
     _validate_gspo_bounds(eps_low, eps_high)
     r = np.asarray(ratios, dtype=np.float64)
@@ -151,7 +164,8 @@ def gspo_clip_stats(ratios: np.ndarray, *,
 
 def gspo_loss_from_logprobs(logp: np.ndarray, old_logp: np.ndarray,
                             advantages: np.ndarray, seq_lens: np.ndarray, *,
-                            eps_low: float = 0.2, eps_high: float = 0.28,
+                            eps_low: float = DEFAULT_GSPO_EPS_LOW,
+                            eps_high: float = DEFAULT_GSPO_EPS_HIGH,
                             ref_logp: Optional[np.ndarray] = None,
                             beta: float = 0.0,
                             kl_estimator: str = "schulman",
@@ -183,6 +197,147 @@ def gspo_loss_from_logprobs(logp: np.ndarray, old_logp: np.ndarray,
         **gspo_clip_stats(ratios, eps_low=eps_low, eps_high=eps_high),
     }
     return loss, stats
+
+
+def sapo_soft_gate(ratios: np.ndarray, advantages: np.ndarray, *,
+                   tau_pos: float = DEFAULT_SAPO_TAU_POS,
+                   tau_neg: float = DEFAULT_SAPO_TAU_NEG) -> np.ndarray:
+    """Compute SAPO smooth asymmetric soft gate f(s_i; tau_i) = (4 / tau_i) * sigmoid(tau_i * (s_i - 1)).
+
+    Uses `tau_pos` when `advantage > 0` and `tau_neg` when `advantage <= 0` (arXiv:2511.20347).
+    Its derivative df/ds = 4 * sigmoid(u) * (1 - sigmoid(u)) equals 1.0 at s=1 and decays
+    smoothly into (0, 1) off-policy without hard zeroing.
+    """
+    _validate_sapo_temps(tau_pos, tau_neg)
+    r = np.asarray(ratios, dtype=np.float64)
+    adv = np.asarray(advantages, dtype=np.float64)
+    tau = np.where(adv > 0.0, float(tau_pos), float(tau_neg))
+    u = np.clip(tau * (r - 1.0), -60.0, 60.0)
+    sig = 1.0 / (1.0 + np.exp(-u))
+    return (4.0 / tau) * sig
+
+
+def sapo_loss_from_logprobs(logp: np.ndarray, old_logp: np.ndarray,
+                            advantages: np.ndarray, seq_lens: np.ndarray, *,
+                            tau_pos: float = DEFAULT_SAPO_TAU_POS,
+                            tau_neg: float = DEFAULT_SAPO_TAU_NEG,
+                            ref_logp: Optional[np.ndarray] = None,
+                            beta: float = 0.0,
+                            kl_estimator: str = "schulman",
+                            max_log_ratio: float = 20.0) -> Tuple[float, dict]:
+    """SAPO smooth asymmetric soft-gated sequence-level policy loss (arXiv:2511.20347).
+
+    Computes:
+        s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))
+        f_i = (4 / tau_i) * sigmoid(tau_i * (s_i - 1))
+        L = -mean(f_i * adv_i) + beta * mean(KL(logp || ref_logp))
+    """
+    _validate_sapo_temps(tau_pos, tau_neg)
+    adv = np.asarray(advantages, dtype=np.float64)
+    if adv.size == 0:
+        return 0.0, {
+            "mean_abs_adv": 0.0,
+            "mean_ratio": 1.0,
+            "min_ratio": 1.0,
+            "max_ratio": 1.0,
+            "mean_gate_weight": 1.0,
+        }
+    ratios = gspo_sequence_ratios(logp, old_logp, seq_lens, max_log_ratio=max_log_ratio)
+    gate = sapo_soft_gate(ratios, adv, tau_pos=tau_pos, tau_neg=tau_neg)
+    pg_loss = float(-np.mean(gate * adv))
+    if ref_logp is not None and beta > 0.0:
+        kl = compute_kl_penalty(logp, ref_logp, estimator=kl_estimator)
+        loss = pg_loss + float(beta * np.mean(kl))
+    else:
+        loss = pg_loss
+    tau = np.where(adv > 0.0, float(tau_pos), float(tau_neg))
+    u = np.clip(tau * (ratios - 1.0), -60.0, 60.0)
+    sig = 1.0 / (1.0 + np.exp(-u))
+    gate_weight = 4.0 * sig * (1.0 - sig)
+    stats = {
+        "mean_abs_adv": float(np.mean(np.abs(adv))),
+        "mean_ratio": float(ratios.mean()),
+        "min_ratio": float(ratios.min()),
+        "max_ratio": float(ratios.max()),
+        "mean_gate_weight": float(gate_weight.mean()),
+    }
+    return loss, stats
+
+
+def align_rollout_routing_for_training(
+    layer_recordings: Sequence[Sequence[np.ndarray]],
+    seq_len: int,
+    top_k: int,
+) -> list[np.ndarray]:
+    """Stitch per-layer rollout routing chunks (`prefill` + `step`s) into `(B, seq_len, top_k)`.
+
+    Each entry in `layer_recordings` corresponds to one MoE layer and contains a sequence of
+    recorded `topk_ids` arrays with shape `(B, L_chunk, top_k)` (prefill/forward) or
+    `(B, top_k)` (single-token decode step). Shorter recordings are right-padded with valid
+    expert indices `0..top_k-1` on masked-out padding positions; longer recordings are sliced
+    to `seq_len`.
+    """
+    if seq_len <= 0:
+        raise ValueError(f"seq_len must be > 0; got {seq_len}")
+    if top_k <= 0:
+        raise ValueError(f"top_k must be > 0; got {top_k}")
+    aligned_layers: list[np.ndarray] = []
+    for layer_idx, recs in enumerate(layer_recordings):
+        if not recs:
+            raise ValueError(f"layer {layer_idx} has no recorded routing chunks")
+        chunks: list[np.ndarray] = []
+        batch_size: Optional[int] = None
+        for chunk_idx, rec in enumerate(recs):
+            arr = np.asarray(rec, dtype=np.int32)
+            if arr.ndim == 2:
+                arr = arr[:, None, :]
+            elif arr.ndim != 3:
+                raise ValueError(
+                    f"layer {layer_idx} chunk {chunk_idx} must be 2D (B, k) or 3D (B, L, k); "
+                    f"got shape {arr.shape}"
+                )
+            if arr.shape[-1] != top_k:
+                raise ValueError(
+                    f"layer {layer_idx} chunk {chunk_idx} top_k={arr.shape[-1]}, expected {top_k}"
+                )
+            if batch_size is None:
+                batch_size = int(arr.shape[0])
+            elif arr.shape[0] != batch_size:
+                raise ValueError(
+                    f"layer {layer_idx} chunk {chunk_idx} batch_size={arr.shape[0]}, "
+                    f"expected {batch_size}"
+                )
+            chunks.append(arr)
+        stitched = np.concatenate(chunks, axis=1)
+        cur_len = stitched.shape[1]
+        if cur_len >= seq_len:
+            aligned = stitched[:, :seq_len, :]
+        else:
+            pad_len = seq_len - cur_len
+            pad_row = np.arange(top_k, dtype=np.int32)[None, None, :]
+            pad = np.broadcast_to(pad_row, (batch_size, pad_len, top_k)).copy()
+            aligned = np.concatenate([stitched, pad], axis=1)
+        aligned_layers.append(np.ascontiguousarray(aligned, dtype=np.int32))
+    return aligned_layers
+
+
+def train_rollout_kl_stats(train_logp: np.ndarray, rollout_logp: np.ndarray, *,
+                           estimator: str = "schulman") -> dict:
+    """Compute train-vs-rollout KL divergence telemetry for off-policy / R3 stability tracking."""
+    t_lp = np.asarray(train_logp, dtype=np.float64)
+    r_lp = np.asarray(rollout_logp, dtype=np.float64)
+    kl = compute_kl_penalty(t_lp, r_lp, estimator=estimator)
+    if kl.size == 0:
+        return {
+            "train_rollout_kl_mean": 0.0,
+            "train_rollout_kl_max": 0.0,
+            "train_rollout_log_ratio_abs_mean": 0.0,
+        }
+    return {
+        "train_rollout_kl_mean": float(kl.mean()),
+        "train_rollout_kl_max": float(kl.max()),
+        "train_rollout_log_ratio_abs_mean": float(np.mean(np.abs(t_lp - r_lp))),
+    }
 
 
 def execution_gated_reward(exec_reward: np.ndarray | float,

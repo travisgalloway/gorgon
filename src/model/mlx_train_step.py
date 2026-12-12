@@ -16,6 +16,13 @@ import mlx.optimizers as optim
 import numpy as np
 from mlx.utils import tree_flatten, tree_unflatten
 
+from ..train.grpo import (
+    DEFAULT_GSPO_EPS_HIGH,
+    DEFAULT_GSPO_EPS_LOW,
+    DEFAULT_SAPO_TAU_NEG,
+    DEFAULT_SAPO_TAU_POS,
+    train_rollout_kl_stats,
+)
 from ..train.moe_balance import moe_routing_metrics
 
 
@@ -335,41 +342,69 @@ def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1
 def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                          scaler=None, balancer=None,
                          beta: float = 0.0, kl_estimator: str = "schulman",
-                         use_gspo: bool = False, eps_low: float = 0.2,
-                         eps_high: float = 0.28) -> Callable:
-    """Build a GRPO / GSPO `train_step(model, micro_batches, lr) -> dict`.
+                         use_gspo: bool = False,
+                         eps_low: float = DEFAULT_GSPO_EPS_LOW,
+                         eps_high: float = DEFAULT_GSPO_EPS_HIGH,
+                         use_sapo: bool = False,
+                         sapo_tau_pos: float = DEFAULT_SAPO_TAU_POS,
+                         sapo_tau_neg: float = DEFAULT_SAPO_TAU_NEG) -> Callable:
+    """Build a GRPO / GSPO / SAPO `train_step(model, micro_batches, lr) -> dict`.
 
     `micro_batches` is a list of `(inputs, targets, mask, advantages)` (optionally
-    5-tuples with `ref_logp`, or 6-tuples `(..., ref_logp, old_logp)` for off-policy
-    GSPO where `ref_logp` may be `None`).
-    - When `use_gspo=False` (default): vanilla GRPO loss `-mean(advantage * logp) + beta * mean(kl)`.
-    - When `use_gspo=True` (#460): GSPO sequence-level length-normalized geometric mean
-      importance ratio `s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))` with asymmetric
-      `clip-higher` bounds `[1 - eps_low, 1 + eps_high]`. When `old_logp` is omitted/`None`,
-      uses `mx.stop_gradient(logp)` (on-policy length-normalized GSPO).
+    5-tuples with `ref_logp`, 6-tuples `(..., ref_logp, old_logp)` for off-policy
+    GSPO/SAPO where `ref_logp` may be `None`, or 7-tuples `(..., replay_routing)` for
+    Rollout Routing Replay (R3, #488)).
+    - When `use_gspo=False` and `use_sapo=False` (default): vanilla GRPO loss
+      `-mean(advantage * logp) + beta * mean(kl)`.
+    - When `use_gspo=True` (#460/#488): GSPO sequence-level length-normalized geometric mean
+      importance ratio `s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))` with tight asymmetric
+      `clip-higher` bounds `[1 - eps_low, 1 + eps_high]` (default `3e-4 / 4e-4`).
+    - When `use_sapo=True` (#488): SAPO smooth asymmetric soft-gated objective
+      `f(s_i; tau_i) = (4 / tau_i) * sigmoid(tau_i * (s_i - 1))` (mutually exclusive with
+      `use_gspo`).
     Accumulation / fp16 scaling / clipping are shared via `_accumulate_and_step`.
     `balancer` (#213) as in `make_train_step`.
     """
+    if use_gspo and use_sapo:
+        raise ValueError("use_gspo and use_sapo are mutually exclusive")
     if use_gspo:
-        if not (0.0 <= eps_low < 1.0):
-            raise ValueError(f"eps_low must be in [0.0, 1.0); got {eps_low}")
-        if not (eps_high >= 0.0):
-            raise ValueError(f"eps_high must be >= 0.0; got {eps_high}")
+        if not (np.isfinite(eps_low) and 0.0 <= eps_low < 1.0):
+            raise ValueError(f"eps_low must be finite and in [0.0, 1.0); got {eps_low}")
+        if not (np.isfinite(eps_high) and eps_high >= 0.0):
+            raise ValueError(f"eps_high must be finite and >= 0.0; got {eps_high}")
+    if use_sapo:
+        if not (np.isfinite(sapo_tau_pos) and sapo_tau_pos > 0.0):
+            raise ValueError(f"sapo_tau_pos must be finite and > 0.0; got {sapo_tau_pos}")
+        if not (np.isfinite(sapo_tau_neg) and sapo_tau_neg > 0.0):
+            raise ValueError(f"sapo_tau_neg must be finite and > 0.0; got {sapo_tau_neg}")
+
+    step_train_lps: list[mx.array] = []
+    step_rollout_lps: list[np.ndarray] = []
 
     def loss_fn(model, inputs, targets, mask, advantages, *extra):
         logp = _masked_seq_logprob(model, inputs, targets, mask)     # (B,)
         adv = mx.array(advantages).astype(mx.float32).reshape(-1)    # (B,)
-        if use_gspo:
+        has_old_logp = len(extra) > 1 and extra[1] is not None
+        if has_old_logp:
+            step_train_lps.append(mx.stop_gradient(logp))
+            step_rollout_lps.append(np.asarray(extra[1], dtype=np.float64).reshape(-1))
+        if use_gspo or use_sapo:
             m = mx.array(mask).astype(mx.float32)
             seq_lens = mx.maximum(m.sum(axis=-1), 1.0)
-            if len(extra) > 1 and extra[1] is not None:
+            if has_old_logp:
                 old_lp = mx.array(extra[1]).astype(mx.float32).reshape(-1)
             else:
                 old_lp = mx.stop_gradient(logp)
             log_ratio = mx.clip((logp - old_lp) / seq_lens, -20.0, 20.0)
             ratio = mx.exp(log_ratio)
-            clipped = mx.clip(ratio, 1.0 - eps_low, 1.0 + eps_high)
-            loss = -mx.mean(mx.minimum(ratio * adv, clipped * adv))
+            if use_gspo:
+                clipped = mx.clip(ratio, 1.0 - eps_low, 1.0 + eps_high)
+                loss = -mx.mean(mx.minimum(ratio * adv, clipped * adv))
+            else:
+                tau = mx.where(adv > 0.0, float(sapo_tau_pos), float(sapo_tau_neg))
+                u = mx.clip(tau * (ratio - 1.0), -60.0, 60.0)
+                gate = (4.0 / tau) * mx.sigmoid(u)
+                loss = -mx.mean(gate * adv)
         else:
             loss = -mx.mean(adv * logp)
         if beta > 0.0 and len(extra) > 0 and extra[0] is not None:
@@ -385,11 +420,39 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
     value_and_grad = nn.value_and_grad(model, loss_fn)
 
     def loss_and_grad(model, mb):
-        return value_and_grad(model, *mb)
+        replay = mb[6] if len(mb) > 6 else None
+        set_replay = getattr(model, "set_moe_replay_routing", None)
+        if replay is not None and set_replay is not None:
+            set_replay(replay)
+        try:
+            return value_and_grad(model, *mb[:6])
+        finally:
+            if set_replay is not None:
+                set_replay(None)
 
     def train_step(model, micro_batches, lr: float) -> dict:
-        return _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
-                                    lr, grad_clip, scaler, balancer)
+        step_train_lps.clear()
+        step_rollout_lps.clear()
+        try:
+            out = _accumulate_and_step(
+                model, optimizer, loss_and_grad, micro_batches,
+                lr, grad_clip, scaler, balancer,
+            )
+            if step_train_lps:
+                mx.eval(*step_train_lps)
+                train_all = np.concatenate(
+                    [np.asarray(lp, dtype=np.float64).reshape(-1) for lp in step_train_lps]
+                )
+                rollout_all = np.concatenate(step_rollout_lps)
+                kl_metrics = train_rollout_kl_stats(
+                    train_all, rollout_all, estimator=kl_estimator
+                )
+                out["train_rollout_kl"] = kl_metrics["train_rollout_kl_mean"]
+                out.update(kl_metrics)
+            return out
+        finally:
+            step_train_lps.clear()
+            step_rollout_lps.clear()
 
     return train_step
 

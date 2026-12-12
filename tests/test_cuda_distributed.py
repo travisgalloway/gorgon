@@ -54,8 +54,13 @@ def _worker_entry(rank, world_size, port, fn, tmp_path, kwargs) -> None:
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         fn(rank, world_size, tmp_path, **kwargs)
+        # Synchronize all ranks before tearing down Gloo/TCPStore so an early-exiting
+        # rank does not abort another rank's in-flight FSDP2/Gloo teardown (SIGABRT).
+        if dist.is_initialized():
+            dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def _cfg(**over):

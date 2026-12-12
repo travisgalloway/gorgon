@@ -14,12 +14,20 @@ inf/nan grad check and skips overflowing steps.
 
 from __future__ import annotations
 
-from typing import Callable
+import contextlib
+from typing import Callable, Optional
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from ..train.grpo import (
+    DEFAULT_GSPO_EPS_HIGH,
+    DEFAULT_GSPO_EPS_LOW,
+    DEFAULT_SAPO_TAU_NEG,
+    DEFAULT_SAPO_TAU_POS,
+    train_rollout_kl_stats,
+)
 from ..train.moe_balance import moe_routing_metrics
 
 
@@ -30,7 +38,8 @@ def _global_grad_norm(params) -> torch.Tensor:
 
 
 def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
-                         grad_clip, scaler, balancer=None, load_reduce=None) -> dict:
+                         grad_clip, scaler, balancer=None, load_reduce=None,
+                         mb_ctx: Optional[Callable] = None) -> dict:
     """Shared accumulate -> (unscale) -> clip -> optimizer-step tail.
 
     `loss_fn(micro_batch) -> scalar torch loss` is the only objective-specific piece;
@@ -61,10 +70,11 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     optimizer.zero_grad(set_to_none=True)
     acc_loss = 0.0
     for mb in micro_batches:
-        loss = loss_fn(mb)
-        # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
-        # gradient (matches MLX's acc_grads / n).
-        (loss * (s / n)).backward()
+        with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
+            loss = loss_fn(mb)
+            # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
+            # gradient (matches MLX's acc_grads / n).
+            (loss * (s / n)).backward()
         acc_loss += float(loss.detach())
     loss = acc_loss / n
 
@@ -356,27 +366,44 @@ def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1
 def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                          scaler=None, balancer=None, load_reduce=None,
                          beta: float = 0.0, kl_estimator: str = "schulman",
-                         use_gspo: bool = False, eps_low: float = 0.2,
-                         eps_high: float = 0.28) -> Callable:
-    """Build a GRPO / GSPO `train_step(model, micro_batches, lr) -> dict`.
+                         use_gspo: bool = False,
+                         eps_low: float = DEFAULT_GSPO_EPS_LOW,
+                         eps_high: float = DEFAULT_GSPO_EPS_HIGH,
+                         use_sapo: bool = False,
+                         sapo_tau_pos: float = DEFAULT_SAPO_TAU_POS,
+                         sapo_tau_neg: float = DEFAULT_SAPO_TAU_NEG) -> Callable:
+    """Build a GRPO / GSPO / SAPO `train_step(model, micro_batches, lr) -> dict`.
 
     `micro_batches` is a list of `(inputs, targets, mask, advantages)` (optionally
-    5-tuples with `ref_logp`, or 6-tuples `(..., ref_logp, old_logp)` for off-policy
-    GSPO where `ref_logp` may be `None`).
-    - When `use_gspo=False` (default): vanilla GRPO loss `-mean(advantage * logp) + beta * mean(kl)`.
-    - When `use_gspo=True` (#460): GSPO sequence-level length-normalized geometric mean
-      importance ratio `s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))` with asymmetric
-      `clip-higher` bounds `[1 - eps_low, 1 + eps_high]`. When `old_logp` is omitted/`None`,
-      uses `logp.detach()` (on-policy length-normalized GSPO).
+    5-tuples with `ref_logp`, 6-tuples `(..., ref_logp, old_logp)` for off-policy
+    GSPO/SAPO where `ref_logp` may be `None`, or 7-tuples `(..., replay_routing)` for
+    Rollout Routing Replay (R3, #488)).
+    - When `use_gspo=False` and `use_sapo=False` (default): vanilla GRPO loss
+      `-mean(advantage * logp) + beta * mean(kl)`.
+    - When `use_gspo=True` (#460/#488): GSPO sequence-level length-normalized geometric mean
+      importance ratio `s_i = exp((logp_i - old_logp_i) / max(|y_i|, 1))` with tight asymmetric
+      `clip-higher` bounds `[1 - eps_low, 1 + eps_high]` (default `3e-4 / 4e-4`).
+    - When `use_sapo=True` (#488): SAPO smooth asymmetric soft-gated objective
+      `f(s_i; tau_i) = (4 / tau_i) * sigmoid(tau_i * (s_i - 1))` (mutually exclusive with
+      `use_gspo`).
     `balancer` (#213/#214) and `load_reduce` (#271) as in `make_train_step`.
     """
+    if use_gspo and use_sapo:
+        raise ValueError("use_gspo and use_sapo are mutually exclusive")
     if use_gspo:
-        if not (0.0 <= eps_low < 1.0):
-            raise ValueError(f"eps_low must be in [0.0, 1.0); got {eps_low}")
-        if not (eps_high >= 0.0):
-            raise ValueError(f"eps_high must be >= 0.0; got {eps_high}")
+        if not (np.isfinite(eps_low) and 0.0 <= eps_low < 1.0):
+            raise ValueError(f"eps_low must be finite and in [0.0, 1.0); got {eps_low}")
+        if not (np.isfinite(eps_high) and eps_high >= 0.0):
+            raise ValueError(f"eps_high must be finite and >= 0.0; got {eps_high}")
+    if use_sapo:
+        if not (np.isfinite(sapo_tau_pos) and sapo_tau_pos > 0.0):
+            raise ValueError(f"sapo_tau_pos must be finite and > 0.0; got {sapo_tau_pos}")
+        if not (np.isfinite(sapo_tau_neg) and sapo_tau_neg > 0.0):
+            raise ValueError(f"sapo_tau_neg must be finite and > 0.0; got {sapo_tau_neg}")
 
     params = list(model.parameters())
+    step_train_lps: list[np.ndarray] = []
+    step_rollout_lps: list[np.ndarray] = []
 
     def _loss(mb) -> torch.Tensor:
         inputs = mb[0]
@@ -386,18 +413,29 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
         logp = _masked_seq_logprob(model, inputs, targets, mask)     # (B,)
         adv = torch.as_tensor(np.asarray(advantages), dtype=torch.float32,
                               device=logp.device).reshape(-1)        # (B,)
-        if use_gspo:
+        has_old_logp = len(mb) > 5 and mb[5] is not None
+        if has_old_logp:
+            old_lp_np = np.asarray(mb[5], dtype=np.float64).reshape(-1)
+            step_train_lps.append(logp.detach().to(torch.float64).cpu().numpy())
+            step_rollout_lps.append(old_lp_np)
+        if use_gspo or use_sapo:
             m = torch.as_tensor(np.asarray(mask), dtype=torch.float32, device=logp.device)
             seq_lens = torch.clamp(m.sum(dim=-1), min=1.0)
-            if len(mb) > 5 and mb[5] is not None:
+            if has_old_logp:
                 old_lp = torch.as_tensor(np.asarray(mb[5]), dtype=torch.float32,
                                          device=logp.device).reshape(-1)
             else:
                 old_lp = logp.detach()
             log_ratio = torch.clamp((logp - old_lp) / seq_lens, -20.0, 20.0)
             ratio = torch.exp(log_ratio)
-            clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
-            loss = -torch.minimum(ratio * adv, clipped * adv).mean()
+            if use_gspo:
+                clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
+                loss = -torch.minimum(ratio * adv, clipped * adv).mean()
+            else:
+                tau = torch.where(adv > 0.0, float(sapo_tau_pos), float(sapo_tau_neg))
+                u = torch.clamp(tau * (ratio - 1.0), -60.0, 60.0)
+                gate = (4.0 / tau) * torch.sigmoid(u)
+                loss = -(gate * adv).mean()
         else:
             loss = -(adv * logp).mean()
         if beta > 0.0 and len(mb) > 4 and mb[4] is not None:
@@ -411,9 +449,39 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
             loss = loss + beta * kl.mean()
         return loss
 
+    @contextlib.contextmanager
+    def _replay_ctx(active_model, mb):
+        replay = mb[6] if len(mb) > 6 else None
+        set_replay = getattr(active_model, "set_moe_replay_routing", None)
+        if replay is not None and set_replay is not None:
+            set_replay(replay)
+        try:
+            yield
+        finally:
+            if set_replay is not None:
+                set_replay(None)
+
     def train_step(model, micro_batches, lr: float) -> dict:
-        return _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                    grad_clip, scaler, balancer, load_reduce)
+        step_train_lps.clear()
+        step_rollout_lps.clear()
+        try:
+            out = _accumulate_and_step(
+                model, optimizer, params, _loss, micro_batches, lr,
+                grad_clip, scaler, balancer, load_reduce,
+                mb_ctx=lambda mb: _replay_ctx(model, mb),
+            )
+            if step_train_lps:
+                kl_metrics = train_rollout_kl_stats(
+                    np.concatenate(step_train_lps),
+                    np.concatenate(step_rollout_lps),
+                    estimator=kl_estimator,
+                )
+                out["train_rollout_kl"] = kl_metrics["train_rollout_kl_mean"]
+                out.update(kl_metrics)
+            return out
+        finally:
+            step_train_lps.clear()
+            step_rollout_lps.clear()
 
     return train_step
 

@@ -136,33 +136,49 @@ def test_gspo_sequence_ratios_clamps_extreme_delta_and_zero_length():
 
 
 def test_gspo_loss_asymmetric_clip_higher_and_kl():
-    from src.train.grpo import compute_kl_penalty, gspo_loss_from_logprobs
+    from src.train.grpo import (
+        DEFAULT_GSPO_EPS_HIGH,
+        DEFAULT_GSPO_EPS_LOW,
+        compute_kl_penalty,
+        gspo_loss_from_logprobs,
+    )
 
-    # Construct exact ratios [1.25, 1.35, 0.70] with seq_len = [10, 10, 10]
-    target_ratios = np.array([1.25, 1.35, 0.70])
+    assert DEFAULT_GSPO_EPS_LOW == pytest.approx(3e-4)
+    assert DEFAULT_GSPO_EPS_HIGH == pytest.approx(4e-4)
+
+    # Construct exact ratios [1.00035, 1.00060, 0.99950] with seq_len = [10, 10, 10]
+    target_ratios = np.array([1.00035, 1.00060, 0.99950])
     seq_lens = np.array([10.0, 10.0, 10.0])
     old_logp = np.array([-20.0, -20.0, -20.0])
     logp = old_logp + seq_lens * np.log(target_ratios)
     adv = np.array([1.0, 1.0, -1.0])
 
-    # Default clip-higher bounds: eps_low=0.2 (0.8), eps_high=0.28 (1.28)
-    # seq 0: ratio=1.25 (unclipped under 1.28!), adv=+1.0 -> surr = 1.25
-    # seq 1: ratio=1.35 (clipped to 1.28), adv=+1.0 -> min(1.35, 1.28) = 1.28
-    # seq 2: ratio=0.70 (clipped to 0.80), adv=-1.0 -> min(-0.70, -0.80) = -0.80
-    # loss = -mean([1.25, 1.28, -0.80]) = -1.73 / 3
+    # Default tight clip-higher bounds: eps_low=3e-4 (0.99970), eps_high=4e-4 (1.00040)
+    # seq 0: ratio=1.00035 (unclipped under 1.00040!), adv=+1.0 -> surr = 1.00035
+    # seq 1: ratio=1.00060 (clipped to 1.00040), adv=+1.0 -> min(1.00060, 1.00040) = 1.00040
+    # seq 2: ratio=0.99950 (clipped to 0.99970), adv=-1.0 -> min(-0.99950, -0.99970) = -0.99970
     loss, stats = gspo_loss_from_logprobs(logp, old_logp, adv, seq_lens)
-    assert loss == pytest.approx(-(1.25 + 1.28 - 0.80) / 3.0, rel=1e-9)
+    assert loss == pytest.approx(-(1.00035 + 1.00040 - 0.99970) / 3.0, rel=1e-9)
     assert stats["clip_high_frac"] == pytest.approx(1.0 / 3.0)
     assert stats["clip_low_frac"] == pytest.approx(1.0 / 3.0)
     assert stats["clip_frac"] == pytest.approx(2.0 / 3.0)
     assert stats["mean_abs_adv"] == pytest.approx(1.0)
 
-    # Symmetric eps_high=0.20 WOULD clip seq 0 (1.25 -> 1.20), proving clip-higher asymmetry
+    # Symmetric eps_high=3e-4 WOULD clip seq 0 (1.00035 -> 1.00030), proving clip-higher asymmetry
     loss_sym, stats_sym = gspo_loss_from_logprobs(
-        logp, old_logp, adv, seq_lens, eps_low=0.2, eps_high=0.2
+        logp, old_logp, adv, seq_lens, eps_low=3e-4, eps_high=3e-4
     )
-    assert loss_sym == pytest.approx(-(1.20 + 1.20 - 0.80) / 3.0, rel=1e-9)
+    assert loss_sym == pytest.approx(-(1.00030 + 1.00030 - 0.99970) / 3.0, rel=1e-9)
     assert stats_sym["clip_high_frac"] == pytest.approx(2.0 / 3.0)
+
+    # Explicit custom wider bounds (e.g., 0.2 / 0.28) remain supported
+    wide_ratios = np.array([1.25, 1.35, 0.70])
+    wide_logp = old_logp + seq_lens * np.log(wide_ratios)
+    loss_wide, stats_wide = gspo_loss_from_logprobs(
+        wide_logp, old_logp, adv, seq_lens, eps_low=0.2, eps_high=0.28
+    )
+    assert loss_wide == pytest.approx(-(1.25 + 1.28 - 0.80) / 3.0, rel=1e-9)
+    assert stats_wide["clip_frac"] == pytest.approx(2.0 / 3.0)
 
     # With KL penalty
     ref_logp = old_logp - 0.5
@@ -264,3 +280,115 @@ def test_execution_gated_reward_strictly_gates_static_lsp_signal():
         execution_gated_reward([1.0], [1.0], static_weight=-0.1)
     with pytest.raises(ValueError):
         execution_gated_reward([1.0], [1.0], static_weight=float("nan"))
+
+
+# --------------------------------------------------------------------------- #
+# #488: SAPO soft gating, R3 rollout alignment, and train-vs-rollout KL
+# --------------------------------------------------------------------------- #
+def test_sapo_soft_gate_derivative_and_asymmetry():
+    from src.train.grpo import sapo_soft_gate
+
+    # Finite-difference derivative check at s = 1.0 must equal 1.0 for both signs
+    eps = 1e-6
+    adv = np.array([1.0, -1.0])
+    df_at_1 = (
+        sapo_soft_gate(np.array([1.0 + eps, 1.0 + eps]), adv, tau_pos=1.0, tau_neg=1.05)
+        - sapo_soft_gate(np.array([1.0 - eps, 1.0 - eps]), adv, tau_pos=1.0, tau_neg=1.05)
+    ) / (2.0 * eps)
+    assert np.allclose(df_at_1, [1.0, 1.0], atol=1e-6)
+
+    # Off-policy decay: equal deviation |s - 1| = 0.5 -> derivative in (0, 1),
+    # and negative advantage (tau_neg=1.5 > tau_pos=1.0) decays strictly faster
+    s_off = np.array([1.5, 1.5])
+    df_off = (
+        sapo_soft_gate(s_off + eps, adv, tau_pos=1.0, tau_neg=1.5)
+        - sapo_soft_gate(s_off - eps, adv, tau_pos=1.0, tau_neg=1.5)
+    ) / (2.0 * eps)
+    assert np.all((df_off > 0.0) & (df_off < 1.0))
+    assert df_off[1] < df_off[0]
+
+
+def test_sapo_loss_matches_formula_and_kl():
+    from src.train.grpo import compute_kl_penalty, sapo_loss_from_logprobs, sapo_soft_gate
+
+    ratios = np.array([1.0, 1.2, 0.85])
+    seq_lens = np.array([8.0, 10.0, 12.0])
+    old_logp = np.array([-15.0, -18.0, -22.0])
+    logp = old_logp + seq_lens * np.log(ratios)
+    adv = np.array([1.0, 0.5, -1.5])
+
+    gate = sapo_soft_gate(ratios, adv, tau_pos=1.0, tau_neg=1.05)
+    expected_pg = float(-np.mean(gate * adv))
+    loss, stats = sapo_loss_from_logprobs(logp, old_logp, adv, seq_lens)
+    assert loss == pytest.approx(expected_pg, rel=1e-9)
+    assert 0.0 < stats["mean_gate_weight"] <= 1.0
+
+    ref_logp = old_logp - 0.25
+    beta = 0.04
+    expected_kl = float(np.mean(compute_kl_penalty(logp, ref_logp, estimator="schulman")))
+    loss_kl, _ = sapo_loss_from_logprobs(logp, old_logp, adv, seq_lens, ref_logp=ref_logp, beta=beta)
+    assert loss_kl == pytest.approx(expected_pg + beta * expected_kl, rel=1e-9)
+
+    empty_loss, empty_stats = sapo_loss_from_logprobs([], [], [], [])
+    assert empty_loss == 0.0
+    assert empty_stats["mean_gate_weight"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "tau_pos,tau_neg",
+    [(0.0, 1.05), (-1.0, 1.05), (1.0, 0.0), (1.0, -0.5), (float("nan"), 1.05), (1.0, float("inf"))],
+)
+def test_sapo_rejects_invalid_temperatures(tau_pos, tau_neg):
+    from src.train.grpo import sapo_loss_from_logprobs, sapo_soft_gate
+
+    with pytest.raises(ValueError):
+        sapo_soft_gate([1.0], [1.0], tau_pos=tau_pos, tau_neg=tau_neg)
+    with pytest.raises(ValueError):
+        sapo_loss_from_logprobs([-1.0], [-1.0], [1.0], [4.0], tau_pos=tau_pos, tau_neg=tau_neg)
+
+
+def test_align_rollout_routing_for_training():
+    from src.train.grpo import align_rollout_routing_for_training
+
+    B, L_p, k = 3, 4, 2
+    prefill_l0 = np.tile(np.array([[0, 2]], dtype=np.int32), (B, L_p, 1))
+    step1_l0 = np.tile(np.array([1, 3], dtype=np.int32), (B, 1))
+    step2_l0 = np.tile(np.array([0, 3], dtype=np.int32), (B, 1))
+
+    # Exact fit + right-padding to seq_len=8 (prefill 4 + 2 steps = 6 -> 2 pad positions)
+    aligned = align_rollout_routing_for_training([[prefill_l0, step1_l0, step2_l0]], seq_len=8, top_k=k)
+    assert len(aligned) == 1
+    assert aligned[0].shape == (B, 8, k)
+    assert aligned[0].dtype == np.int32
+    assert np.array_equal(aligned[0][:, :4, :], prefill_l0)
+    assert np.array_equal(aligned[0][:, 4, :], step1_l0)
+    assert np.array_equal(aligned[0][:, 5, :], step2_l0)
+    assert np.array_equal(aligned[0][:, 6:, :], np.broadcast_to([0, 1], (B, 2, k)))
+
+    # Truncation when recording is longer than seq_len
+    trimmed = align_rollout_routing_for_training([[prefill_l0, step1_l0, step2_l0]], seq_len=5, top_k=k)
+    assert trimmed[0].shape == (B, 5, k)
+    assert np.array_equal(trimmed[0][:, 4, :], step1_l0)
+
+    with pytest.raises(ValueError):
+        align_rollout_routing_for_training([[]], seq_len=4, top_k=2)
+    with pytest.raises(ValueError):
+        align_rollout_routing_for_training([[prefill_l0]], seq_len=0, top_k=2)
+
+
+def test_train_rollout_kl_stats():
+    from src.train.grpo import train_rollout_kl_stats
+
+    lp = np.array([-4.0, -5.5, -3.2])
+    same = train_rollout_kl_stats(lp, lp)
+    assert same["train_rollout_kl_mean"] == pytest.approx(0.0, abs=1e-12)
+    assert same["train_rollout_kl_max"] == pytest.approx(0.0, abs=1e-12)
+    assert same["train_rollout_log_ratio_abs_mean"] == pytest.approx(0.0, abs=1e-12)
+
+    drifted = train_rollout_kl_stats(lp + np.array([0.2, -0.3, 0.1]), lp)
+    assert drifted["train_rollout_kl_mean"] > 0.0
+    assert drifted["train_rollout_kl_max"] >= drifted["train_rollout_kl_mean"]
+    assert drifted["train_rollout_log_ratio_abs_mean"] == pytest.approx(0.2, rel=1e-9)
+
+    empty = train_rollout_kl_stats([], [])
+    assert empty["train_rollout_kl_mean"] == 0.0
