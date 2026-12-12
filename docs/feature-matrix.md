@@ -217,6 +217,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | CONF-5 | A person can prove a quantized model stays in tolerance | done | done | n/a | done | Shipped | #196 | design/03 |
 | CONF-6 | A person can prove backward Jacobian causality, cross-doc backward isolation, `grad_checkpoint` `p.grad` exactness, and CUDA↔MLX backward parity | done | done | done | n/a | Shipped | #481 | design/23 |
 | CONF-7 | A person can prove Stage 2 step-0 init health, CUDA `dt_bias` timescales, overfit-one-batch convergence across all active toggles, and μP width-sweep / Wortsman LR-sensitivity telemetry | done | done | done | n/a | Shipped | #483 | design/23 |
+| CONF-8 | A person can benchmark `mamba2` vs Option C `gdn2` on Parity/ModArith/$S_5$ state-tracking with length extrapolation, audit $1\times \to 16\times$ recurrent state norms $\|S_t\|_F$, and verify fp64-referenced scalar stability (`dt_bias`, hardened GDN-2 `_safe_l2_norm`, `RMSNorm`) | done | done | done | n/a | Shipped | #484 | design/22, design/23 |
 
 ## Operations
 

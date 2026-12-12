@@ -174,6 +174,42 @@ Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/pyt
 - **Local decode throughput & state gate:** `paired_mamba2` sustains **174.38 tok/s** (90.3% of the sequential baseline, clearing the `>= 85%` Apple Silicon decode floor and running **1.79x faster** than unfused `paired_gdn2`'s 97.42 tok/s) while reducing session state+KV footprint by **28.0%** (`1.401 MB` vs `1.945 MB`), and pairs directly with production `mamba-ssm`/`causal-conv1d` CUDA kernels for Stage 3 cloud pretraining.
 - **Quality & recall findings:** Both paired Gated-GQA arms outperform the Drop-Upcycled sequential baseline on `code_recall` MRR (`0.3889` and `0.5278` vs `0.2778`), and `paired_mamba2` achieves the lowest `code_needle` cross-entropy (`7.1707` vs `7.3151` nats). `paired_gdn2` leads substantially on small-rung held-out TS val BPB (`4.1594`, `-0.6093` vs sequential) and symbol recall (`MRR 0.5278`, `top-1 0.3333`), keeping `recurrent_mixer: "gdn2"` as the top v2.1 candidate once a fused Metal/Triton GDN-2 decode kernel closes its 0.50x decode gap (`#464`).
 
+### Option C GDN-2 vs. Mamba-2 state-tracking, $1\times \to 16\times$ state-norm & scalar stability audit (`#484`)
+
+Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/python scripts/eval_state_tracking.py --mode all --include-gdn2-no-rope --steps 300 --batch-size 32 --eval-batch-size 128 --train-seq-len 16 --eval-multiples 1,2,4 --norm-multiples 1,2,4,8,16 --d-model 64 --n-layers 2 --gdn-head-dim 16 --chunk-size 16 --lr 3e-3 --seed 0`:
+
+#### 1. Synthetic state-tracking probes (`L_train = 16`, evaluated at `1x`, `2x`, `4x`)
+
+| Variant | Task | `1x` (`L=16`) Tok / Final / Exact | `2x` (`L=32`) Tok / Final / Exact | `4x` (`L=64`) Tok / Final / Exact | Chance |
+|---|---|---|---|---|---|
+| `mamba2` | `parity` ($\mathbb{Z}_2$) | 0.738 / 0.617 / 0.031 | 0.620 / 0.625 / 0.000 | 0.554 / 0.578 / 0.000 | 0.500 |
+| `gdn2` | `parity` ($\mathbb{Z}_2$) | **1.000 / 1.000 / 1.000** | **1.000 / 1.000 / 1.000** | **0.993 / 0.945 / 0.930** | 0.500 |
+| `gdn2_no_rope` | `parity` ($\mathbb{Z}_2$) | **1.000 / 1.000 / 1.000** | **1.000 / 1.000 / 1.000** | **0.999 / 1.000 / 0.969** | 0.500 |
+| `mamba2` | `mod_arith` ($\mathbb{Z}_5$) | 0.706 / 0.359 / 0.086 | 0.469 / 0.219 / 0.008 | 0.338 / 0.203 / 0.000 | 0.200 |
+| `gdn2` | `mod_arith` ($\mathbb{Z}_5$) | 0.351 / 0.156 / 0.000 | 0.267 / 0.180 / 0.000 | 0.249 / 0.297 / 0.000 | 0.200 |
+| `gdn2_no_rope` | `mod_arith` ($\mathbb{Z}_5$) | 0.332 / 0.148 / 0.000 | 0.284 / 0.172 / 0.000 | 0.237 / 0.141 / 0.000 | 0.200 |
+| `mamba2` | `s5` ($S_5$, 120 elems) | 0.071 / 0.000 / 0.000 | 0.040 / 0.000 / 0.000 | 0.025 / 0.008 / 0.000 | 0.008 |
+| `gdn2` | `s5` ($S_5$, 120 elems) | 0.066 / 0.008 / 0.000 | 0.037 / 0.016 / 0.000 | 0.024 / 0.008 / 0.000 | 0.008 |
+| `gdn2_no_rope` | `s5` ($S_5$, 120 elems) | 0.066 / 0.016 / 0.000 | 0.038 / 0.023 / 0.000 | 0.025 / 0.000 / 0.000 | 0.008 |
+
+- **Takeaway:** On Parity ($\mathbb{Z}_2$), `gdn2` and `gdn2_no_rope` achieve **100% exact-sequence accuracy** at `1x` and `2x` and retain **99.3%–99.9% token accuracy (93.0%–96.9% exact sequence)** at `4x` (`L=64`), whereas scalar-decay `mamba2` plateaus at `73.8%` token / `3.1%` exact at `1x` and collapses toward chance (`55.4%` token / `0.0%` exact) at `4x`. Higher-order group composition (`mod_arith`, `s5`) has not yet converged within the 300-step 2-layer tiny-proxy budget and can be swept at larger `--steps`/`--n-layers` via `scripts/eval_state_tracking.py`.
+
+#### 2. Long-context recurrent state-norm audit (`1x -> 16x`, `L = 16 -> 256`, `prefill` and `step`)
+
+| Variant | `1x` `max \|\|S\|\|_F` | `4x` `max \|\|S\|\|_F` | `16x` `max \|\|S\|\|_F` | Max growth ratio | `prefill == step` | Status |
+|---|---|---|---|---|---|---|
+| `mamba2` | 0.0978 | 0.1023 | 0.1017 | 1.38x | Exact (4 dp) | **PASS** |
+| `gdn2` | 3.1083 | 3.2301 | 3.4305 | 1.18x | Exact (4 dp) | **PASS** |
+| `gdn2_no_rope` | 3.1125 | 3.2407 | 3.4220 | 1.15x | Exact (4 dp) | **PASS** |
+
+#### 3. Scalar nonlinear numerical stability audit (`src/conformance/scalar_stability.py`, fp64 reference)
+
+| Nonlinearity | Max ULP | Max rel err | Status | Key finding |
+|---|---|---|---|---|
+| `inv_softplus` (`dt_bias`) | 55 (at `dt = ln 2`) | `4.61e-06` | **PASS** | Naive `log(exp(dt)-1)` overflows/underflows on `24/4096` points; `dt + log(-expm1(-dt))` finite everywhere (round-trip rel err `9.23e-07`) |
+| `gdn2_l2_norm` (`_safe_l2_norm`) | 3 | `1.74e-07` | **PASS** | At `\|x\| = 1e20`, naive `x/sqrt(sum(x^2)+eps)` overflows `x^2` (`norm_err = 1.00`); hardened `_safe_l2_norm` stays finite (`norm_err = 6.63e-08`), exact `0 -> 0`, and bit-identical for `max(\|x\|) <= 1.0` |
+| `rmsnorm` | 2 | `1.61e-07` | **PASS** | fp32 safe `<= 1e4`; at `\|x\| = 300`, raw fp16 overflows (`x^2 > 65504`) while fp32-upcast `RMSNorm` stays finite (`rel_err = 4.85e-04`) |
+
 ## Scale MoE pretraining runs (M12: #222 small MoE, #223 Large A)
 
 Training throughput targets and cloud execution modeling for the scale MoE milestones.

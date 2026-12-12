@@ -747,6 +747,20 @@ def _gdn2_rope_cos_sin_batched(positions: Array, head_dim: int) -> Tuple[Array, 
     return cos, sin
 
 
+def _safe_l2_norm(x: Array, eps: float = 1e-6) -> Array:
+    """Overflow-safe L2 normalization along the last dimension (#484).
+
+    Rescales by a detached `scale = max(max(|x|), 1.0)` so normal-range inputs
+    (`max(|x|) <= 1.0`) remain bit-identical to `x / sqrt(sum(x^2) + eps)` while
+    extreme magnitudes (`|x| > 1.84e19`) avoid fp32 `x * x` overflow and keep
+    exact finite gradients.
+    """
+    scale = torch.clamp(torch.amax(torch.abs(x), dim=-1, keepdim=True), min=1.0).detach()
+    xs = x / scale
+    eps_scaled = (eps / scale) / scale
+    return xs / torch.sqrt(torch.sum(xs * xs, dim=-1, keepdim=True) + eps_scaled)
+
+
 class GDN2Block(nn.Module):
     """Phase-Rotated Trapezoidal Gated DeltaNet-2 recurrent block (#464, Option C).
 
@@ -1020,8 +1034,8 @@ class GDN2Block(nn.Module):
         k = k.reshape(B_, L, H, D)
         v = v.reshape(B_, L, H, D)
 
-        q = q / torch.sqrt(torch.sum(q * q, dim=-1, keepdim=True) + 1e-6)
-        k = k / torch.sqrt(torch.sum(k * k, dim=-1, keepdim=True) + 1e-6)
+        q = _safe_l2_norm(q, eps=1e-6)
+        k = _safe_l2_norm(k, eps=1e-6)
 
         if self.use_rope:
             idx = torch.arange(L, dtype=torch.int32, device=dev)[None, :].expand(B_, L)
@@ -1110,8 +1124,8 @@ class GDN2Block(nn.Module):
         k = k.reshape(B_, H, D)
         v = v.reshape(B_, H, D)
 
-        q = q / torch.sqrt(torch.sum(q * q, dim=-1, keepdim=True) + 1e-6)
-        k = k / torch.sqrt(torch.sum(k * k, dim=-1, keepdim=True) + 1e-6)
+        q = _safe_l2_norm(q, eps=1e-6)
+        k = _safe_l2_norm(k, eps=1e-6)
 
         if self.use_rope:
             cos, sin = _gdn2_rope_cos_sin_batched(pos_offset, D)
