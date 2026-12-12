@@ -609,6 +609,20 @@ def _gdn2_rope_cos_sin_batched(positions: Array, head_dim: int) -> Tuple[Array, 
     return cos, sin
 
 
+def _safe_l2_norm(x: Array, eps: float = 1e-6) -> Array:
+    """Overflow-safe L2 normalization along the last dimension (#484).
+
+    Rescales by a stop-gradient `scale = max(max(|x|), 1.0)` so normal-range
+    inputs (`max(|x|) <= 1.0`) remain bit-identical to `x / sqrt(sum(x^2) + eps)`
+    while extreme magnitudes (`|x| > 1.84e19`) avoid fp32 `x * x` overflow and
+    keep exact finite gradients.
+    """
+    scale = mx.stop_gradient(mx.maximum(mx.max(mx.abs(x), axis=-1, keepdims=True), 1.0))
+    xs = x / scale
+    eps_scaled = (eps / scale) / scale
+    return xs / mx.sqrt(mx.sum(xs * xs, axis=-1, keepdims=True) + eps_scaled)
+
+
 class GDN2Block(nn.Module):
     """Phase-Rotated Trapezoidal Gated DeltaNet-2 recurrent block (#464, Option C).
 
@@ -830,8 +844,8 @@ class GDN2Block(nn.Module):
         v = v.reshape(B_, L, H, D)
 
         # Per-head L2 normalization on q, k (spectral stability of delta-rule).
-        q = q / mx.sqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6)
-        k = k / mx.sqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+        q = _safe_l2_norm(q, eps=1e-6)
+        k = _safe_l2_norm(k, eps=1e-6)
 
         if self.use_rope:
             if seg is None:
@@ -909,8 +923,8 @@ class GDN2Block(nn.Module):
         k = k.reshape(B_, H, D)
         v = v.reshape(B_, H, D)
 
-        q = q / mx.sqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6)
-        k = k / mx.sqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+        q = _safe_l2_norm(q, eps=1e-6)
+        k = _safe_l2_norm(k, eps=1e-6)
 
         if self.use_rope:
             cos, sin = _gdn2_rope_cos_sin_batched(pos_offset, D)  # (B, D)

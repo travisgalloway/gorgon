@@ -145,5 +145,5 @@ jobs:
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install -e ".[dev,data]"
-      - name: pytest (CUDA backend + backend_parity + backward_causality + init_health tests)
-        run: pytest -q -rs tests/test_cuda_*.py tests/test_backend_parity.py tests/test_backward_causality.py tests/test_init_health.py
+      - name: pytest (CUDA backend + backend_parity + backward_causality + init_health + state_tracking tests)
+        run: pytest -q -rs tests/test_cuda_*.py tests/test_backend_parity.py tests/test_backward_causality.py tests/test_init_health.py tests/test_state_tracking.py
