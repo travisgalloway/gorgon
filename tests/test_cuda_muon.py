@@ -192,14 +192,25 @@ def test_backend_partitions_real_model_params_via_is_muon_param(cfg_path):
 
     muon_ids = {id(p) for g in opt.muon.param_groups for p in g["params"]}
     adam_ids = {id(p) for g in opt.adam.param_groups for p in g["params"]}
+    saw_in_proj = saw_x_proj = saw_out_proj = False
     for name, p in model.named_parameters():
         expected_muon = is_muon_param(name, p.ndim)
         assert (id(p) in muon_ids) == expected_muon, name
         assert (id(p) in adam_ids) == (not expected_muon), name
+        if name.endswith(".in_proj.weight"):
+            saw_in_proj = True
+            assert id(p) in adam_ids, f"{name} must route to AdamW (#487)"
+        elif name.endswith(".x_proj.weight"):
+            saw_x_proj = True
+            assert id(p) in adam_ids, f"{name} must route to AdamW (#487)"
+        elif name.endswith(".out_proj.weight"):
+            saw_out_proj = True
+            assert id(p) in muon_ids, f"{name} must route to Muon (#487)"
 
     # Sanity: a hybrid model has both attention and Mamba 2D matrices, so neither side
-    # of the real partition is empty.
+    # of the real partition is empty, and all three Mamba projection families were checked.
     assert muon_ids and adam_ids
+    assert saw_in_proj and saw_x_proj and saw_out_proj
 
 
 def test_mlx_backend_raises_on_muon_config():
@@ -359,3 +370,87 @@ def test_qk_clip_record_max_and_train_step_integration():
     assert torch.allclose(attn_mla.q_rope_proj.weight[:dr], qr_before[:dr] * 0.25, atol=1e-6)
     assert torch.equal(attn_mla.q_proj.weight[Dh:], q_before[Dh:])
     assert torch.equal(attn_mla.w_kr.weight, kr_before)
+
+
+@pytest.mark.parametrize(
+    "cfg_path",
+    [
+        "config/code-small-dense.yaml",
+        "config/code-small-moe.yaml",
+        "config/code-large-a.yaml",
+    ],
+)
+def test_pretraining_configs_enable_moonlight_and_qk_clip_defaults(cfg_path):
+    """Production pretraining configs enable Moonlight RMS scaling, decoupled Muon WD,
+    and QK-clip defaults (#487), while omitted configs keep backward-compatible defaults."""
+    from src.model.blocks import MambaConfig
+
+    cfg = load_config(cfg_path)
+    assert cfg.muon_rms_scale is True
+    assert cfg.muon_weight_decay == pytest.approx(0.1)
+    assert cfg.qk_clip_threshold == pytest.approx(100.0)
+
+    omitted = MambaConfig(d_model=32, n_layers=2, head_dim=16)
+    omitted.validate()
+    assert omitted.muon_rms_scale is False
+    assert omitted.muon_weight_decay == 0.0
+    assert omitted.qk_clip_threshold is None
+
+    toy = load_config(TOY_MUON_CFG)
+    assert toy.muon_rms_scale is False
+    assert toy.muon_weight_decay == 0.0
+    assert toy.qk_clip_threshold is None
+
+
+def test_muon_moe_train_step_emits_first_layer_load_span_telemetry():
+    """End-to-end Muon + MoE train step emits finite first-MoE-layer MaxVio/MinVio/span (#487)."""
+    import math
+    import numpy as np
+    from src.model.blocks import MambaConfig
+    from src.model.cuda_train_step import make_train_step
+    from src.train.moe_balance import attach_balancer, balancer_for_config
+
+    cfg = MambaConfig(
+        d_model=32,
+        n_layers=4,
+        d_state=8,
+        head_dim=16,
+        vocab_size=64,
+        seq_len=16,
+        attn_every=4,
+        n_attn_heads=2,
+        moe_every=2,
+        n_experts=4,
+        top_k=2,
+        moe_balance_rate=0.01,
+        optimizer="muon",
+        muon_rms_scale=True,
+        muon_weight_decay=0.1,
+        qk_clip_threshold=100.0,
+    )
+    cfg.validate()
+    torch.manual_seed(0)
+    model = CUDAMambaModel(cfg)
+    backend = get_backend("cuda")
+    opt = backend.make_optimizer(model, 1e-3)
+    balancer = balancer_for_config(cfg)
+    attach_balancer(balancer, model)
+
+    step = make_train_step(model, opt, grad_clip=1.0, balancer=balancer)
+    rng = np.random.default_rng(0)
+    toks = rng.integers(0, cfg.vocab_size, size=(2, cfg.seq_len + 1))
+    out = step(model, [(toks[:, :-1], toks[:, 1:])], 1e-3)
+
+    for key in (
+        "moe_max_vio",
+        "moe_first_layer_max_vio",
+        "moe_first_layer_min_vio",
+        "moe_first_layer_load_span",
+    ):
+        assert key in out, f"missing {key} in train_step metrics"
+        assert math.isfinite(out[key]) and out[key] >= 0.0
+
+    assert out["moe_first_layer_load_span"] == pytest.approx(
+        out["moe_first_layer_max_vio"] + out["moe_first_layer_min_vio"], abs=1e-12
+    )
+    assert out["moe_max_vio"] >= out["moe_first_layer_max_vio"] - 1e-12

@@ -87,14 +87,14 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-3 | A person can train in fp16 with dynamic loss scaling | done | done | done | n/a | Shipped | — | design/05 |
 | TRAIN-4 | A person can stream shards from remote storage | done | n/a | n/a | n/a | Shipped | — | design/05 |
 | TRAIN-5 | A person can use a WSD learning-rate schedule | done | done | done | n/a | Shipped | #238 | design/05 |
-| TRAIN-6 | A person can train with the Muon/AdamW hybrid | n/a | n/a | done | n/a | Shipped | #237 | design/13 |
+| TRAIN-6 | A person can train with the Muon/AdamW hybrid (Mamba `out_proj` + attn + MoE experts + Engram `w_k`/`w_v` on Muon; Mamba `in_proj`/`x_proj` on AdamW) | n/a | n/a | done | n/a | Shipped | #237, #487 | design/13, design/24 |
 | TRAIN-7 | A person can shard a run across GPUs (FSDP2 + expert-parallel) | done | n/a | done | n/a | Shipped | #271 | design/13 |
 | TRAIN-8 | A person can train with 8-bit moments and fp8 expert GEMMs | n/a | n/a | done | n/a | Shipped | #240 | design/13 |
 | TRAIN-9 | A person can read structured progress from a run | done | n/a | n/a | n/a | Shipped | — | design/05 |
 | TRAIN-10 | A person can run a frozen-backbone training and calibration pipeline for the decision critic | done | n/a | n/a | n/a | Shipped | #387 | design/13 |
 | TRAIN-11 | A person can run a WSD decay-phase general-knowledge replay buffer alongside the code corpus | done | n/a | n/a | n/a | Shipped | #364 | design/05 |
 | TRAIN-12 | A person can execute the POC dense baseline tranche and sparse upcycle to Small MoE on real CUDA GPUs ‡ | done | done | done | n/a | In progress | #421, #422, #430, #431, #432 | design/16 |
-| TRAIN-13 | A person can train with Polar Express polynomial orthogonalization and MuonClip QK-clip | n/a | n/a | done | n/a | Shipped | #457 | design/21 |
+| TRAIN-13 | A person can train with Polar Express polynomial orthogonalization, Moonlight RMS/WD & MuonClip QK-clip pretraining defaults, and first-MoE-layer `MaxVio`/`MinVio` load-span telemetry | n/a | n/a | done | n/a | Shipped | #457, #487 | design/21, design/24 |
 | TRAIN-14 | A person can balance MoE experts with global-batch count sync and exact quantile / PID updates | done | done | done | n/a | Shipped | #458 | design/21 |
 | TRAIN-15 | A person can sparse-upcycle with Drop-Upcycling partial FFN re-initialization | done | n/a | n/a | n/a | Shipped | #459 | design/21 |
 | TRAIN-16 | A person can orchestrate DP-sharded multi-GPU pretraining with async R2 preemption sync, WSD cosine decay, and canonical weight consolidation ‡ | done | done | done | n/a | Shipped | #430, #431, #432 | design/16 |

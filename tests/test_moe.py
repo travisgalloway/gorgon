@@ -492,3 +492,75 @@ def test_router_keeps_exactly_k_on_ties():
     mean_first_k = expert_outs[:, :2, :].mean(axis=1)          # ranks break ties by index
     assert np.allclose(combined, mean_first_k, atol=1e-5)
     assert not np.allclose(combined, expert_outs.mean(axis=1), atol=1e-5)  # NOT all 4
+
+
+# --------------------------------------------------------------------------- #
+# Portable (#487): first-MoE-layer MaxVio / MinVio / load-span telemetry
+# --------------------------------------------------------------------------- #
+def test_moe_routing_metrics_load_violations_skewed_balanced_and_zero():
+    """Verify exact MaxVio, MinVio, load_span formulas for skewed, balanced, and zero loads."""
+    from src.train.moe_balance import MoEBalancer, moe_routing_metrics
+
+    # Skewed two-layer loads:
+    # Layer 0: [10, 2, 4, 0] -> mean=4.0 -> MaxVio=(10-4)/4=1.5, MinVio=(4-0)/4=1.0, span=2.5
+    # Layer 1: [14, 2, 0, 0] -> mean=4.0 -> MaxVio=(14-4)/4=2.5, MinVio=(4-0)/4=1.0
+    skewed_stats = [
+        {"load": [10.0, 2.0, 4.0, 0.0], "entropy": 1.0, "n_tokens": 8},
+        {"load": [14.0, 2.0, 0.0, 0.0], "entropy": 0.5, "n_tokens": 8},
+    ]
+    max_vios, min_vios = MoEBalancer.load_violations([s["load"] for s in skewed_stats])
+    assert max_vios == pytest.approx([1.5, 2.5])
+    assert min_vios == pytest.approx([1.0, 1.0])
+
+    m_skew = moe_routing_metrics(skewed_stats)
+    assert m_skew["moe_first_layer_max_vio"] == pytest.approx(1.5)
+    assert m_skew["moe_first_layer_min_vio"] == pytest.approx(1.0)
+    assert m_skew["moe_first_layer_load_span"] == pytest.approx(2.5)
+    assert m_skew["moe_max_vio"] == pytest.approx(2.5)
+
+    # Balanced layer: all equal positive counts -> all 0.0
+    balanced_stats = [
+        {"load": [5.0, 5.0, 5.0, 5.0], "entropy": 1.38, "n_tokens": 10},
+    ]
+    m_bal = moe_routing_metrics(balanced_stats)
+    assert m_bal["moe_max_vio"] == 0.0
+    assert m_bal["moe_first_layer_max_vio"] == 0.0
+    assert m_bal["moe_first_layer_min_vio"] == 0.0
+    assert m_bal["moe_first_layer_load_span"] == 0.0
+
+    # Zero-load un-instrumented step: violation keys must be omitted
+    zero_stats = [
+        {"load": [0.0, 0.0, 0.0, 0.0], "entropy": None, "n_tokens": 0},
+    ]
+    m_zero = moe_routing_metrics(zero_stats)
+    for key in (
+        "moe_max_vio",
+        "moe_first_layer_max_vio",
+        "moe_first_layer_min_vio",
+        "moe_first_layer_load_span",
+    ):
+        assert key not in m_zero
+
+
+def test_jsonl_logger_echoes_first_layer_vio_keys(tmp_path, capsys):
+    """JsonlLogger echoes moe_first_layer_{max_vio,min_vio,load_span} to stdout (#487)."""
+    from src.train.logging import JsonlLogger
+
+    log_path = tmp_path / "metrics.jsonl"
+    logger = JsonlLogger(str(log_path), echo=True)
+    try:
+        logger({
+            "step": 7,
+            "loss": 2.5,
+            "moe_util_var": 0.05,
+            "moe_first_layer_max_vio": 1.5,
+            "moe_first_layer_min_vio": 0.75,
+            "moe_first_layer_load_span": 2.25,
+        })
+    finally:
+        logger.close()
+
+    stdout = capsys.readouterr().out
+    assert "moe_first_layer_max_vio=1.5" in stdout
+    assert "moe_first_layer_min_vio=0.75" in stdout
+    assert "moe_first_layer_load_span=2.25" in stdout

@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. Exclude Mamba `in_proj` and `x_proj` from Muon Taxonomy
+
+- [x] 1.1 Update `src/model/blocks.py::_MUON_EXCLUDE_SUFFIX` and `is_muon_param` docstring to exclude `.in_proj.weight` and `.x_proj.weight` (routing Mamba `in_proj` and `x_proj` to AdamW while keeping `out_proj`, attention projections, MoE routed/shared expert linears, and Engram `w_k`/`w_v` on Muon); verify with `.venv/bin/python -m pytest tests/test_import_guard.py`
+- [x] 1.2 Update `tests/test_muon_taxonomy.py` (move `in_proj.weight` and `x_proj.weight` / `ssm.x_proj.weight` to `MUON_FALSE`, pin `out_proj`, attention, MoE experts, and Engram `w_k`/`w_v` in `MUON_TRUE`, fix `test_ndim_gate_alone_excludes_non_2d` to test `layers.0.out_proj.weight`, and update `test_real_mlx_models_classify_identically`) and extend `tests/test_cuda_muon.py::test_backend_partitions_real_model_params_via_is_muon_param` to assert `in_proj.weight`/`x_proj.weight` land in AdamW and `out_proj.weight` lands in Muon; verify with `.venv/bin/python -m pytest tests/test_muon_taxonomy.py tests/test_cuda_muon.py tests/test_engram.py tests/test_gdn2.py -k "muon or taxonomy or engram"`
+
+## 2. Enable Moonlight RMS Scaling, Weight Decay, and QK-Clip Defaults in Pretraining Configs
+
+- [x] 2.1 Set `muon_rms_scale: true`, `muon_weight_decay: 0.1`, and `qk_clip_threshold: 100.0` in `config/code-small-dense.yaml`, `config/code-small-moe.yaml`, and `config/code-large-a.yaml` while preserving all 15 `_MUST_MATCH` upcycle fields and backward-compatible `MambaConfig` defaults; verify with `.venv/bin/python -m pytest tests/test_dense_poc_run.py tests/test_small_moe_run.py tests/test_large_moe_run.py tests/test_upcycle.py -k "config or upcycle"`
+- [x] 2.2 Add unit tests in `tests/test_cuda_muon.py` asserting that `config/code-small-dense.yaml`, `config/code-small-moe.yaml`, and `config/code-large-a.yaml` load with `muon_rms_scale=True`, `muon_weight_decay=0.1`, and `qk_clip_threshold=100.0` while omitted configs keep `False`/`0.0`/`None`; verify with `.venv/bin/python -m pytest tests/test_cuda_muon.py`
+
+## 3. First-MoE-Layer `MaxVio`/`MinVio` Load-Span Telemetry
+
+- [x] 3.1 Add `MoEBalancer.load_violations(loads)` and emit `moe_max_vio`, `moe_first_layer_max_vio`, `moe_first_layer_min_vio`, and `moe_first_layer_load_span` in `src/train/moe_balance.py::moe_routing_metrics()` (omitting keys on zero-load steps), and add the first-layer keys to `src/train/logging.py::JsonlLogger` echo keys; verify portable seam with `.venv/bin/python -m pytest tests/test_import_guard.py`
+- [x] 3.2 Extend MoE routing metric tests in `tests/test_moe.py` (and `tests/test_cuda_muon.py` for an end-to-end Muon + MoE train step) to verify exact `MaxVio`, `MinVio`, and `load_span` formulas for skewed, balanced (`0.0`), and zero-load (omitted) steps plus `JsonlLogger` echo formatting; verify with `.venv/bin/python -m pytest tests/test_moe.py tests/test_cuda_muon.py -k "routing or metrics or vio or muon"`
+
+## 4. Small-Rung A/B Verification & Living Documentation
+
+- [x] 4.1 Run a deterministic local small-rung CPU PyTorch A/B comparison (tiny hybrid Mamba-2 + Attention + MoE model with `optimizer: muon`, `muon_rms_scale: true`, `muon_weight_decay: 0.1`, `qk_clip_threshold: 100.0`, identical init/seed/stream) comparing `out_proj`-only Muon (`is_muon_param` excluding `in_proj`/`x_proj`) vs. legacy `in_proj`+`x_proj` Muon routing, confirming equal or lower validation BPB (`val_loss / ln(2)`) and finite `moe_first_layer_max_vio`/`moe_first_layer_min_vio`/`moe_first_layer_load_span` logs; document the exact command and observed BPB numbers in the run report
+- [x] 4.2 Update `docs/feature-matrix.md` (TRAIN-6 / TRAIN-13 rows) and `docs/test-plan.md` (TRAIN-6 / TRAIN-13 coverage notes) in the same commit to reflect `#487` (`in_proj`/`x_proj` exclusion, Moonlight/QK-clip pretraining defaults, and first-MoE-layer `MaxVio`/`MinVio` load-span telemetry), then run full targeted verification `.venv/bin/python -m pytest tests/test_import_guard.py tests/test_muon_taxonomy.py tests/test_cuda_muon.py tests/test_moe.py tests/test_dense_poc_run.py tests/test_small_moe_run.py tests/test_large_moe_run.py tests/test_upcycle.py tests/test_engram.py tests/test_gdn2.py`

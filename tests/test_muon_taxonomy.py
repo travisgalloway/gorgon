@@ -1,8 +1,9 @@
-"""Portable taxonomy test for `is_muon_param` (#237) — no backend import required.
+"""Portable taxonomy test for `is_muon_param` (#237, #487) — no backend import required.
 
 Pins the exact routing table from the plan/issue: 2D hidden weight matrices (Mamba
-in/out/x_proj, attention qkv/o_proj, MoE expert gate/up/down) go to Muon; everything else
-(embedding, LM head, router, dt_proj, and all 1D/3D params) stays on AdamW.
+out_proj, attention qkv/o_proj & MLA projections, MoE routed/shared expert gate/up/down,
+Engram w_k/w_v) go to Muon; everything else (Mamba in_proj/x_proj per #487, embedding,
+LM head, router, dt_proj, sparse Engram tables, and all 1D/3D params) stays on AdamW.
 
 Belt-and-suspenders: when mlx is importable, also build the real toy-hybrid + toy-moe MLX
 models and assert their actual flattened param names classify identically, guarding against
@@ -14,11 +15,14 @@ import pytest
 from src.model.blocks import is_muon_param
 
 MUON_TRUE = [
-    ("layers.0.in_proj.weight", 2),
     ("layers.0.out_proj.weight", 2),
-    ("layers.0.x_proj.weight", 2),
     ("layers.1.qkv_proj.weight", 2),
     ("layers.1.o_proj.weight", 2),
+    # MLA attention projections (#355): 2D, unexcluded -> Muon.
+    ("layers.1.q_proj.weight", 2),
+    ("layers.1.w_dkv.weight", 2),
+    ("layers.1.w_uk.weight", 2),
+    ("layers.1.w_uv.weight", 2),
     ("layers.1.experts.0.gate.weight", 2),
     ("layers.1.experts.0.up.weight", 2),
     ("layers.1.experts.0.down.weight", 2),
@@ -26,13 +30,22 @@ MUON_TRUE = [
     ("layers.1.shared_experts.0.gate.weight", 2),
     ("layers.1.shared_experts.0.up.weight", 2),
     ("layers.1.shared_experts.0.down.weight", 2),
+    # Engram projection matrices (#461): 2D, unexcluded -> Muon.
+    ("engram_blocks.1.w_k.weight", 2),
+    ("engram_blocks.1.w_v.weight", 2),
 ]
 
 MUON_FALSE = [
+    # Mamba-2 fused input projections (#487, Muon Meets Mamba arXiv:2608.03941) -> AdamW.
+    ("layers.0.in_proj.weight", 2),
+    ("layers.0.x_proj.weight", 2),
+    ("layers.0.ssm.x_proj.weight", 2),
+    ("mtp_blocks.0.layer.in_proj.weight", 2),
     ("embedding.weight", 2),
     ("lm_head.weight", 2),
     ("layers.1.router.weight", 2),
     ("layers.0.dt_proj.weight", 2),
+    ("engram_blocks.1.engram_tables.0.weight", 2),
     ("layers.0.dt_proj.bias", 1),
     ("layers.0.A_log", 1),
     ("layers.0.D", 1),
@@ -57,8 +70,8 @@ def test_adamw_routes_everything_else(name, ndim):
 
 def test_ndim_gate_alone_excludes_non_2d():
     # Even a name that would otherwise pass (no exact/suffix exclusion) must be ndim==2.
-    assert is_muon_param("layers.0.in_proj.weight", 1) is False
-    assert is_muon_param("layers.0.in_proj.weight", 3) is False
+    assert is_muon_param("layers.0.out_proj.weight", 1) is False
+    assert is_muon_param("layers.0.out_proj.weight", 3) is False
 
 
 def test_real_mlx_models_classify_identically():
@@ -70,6 +83,8 @@ def test_real_mlx_models_classify_identically():
     from mlx.utils import tree_flatten
     from src.model.blocks import load_config
     from src.model.mlx_backend import MLXMambaModel
+
+    excluded_suffixes = (".router.weight", ".dt_proj.weight", ".in_proj.weight", ".x_proj.weight")
 
     for cfg_path in ("config/toy-hybrid.yaml", "config/toy-moe.yaml"):
         cfg = load_config(cfg_path)
@@ -84,12 +99,12 @@ def test_real_mlx_models_classify_identically():
         assert adam_names, f"{cfg_path}: expected at least one AdamW-routed param"
         # Excluded-by-name params must never appear in the Muon set.
         for name in muon_names:
-            assert not name.endswith((".router.weight", ".dt_proj.weight"))
+            assert not name.endswith(excluded_suffixes)
             assert name not in ("embedding.weight", "lm_head.weight")
         # Every param actually excluded by ndim must be 1D or 3D+, never 2D.
         for name, v in leaves:
             if name in adam_names and (
-                name.endswith((".router.weight", ".dt_proj.weight"))
+                name.endswith(excluded_suffixes)
                 or name in ("embedding.weight", "lm_head.weight")
             ):
                 continue
