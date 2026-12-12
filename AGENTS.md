@@ -32,7 +32,7 @@ cross-platform **Rust agent harness** (`harness/` — Linux, Windows, macOS).
 ## Scoped References (Read Before Touching These Areas)
 
 - **Roadmap & active milestones:** `docs/roadmap.md`
-- **Design specs & locked decisions (01–22):** `docs/design/README.md` (notably `13` MoE code model, `19` Engram, `20` cross-platform Rust harness, `21` P0/P1 upgrades, `22` Option C GDN-2)
+- **Design specs & locked decisions (01–23):** `docs/design/README.md` (notably `13` MoE code model, `19` Engram, `20` cross-platform Rust harness, `21` P0/P1 upgrades, `22` Option C GDN-2, `23` model verification strategy)
 - **Feature matrix & test plan:** `docs/feature-matrix.md`, `docs/test-plan.md`
 - **Benchmarks, usage & cloud runbook:** `docs/benchmarks.md`, `docs/usage.md`, `docs/infrastructure.md`
 - **OpenSpec workflow & active changes:** `openspec/config.yaml`, `openspec/changes/`
