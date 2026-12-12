@@ -141,9 +141,33 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
         for block in model.engram_blocks:
             fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
+    for block in getattr(model, "mtp_blocks", ()):
+        fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
+    critic_heads = getattr(model, "critic_heads", None)
+    if critic_heads is not None:
+        for head in critic_heads.values():
+            fully_shard(head, mesh=mesh, reshard_after_forward=reshard_after_forward)
     fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if not model._tie_embeddings:
         fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)
+    # `model.norm_f` is intentionally left unsharded (a 1D vector with no memory savings
+    # from sharding, and sharding would impose `d_model % dp_size == 0`). Register a
+    # post-accumulate grad hook so its gradients are averaged across `mesh` (DP) on every
+    # backward pass — using SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
+    if mesh.size() > 1 and hasattr(model, "norm_f") and model.norm_f is not None:
+        dp_group = mesh.get_group()
+        dp_size = mesh.size()
+
+        def _make_dp_avg_hook(group, size: int):
+            def _hook(param: torch.Tensor) -> None:
+                if param.grad is not None:
+                    dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=group)
+                    param.grad.div_(size)
+            return _hook
+
+        for p in model.norm_f.parameters():
+            if p.requires_grad:
+                p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
     return model
 
 

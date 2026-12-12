@@ -89,7 +89,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-4 | A person can stream shards from remote storage | done | n/a | n/a | n/a | Shipped | — | design/05 |
 | TRAIN-5 | A person can use a WSD learning-rate schedule | done | done | done | n/a | Shipped | #238 | design/05 |
 | TRAIN-6 | A person can train with the Muon/AdamW hybrid (Mamba `out_proj` + attn + MoE experts + Engram `w_k`/`w_v` on Muon; Mamba `in_proj`/`x_proj` on AdamW) | n/a | n/a | done | n/a | Shipped | #237, #487 | design/13, design/24 |
-| TRAIN-7 | A person can shard a run across GPUs (FSDP2 + expert-parallel) | done | n/a | done | n/a | Shipped | #271 | design/13 |
+| TRAIN-7 | A person can shard a run across GPUs (FSDP2 + expert-parallel) | done | n/a | done | n/a | Shipped | #271, #480 | design/13, design/23 |
 | TRAIN-8 | A person can train with 8-bit moments and fp8 expert GEMMs | n/a | n/a | done | n/a | Shipped | #240 | design/13 |
 | TRAIN-9 | A person can read structured progress from a run | done | n/a | n/a | n/a | Shipped | — | design/05 |
 | TRAIN-10 | A person can run a frozen-backbone training and calibration pipeline for the decision critic | done | n/a | n/a | n/a | Shipped | #387 | design/13 |

@@ -234,7 +234,8 @@ def main() -> None:
         balancer = balancer_for_config(cfg)
         load_reduce = make_load_reduce_fn() if world_size > 1 else None
         train_step = make_train_step(model, opt, grad_clip=args.grad_clip,
-                                     balancer=balancer, load_reduce=load_reduce)
+                                     balancer=balancer, load_reduce=load_reduce,
+                                     ep_group=(ep_group(mesh) if pcfg.ep_size > 1 else None))
 
         train_path = _resolve_train_data_path(args.data)
 
