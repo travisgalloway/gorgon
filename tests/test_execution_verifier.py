@@ -102,6 +102,20 @@ def add(a: int, b: int) -> int:
     assert not res.memory_exceeded
 
 
+def test_python_pytest_runner_disables_host_plugin_autoload():
+    """Sandboxed pytest must not autoload host pytest11 plugins (e.g., jaxtyping/numpy)."""
+    verifier = SandboxedCodeVerifier(timeout_s=2.0)
+    code = "import sys\n"
+    tests = [
+        "assert 'jaxtyping' not in sys.modules",
+        "assert 'numpy' not in sys.modules",
+    ]
+    res = verifier.execute_with_tests(code, tests, language="python", runner="pytest")
+    assert res.passed_count == 2
+    assert res.failed_count == 0
+    assert res.pass_fraction == 1.0
+
+
 def test_ts_node_test_runner_execution():
     """Verify TypeScript execution and pass fraction computation via node:test."""
     verifier = SandboxedCodeVerifier(timeout_s=2.0)
