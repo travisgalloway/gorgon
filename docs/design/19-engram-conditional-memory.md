@@ -21,7 +21,7 @@ Code and technical prose contain a high density of static, local patterns — la
 
 ## 2. Placement & Data Flow
 
-Engram is injected at a small set of layers (`engram_layers`, e.g. `[1, 15]`) **before** the layer's Mamba / Attention / MoE block. Placing the first Engram layer at index `1` (rather than `0`) ensures the incoming residual stream $h_t$ has already passed through one contextual layer and can meaningfully gate the retrieved $N$-gram embeddings.
+Engram is injected at a small set of layers (`engram_layers`, targeting ~7% and **~50% depth** — e.g. **`[2, 14]`** on the 28-layer paired v2 MVP or **`[2, 28]`** on 56-layer sequential configs, matching DeepSeek's `[2, 15]` on 30 layers; see [24-architecture-research-review.md](24-architecture-research-review.md)) **before** the layer's Mamba / Attention / MoE block. Placing the first Engram layer after layer `0` ensures the incoming residual stream $h_t$ has already passed through one contextual layer and can meaningfully gate the retrieved $N$-gram embeddings, while placing the second near 50% depth avoids clustering both tables in the first quarter of the network.
 
 ```mermaid
 flowchart TD

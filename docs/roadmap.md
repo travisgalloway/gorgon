@@ -23,11 +23,12 @@ flowchart LR
    - Idempotent RunPod launch + parameterized GraphQL variables (`#441`, `#442`).
    - Break `src/train/verifiers.py` import cycle (`#444`) and register 6 missing portable modules in `PORTABLE_MODULES` (`#445`).
    - Benchmark `src/model/metal_kernels.py` on Apple Silicon and keep or drop it (`#443`).
-2. **P0 Training, MoE, Optimizer & RLVR Upgrades ([21-p0-p1-training-and-quantization-upgrades.md](design/21-p0-p1-training-and-quantization-upgrades.md)):**
-   - **Polar Express + MuonClip (`QK-clip`)** in `src/model/cuda_muon.py`.
-   - **Global-Batch + Exact Quantile / PID Balancing** in `src/train/moe_balance.py`.
-   - **Drop-Upcycling** (`--drop-reinit-frac`) in `src/train/upcycle.py`.
-   - **GSPO + DAPO dynamic sampling + execution-gated static rewards** in `src/train/grpo.py`.
+2. **P0 Training, MoE, Optimizer, Architecture & RLVR Upgrades ([21-p0-p1-training-and-quantization-upgrades.md](design/21-p0-p1-training-and-quantization-upgrades.md), [24-architecture-research-review.md](design/24-architecture-research-review.md)):**
+   - **Polar Express + MuonClip (`QK-clip`) + Mamba `in_proj`/`x_proj` Exclusion (`#487`)** in `src/model/cuda_muon.py` and `src/model/blocks.py` (`muon_rms_scale: true`, `qk_clip_threshold: 100.0`).
+   - **Global-Batch + ID Balancing (`arXiv:2609.39137`) + `gamma -> 0` Anneal + `1e-4` Seq Aux Loss (`#491`)** in `src/train/moe_balance.py`.
+   - **Paired `[Mixer + MoE]` v2 Backbone (`d_model=1536`, `28L`, `d_state=128`, `32 top-4`) + SDPA Output Gating & QK-Norm (`#489`)** across MLX and CUDA.
+   - **GSPO (`3e-4–4e-4` clip) / SAPO + Rollout Routing Replay (R3) + FP32 Routers + DAPO + Read-Only Test Mounts (`#488`)** in `src/train/grpo.py` and `src/runtime/sandbox.py`.
+   - **Tree-sitter AST-FIM + 3-Stage WSD Mid-Training & Annealing Checkpoint Soup (`#490`)** in corpus packing & training scripts.
 3. **P1 Architecture Upgrades:**
    - **Engram Conditional Memory** (`use_engram: false` default) in `blocks.py`, `mlx_backend.py`, `cuda_backend.py` ([19-engram-conditional-memory.md](design/19-engram-conditional-memory.md)).
    - **Soft-MTP** KL gradient recovery for sequential MTP heads.
@@ -44,10 +45,10 @@ flowchart LR
    - `scripts/smoke_test.py` (dense + MoE exact checkpoint resume + eval).
    - Engram & Option C `forward == step` and `reset_mask` document-boundary parity tests.
    - **Verification backlog (`#480`–`#484`):** FSDP2 & EP backward/loss parity (`#480`), backward Jacobian causality & `grad_checkpoint` / CUDA↔MLX `p.grad` parity (`#481`), `jaxtyping` + Hypothesis config/unaligned-`seg_ids`/`uint64` + shared Python↔Swift tolerance schema (`#482`), step-0 init health + $\mu$P coordinate check + overfit-one-batch gate (`#483`), and Option C GDN-2 Parity/ModArith/$S_5$ state-tracking + $16\times$-context state-norm audit (`#484`).
-2. **Small-Rung Empirical Ablations (`config/code-small-dense.yaml` / `config/code-small-moe.yaml`):**
-   - **Engram A/B:** Verify held-out code BPB + `src/eval/code_recall.py` win with `< 2%` local decode regression.
-   - **Option C Backbone Ablation ([22-gdn2-phase-hybrid.md](design/22-gdn2-phase-hybrid.md)):** Matched-budget A/B test of `recurrent_mixer: "mamba2"` vs. `"gdn2"` (Phase-Rotated Trapezoidal GDN-2) on `code_needle.py`, `code_recall.py`, val BPB, and MLX tok/s. **Freeze the winning backbone here.**
-   - **Drop-Upcycling + Quantile Balancing A/B:** Verify faster expert specialization and zero routing collapse on `code-small-moe.yaml`.
+2. **Small-Rung Empirical Ablations (`config/code-small-dense.yaml` / `config/code-small-moe.yaml` / v2 paired):**
+   - **Engram A/B:** Verify held-out code BPB + `src/eval/code_recall.py` win with `< 2%` local decode regression and proportional `[2, 14]` (~7% / 50%) depth placement.
+   - **Backbone & Shape Ablation (`#489`, [22-gdn2-phase-hybrid.md](design/22-gdn2-phase-hybrid.md), [24-architecture-research-review.md](design/24-architecture-research-review.md)):** Matched-budget A/B test of from-scratch **paired Mamba-2 (`d_state=128`, 6:1 Gated GQA)** vs. **paired Phase-Rotated GDN-2 (3:1 Gated GQA)** vs. Drop-Upcycled (`r=0.5`) `768/56L` on `code_needle.py`, `code_recall.py`, val BPB, and MLX tok/s. **Freeze `code-large-v2.yaml` here.**
+   - **Muon `out_proj`-only & ID Balancing A/B (`#487`, `#491`):** Verify lower val BPB excluding Mamba `in_proj`/`x_proj` from Muon and zero routing oscillation on first MoE layer.
 
 ---
 
@@ -101,8 +102,8 @@ flowchart LR
 
 **Goal:** Validate the real trained MVP model end-to-end through the Rust harness across all target platforms.
 
-1. **Quantization & Speculative Decoding (`#438`, `#446`):**
-   - Apply **Quamba2 / MambaQuant** outlier rotations for **W4+KV8** (keeping `dt`, `A`, `conv1d`, `h` in FP16/FP32) and verify `≤ 2%` BPB degradation vs. FP16.
+1. **Quantization & Speculative Decoding (`#438`, `#446`, `#462`):**
+   - Apply **MambaQuant KLT + Smooth-Fused** or **Quamba2** offline rotations (forbidding plain Hadamard on Mamba-2) + expert-balanced MoE calibration for **W4+KV8** (keeping `dt`, `A_log`, `D`, `conv1d`, `h` in FP16/FP32) and verify `≤ 2%` BPB degradation + 32k–128k `code_needle.py` state-drift parity vs. FP16.
    - Measure real **Soft-MTP** speculative acceptance rate and speedup on code benchmarks (`#446`).
 2. **Full Benchmark Battery (`#426`, `#428`, `#436`, `#437`):**
    - **Code quality:** HumanEval-TS, RepoBench, FIM, `code_recall.py`, `code_needle.py` (64k–256k), and autonomous multi-turn agent harness tasks.
