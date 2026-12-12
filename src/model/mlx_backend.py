@@ -927,8 +927,13 @@ class AttentionBlock(nn.Module):
         self.config = config
         self.use_mla = bool(config.use_mla)
         self.H = config.n_attn_heads_resolved
+        self.H_kv = config.n_kv_heads_resolved
         self.Dh = config.attn_head_dim
+        self.n_rep = self.H // self.H_kv
+        self.use_qk_norm = bool(config.attn_qk_norm)
+        self.use_output_gate = bool(config.attn_output_gate)
         d_attn = self.H * self.Dh
+        d_kv = self.H_kv * self.Dh
         self.norm = RMSNorm(config.d_model)
         if self.use_mla:
             self.dc = config.mla_latent_dim_resolved
@@ -940,7 +945,12 @@ class AttentionBlock(nn.Module):
             self.q_proj = nn.Linear(config.d_model, d_attn, bias=False)
             self.q_rope_proj = nn.Linear(config.d_model, self.H * self.dr, bias=False)
         else:
-            self.qkv_proj = nn.Linear(config.d_model, 3 * d_attn, bias=False)
+            self.qkv_proj = nn.Linear(config.d_model, d_attn + 2 * d_kv, bias=False)
+            if self.use_qk_norm:
+                self.q_norm = RMSNorm(self.Dh)
+                self.k_norm = RMSNorm(self.Dh)
+        if self.use_output_gate:
+            self.g_proj = nn.Linear(config.d_model, d_attn, bias=False)
         self.o_proj = nn.Linear(d_attn, config.d_model, bias=False)
 
     @property
@@ -978,11 +988,25 @@ class AttentionBlock(nn.Module):
     def _qkv(self, xn: Array, cd):
         B = xn.shape[0]
         T = xn.shape[1] if xn.ndim == 3 else 1
-        qkv = _linear(self.qkv_proj, xn, cd)                 # (B,[T,]3*d_attn)
-        q, k, v = mx.split(qkv, 3, axis=-1)
-        def heads(t):                                        # -> (B,H,T,Dh) fp32
-            return _f32(t).reshape(B, T, self.H, self.Dh).transpose(0, 2, 1, 3)
-        return heads(q), heads(k), heads(v)
+        qkv = _linear(self.qkv_proj, xn, cd)                 # (B,[T,]d_attn + 2*d_kv)
+        d_attn = self.H * self.Dh
+        d_kv = self.H_kv * self.Dh
+        q = qkv[..., :d_attn]
+        k = qkv[..., d_attn:d_attn + d_kv]
+        v = qkv[..., d_attn + d_kv:]
+        q = _f32(q).reshape(B, T, self.H, self.Dh).transpose(0, 2, 1, 3)
+        k = _f32(k).reshape(B, T, self.H_kv, self.Dh).transpose(0, 2, 1, 3)
+        v = _f32(v).reshape(B, T, self.H_kv, self.Dh).transpose(0, 2, 1, 3)
+        if self.use_qk_norm:
+            q = _f32(self.q_norm(q))
+            k = _f32(self.k_norm(k))
+        return q, k, v
+
+    def _apply_output_gate(self, out: Array, xn: Array, cd) -> Array:
+        if not self.use_output_gate:
+            return out
+        gate = _f32(_linear(self.g_proj, xn, cd))
+        return _f32(out) * mx.sigmoid(gate)
 
     def _forward_seq_mla(self, x: Array, seg_ids: Array = None) -> Array:
         cd = _DTYPES[self.config.precision]
@@ -1021,6 +1045,7 @@ class AttentionBlock(nn.Module):
 
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
+        out = self._apply_output_gate(out, xn, cd)
         return x + _linear(self.o_proj, _cast(out, cd), cd)
 
     def _forward_prefill_mla(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
@@ -1054,6 +1079,7 @@ class AttentionBlock(nn.Module):
         scores = mx.where(causal, scores, mx.array(float("-inf"), dtype=scores.dtype))
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
+        out = self._apply_output_gate(out, xn, cd)
         return x + _linear(self.o_proj, _cast(out, cd), cd), (c_kv_f32, kr)
 
     def _step_mla(self, x: Array, state: State) -> Tuple[Array, State]:
@@ -1092,6 +1118,7 @@ class AttentionBlock(nn.Module):
 
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, self.H * self.Dh)
+        out = self._apply_output_gate(out, xn, cd)
         return x + _linear(self.o_proj, _cast(out, cd), cd), (c_kv_cache, k_r_cache)
 
     def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
@@ -1100,10 +1127,12 @@ class AttentionBlock(nn.Module):
         cd = _DTYPES[self.config.precision]
         L = x.shape[1]
         xn = self.norm(x)
-        q, k, v = self._qkv(xn, cd)                          # (B,H,L,Dh) fp32
+        q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
         cos, sin = _rope_cos_sin(mx.arange(L), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
-        scores = (q @ k.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
+        k_attn = mx.repeat(k, self.n_rep, axis=1) if self.n_rep > 1 else k
+        v_attn = mx.repeat(v, self.n_rep, axis=1) if self.n_rep > 1 else v
+        scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
         causal = mx.tril(mx.ones((L, L), dtype=mx.bool_))
         if seg_ids is None:
             scores = mx.where(causal, scores, mx.array(float("-inf"), dtype=scores.dtype))
@@ -1115,47 +1144,54 @@ class AttentionBlock(nn.Module):
             allow = causal[None] & same                      # (B,L,L)
             scores = mx.where(allow[:, None], scores,
                               mx.array(float("-inf"), dtype=scores.dtype))
-        out = _softmax_lastdim(scores) @ v                   # (B,H,L,Dh)
+        out = _softmax_lastdim(scores) @ v_attn              # (B,H,L,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
+        out = self._apply_output_gate(out, xn, cd)
         return x + _linear(self.o_proj, _cast(out, cd), cd)
 
     def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
         """`forward_seq` plus the (k_cache, v_cache) pair `step` would have built (#165).
 
-        The emitted `k` is POST-RoPE — the same tensor that built `scores` here — and `v` is
-        unchanged; both fp32 (B, H, L, Dh), matching what `step` accumulates. RoPE positions
-        run from 0, so this is valid only from a fresh (zero-length) cache; see
-        `ModelInterface.prefill`."""
+        The emitted `k` is POST-QK-Norm and POST-RoPE — the same tensor that built `scores`
+        here — and `v` is unchanged; both fp32 (B, H_kv, L, Dh), matching what `step`
+        accumulates. RoPE positions run from 0, so this is valid only from a fresh
+        (zero-length) cache; see `ModelInterface.prefill`."""
         if self.use_mla:
             return self._forward_prefill_mla(x, seg_ids)
         cd = _DTYPES[self.config.precision]
         L = x.shape[1]
         xn = self.norm(x)
-        q, k, v = self._qkv(xn, cd)                          # (B,H,L,Dh) fp32
+        q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
         cos, sin = _rope_cos_sin(mx.arange(L), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
-        scores = (q @ k.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
+        k_attn = mx.repeat(k, self.n_rep, axis=1) if self.n_rep > 1 else k
+        v_attn = mx.repeat(v, self.n_rep, axis=1) if self.n_rep > 1 else v
+        scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
         causal = mx.tril(mx.ones((L, L), dtype=mx.bool_))
         scores = mx.where(causal, scores, mx.array(float("-inf"), dtype=scores.dtype))
-        out = _softmax_lastdim(scores) @ v                   # (B,H,L,Dh)
+        out = _softmax_lastdim(scores) @ v_attn              # (B,H,L,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
+        out = self._apply_output_gate(out, xn, cd)
         return x + _linear(self.o_proj, _cast(out, cd), cd), (k, v)
 
     def step(self, x: Array, state: State) -> Tuple[Array, State]:
         if self.use_mla:
             return self._step_mla(x, state)
         cd = _DTYPES[self.config.precision]
-        k_cache, v_cache = state                             # (B,H,T,Dh) each, fp32
+        k_cache, v_cache = state                             # (B,H_kv,T,Dh) each, fp32
         t = k_cache.shape[2]                                 # absolute position
         xn = self.norm(x)                                    # x: (B, d_model)
-        q, k, v = self._qkv(xn, cd)                          # (B,H,1,Dh) fp32
+        q, k, v = self._qkv(xn, cd)                          # q:(B,H,1,Dh), k/v:(B,H_kv,1,Dh) fp32
         cos, sin = _rope_cos_sin(mx.arange(t, t + 1), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
-        k_cache = mx.concatenate([k_cache, k], axis=2)       # (B,H,t+1,Dh)
+        k_cache = mx.concatenate([k_cache, k], axis=2)       # (B,H_kv,t+1,Dh)
         v_cache = mx.concatenate([v_cache, v], axis=2)
-        scores = (q @ k_cache.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)  # (B,H,1,t+1)
-        out = _softmax_lastdim(scores) @ v_cache             # (B,H,1,Dh)
+        k_attn = mx.repeat(k_cache, self.n_rep, axis=1) if self.n_rep > 1 else k_cache
+        v_attn = mx.repeat(v_cache, self.n_rep, axis=1) if self.n_rep > 1 else v_cache
+        scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)  # (B,H,1,t+1)
+        out = _softmax_lastdim(scores) @ v_attn              # (B,H,1,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], self.H * self.Dh)
+        out = self._apply_output_gate(out, xn, cd)
         return x + _linear(self.o_proj, _cast(out, cd), cd), (k_cache, v_cache)
 
 
@@ -1488,6 +1524,37 @@ class MoEBlock(nn.Module):
 
     def step(self, x: Array, state: State) -> Tuple[Array, State]:
         return x + self._moe(self.norm(x)), state            # stateless: pass state through
+
+
+class PairedBlock(nn.Module):
+    """Paired [Mixer + MoE] block (#489): runs a sequence mixer (MambaBlock, GDN2Block,
+    or AttentionBlock) followed by a trailing MoEBlock on every layer (1:1 mixer:FFN).
+
+    State is simply the mixer's state (MoEBlock is stateless). Portable weight keys are
+    `layers.{i}.mixer.*` and `layers.{i}.moe.*`.
+    """
+
+    def __init__(self, mixer: nn.Module, moe: MoEBlock):
+        super().__init__()
+        self.mixer = mixer
+        self.moe = moe
+
+    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
+        h = self.mixer.forward_seq(x, seg_ids) if seg_ids is not None else self.mixer.forward_seq(x)
+        return self.moe.forward_seq(h, seg_ids) if seg_ids is not None else self.moe.forward_seq(h)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+        h, mixer_state = self.mixer.forward_prefill(x, seg_ids)
+        h, _ = self.moe.forward_prefill(h, seg_ids)
+        return h, mixer_state
+
+    def step(self, x: Array, state: State, *, reset_mask: Array = None) -> Tuple[Array, State]:
+        if isinstance(self.mixer, GDN2Block):
+            h, mixer_state = self.mixer.step(x, state, reset_mask=reset_mask)
+        else:
+            h, mixer_state = self.mixer.step(x, state)
+        h, _ = self.moe.step(h, None)
+        return h, mixer_state
 
 
 # --------------------------------------------------------------------------- #
@@ -2047,6 +2114,14 @@ class MLXMambaModel(ModelInterface, nn.Module):
 
     @staticmethod
     def _make_layer(config: MambaConfig, i: int):
+        if config.block_mode == "paired":
+            if config.is_attention_layer(i):
+                mixer = AttentionBlock(config)
+            elif config.recurrent_mixer == "gdn2":
+                mixer = GDN2Block(config)
+            else:
+                mixer = MambaBlock(config)
+            return PairedBlock(mixer, MoEBlock(config))
         if config.is_attention_layer(i):
             return AttentionBlock(config)
         if config.is_moe_layer(i):
@@ -2213,7 +2288,7 @@ class MLXMambaModel(ModelInterface, nn.Module):
         if not self._use_engram:
             new_state = []
             for layer, st in zip(self.layers, state):
-                if isinstance(layer, GDN2Block):
+                if isinstance(layer, (GDN2Block, PairedBlock)):
                     h, st2 = layer.step(h, st, reset_mask=reset_mask)
                 else:
                     h, st2 = layer.step(h, st)
@@ -2236,7 +2311,7 @@ class MLXMambaModel(ModelInterface, nn.Module):
                     h, engram_idx_list, engram_convs[e_idx], reset_mask=reset_mask
                 )
                 new_engram_convs.append(est)
-            if isinstance(layer, GDN2Block):
+            if isinstance(layer, (GDN2Block, PairedBlock)):
                 h, st2 = layer.step(h, st, reset_mask=reset_mask)
             else:
                 h, st2 = layer.step(h, st)
@@ -2370,8 +2445,9 @@ class MLXMambaModel(ModelInterface, nn.Module):
             # The defect is upstream and unfixed; see
             # `docs/design/14-inference-engine.md` §"MLX 0.32.0 buffer reuse (#298)".
             mx.eval(h)
-            if isinstance(layer, MambaBlock):
-                m = layer.mixing_matrix(h).mean(axis=1)    # head-average -> (B,L,L)
+            mixer = layer.mixer if isinstance(layer, PairedBlock) else layer
+            if isinstance(mixer, MambaBlock):
+                m = mixer.mixing_matrix(h).mean(axis=1)    # head-average -> (B,L,L)
                 out.append((i, m))
             h = layer_fn(h)
         return out
@@ -2380,7 +2456,11 @@ class MLXMambaModel(ModelInterface, nn.Module):
     def moe_blocks(self) -> List["MoEBlock"]:
         """This model's MoE layers, in layer order — the accessor the balancer wiring
         (`src/model/mlx_train_step.py`, the training drivers) uses."""
-        return [l for l in self.layers if isinstance(l, MoEBlock)]
+        return [
+            l.moe if isinstance(l, PairedBlock) else l
+            for l in self.layers
+            if isinstance(l, (MoEBlock, PairedBlock))
+        ]
 
     def set_moe_biases(self, biases: List[List[float]]) -> None:
         """Push per-layer route-bias vectors (`MoEBalancer.biases()`) into each MoE
@@ -2455,18 +2535,18 @@ class MLXMambaModel(ModelInterface, nn.Module):
         c = self.config
         di, k = c.d_inner, c.d_conv
         H, P, N = c.n_heads, c.head_dim, c.d_state
-        Ha, Dh = c.n_attn_heads_resolved, c.attn_head_dim
+        Ha_kv, Dh = c.n_kv_heads_resolved, c.attn_head_dim
         # Per Mamba layer: (conv window (B,k-1,di), SSM state (B,H,P,N)).
-        # Per attention layer: a zero-length KV cache (k,v), each (B,Ha,0,Dh), grown by step.
+        # Per attention layer: a zero-length KV cache (k,v), each (B,Ha_kv,0,Dh), grown by step.
         def layer_state(i):
             if c.is_attention_layer(i):
                 if c.use_mla:
                     dc = c.mla_latent_dim_resolved
                     dr = c.mla_rope_dim_resolved
                     return (mx.zeros((batch_size, 1, 0, dc)), mx.zeros((batch_size, 1, 0, dr)))
-                z = mx.zeros((batch_size, Ha, 0, Dh))
+                z = mx.zeros((batch_size, Ha_kv, 0, Dh))
                 return (z, z)
-            if c.is_moe_layer(i):
+            if c.block_mode != "paired" and c.is_moe_layer(i):
                 z = mx.zeros((batch_size, 0))     # MoE FFN is stateless; placeholder pair
                 return (z, z)                     # (keeps tuple structure valid)
             if c.recurrent_mixer == "gdn2":
@@ -2535,8 +2615,9 @@ class MLXMambaModel(ModelInterface, nn.Module):
         # tests/test_sizing_mlx.py), and the bias genuinely is not a parameter, so it does
         # not belong in num_parameters() either way.
         for i, layer in enumerate(self.layers):
-            if isinstance(layer, MoEBlock) and layer._bias_active:
-                out[f"{self._MOE_BIAS_PREFIX}{i}"] = np.array(layer._route_bias)
+            moe_blk = layer.moe if isinstance(layer, PairedBlock) else layer
+            if isinstance(moe_blk, MoEBlock) and moe_blk._bias_active:
+                out[f"{self._MOE_BIAS_PREFIX}{i}"] = np.array(moe_blk._route_bias)
         return out
 
     def _load_portable(self, weights: dict) -> None:
@@ -2555,11 +2636,14 @@ class MLXMambaModel(ModelInterface, nn.Module):
             # loaded into a dense or differently-interleaved config would otherwise die on
             # an IndexError / AttributeError deep in the load, with nothing pointing at the
             # actual mismatch. (Per-vector length is checked by `set_route_bias`.)
-            if not (0 <= i < len(self.layers)) or not isinstance(self.layers[i], MoEBlock):
+            moe_blk = None
+            if 0 <= i < len(self.layers):
+                moe_blk = self.layers[i].moe if isinstance(self.layers[i], PairedBlock) else self.layers[i]
+            if not isinstance(moe_blk, MoEBlock):
                 raise ValueError(
                     f"checkpoint has {self._MOE_BIAS_PREFIX}{i}, but layer {i} of this "
                     "config is not an MoE layer — the weights and the config disagree "
                     "about the MoE interleave."
                 )
-            self.layers[i].set_route_bias(np.asarray(vec).reshape(-1).tolist())
+            moe_blk.set_route_bias(np.asarray(vec).reshape(-1).tolist())
         mx.eval(self.parameters())

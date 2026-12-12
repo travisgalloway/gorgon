@@ -59,6 +59,8 @@ CROSS_BACKEND_TESTS = (
     "test_portable_weights_roundtrip_both_directions",
     "test_moe_routing_entropy_parity_mlx_vs_torch",
     "test_critic_heads_backend_parity_mlx_vs_torch",
+    "test_backend_parity_paired_mamba2_gated_gqa",
+    "test_backend_parity_paired_gdn2_gated_gqa",
 )
 
 
@@ -418,6 +420,152 @@ def test_backend_parity_engram(tmp_path):
         pre_cuda, st_cuda = cuda_m.prefill(tokens[:, :12])
         np.testing.assert_allclose(_mlx_np(pre_mlx), _torch_np(pre_cuda), rtol=1e-4, atol=1e-5)
         for t in range(12, 16):
+            lt_m, st_mlx = mlx_m.step(tokens[:, t], st_mlx)
+            lt_c, st_cuda = cuda_m.step(tokens[:, t], st_cuda)
+            np.testing.assert_allclose(_mlx_np(lt_m), _torch_np(lt_c), rtol=1e-4, atol=1e-5)
+
+
+@requires_both_backends
+def test_backend_parity_paired_mamba2_gated_gqa(tmp_path):
+    """Paired [Mamba-2 + MoE] with GQA + QK-Norm + SDPA Output Gating (#489):
+    fp32 forward, seg_ids, prefill/step, active MoE route bias, and bidirectional
+    MLX <-> CUDA portable safetensors round-trip."""
+    from src.model.blocks import MambaConfig
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = MambaConfig(
+        block_mode="paired",
+        recurrent_mixer="mamba2",
+        d_model=64,
+        n_layers=4,
+        d_state=32,
+        expand=2,
+        d_conv=4,
+        head_dim=16,
+        attn_every=2,
+        n_attn_heads=4,
+        n_kv_heads=2,
+        attn_qk_norm=True,
+        attn_output_gate=True,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=64,
+        moe_balance_rate=0.05,
+        vocab_size=128,
+        seq_len=32,
+        precision="fp32",
+    )
+    cfg.validate()
+
+    torch.manual_seed(11)
+    cuda_src = CUDAMambaModel(cfg)
+    # Activate non-zero MoE route biases across all 4 paired layers
+    biases = [[0.1 * (e - 1.5) + 0.05 * l for e in range(4)] for l in range(4)]
+    cuda_src.set_moe_biases(biases)
+
+    # CUDA -> MLX round-trip
+    p_c2m = str(tmp_path / "paired_mamba2_c2m.safetensors")
+    cuda_src.save(p_c2m)
+    mlx_m = MLXMambaModel(cfg)
+    mlx_m.load(p_c2m)
+    np.testing.assert_allclose(mlx_m.moe_biases(), biases, rtol=1e-6, atol=1e-6)
+
+    # MLX -> CUDA round-trip
+    p_m2c = str(tmp_path / "paired_mamba2_m2c.safetensors")
+    mlx_m.save(p_m2c)
+    cuda_m = CUDAMambaModel(cfg)
+    cuda_m.load(p_m2c)
+    np.testing.assert_allclose(cuda_m.moe_biases(), biases, rtol=1e-6, atol=1e-6)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=11)
+    seg = np.array([[0] * 6 + [1] * 10, [0] * 9 + [1] * 7], dtype=np.int32)
+    with torch.no_grad():
+        res = check_backend_parity(
+            mlx_m, cuda_m, tokens,
+            to_numpy_a=_mlx_np, to_numpy_b=_torch_np,
+            rtol=1e-4, atol=1e-5,
+        )
+        assert res["ok"], res
+
+        y_mlx_seg = _mlx_np(mlx_m.forward(tokens, seg))
+        y_cuda_seg = _torch_np(cuda_m.forward(tokens, seg))
+        np.testing.assert_allclose(y_mlx_seg, y_cuda_seg, rtol=1e-4, atol=1e-5)
+
+        pre_mlx, st_mlx = mlx_m.prefill(tokens[:, :10])
+        pre_cuda, st_cuda = cuda_m.prefill(tokens[:, :10])
+        np.testing.assert_allclose(_mlx_np(pre_mlx), _torch_np(pre_cuda), rtol=1e-4, atol=1e-5)
+        for t in range(10, 16):
+            lt_m, st_mlx = mlx_m.step(tokens[:, t], st_mlx)
+            lt_c, st_cuda = cuda_m.step(tokens[:, t], st_cuda)
+            np.testing.assert_allclose(_mlx_np(lt_m), _torch_np(lt_c), rtol=1e-4, atol=1e-5)
+
+
+@requires_both_backends
+def test_backend_parity_paired_gdn2_gated_gqa(tmp_path):
+    """Paired [Phase-GDN-2 + MoE] with GQA + QK-Norm + SDPA Output Gating (#489):
+    fp32 forward, seg_ids, prefill/step, and bidirectional MLX <-> CUDA round-trip."""
+    from src.model.blocks import MambaConfig
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = MambaConfig(
+        block_mode="paired",
+        recurrent_mixer="gdn2",
+        d_model=64,
+        n_layers=4,
+        head_dim=16,
+        gdn_n_heads=4,
+        gdn_head_dim=16,
+        gdn_use_rope_phase=True,
+        gdn_use_trapezoidal=True,
+        gdn_conv_width=4,
+        attn_every=2,
+        n_attn_heads=4,
+        n_kv_heads=2,
+        attn_qk_norm=True,
+        attn_output_gate=True,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=64,
+        vocab_size=128,
+        seq_len=32,
+        precision="fp32",
+    )
+    cfg.validate()
+
+    torch.manual_seed(17)
+    cuda_src = CUDAMambaModel(cfg)
+    p_c2m = str(tmp_path / "paired_gdn2_c2m.safetensors")
+    cuda_src.save(p_c2m)
+    mlx_m = MLXMambaModel(cfg)
+    mlx_m.load(p_c2m)
+
+    p_m2c = str(tmp_path / "paired_gdn2_m2c.safetensors")
+    mlx_m.save(p_m2c)
+    cuda_m = CUDAMambaModel(cfg)
+    cuda_m.load(p_m2c)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=17)
+    seg = np.array([[0] * 7 + [1] * 9, [0] * 5 + [1] * 11], dtype=np.int32)
+    with torch.no_grad():
+        res = check_backend_parity(
+            mlx_m, cuda_m, tokens,
+            to_numpy_a=_mlx_np, to_numpy_b=_torch_np,
+            rtol=1e-4, atol=1e-5,
+        )
+        assert res["ok"], res
+
+        y_mlx_seg = _mlx_np(mlx_m.forward(tokens, seg))
+        y_cuda_seg = _torch_np(cuda_m.forward(tokens, seg))
+        np.testing.assert_allclose(y_mlx_seg, y_cuda_seg, rtol=1e-4, atol=1e-5)
+
+        pre_mlx, st_mlx = mlx_m.prefill(tokens[:, :10])
+        pre_cuda, st_cuda = cuda_m.prefill(tokens[:, :10])
+        np.testing.assert_allclose(_mlx_np(pre_mlx), _torch_np(pre_cuda), rtol=1e-4, atol=1e-5)
+        for t in range(10, 16):
             lt_m, st_mlx = mlx_m.step(tokens[:, t], st_mlx)
             lt_c, st_cuda = cuda_m.step(tokens[:, t], st_cuda)
             np.testing.assert_allclose(_mlx_np(lt_m), _torch_np(lt_c), rtol=1e-4, atol=1e-5)

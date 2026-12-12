@@ -28,6 +28,8 @@ GLOBAL shape, so the non-square rescale below needed no change.
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch.distributed.tensor import DTensor, distribute_tensor
 
@@ -233,6 +235,16 @@ def _scale_rows_dtensor_safe(weight: torch.Tensor, row_scale: torch.Tensor) -> N
     weight.mul_(row_scale)
 
 
+def _scale_tensor_dtensor_safe(weight: torch.Tensor, scale: float) -> None:
+    """Multiply `weight` (1D or ND plain `torch.Tensor` or FSDP2 `DTensor`) by scalar `scale`."""
+    if isinstance(weight, DTensor):
+        s = torch.full(weight.shape, scale, device=weight.device, dtype=weight.dtype)
+        s = distribute_tensor(s, weight.device_mesh, weight.placements)
+        weight.mul_(s)
+    else:
+        weight.mul_(scale)
+
+
 @torch.no_grad()
 def apply_qk_clip(model, max_logits_per_layer, threshold: float) -> dict:
     """MuonClip QK-clip (#457, arXiv:2507.20534): adaptively rescale per-head W_Q / W_K
@@ -284,15 +296,32 @@ def apply_qk_clip(model, max_logits_per_layer, threshold: float) -> dict:
             _scale_rows_dtensor_safe(q_w, q_scale)
             _scale_rows_dtensor_safe(uk_w, uk_scale)
             _scale_rows_dtensor_safe(qr_w, qr_scale)
+        elif getattr(block, "use_qk_norm", False):
+            # QK-Norm (#489): RMSNorm is scale-invariant, so scaling pre-norm qkv_proj
+            # would not reduce attention logits and would decay qkv_proj toward 0.
+            # Rescale post-norm q_norm/k_norm weights by sqrt(min_gamma) instead.
+            min_gamma = min(gamma for _, gamma, _ in triggered)
+            scale = math.sqrt(min_gamma)
+            _scale_tensor_dtensor_safe(block.q_norm.weight, scale)
+            _scale_tensor_dtensor_safe(block.k_norm.weight, scale)
         else:
             H = block.H
+            H_kv = getattr(block, "H_kv", H)
             qkv_w = block.qkv_proj.weight
             qkv_scale = torch.ones((qkv_w.shape[0], 1), device=qkv_w.device, dtype=qkv_w.dtype)
-            for h, _gamma, sqrt_gamma in triggered:
-                q_start = h * Dh
-                k_start = H * Dh + h * Dh
-                qkv_scale[q_start:q_start + Dh] = sqrt_gamma
-                qkv_scale[k_start:k_start + Dh] = sqrt_gamma
+            if H_kv < H:
+                # GQA (#489): multiple query heads share each KV head; scale only the
+                # triggered query head rows by `gamma` (leaving shared KV rows untouched
+                # so non-exceeding query heads in the same KV group are unaffected).
+                for h, gamma, _sqrt_gamma in triggered:
+                    q_start = h * Dh
+                    qkv_scale[q_start:q_start + Dh] = gamma
+            else:
+                for h, _gamma, sqrt_gamma in triggered:
+                    q_start = h * Dh
+                    k_start = H * Dh + h * Dh
+                    qkv_scale[q_start:q_start + Dh] = sqrt_gamma
+                    qkv_scale[k_start:k_start + Dh] = sqrt_gamma
             _scale_rows_dtensor_safe(qkv_w, qkv_scale)
     if overall_max is None:
         return {}

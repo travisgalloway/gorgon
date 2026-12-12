@@ -53,9 +53,15 @@ def per_session_state_floats(config: MambaConfig) -> int:
     For GDN-2 (`recurrent_mixer == "gdn2"`): per recurrent layer, a QKV conv window
     ``(gdn_conv_width-1, 3*gdn_d_inner)``, matrix state ``(gdn_n_heads, D, D)``,
     optional trapezoidal ``prev_v`` ``(gdn_d_inner,)``, and scalar ``pos_offset``.
+    In paired mode (`block_mode == "paired"`), `n_layers - n_attention_layers`
+    layers hold recurrent state (attention layers hold KV caches instead).
     """
+    block_mode = getattr(config, "block_mode", "sequential")
     if getattr(config, "recurrent_mixer", "mamba2") == "gdn2":
-        n_rec = config.n_layers - config.n_attention_layers - config.n_moe_layers
+        if block_mode == "paired":
+            n_rec = config.n_layers - config.n_attention_layers
+        else:
+            n_rec = config.n_layers - config.n_attention_layers - config.n_moe_layers
         d_gdn = config.gdn_d_inner
         H, D = config.gdn_n_heads_resolved, config.gdn_head_dim
         per_layer = (
@@ -67,6 +73,9 @@ def per_session_state_floats(config: MambaConfig) -> int:
         return n_rec * per_layer
     per_layer = (config.d_conv - 1) * config.d_inner \
         + config.n_heads * config.head_dim * config.d_state
+    if block_mode == "paired":
+        n_rec = config.n_layers - config.n_attention_layers
+        return n_rec * per_layer
     return config.n_layers * per_layer
 
 
@@ -75,14 +84,15 @@ def kv_cache_elements_per_token(config: MambaConfig) -> int:
 
     With MLA enabled (#355), each attention layer caches only the low-rank latent vector
     c^{KV} (mla_latent_dim) and decoupled rotary key k^R (mla_rope_dim).
-    Otherwise (standard MHA), each layer stores full keys and values (2 * n_attn_heads * attn_head_dim).
+    Otherwise (MHA or GQA #489), each layer stores keys and values for `n_kv_heads_resolved`
+    heads (2 * n_kv_heads_resolved * attn_head_dim).
     """
     if not config.n_attention_layers:
         return 0
     if config.use_mla:
         per_layer = config.mla_latent_dim_resolved + config.mla_rope_dim_resolved
     else:
-        per_layer = 2 * config.n_attn_heads_resolved * config.attn_head_dim
+        per_layer = 2 * config.n_kv_heads_resolved * config.attn_head_dim
     return config.n_attention_layers * per_layer
 
 

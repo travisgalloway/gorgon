@@ -74,14 +74,15 @@ def kv_cache_elements_per_token(cfg: MambaConfig) -> int:
 
     With MLA enabled (#355), each attention layer caches only the low-rank latent vector
     c^{KV} (mla_latent_dim) and the decoupled rotary key k^R (mla_rope_dim).
-    Otherwise (standard MHA), each layer stores full keys and values (2 * n_attn_heads * attn_head_dim).
+    Otherwise (MHA or GQA #489), each layer stores keys and values for `n_kv_heads_resolved`
+    heads (2 * n_kv_heads_resolved * attn_head_dim).
     """
     if not cfg.n_attention_layers:
         return 0
     if cfg.use_mla:
         per_layer = cfg.mla_latent_dim_resolved + cfg.mla_rope_dim_resolved
     else:
-        per_layer = 2 * cfg.n_attn_heads_resolved * cfg.attn_head_dim
+        per_layer = 2 * cfg.n_kv_heads_resolved * cfg.attn_head_dim
     return cfg.n_attention_layers * per_layer
 
 

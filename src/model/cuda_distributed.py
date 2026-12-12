@@ -130,8 +130,14 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     `model.norm_f` (a handful of scalars) is deliberately left unsharded — there is
     nothing to save there.
     """
+    from .cuda_backend import PairedBlock
+
     for layer in model.layers:
-        fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        if isinstance(layer, PairedBlock):
+            fully_shard(layer.mixer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(layer.moe, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        else:
+            fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
         for block in model.engram_blocks:
             fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)

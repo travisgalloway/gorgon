@@ -155,21 +155,18 @@ def analytic_state_bytes(cfg, length: int) -> int:
     are attention and some are SSM) or pure-attention configs, we sum the constant SSM
     recurrent state across Mamba layers and the linear KV cache across attention layers.
     """
+    from src.model.sizing import kv_cache_elements_per_token
     from src.serve.sessions import _BYTES_PER
 
     bytes_per = _BYTES_PER.get(cfg.precision, 4)
-    n_ssm_layers = sum(1 for i in range(cfg.n_layers) if not cfg.is_attention_layer(i) and not cfg.is_moe_layer(i))
+    if getattr(cfg, "block_mode", "sequential") == "paired":
+        n_ssm_layers = cfg.n_layers - cfg.n_attention_layers
+    else:
+        n_ssm_layers = sum(1 for i in range(cfg.n_layers) if not cfg.is_attention_layer(i) and not cfg.is_moe_layer(i))
     ssm_floats_per_layer = (cfg.d_conv - 1) * cfg.d_inner + cfg.n_heads * cfg.head_dim * cfg.d_state
     ssm_bytes = n_ssm_layers * ssm_floats_per_layer * bytes_per
 
-    if cfg.n_attention_layers > 0:
-        if cfg.use_mla:
-            kv_floats_per_tok = cfg.mla_latent_dim_resolved + cfg.mla_rope_dim_resolved
-        else:
-            kv_floats_per_tok = 2 * cfg.n_attn_heads_resolved * cfg.attn_head_dim
-        kv_bytes = cfg.n_attention_layers * kv_floats_per_tok * length * 4
-    else:
-        kv_bytes = 0
+    kv_bytes = kv_cache_elements_per_token(cfg) * length * 4
 
     return ssm_bytes + kv_bytes
 

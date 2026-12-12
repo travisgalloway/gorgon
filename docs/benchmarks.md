@@ -160,6 +160,20 @@ Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX
 - **Why Mamba-2 stays the MVP default:** Unfused pure-MLX GDN-2 achieves **81.69%** of fused-Metal Mamba-2 decode throughput at `L=2048` (below the `≥ 85%` local decode speed floor in `docs/design/22-gdn2-phase-hybrid.md` §5) and trails on small-budget held-out BPB (`+0.2997`).
 - **Why GDN-2 is retained:** GDN-2 passes all fp32 conformance gates (`forward == step`, `prefill == decode`, `reset_mask`, `seg_ids`, portable `safetensors` round-trip), keeps constant $O(1)$ recurrent state footprint (+0.92 MB over Mamba-2 across 33 layers), and demonstrates a clear associative-recall gain (`code_recall` MRR `1.000` vs `0.833`). Re-evaluating GDN-2 for post-MVP promotion requires a fused Metal decode kernel and a full-scale CUDA GPU training run on real packed TypeScript shards at 8k–64k context.
 
+### Paired `[Mixer + MoE]` v2 backbone small-rung A/B gate (`#489`)
+
+Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/python scripts/eval_v2_backbone_ablation.py --backend mlx --steps 45 --seq-len 128 --prompt-len 512 --decode-tokens 24 --trials 2 --seed 7`, comparing three matched-budget (~9.1M–9.5M total, ~4.1M–4.7M active) arms on the offline TypeScript corpus (`val_bpb`, `src/eval/code_recall.py`, `src/eval/code_needle.py`) and batch-1 decode / parallel prefill throughput at `L=512`:
+
+| Arm | Config | Total / Active Params | Val BPB (held-out TS) | `code_recall` Top-1 / MRR / Tok Acc | `code_needle` Tok Acc / CE (nats) | Prefill (tok/s) | Decode (tok/s) | State+KV (MB) | Provenance |
+|---|---|---|---|---|---|---|---|---|---|
+| `paired_mamba2` (6:1 Gated GQA, `d_state=128`) | `config/ablation-v2-paired-mamba2.yaml` | 9.12M / 4.48M | 5.0579 (+0.2892) | 0.0000 / 0.3889 / 0.0667 | 0.0069 / **7.1707** | 9,164.16 | 174.38 (0.90x) | 1.401 | **developer Apple Silicon** (MLX) |
+| `paired_gdn2` (3:1 Gated GQA, Phase-GDN-2) | `config/ablation-v2-paired-gdn2.yaml` | 9.45M / 4.14M | **4.1594** (**-0.6093**) | **0.3333 / 0.5278 / 0.3556** | **0.0208** / 7.9248 | 19,671.76 | 97.42 (0.50x) | **0.685** | **developer Apple Silicon** (MLX) |
+| `seq_upcycle` (7:1 MHA, `d_state=16`, Drop-Upcycle `r=0.5`) | `config/ablation-v2-seq-upcycle.yaml` | 9.15M / 4.73M | 4.7687 (baseline) | 0.0000 / 0.2778 / 0.0667 | **0.0208** / 7.3151 | **28,433.89** | **193.08** (1.00x) | 1.945 | **developer Apple Silicon** (MLX) |
+
+**Decision (#489): FREEZE STAGE 3 MVP BACKBONE ON `config/code-large-v2.yaml` (Paired `[Mamba-2 (d_state=128) + MoE]` with 6:1 Gated GQA `16Q/4KV`, QK-Norm, SDPA Output Gating, `32 top-4 + 1 shared` MoE, Engram `[2, 14]`; 4.84B total / 1.14B active backbone excl. Engram).**
+- **Local decode throughput & state gate:** `paired_mamba2` sustains **174.38 tok/s** (90.3% of the sequential baseline, clearing the `>= 85%` Apple Silicon decode floor and running **1.79x faster** than unfused `paired_gdn2`'s 97.42 tok/s) while reducing session state+KV footprint by **28.0%** (`1.401 MB` vs `1.945 MB`), and pairs directly with production `mamba-ssm`/`causal-conv1d` CUDA kernels for Stage 3 cloud pretraining.
+- **Quality & recall findings:** Both paired Gated-GQA arms outperform the Drop-Upcycled sequential baseline on `code_recall` MRR (`0.3889` and `0.5278` vs `0.2778`), and `paired_mamba2` achieves the lowest `code_needle` cross-entropy (`7.1707` vs `7.3151` nats). `paired_gdn2` leads substantially on small-rung held-out TS val BPB (`4.1594`, `-0.6093` vs sequential) and symbol recall (`MRR 0.5278`, `top-1 0.3333`), keeping `recurrent_mixer: "gdn2"` as the top v2.1 candidate once a fused Metal/Triton GDN-2 decode kernel closes its 0.50x decode gap (`#464`).
+
 ## Scale MoE pretraining runs (M12: #222 small MoE, #223 Large A)
 
 Training throughput targets and cloud execution modeling for the scale MoE milestones.

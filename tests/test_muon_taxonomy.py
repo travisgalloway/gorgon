@@ -33,6 +33,14 @@ MUON_TRUE = [
     # Engram projection matrices (#461): 2D, unexcluded -> Muon.
     ("engram_blocks.1.w_k.weight", 2),
     ("engram_blocks.1.w_v.weight", 2),
+    # SDPA output gate (#489): 2D, unexcluded -> Muon (sequential and paired).
+    ("layers.1.g_proj.weight", 2),
+    ("layers.1.mixer.g_proj.weight", 2),
+    ("layers.1.mixer.qkv_proj.weight", 2),
+    ("layers.1.mixer.o_proj.weight", 2),
+    ("layers.0.mixer.out_proj.weight", 2),
+    ("layers.0.moe.experts.0.gate.weight", 2),
+    ("layers.0.moe.shared_experts.0.down.weight", 2),
 ]
 
 MUON_FALSE = [
@@ -55,6 +63,16 @@ MUON_FALSE = [
     ("layers.0.conv.bias", 1),
     ("layers.0.in_proj.bias", 1),
     ("layers.1.qkv_proj.bias", 1),
+    # QK-Norm (#489): 1D per-head RMSNorm weights -> AdamW (sequential and paired).
+    ("layers.1.q_norm.weight", 1),
+    ("layers.1.k_norm.weight", 1),
+    ("layers.1.mixer.q_norm.weight", 1),
+    ("layers.1.mixer.k_norm.weight", 1),
+    # Paired-block excluded 2D weights (#489): stay on AdamW.
+    ("layers.0.mixer.in_proj.weight", 2),
+    ("layers.0.mixer.x_proj.weight", 2),
+    ("layers.0.mixer.dt_proj.weight", 2),
+    ("layers.0.moe.router.weight", 2),
 ]
 
 
