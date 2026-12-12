@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "parity_tolerances": {
+    "fp32": {
+      "rtol": 1e-4,
+      "atol": 1e-5
+    },
+    "fp16": {
+      "rtol": 4e-3,
+      "atol": 3e-2
+    },
+    "bf16": {
+      "rtol": 3e-2,
+      "atol": 2.5e-1
+    }
+  },
+  "lowp_mean_kl_max": {
+    "fp16": 9e-7,
+    "bf16": 6e-5
+  },
+  "lowp_top1_min": 0.99,
+  "quant_thresholds": {
+    "8": {
+      "top1": 0.99,
+      "kl": 1e-3
+    },
+    "4": {
+      "top1": 0.95,
+      "kl": 5e-2
+    }
+  }
+}

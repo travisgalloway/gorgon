@@ -16,6 +16,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from .blocks import MambaConfig
+from .contracts import apply_interface_contracts
 
 # Opaque, backend-defined recurrent state.
 State = Any
@@ -28,6 +29,10 @@ class ModelInterface(ABC):
 
     #: Single source of truth for architecture parameters.
     config: MambaConfig
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        apply_interface_contracts(cls)
 
     # --- training path ---
     @abstractmethod

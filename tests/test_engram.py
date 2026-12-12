@@ -438,3 +438,108 @@ def test_engram_mlx_hidden_states_and_grad_checkpoint():
     res = step_fn(m, [(toks, toks)], lr=1e-3)
     assert np.isfinite(res["loss"])
     assert np.isfinite(res["grad_norm"])
+
+
+# --------------------------------------------------------------------------- #
+# 5. Hypothesis PBT: MLX uint64 prime hashing wraparound & seq/step parity
+# --------------------------------------------------------------------------- #
+_MLX_ENGRAM_PBT_MODEL = None
+
+
+def _get_mlx_engram_pbt_model():
+    global _MLX_ENGRAM_PBT_MODEL
+    if _MLX_ENGRAM_PBT_MODEL is None:
+        from src.model.mlx_backend import MLXMambaModel
+
+        cfg = _toy_engram_cfg(
+            n_layers=2,
+            engram_layers=[0],
+            engram_orders=[2, 3],
+            engram_n_heads=3,
+            engram_head_dim=4,
+            engram_table_size=262139,
+            engram_conv_width=2,
+        )
+        mx.random.seed(61)
+        _MLX_ENGRAM_PBT_MODEL = MLXMambaModel(cfg)
+    return _MLX_ENGRAM_PBT_MODEL
+
+
+@pytest.mark.skipif(not HAVE_MLX, reason="MLX backend not installed")
+def test_engram_mlx_uint64_wraparound_pbt():
+    from hypothesis import given, settings, strategies as st
+
+    u64_st = st.one_of(
+        st.sampled_from([
+            0,
+            1,
+            (1 << 31) - 1,
+            (1 << 32) - 1,
+            1 << 32,
+            (1 << 63) - 2,
+            (1 << 63) - 1,
+            1 << 63,
+            (1 << 63) + 1,
+            (1 << 64) - 2,
+            (1 << 64) - 1,
+        ]),
+        st.integers(min_value=0, max_value=(1 << 64) - 1),
+    )
+    prime_st = st.one_of(
+        st.sampled_from([2, 17, 257, 262139, (1 << 31) - 1]),
+        st.integers(min_value=2, max_value=(1 << 31) - 1),
+    )
+
+    @settings(max_examples=100, deadline=None)
+    @given(values=st.lists(u64_st, min_size=1, max_size=12), prime=prime_st)
+    def _check_mod(values: list[int], prime: int):
+        u64_np = np.array(values, dtype=np.uint64)
+        expected = (u64_np % np.uint64(prime)).astype(np.int64)
+        mlx_mod = np.array(
+            (mx.array(u64_np, dtype=mx.uint64) % mx.array(prime, dtype=mx.uint64)).astype(mx.int64)
+        )
+        np.testing.assert_array_equal(mlx_mod, expected)
+        np.testing.assert_array_equal(uint64_mod_via_int64_np(u64_np.view(np.int64), prime), expected)
+
+    _check_mod()
+
+
+@pytest.mark.skipif(not HAVE_MLX, reason="MLX backend not installed")
+def test_engram_mlx_indices_seq_and_step_large_tokens_pbt():
+    from hypothesis import given, settings, strategies as st
+
+    m = _get_mlx_engram_pbt_model()
+    cfg = m.config
+
+    @settings(max_examples=50, deadline=None)
+    @given(
+        B=st.integers(min_value=1, max_value=3),
+        L=st.integers(min_value=1, max_value=6),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check_indices(B: int, L: int, seed: int):
+        rng = np.random.default_rng(seed)
+        toks = rng.integers(0, 1 << 32, size=(B, L), dtype=np.int64)
+        toks[0, 0] = (1 << 32) - 1
+        reset_mask = rng.integers(0, 2, size=(B, L)).astype(bool)
+        seg_ids = reset_mask_to_seg_ids(reset_mask)
+
+        expected = compute_engram_indices_np(
+            toks, cfg.engram_orders, cfg.engram_n_heads, cfg.engram_table_size, seg_ids=seg_ids
+        )
+        got_seq = np.array(
+            m._engram_indices_seq(mx.array(toks, dtype=mx.int64), mx.array(seg_ids, dtype=mx.int64))
+        )
+        np.testing.assert_array_equal(got_seq, expected)
+
+        hist = mx.zeros((B, cfg.engram_max_order - 1), dtype=mx.int64)
+        step_cols = []
+        for t in range(L):
+            idx_t, hist = m._engram_indices_step(
+                mx.array(toks[:, t], dtype=mx.int64), hist, reset_mask=reset_mask[:, t]
+            )
+            step_cols.append(np.array(idx_t))
+        got_step = np.stack(step_cols, axis=-1)
+        np.testing.assert_array_equal(got_step, expected)
+
+    _check_indices()

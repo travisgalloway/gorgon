@@ -23,13 +23,15 @@ from ..model.interface import ModelInterface
 
 def check_doc_boundary_parity(model: ModelInterface, docs: Sequence[Sequence[int]],
                               chunk_size: int, *, to_numpy=np.asarray, pad_id: int = 0,
+                              pad_last: bool = True, chunk_align: bool = True,
                               rtol: float = 1e-4, atol: float = 1e-5) -> dict:
-    """Pack `docs` chunk-aligned into one sequence with `seg_ids` and check each document's
-    logits match its standalone forward. Returns `{max_abs_diff, ok, failed_doc}`.
+    """Pack `docs` into one sequence with `seg_ids` and check each document's logits
+    match its standalone forward. Returns `{max_abs_diff, ok, failed_doc}`.
 
-    Each doc is padded up to a multiple of `chunk_size` (padding follows the real tokens, so
-    causality keeps it from affecting them); only the real positions are compared. Returns
-    the verdict rather than raising, so the caller's `assert res["ok"]` is the real gate.
+    When `chunk_align=True` (default), each doc is padded up to a multiple of `chunk_size`
+    (except the last doc when `pad_last=False`, exercising `L % chunk_size != 0`).
+    When `chunk_align=False`, docs are packed back-to-back with arbitrary mid-chunk
+    boundaries (and optional tail padding only when `pad_last=True`).
     """
     packed: List[int] = []
     seg: List[int] = []
@@ -38,11 +40,24 @@ def check_doc_boundary_parity(model: ModelInterface, docs: Sequence[Sequence[int
     for d, doc in enumerate(docs):
         doc = [int(t) for t in doc]
         n = len(doc)
-        plen = ((n + chunk_size - 1) // chunk_size) * chunk_size
+        is_last = (d == len(docs) - 1)
+        if chunk_align:
+            if is_last and not pad_last:
+                plen = n
+            else:
+                plen = ((n + chunk_size - 1) // chunk_size) * chunk_size
+        else:
+            plen = n
         packed.extend(doc + [pad_id] * (plen - n))
         seg.extend([d] * plen)
         spans.append((off, off + n))
         off += plen
+    if not chunk_align and pad_last and off % chunk_size != 0:
+        tail_pad = chunk_size - (off % chunk_size)
+        last_doc_id = len(docs) - 1
+        packed.extend([pad_id] * tail_pad)
+        seg.extend([last_doc_id] * tail_pad)
+        off += tail_pad
 
     packed_arr = np.asarray(packed, dtype=np.int64)[None]      # (1, Lp)
     seg_arr = np.asarray(seg, dtype=np.int64)[None]            # (1, Lp)

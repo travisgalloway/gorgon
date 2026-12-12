@@ -126,6 +126,110 @@ either vacuous (too loose) or spuriously flaky (too tight, i.e. left at the fp32
 
 from __future__ import annotations
 
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any, Optional, Union
+
+# Single source of truth shared between Python (`tolerances.py`, `quant_parity.py`)
+# and Swift (`swift/engine/Sources/monica-parity/main.swift`) (#482).
+PARITY_TOLERANCES_PATH: Path = (
+    Path(__file__).resolve().parents[2] / "config" / "parity_tolerances.json"
+)
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+        raise ValueError(f"parity_tolerances contract field {name!r} must be a finite number, got {val!r}")
+    return float(val)
+
+
+def load_tolerance_contract(path: Optional[Union[str, Path]] = None) -> dict[str, Any]:
+    """Load and validate the shared Python/Swift parity tolerance JSON contract.
+
+    Fails loudly (`FileNotFoundError` / `ValueError`) if missing or malformed —
+    never falls back to hardcoded defaults (anti-BLIND).
+    """
+    if path is not None:
+        contract_path = Path(path)
+    elif os.environ.get("MONICA_PARITY_TOLERANCES"):
+        contract_path = Path(os.environ["MONICA_PARITY_TOLERANCES"])
+    else:
+        contract_path = PARITY_TOLERANCES_PATH
+
+    if not contract_path.is_file():
+        raise FileNotFoundError(
+            f"Shared parity tolerance contract not found at {contract_path}"
+        )
+
+    try:
+        raw = json.loads(contract_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Malformed JSON in parity tolerance contract {contract_path}: {exc}"
+        ) from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Parity tolerance contract {contract_path} must be a JSON object")
+    ver = raw.get("schema_version")
+    if isinstance(ver, bool) or ver != 1:
+        raise ValueError(
+            f"Unsupported parity tolerance contract schema_version={ver!r} "
+            f"(expected 1) in {contract_path}"
+        )
+
+    raw_bands = raw.get("parity_tolerances")
+    if not isinstance(raw_bands, dict) or not raw_bands:
+        raise ValueError("parity_tolerances must be a non-empty object")
+    parity_tolerances: dict[str, tuple[float, float]] = {}
+    for prec, entry in raw_bands.items():
+        if not isinstance(entry, dict) or "rtol" not in entry or "atol" not in entry:
+            raise ValueError(f"parity_tolerances[{prec!r}] must contain 'rtol' and 'atol'")
+        parity_tolerances[str(prec)] = (
+            _require_finite_float(entry["rtol"], f"parity_tolerances.{prec}.rtol"),
+            _require_finite_float(entry["atol"], f"parity_tolerances.{prec}.atol"),
+        )
+    if "fp32" not in parity_tolerances:
+        raise ValueError("parity_tolerances must include 'fp32'")
+
+    raw_kl = raw.get("lowp_mean_kl_max")
+    if not isinstance(raw_kl, dict) or not raw_kl:
+        raise ValueError("lowp_mean_kl_max must be a non-empty object")
+    lowp_mean_kl_max: dict[str, float] = {
+        str(k): _require_finite_float(v, f"lowp_mean_kl_max.{k}")
+        for k, v in raw_kl.items()
+    }
+
+    lowp_top1_min = _require_finite_float(raw.get("lowp_top1_min"), "lowp_top1_min")
+
+    raw_quant = raw.get("quant_thresholds")
+    if not isinstance(raw_quant, dict) or not raw_quant:
+        raise ValueError("quant_thresholds must be a non-empty object")
+    quant_thresholds: dict[int, dict[str, float]] = {}
+    for bits_key, entry in raw_quant.items():
+        try:
+            bits = int(bits_key)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"quant_thresholds key {bits_key!r} must be an integer string") from exc
+        if not isinstance(entry, dict) or "top1" not in entry or "kl" not in entry:
+            raise ValueError(f"quant_thresholds[{bits_key!r}] must contain 'top1' and 'kl'")
+        quant_thresholds[bits] = {
+            "top1": _require_finite_float(entry["top1"], f"quant_thresholds.{bits}.top1"),
+            "kl": _require_finite_float(entry["kl"], f"quant_thresholds.{bits}.kl"),
+        }
+
+    return {
+        "schema_version": 1,
+        "parity_tolerances": parity_tolerances,
+        "lowp_mean_kl_max": lowp_mean_kl_max,
+        "lowp_top1_min": lowp_top1_min,
+        "quant_thresholds": quant_thresholds,
+    }
+
+
+_CONTRACT = load_tolerance_contract()
+
 # Unit roundoff (machine epsilon at 1.0), 2^-(significand bits). float32 has a 24-bit
 # significand (23 explicit + implicit leading 1), float16 an 11-bit one, bfloat16 an
 # 8-bit one.
@@ -135,27 +239,15 @@ UNIT_ROUNDOFF: dict[str, float] = {
     "bf16": 2.0 ** -8,
 }
 
-# The elementwise (rtol, atol) pair per precision. fp32's values are UNCHANGED from the
-# pre-#266 gate (see the module docstring's Step 2) — this table is the single place both
-# Python and (by hand-mirrored copy) Swift read them from.
-PARITY_TOLERANCES: dict[str, tuple[float, float]] = {
-    "fp32": (1e-4, 1e-5),
-    "fp16": (4e-3, 3e-2),
-    "bf16": (3e-2, 2.5e-1),
-}
+# The elementwise (rtol, atol) pair per precision, loaded from `config/parity_tolerances.json`.
+PARITY_TOLERANCES: dict[str, tuple[float, float]] = _CONTRACT["parity_tolerances"]
 
-# The load-bearing distributional tier for low precision only (Step 4). fp32 has no entry
-# here — its elementwise band is already the load-bearing gate. Calibrated on the WORST
-# of the three toy configs (toy-moe.yaml, both dtypes) — see the module docstring for why
-# a toy.yaml-only calibration undershot this by ~40-60x.
-LOWP_MEAN_KL_MAX: dict[str, float] = {
-    "fp16": 9e-7,
-    "bf16": 6e-5,
-}
+# The load-bearing distributional tier for low precision only (Step 4), loaded from
+# `config/parity_tolerances.json`.
+LOWP_MEAN_KL_MAX: dict[str, float] = _CONTRACT["lowp_mean_kl_max"]
 
-# A cheap, coarse tier for every low-precision fixture — not discriminating on its own
-# (see the module docstring), kept because it is nearly free to compute alongside KL.
-LOWP_TOP1_MIN: float = 0.99
+# A cheap, coarse tier for every low-precision fixture, loaded from `config/parity_tolerances.json`.
+LOWP_TOP1_MIN: float = _CONTRACT["lowp_top1_min"]
 
 
 def band_for(precision: str) -> tuple[float, float]:

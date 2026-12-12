@@ -14,6 +14,8 @@ dependencies = [
     "safetensors>=0.4",
     "sympy>=1.12",
     "z3-solver>=4.12",
+    "jaxtyping>=0.2.30",
+    "beartype>=0.18",
 ]
 
 [project.optional-dependencies]
@@ -81,7 +83,7 @@ logging = ["wandb>=0.16"]
 # external-suite pull, which is off by default and requires a pinned revision). Both are
 # imported inside functions, never at module level, so the seam guard needs nothing extra.
 eval = ["lm-eval>=0.4.5,<0.5"]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "hypothesis>=6.100"]
 
 [tool.setuptools.packages.find]
 # Discover `src` and all subpackages (src.data, src.train, ...); a bare
