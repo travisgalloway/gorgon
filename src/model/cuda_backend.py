@@ -1489,6 +1489,47 @@ class _Expert(nn.Module):
                        _silu(_linear(self.gate, xn, cd)) * _linear(self.up, xn, cd), cd)
 
 
+class _AllToAllSingle(torch.autograd.Function):
+    """Differentiable `dist.all_to_all_single` for Expert Parallel dispatch/combine (#480).
+
+    Forward scatters rows according to `(in_splits, out_splits)` across `group`; backward
+    runs the transposed `all_to_all_single` with swapped split sizes `(out_splits, in_splits)`.
+    Zero entries in `in_splits`/`out_splits` (including an all-zero local split) are handled
+    cleanly without NaN or shape errors.
+    """
+
+    @staticmethod
+    def forward(ctx, inp: torch.Tensor, in_splits: List[int], out_splits: List[int], group):
+        import torch.distributed as dist
+
+        ctx.in_splits = list(in_splits)
+        ctx.out_splits = list(out_splits)
+        ctx.group = group
+        out = inp.new_empty((sum(ctx.out_splits), *inp.shape[1:]))
+        dist.all_to_all_single(
+            out,
+            inp.contiguous(),
+            output_split_sizes=ctx.out_splits,
+            input_split_sizes=ctx.in_splits,
+            group=group,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        import torch.distributed as dist
+
+        grad_inp = grad_out.new_empty((sum(ctx.in_splits), *grad_out.shape[1:]))
+        dist.all_to_all_single(
+            grad_inp,
+            grad_out.contiguous(),
+            output_split_sizes=ctx.in_splits,
+            input_split_sizes=ctx.out_splits,
+            group=ctx.group,
+        )
+        return grad_inp, None, None, None
+
+
 class MoEBlock(nn.Module):
     """Sparse Mixture-of-Experts FFN block (#53), interleaved like `AttentionBlock` —
     torch port of `mlx_backend.MoEBlock`, plus a real grouped-gather dispatch kernel
@@ -1779,9 +1820,7 @@ class MoEBlock(nn.Module):
         dist.all_to_all_single(recv_counts, send_counts, group=self.ep_group)
         send_list, recv_list = send_counts.tolist(), recv_counts.tolist()
 
-        recv_x = sorted_x.new_zeros((sum(recv_list), D))
-        dist.all_to_all_single(recv_x, sorted_x, output_split_sizes=recv_list,
-                               input_split_sizes=send_list, group=self.ep_group)
+        recv_x = _AllToAllSingle.apply(sorted_x, send_list, recv_list, self.ep_group)
         recv_expert = sorted_expert.new_zeros(sum(recv_list))
         dist.all_to_all_single(recv_expert, sorted_expert, output_split_sizes=recv_list,
                                input_split_sizes=send_list, group=self.ep_group)
@@ -1808,9 +1847,7 @@ class MoEBlock(nn.Module):
         inv_local_perm = torch.argsort(local_perm)
         out_recv_order = out_local_sorted.index_select(0, inv_local_perm)
 
-        out_sorted = sorted_x.new_zeros((sum(send_list), D))
-        dist.all_to_all_single(out_sorted, out_recv_order, output_split_sizes=send_list,
-                               input_split_sizes=recv_list, group=self.ep_group)
+        out_sorted = _AllToAllSingle.apply(out_recv_order, recv_list, send_list, self.ep_group)
 
         inv_perm = torch.argsort(perm)
         out_dispatch = out_sorted.index_select(0, inv_perm).reshape(N, k, D)
@@ -2752,6 +2789,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 if name not in self.critic_heads:
                     raise KeyError(f"Critic head {name!r} not found in model critic_heads")
                 head = self.critic_heads[name]
+                self._fsdp_unshard(head)
                 critic_outputs[name] = head.predict(h_post_norm)
         return logits, critic_outputs
 

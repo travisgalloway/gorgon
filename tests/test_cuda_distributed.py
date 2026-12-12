@@ -176,10 +176,150 @@ def test_v5_ep_dispatch_matches_dense_oracle(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# V5b — differentiable EP all-to-all dispatch/combine backward parity (#480):
+# 2-rank EP MoE backward on asymmetric per-rank inputs matches dense MoE oracle
+# across forward outputs, local routed expert grads, EP-summed router grads,
+# and per-rank input activation grads.
+# --------------------------------------------------------------------------- #
+def _v5b_worker(rank, world_size, tmp_path):
+    torch.manual_seed(0)
+    dense_cfg = _cfg(moe_impl="dense")
+    dense_model = CUDAMambaModel(dense_cfg, ep_size=1, ep_rank=0)
+    dense_block = next(l for l in dense_model.layers if isinstance(l, MoEBlock))
+    ref_weights = dense_model._portable_state_dict()
+
+    ep_cfg = _cfg(moe_impl="gather")
+    ep_model = CUDAMambaModel(ep_cfg, ep_size=world_size, ep_rank=rank)
+    ep_model._load_portable(ref_weights)
+    ep_model.set_ep_group(dist.group.WORLD)
+    ep_block = next(l for l in ep_model.layers if isinstance(l, MoEBlock))
+
+    # Asymmetric split of a 5-sequence global batch: rank 0 gets 2, rank 1 gets 3.
+    torch.manual_seed(123)
+    xn_global = torch.randn(5, 5, dense_cfg.d_model)
+    grad_out_global = torch.randn(5, 5, dense_cfg.d_model)
+    sl = slice(0, 2) if rank == 0 else slice(2, 5)
+
+    xn_local = xn_global[sl].detach().clone().requires_grad_(True)
+    actual = ep_block.forward_seq(xn_local)
+    loss_ep = (actual.float() * grad_out_global[sl]).sum()
+    loss_ep.backward()
+
+    payload = {
+        "actual": actual.detach(),
+        "xn_grad": None if xn_local.grad is None else xn_local.grad.detach(),
+        "router_grad": (
+            None if ep_block.router.weight.grad is None
+            else ep_block.router.weight.grad.detach()
+        ),
+        "local_expert_grads": {
+            name: (None if p.grad is None else p.grad.detach())
+            for name, p in ep_block.experts.named_parameters()
+        },
+    }
+    if rank == 0:
+        xn_dense = xn_global.detach().clone().requires_grad_(True)
+        expected = dense_block.forward_seq(xn_dense)
+        loss_dense = (expected.float() * grad_out_global).sum()
+        loss_dense.backward()
+        payload["expected"] = expected.detach()
+        payload["expected_xn_grad"] = xn_dense.grad.detach()
+        payload["expected_router_grad"] = dense_block.router.weight.grad.detach()
+        payload["expected_expert_grads"] = {
+            name: p.grad.detach()
+            for name, p in dense_block.experts.named_parameters()
+        }
+
+    # Zero-split edge case: force all tokens onto rank 0's experts [0, 1] so rank 1
+    # has recv_list == [0, 0] in both _AllToAllSingle forward and backward.
+    ep_model.zero_grad(set_to_none=True)
+    ep_block.set_route_bias([100.0, 100.0, -100.0, -100.0])
+    xn_local_z = xn_global[sl].detach().clone().requires_grad_(True)
+    actual_z = ep_block.forward_seq(xn_local_z)
+    ((actual_z.float() * grad_out_global[sl]).sum()).backward()
+    payload["zero_split_actual"] = actual_z.detach()
+    payload["zero_split_xn_grad"] = xn_local_z.grad.detach()
+    payload["zero_split_expert_grads"] = {
+        name: (None if p.grad is None else p.grad.detach())
+        for name, p in ep_block.experts.named_parameters()
+    }
+    if rank == 0:
+        dense_model.zero_grad(set_to_none=True)
+        dense_block.set_route_bias([100.0, 100.0, -100.0, -100.0])
+        xn_dense_z = xn_global.detach().clone().requires_grad_(True)
+        expected_z = dense_block.forward_seq(xn_dense_z)
+        ((expected_z.float() * grad_out_global).sum()).backward()
+        payload["zero_split_expected"] = expected_z.detach()
+        payload["zero_split_expected_xn_grad"] = xn_dense_z.grad.detach()
+        payload["zero_split_expected_expert_grads"] = {
+            name: p.grad.detach()
+            for name, p in dense_block.experts.named_parameters()
+        }
+    torch.save(payload, str(tmp_path / f"v5b_{rank}.pt"))
+
+
+def test_v5b_ep_dispatch_backward_matches_dense_oracle(tmp_path):
+    _spawn_gloo(_v5b_worker, world_size=2, tmp_path=tmp_path)
+    r0 = torch.load(str(tmp_path / "v5b_0.pt"))
+    r1 = torch.load(str(tmp_path / "v5b_1.pt"))
+
+    expected = r0["expected"]
+    expected_xn_grad = r0["expected_xn_grad"]
+    expected_router_grad = r0["expected_router_grad"]
+    expected_expert_grads = r0["expected_expert_grads"]
+
+    # Forward output slices
+    torch.testing.assert_close(r0["actual"], expected[:2], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(r1["actual"], expected[2:], rtol=1e-5, atol=1e-5)
+
+    # Input activation gradients
+    assert r0["xn_grad"] is not None and r1["xn_grad"] is not None
+    torch.testing.assert_close(r0["xn_grad"], expected_xn_grad[:2], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(r1["xn_grad"], expected_xn_grad[2:], rtol=1e-4, atol=1e-5)
+
+    # Router parameter gradients summed across EP ranks
+    assert r0["router_grad"] is not None and r1["router_grad"] is not None
+    torch.testing.assert_close(
+        r0["router_grad"] + r1["router_grad"],
+        expected_router_grad,
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+    # Every local routed expert parameter gradient matches the dense oracle
+    merged_expert_grads = {}
+    for rank_data in (r0, r1):
+        for name, grad in rank_data["local_expert_grads"].items():
+            assert grad is not None, f"routed expert param {name} received grad=None"
+            merged_expert_grads[name] = grad
+    assert set(merged_expert_grads) == set(expected_expert_grads)
+    for name, ref_grad in expected_expert_grads.items():
+        torch.testing.assert_close(
+            merged_expert_grads[name], ref_grad, rtol=1e-4, atol=1e-5,
+            msg=f"expert grad mismatch on {name}",
+        )
+
+    # Zero-split edge case assertions (rank 1 received 0 tokens, still finite & exact)
+    torch.testing.assert_close(r0["zero_split_actual"], r0["zero_split_expected"][:2], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(r1["zero_split_actual"], r0["zero_split_expected"][2:], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(r0["zero_split_xn_grad"], r0["zero_split_expected_xn_grad"][:2], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(r1["zero_split_xn_grad"], r0["zero_split_expected_xn_grad"][2:], rtol=1e-4, atol=1e-5)
+    for rank_data in (r0, r1):
+        for name, grad in rank_data["zero_split_expert_grads"].items():
+            assert grad is not None and torch.isfinite(grad).all(), f"zero-split grad invalid on {name}"
+            torch.testing.assert_close(
+                grad, r0["zero_split_expected_expert_grads"][name], rtol=1e-4, atol=1e-5,
+                msg=f"zero-split expert grad mismatch on {name}",
+            )
+
+
+# --------------------------------------------------------------------------- #
 # V6 — FSDP2 backbone: DTensor params (global shape preserved, local shape
-# global/world), finite forward+backward, 2-rank loss matches 1-rank on the same data.
+# global/world), finite forward+backward, 2-rank loss & full-tensor per-param
+# gradients (including norm_f) match 1-rank reference on the same global batch.
 # --------------------------------------------------------------------------- #
 def _v6_worker(rank, world_size, tmp_path):
+    import torch.nn.functional as F
     from src.model.cuda_distributed import build_mesh, wrap_backbone
     from torch.distributed.tensor import DTensor
 
@@ -194,16 +334,45 @@ def _v6_worker(rank, world_size, tmp_path):
     global_shape = tuple(p.shape)
     local_shape = tuple(p.to_local().shape)
 
-    tokens = np.random.default_rng(0).integers(0, cfg.vocab_size, size=(2, 8)).astype(np.int32)
-    logits = model.forward(tokens)
-    loss = logits.float().sum()
+    tokens_global = np.random.default_rng(0).integers(
+        0, cfg.vocab_size, size=(4, 8),
+    ).astype(np.int32)
+    targets_global = np.random.default_rng(1).integers(
+        0, cfg.vocab_size, size=(4, 8),
+    ).astype(np.int64)
+    local_bs = tokens_global.shape[0] // world_size
+    sl = slice(rank * local_bs, (rank + 1) * local_bs)
+
+    logits = model.forward(tokens_global[sl])
+    t = torch.as_tensor(targets_global[sl], dtype=torch.long).reshape(-1)
+    loss = F.cross_entropy(logits.reshape(-1, cfg.vocab_size).float(), t, reduction="mean")
     loss.backward()
-    torch.save({"global_shape": global_shape, "local_shape": local_shape,
-               "loss": float(loss.detach()), "finite": bool(torch.isfinite(logits).all())},
-              str(tmp_path / f"v6_{rank}.pt"))
+
+    # Collectively materialize every parameter's gradient in deterministic order so
+    # `.full_tensor()` never deadlocks across ranks.
+    full_grads = {}
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            full_grads[name] = None
+        elif hasattr(param.grad, "full_tensor"):
+            full_grads[name] = param.grad.detach().full_tensor().cpu()
+        else:
+            full_grads[name] = param.grad.detach().cpu()
+
+    payload = {
+        "global_shape": global_shape,
+        "local_shape": local_shape,
+        "loss": float(loss.detach()),
+        "finite": bool(torch.isfinite(logits).all()),
+    }
+    if rank == 0:
+        payload["grads"] = full_grads
+    torch.save(payload, str(tmp_path / f"v6_{rank}.pt"))
 
 
 def test_v6_fsdp_backbone_shards_params_and_trains(tmp_path):
+    import torch.nn.functional as F
+
     world_size = 2
     _spawn_gloo(_v6_worker, world_size=world_size, tmp_path=tmp_path)
     results = [torch.load(str(tmp_path / f"v6_{r}.pt")) for r in range(world_size)]
@@ -215,6 +384,35 @@ def test_v6_fsdp_backbone_shards_params_and_trains(tmp_path):
     assert results[0]["global_shape"] == (vocab, d_model)
     local0 = results[0]["local_shape"]
     assert local0[0] == vocab // world_size or local0[1] == d_model // world_size
+
+    # 1-rank unsharded reference on the identical global batch
+    torch.manual_seed(0)
+    cfg = _cfg(moe_every=None, n_layers=2)
+    ref_model = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    tokens_global = np.random.default_rng(0).integers(
+        0, cfg.vocab_size, size=(4, 8),
+    ).astype(np.int32)
+    targets_global = np.random.default_rng(1).integers(
+        0, cfg.vocab_size, size=(4, 8),
+    ).astype(np.int64)
+    ref_logits = ref_model.forward(tokens_global)
+    ref_t = torch.as_tensor(targets_global, dtype=torch.long).reshape(-1)
+    ref_loss = F.cross_entropy(ref_logits.reshape(-1, cfg.vocab_size).float(), ref_t, reduction="mean")
+    ref_loss.backward()
+
+    mean_fsdp_loss = sum(r["loss"] for r in results) / world_size
+    torch.testing.assert_close(mean_fsdp_loss, float(ref_loss.detach()), rtol=1e-4, atol=1e-5)
+
+    fsdp_grads = results[0]["grads"]
+    ref_grads = {name: p.grad.detach().cpu() for name, p in ref_model.named_parameters()}
+    assert set(fsdp_grads) == set(ref_grads)
+    assert "norm_f.weight" in fsdp_grads
+    for name, ref_g in ref_grads.items():
+        assert fsdp_grads[name] is not None, f"FSDP2 grad missing for {name}"
+        torch.testing.assert_close(
+            fsdp_grads[name], ref_g, rtol=1e-4, atol=1e-5,
+            msg=f"FSDP2 vs 1-rank grad mismatch on {name}",
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +497,89 @@ def test_v6b_fsdp_grad_checkpoint_parity_and_layer_resharding(tmp_path):
 # --------------------------------------------------------------------------- #
 # V7 — Muon under FSDP: 2-rank sharded update equals the single-process Muon update on
 # the SAME weights and grads.
+def _v6c_worker(rank, world_size, tmp_path):
+    import torch.nn.functional as F
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+    from src.model.critic import CriticConfig
+    from src.model.cuda_distributed import build_mesh, wrap_backbone
+    from src.model.cuda_train_step import _global_grad_norm
+
+    torch.manual_seed(0)
+    cfg = _cfg(
+        moe_every=None,
+        n_layers=1,
+        mtp_depth=1,
+        critic_heads={
+            "noul": CriticConfig(d_model=32, hidden_dim=16, primitive="noul", n_classes=1)
+        },
+    )
+    model = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    mesh = build_mesh(dp_size=world_size, ep_size=1)
+    wrap_backbone(model, mesh["dp"], reshard_after_forward=True)
+
+    mtp_all_dtensor = all(isinstance(p, DTensor) for p in model.mtp_blocks[0].parameters())
+    critic_all_dtensor = all(
+        isinstance(p, DTensor) for p in model.critic_heads["noul"].parameters()
+    )
+
+    tokens = np.random.default_rng(rank).integers(0, cfg.vocab_size, size=(2, 8)).astype(np.int32)
+    targets = np.random.default_rng(rank + 10).integers(0, cfg.vocab_size, size=(2, 8)).astype(np.int64)
+    logits, aux_logits = model.forward_with_mtp(tokens)
+    t = torch.as_tensor(targets, dtype=torch.long)
+    loss = F.cross_entropy(logits.reshape(-1, cfg.vocab_size).float(), t.reshape(-1))
+    loss = loss + F.cross_entropy(aux_logits[0].reshape(-1, cfg.vocab_size).float(), t[:, 1:].reshape(-1))
+    h_hidden = model.forward_hidden(tokens)
+    critic_logits = model.critic_heads["noul"](h_hidden)
+    loss = loss + critic_logits.float().pow(2).mean()
+    loss.backward()
+
+    params = list(model.parameters())
+    computed_norm = float(_global_grad_norm(params))
+    exact_sq = 0.0
+    for p in params:
+        if p.grad is None:
+            continue
+        g_full = p.grad.detach().full_tensor() if isinstance(p.grad, DTensor) else p.grad.detach()
+        exact_sq += float(g_full.float().pow(2).sum())
+    exact_norm = exact_sq ** 0.5
+
+    # Verify Shard vs Replicate DTensor placement handling in _global_grad_norm
+    dp_m = mesh["dp"]
+    w_s = torch.nn.Parameter(torch.zeros(4, 4))
+    w_r = torch.nn.Parameter(torch.zeros(4, 4))
+    g_s = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    g_r = torch.ones(4, 4, dtype=torch.float32) * 2.0
+    w_s.grad = distribute_tensor(g_s, dp_m, [Shard(0)])
+    w_r.grad = distribute_tensor(g_r, dp_m, [Replicate()])
+    mixed_norm = float(_global_grad_norm([w_s, w_r]))
+    expected_mixed_norm = float(torch.sqrt(g_s.pow(2).sum() + g_r.pow(2).sum()))
+
+    torch.save(
+        {
+            "mtp_all_dtensor": mtp_all_dtensor,
+            "critic_all_dtensor": critic_all_dtensor,
+            "computed_norm": computed_norm,
+            "exact_norm": exact_norm,
+            "mixed_norm": mixed_norm,
+            "expected_mixed_norm": expected_mixed_norm,
+        },
+        str(tmp_path / f"v6c_{rank}.pt"),
+    )
+
+
+def test_v6c_wrap_backbone_shards_mtp_and_critic_heads_and_grad_norm(tmp_path):
+    world_size = 2
+    _spawn_gloo(_v6c_worker, world_size=world_size, tmp_path=tmp_path)
+    results = [torch.load(str(tmp_path / f"v6c_{r}.pt")) for r in range(world_size)]
+    for r in results:
+        assert r["mtp_all_dtensor"], "mtp_blocks params should be FSDP2-sharded DTensors"
+        assert r["critic_all_dtensor"], "critic_heads params should be FSDP2-sharded DTensors"
+        torch.testing.assert_close(r["computed_norm"], r["exact_norm"], rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(
+            r["mixed_norm"], r["expected_mixed_norm"], rtol=1e-5, atol=1e-6
+        )
+
+
 # --------------------------------------------------------------------------- #
 def _v7_worker(rank, world_size, tmp_path):
     from src.model.cuda_distributed import build_mesh
@@ -341,6 +622,194 @@ def test_v7_muon_under_fsdp_matches_single_process(tmp_path):
     for r in range(world_size):
         d = torch.load(str(tmp_path / f"v7_{r}.pt"))
         torch.testing.assert_close(d["updated"], p_ref.detach(), rtol=1e-4, atol=1e-5)
+
+
+# --------------------------------------------------------------------------- #
+# V7b — combined FSDP2 + EP + HybridOptimizer (Muon + AdamW) multi-step parity (#480):
+# world_size=4 (dp_size=2, ep_size=2) matches a 1-rank reference across 3 steps
+# (per-step global loss, global grad_norm with clipping, and final gathered portable
+# weights across backbone, router, and routed experts).
+# --------------------------------------------------------------------------- #
+def _build_v7b_hybrid_opt(model, cfg, base_lr: float):
+    from src.model.blocks import is_muon_param
+    from src.model.cuda_muon import HybridOptimizer, Muon
+
+    muon_params, adam_params = [], []
+    for name, p in model.named_parameters():
+        if is_muon_param(name, p.ndim):
+            muon_params.append(p)
+        else:
+            adam_params.append(p)
+    muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
+    adam = torch.optim.AdamW(adam_params, lr=base_lr) if adam_params else None
+    muon = (
+        Muon(
+            muon_params,
+            lr=base_lr,
+            lr_scale=muon_lr / base_lr,
+            momentum=cfg.muon_momentum,
+            ns_steps=cfg.muon_ns_steps,
+            weight_decay=cfg.muon_weight_decay,
+            rms_scale=cfg.muon_rms_scale,
+        )
+        if muon_params
+        else None
+    )
+    return HybridOptimizer(adam, muon)
+
+
+def _v7b_worker(rank, world_size, tmp_path, init_sd_path: str, batches_path: str,
+                grad_clip: float = 0.5):
+    from src.model.cuda_distributed import (
+        build_mesh,
+        ep_group,
+        gather_portable_state_dict,
+        wrap_backbone,
+    )
+    from src.model.cuda_train_step import make_train_step
+
+    dp_size, ep_size = 2, 2
+    dp_rank = rank // ep_size
+    ep_rank = rank % ep_size
+    base_lr = 1e-2
+
+    cfg = _cfg(
+        d_model=32,
+        n_layers=2,
+        moe_every=1,
+        n_experts=4,
+        top_k=2,
+        moe_impl="gather",
+        optimizer="muon",
+    )
+    model = CUDAMambaModel(cfg, ep_size=ep_size, ep_rank=ep_rank)
+    init_sd = torch.load(init_sd_path, weights_only=False)
+    model._load_portable(init_sd)
+
+    mesh = build_mesh(dp_size=dp_size, ep_size=ep_size)
+    wrap_backbone(model, mesh["dp"], reshard_after_forward=True)
+    ep_pg = ep_group(mesh)
+    model.set_ep_group(ep_pg)
+
+    opt = _build_v7b_hybrid_opt(model, cfg, base_lr=base_lr)
+    train_step = make_train_step(model, opt, grad_clip=grad_clip, ep_group=ep_pg)
+
+    batches = torch.load(batches_path, weights_only=False)
+    losses, grad_norms = [], []
+    for inp_global, tgt_global in batches:
+        local_bs = inp_global.shape[0] // dp_size
+        sl = slice(dp_rank * local_bs, (dp_rank + 1) * local_bs)
+        metrics = train_step(model, [(inp_global[sl], tgt_global[sl])], lr=base_lr)
+        losses.append(metrics["loss"])
+        grad_norms.append(metrics["grad_norm"])
+
+    gathered_sd = gather_portable_state_dict(model, ep_process_group=ep_pg)
+    payload = {"losses": losses, "grad_norms": grad_norms}
+    if rank == 0:
+        payload["state_dict"] = gathered_sd
+    torch.save(payload, str(tmp_path / f"v7b_{rank}.pt"))
+
+
+def test_v7b_combined_fsdp2_ep_muon_adamw_multistep_parity(tmp_path):
+    from src.model.cuda_train_step import make_train_step
+
+    base_lr = 1e-2
+    n_steps = 3
+    cfg = _cfg(
+        d_model=32,
+        n_layers=2,
+        moe_every=1,
+        n_experts=4,
+        top_k=2,
+        moe_impl="gather",
+        optimizer="muon",
+    )
+
+    torch.manual_seed(7)
+    ref_model = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    init_sd = ref_model._portable_state_dict()
+    init_sd_path = str(tmp_path / "v7b_init.pt")
+    torch.save(init_sd, init_sd_path)
+
+    rng = np.random.default_rng(42)
+    batches = [
+        (
+            rng.integers(0, cfg.vocab_size, size=(4, 8), dtype=np.int32),
+            rng.integers(0, cfg.vocab_size, size=(4, 8), dtype=np.int32),
+        )
+        for _ in range(n_steps)
+    ]
+    batches_path = str(tmp_path / "v7b_batches.pt")
+    torch.save(batches, batches_path)
+
+    grad_clip = 0.5
+    _spawn_gloo(
+        _v7b_worker,
+        world_size=4,
+        tmp_path=tmp_path,
+        init_sd_path=init_sd_path,
+        batches_path=batches_path,
+        grad_clip=grad_clip,
+    )
+
+    ref_opt = _build_v7b_hybrid_opt(ref_model, cfg, base_lr=base_lr)
+    ref_step = make_train_step(ref_model, ref_opt, grad_clip=grad_clip)
+    ref_losses, ref_grad_norms = [], []
+    for inp_global, tgt_global in batches:
+        m = ref_step(ref_model, [(inp_global, tgt_global)], lr=base_lr)
+        ref_losses.append(m["loss"])
+        ref_grad_norms.append(m["grad_norm"])
+    assert max(ref_grad_norms) > grad_clip, (
+        f"expected grad_clip ({grad_clip}) to activate; got ref_grad_norms={ref_grad_norms}"
+    )
+    ref_sd = ref_model._portable_state_dict()
+
+    rank_results = [
+        torch.load(str(tmp_path / f"v7b_{r}.pt"), weights_only=False) for r in range(4)
+    ]
+    for step_idx in range(n_steps):
+        # Ranks (0, 1) share dp_rank=0 and ranks (2, 3) share dp_rank=1
+        torch.testing.assert_close(
+            rank_results[0]["losses"][step_idx],
+            rank_results[1]["losses"][step_idx],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(
+            rank_results[2]["losses"][step_idx],
+            rank_results[3]["losses"][step_idx],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        global_loss = 0.5 * (
+            rank_results[0]["losses"][step_idx] + rank_results[2]["losses"][step_idx]
+        )
+        torch.testing.assert_close(
+            global_loss,
+            ref_losses[step_idx],
+            rtol=1e-4,
+            atol=1e-5,
+            msg=f"step {step_idx} global loss mismatch",
+        )
+        for r in range(4):
+            torch.testing.assert_close(
+                rank_results[r]["grad_norms"][step_idx],
+                ref_grad_norms[step_idx],
+                rtol=1e-4,
+                atol=1e-5,
+                msg=f"step {step_idx} rank {r} grad_norm mismatch",
+            )
+
+    gathered_sd = rank_results[0]["state_dict"]
+    assert set(gathered_sd) == set(ref_sd)
+    for k, ref_arr in ref_sd.items():
+        torch.testing.assert_close(
+            torch.as_tensor(gathered_sd[k]),
+            torch.as_tensor(ref_arr),
+            rtol=1e-4,
+            atol=1e-5,
+            msg=f"final portable weight mismatch on {k}",
+        )
 
 
 # --------------------------------------------------------------------------- #

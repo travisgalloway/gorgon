@@ -31,15 +31,124 @@ from ..train.grpo import (
 from ..train.moe_balance import moe_routing_metrics
 
 
-def _global_grad_norm(params) -> torch.Tensor:
-    leaves = [p.grad for p in params if p.grad is not None]
-    sq = torch.stack([g.detach().float().pow(2).sum() for g in leaves]).sum()
-    return torch.sqrt(sq)
+def _ep_routed_expert_params(model) -> list:
+    """Return local routed expert parameters across all MoE blocks on `model` (#480)."""
+    moe_blocks = getattr(model, "moe_blocks", None)
+    if moe_blocks is None:
+        return []
+    out = []
+    for block in moe_blocks():
+        experts = getattr(block, "experts", None)
+        if experts is not None:
+            out.extend(experts.parameters())
+    return out
+
+
+def _global_grad_norm(params, *, ep_group=None, ep_param_ids=None) -> torch.Tensor:
+    """Compute the global L2 gradient norm across `params` (#480).
+
+    DTensor-safe and collective-efficient: sums local squared norms per sharded
+    `DeviceMesh` locally first (distinguishing `Shard` vs `Replicate` placements) and
+    issues a single `all_reduce(SUM)` per sharded mesh instead of per-parameter
+    `.full_tensor()` collectives.
+    EP-aware: when `ep_group` has size > 1 and `ep_param_ids` identifies local routed
+    expert parameters, all-reduces their squared norms (`SUM`) once across `ep_group` so
+    gradient clipping matches the single-rank reference.
+    """
+    leaves = [(p, p.grad) for p in params if p.grad is not None]
+    if not leaves:
+        return torch.tensor(0.0)
+    use_ep = (
+        ep_group is not None
+        and bool(ep_param_ids)
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size(ep_group) > 1
+    )
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    local_non_ep = []
+    local_ep = []
+    # Map id(process_group) -> (process_group, sharded_non_ep_list, sharded_ep_list)
+    sharded_by_pg: dict[int, tuple] = {}
+
+    for p, g in leaves:
+        is_ep = use_ep and id(p) in ep_param_ids
+        if isinstance(g, DTensor):
+            mesh = g.device_mesh
+            placements = g.placements
+            if mesh.ndim == 1 and isinstance(placements[0], Shard):
+                sq = g.to_local().detach().float().pow(2).sum()
+                if mesh.size() > 1:
+                    pg = mesh.get_group()
+                    bucket = sharded_by_pg.get(id(pg))
+                    if bucket is None:
+                        bucket = (pg, [], [])
+                        sharded_by_pg[id(pg)] = bucket
+                    bucket[2 if is_ep else 1].append(sq)
+                elif is_ep:
+                    local_ep.append(sq)
+                else:
+                    local_non_ep.append(sq)
+            elif all(isinstance(pl, Replicate) for pl in placements):
+                sq = g.to_local().detach().float().pow(2).sum()
+                if is_ep:
+                    local_ep.append(sq)
+                else:
+                    local_non_ep.append(sq)
+            else:
+                # Fallback for multi-dim meshes or Partial placements.
+                sq = g.detach().float().pow(2).sum().full_tensor()
+                if is_ep:
+                    local_ep.append(sq)
+                else:
+                    local_non_ep.append(sq)
+        else:
+            sq = g.detach().float().pow(2).sum()
+            if is_ep:
+                local_ep.append(sq)
+            else:
+                local_non_ep.append(sq)
+
+    total_sq = (
+        torch.stack(local_non_ep).sum()
+        if local_non_ep
+        else torch.tensor(0.0, dtype=torch.float32, device=leaves[0][1].device)
+    )
+    for pg, non_ep_list, ep_list in sharded_by_pg.values():
+        reduce_dev = "cuda" if torch.distributed.get_backend(pg) == "nccl" else "cpu"
+        non_ep_sum = (
+            torch.stack(non_ep_list).sum().to(reduce_dev)
+            if non_ep_list
+            else torch.tensor(0.0, dtype=torch.float32, device=reduce_dev)
+        )
+        ep_part_sum = (
+            torch.stack(ep_list).sum().to(reduce_dev)
+            if ep_list
+            else torch.tensor(0.0, dtype=torch.float32, device=reduce_dev)
+        )
+        buf = torch.stack([non_ep_sum, ep_part_sum])
+        torch.distributed.all_reduce(buf, op=torch.distributed.ReduceOp.SUM, group=pg)
+        total_sq = total_sq.to(reduce_dev) + buf[0]
+        if use_ep:
+            local_ep.append(buf[1])
+
+    if use_ep:
+        reduce_dev = "cuda" if torch.distributed.get_backend(ep_group) == "nccl" else "cpu"
+        ep_sum = (
+            torch.stack([t.to(reduce_dev) for t in local_ep]).sum()
+            if local_ep
+            else torch.tensor(0.0, dtype=torch.float32, device=reduce_dev)
+        )
+        torch.distributed.all_reduce(ep_sum, op=torch.distributed.ReduceOp.SUM, group=ep_group)
+        total_sq = total_sq.to(reduce_dev) + ep_sum
+    return torch.sqrt(total_sq)
 
 
 def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
                          grad_clip, scaler, balancer=None, load_reduce=None,
-                         mb_ctx: Optional[Callable] = None) -> dict:
+                         mb_ctx: Optional[Callable] = None,
+                         ep_group=None) -> dict:
     """Shared accumulate -> (unscale) -> clip -> optimizer-step tail.
 
     `loss_fn(micro_batch) -> scalar torch loss` is the only objective-specific piece;
@@ -78,12 +187,30 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         acc_loss += float(loss.detach())
     loss = acc_loss / n
 
+    ep_size = (
+        torch.distributed.get_world_size(ep_group)
+        if (
+            ep_group is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        )
+        else 1
+    )
+    ep_params = _ep_routed_expert_params(model) if ep_size > 1 else []
+    ep_param_ids = {id(p) for p in ep_params} if ep_params else None
+
     if scaler:
         inv = 1.0 / s
         for p in params:                                 # unscale grads
             if p.grad is not None:
                 p.grad.mul_(inv)
-        norm = _global_grad_norm(params)
+    if ep_size > 1 and ep_params:
+        inv_ep = 1.0 / ep_size
+        for p in ep_params:
+            if p.grad is not None:
+                p.grad.mul_(inv_ep)
+    norm = _global_grad_norm(params, ep_group=ep_group, ep_param_ids=ep_param_ids)
+    if scaler:
         overflow = not bool(torch.isfinite(norm))
         scaler.update(overflow)
         if overflow:                                     # drop the step
@@ -93,8 +220,6 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
                 pop_qk()
             return {"loss": loss, "grad_norm": float("nan"),
                     "loss_scale": scaler.scale, "skipped": True}
-    else:
-        norm = _global_grad_norm(params)
 
     if grad_clip:
         factor = min(1.0, grad_clip / (float(norm) + 1e-6))
@@ -152,7 +277,8 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
 
 
 def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
-                    scaler=None, balancer=None, load_reduce=None) -> Callable:
+                    scaler=None, balancer=None, load_reduce=None,
+                    ep_group=None) -> Callable:
     """Build a `train_step(model, micro_batches, lr) -> dict` (pretraining CE).
 
     `micro_batches` is a list of `(inputs, targets)` numpy pairs; the step averages
@@ -195,7 +321,8 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
 
     def train_step(model, micro_batches, lr: float) -> dict:
         return _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                    grad_clip, scaler, balancer, load_reduce)
+                                    grad_clip, scaler, balancer, load_reduce,
+                                    ep_group=ep_group)
 
     return train_step
 
@@ -208,7 +335,8 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
 # against. All four objectives share `_accumulate_and_step`.
 # --------------------------------------------------------------------------- #
 def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
-                        scaler=None, balancer=None, load_reduce=None) -> Callable:
+                        scaler=None, balancer=None, load_reduce=None,
+                        ep_group=None) -> Callable:
     """Build an SFT `train_step(model, micro_batches, lr) -> dict` (masked CE).
 
     `micro_batches` is a list of `(inputs, targets, mask)` (the `SFTLoader` 3-tuple). The
@@ -263,7 +391,8 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
 
     def train_step(model, micro_batches, lr: float) -> dict:
         return _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                    grad_clip, scaler, balancer, load_reduce)
+                                    grad_clip, scaler, balancer, load_reduce,
+                                    ep_group=ep_group)
 
     return train_step
 
@@ -287,7 +416,7 @@ def _masked_seq_logprob(model, inputs, targets, mask) -> torch.Tensor:
 def make_contrastive_sft_train_step(model, optimizer, *, margin: float = 1.0,
                                     aux_weight: float = 0.5, grad_clip: float = 1.0,
                                     scaler=None, balancer=None,
-                                    load_reduce=None) -> Callable:
+                                    load_reduce=None, ep_group=None) -> Callable:
     """Build an SFT `train_step(model, micro_batches, lr) -> dict` with contrastive margin loss.
 
     Torch mirror of `mlx_train_step.make_contrastive_sft_train_step`.
@@ -324,14 +453,15 @@ def make_contrastive_sft_train_step(model, optimizer, *, margin: float = 1.0,
 
     def train_step(model, micro_batches, lr: float) -> dict:
         return _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                    grad_clip, scaler, balancer, load_reduce)
+                                    grad_clip, scaler, balancer, load_reduce,
+                                    ep_group=ep_group)
 
     return train_step
 
 
 def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1,
                         grad_clip: float = 1.0, scaler=None, balancer=None,
-                        load_reduce=None) -> Callable:
+                        load_reduce=None, ep_group=None) -> Callable:
     """Build a DPO `train_step(model, micro_batches, lr) -> dict`.
 
     `micro_batches` is a list of the `DPOLoader` 6-tuple `(c_in, c_tgt, c_mask, r_in,
@@ -358,13 +488,15 @@ def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1
 
     def train_step(model, micro_batches, lr: float) -> dict:
         return _accumulate_and_step(policy_model, optimizer, params, _loss, micro_batches,
-                                    lr, grad_clip, scaler, balancer, load_reduce)
+                                    lr, grad_clip, scaler, balancer, load_reduce,
+                                    ep_group=ep_group)
 
     return train_step
 
 
 def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                          scaler=None, balancer=None, load_reduce=None,
+                         ep_group=None,
                          beta: float = 0.0, kl_estimator: str = "schulman",
                          use_gspo: bool = False,
                          eps_low: float = DEFAULT_GSPO_EPS_LOW,
@@ -469,6 +601,7 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 model, optimizer, params, _loss, micro_batches, lr,
                 grad_clip, scaler, balancer, load_reduce,
                 mb_ctx=lambda mb: _replay_ctx(model, mb),
+                ep_group=ep_group,
             )
             if step_train_lps:
                 kl_metrics = train_rollout_kl_stats(
