@@ -95,6 +95,12 @@ Every claim here is sourced from a docstring or config comment in the code, with
     empirical verification ladder (autograd/causality & FSDP2/EP grad parity, step-0/$\mu$P
     coordinate checks, Parity/$S_5$ state-tracking synthetics, 3-point IsoFLOP gates) paired with
     lightweight non-Lean formal tools (`Quint`, `Kani`, `jaxtyping`, `Hypothesis`, `Herbie`; `#480`–`#485`).
+24. [2024–2026 architecture research review & v2 recommendations](24-architecture-research-review.md) —
+    literature audit and pre-cloud revision plan (`#487`–`#491`, `#462`): exclude Mamba `in_proj`
+    from Muon, fix GSPO clip bounds (`3e-4`–`4e-4`) + add Rollout Routing Replay (R3) & SAPO,
+    evaluate paired `[Mixer + MoE]` v2 (`d_model=1536`, `28L`, `d_state=128`, `32 top-4`, SDPA Output
+    Gating + QK-Norm, Engram `[2, 14]`), adopt Tree-sitter AST-FIM + 3-stage WSD annealing soup, and
+    forbid plain Hadamard rotations on Mamba-2 W4+KV8.
 
 > **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/monica/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a
@@ -138,3 +144,4 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | P0/P1 model & training upgrades | **GSPO, Drop-Upcycling, Quantile Balancing, Polar Express + MuonClip, Engram, Quamba2 W4+KV8, Soft-MTP** | 2025–2026 drop-in upgrades adopted before the 50B–70B MVP pretraining run | `docs/design/19-engram-conditional-memory.md`, `docs/design/21-p0-p1-training-and-quantization-upgrades.md` |
 | Future backbone candidate | **Option C: Phase-Rotated GDN-2 + MLA** | 2-mixer ablation candidate (`recurrent_mixer: "gdn2"`) gated on small-rung `code_needle.py` win over Mamba-2 | `docs/design/22-gdn2-phase-hybrid.md` |
 | Model verification | **4-stage empirical ladder + Quint / Kani / `jaxtyping` / Hypothesis / Herbie** (no continuous Lean CI mirror) | matches frontier LLM practice; closes autograd/FSDP2/GDN-2/protocol blind spots without theorem-prover CI tax (`#480`–`#485`) | `docs/design/23-model-verification-strategy.md` |
+| 2024–2026 research review (`v2` plan) | **Paired `1536d/28L` `d_state=128` + Gated GQA, Muon `out_proj`-only, R3+SAPO/GSPO (`3e-4`), AST-FIM, KLT+Smooth-Fused W4+KV8** | closes pre-cloud design risks caught against Granite 4.0, Nemotron-H/3, Qwen3-Next, GDN-2, Muon Meets Mamba, R3/SAPO, and MambaQuant (`#487`–`#491`, `#462`) | `docs/design/24-architecture-research-review.md` |

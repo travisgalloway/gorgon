@@ -62,7 +62,8 @@ gdn_head_dim: 64                 # per-head state is 64 x 64 = 4,096 fp32 floats
 gdn_use_rope_phase: true         # apply complex/RoPE rotation to normalized q, k
 gdn_use_trapezoidal: true        # enable 2-tap trapezoidal write discretization
 gdn_conv_width: 4                # short causal conv on q, k, v (reset-masked)
-attn_every: 8                    # 12.5% MLA/GQA (ablate 4 vs 8 for 25% vs 12.5%)
+attn_every: 4                    # 3:1 (25%) Gated GQA/MLA — matches Qwen3-Next/Qwen3.5/Kimi Linear consensus (ablate 4 vs 8)
+attn_output_gate: true           # SDPA output gate sigmoid(Q W_g) + QK-Norm to eliminate hybrid attention sinks (#489)
 ```
 
 ### Recurrent State Footprint (`d_model = 768`, 33 recurrent layers in `code-large-a`)
