@@ -150,6 +150,12 @@ class MambaConfig:
     # fp32/compute-dtype attention); 8 = per-token per-head symmetric INT8 KV quantization
     # across forward, prefill, and step (including MLA latent c_kv when use_mla=True).
     kv_cache_bits: Optional[int] = None
+    # Attention RoPE frequency base theta (#490). 10000.0 (default) is byte-identical
+    # to prior configs; Stage 2/3 long-context mid-training transitions to 1000000.0.
+    rope_base: float = 10000.0
+    # Optional declarative 3-stage WSD pretraining curriculum (#490), validated by
+    # `src.train.curriculum.parse_wsd_curriculum`. None = OFF (existing configs untouched).
+    wsd_curriculum: Optional[dict] = None
 
     # --- block composition mode (#489) ---
     # "sequential" (default, byte-identical): each layer i is a single sublayer
@@ -665,6 +671,12 @@ class MambaConfig:
             raise ValueError("chunk_size must be a positive integer or None")
         if not _is_finite_real(self.long_ctx_factor) or self.long_ctx_factor < 1.0:
             raise ValueError("long_ctx_factor must be a finite float >= 1.0 (1.0 = off)")
+        if not _is_finite_real(self.rope_base) or self.rope_base <= 0.0:
+            raise ValueError(f"rope_base={self.rope_base!r} must be a finite float > 0")
+        if self.wsd_curriculum is not None:
+            from src.train.curriculum import parse_wsd_curriculum
+
+            parse_wsd_curriculum(self.wsd_curriculum)
         if not _is_int(self.d_state) or self.d_state <= 0:
             raise ValueError(f"d_state={self.d_state} must be a positive integer")
         if self.d_state > 256:

@@ -115,3 +115,58 @@ def test_manifest_persisted(tmp_path):
     pack_sequences([[1, 2, 3, 4]], tmp_path, seq_len=2, tokenizer="starcoder2")
     m = read_manifest(tmp_path)
     assert m["seq_len"] == 2 and m["tokenizer"] == "starcoder2" and m["dtype"] == "uint16"
+
+
+def test_pack_sequences_ast_fim_determinism_and_manifest_provenance(tmp_path):
+    from src.data.ast_fim import apply_ast_fim_to_docs
+    from src.data.tokenize import ByteTokenizer
+
+    docs = [
+        {
+            "text": "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+            "domain": "code",
+            "language": "typescript",
+        },
+        {
+            "text": "Natural language prose should remain completely untouched by AST-FIM.\n",
+            "domain": "prose",
+        },
+        {
+            "text": "def multiply(x: int, y: int) -> int:\n    result = x * y\n    return result\n",
+            "domain": "code",
+            "language": "python",
+        },
+    ]
+
+    tok = ByteTokenizer()
+    out_a = tmp_path / "run_a"
+    out_b = tmp_path / "run_b"
+
+    trans_a, stats_a = apply_ast_fim_to_docs(docs, seed=42, fim_rate=0.50, ast_node_rate=0.70)
+    trans_b, stats_b = apply_ast_fim_to_docs(docs, seed=42, fim_rate=0.50, ast_node_rate=0.70)
+
+    m_a = pack_sequences(
+        [tok.encode(d["text"]) for d in trans_a],
+        out_a,
+        seq_len=32,
+        doc_domains=[d["domain"] for d in trans_a],
+        fim_metadata=stats_a,
+    )
+    m_b = pack_sequences(
+        [tok.encode(d["text"]) for d in trans_b],
+        out_b,
+        seq_len=32,
+        doc_domains=[d["domain"] for d in trans_b],
+        fim_metadata=stats_b,
+    )
+
+    assert m_a["fim_mode"] == "ast"
+    assert m_a["fim_rate"] == pytest.approx(0.50)
+    assert m_a["ast_node_rate"] == pytest.approx(0.70)
+    assert m_a["fim_seed"] == 42
+    assert m_a["fim_metadata"]["skipped_non_code_docs"] == 1
+    assert len(m_a["shards"]) == len(m_b["shards"]) and len(m_a["shards"]) >= 1
+    for sa, sb in zip(m_a["shards"], m_b["shards"]):
+        assert sa["sha256"] == sb["sha256"]
+        assert sa["bounds_sha256"] == sb["bounds_sha256"]
+

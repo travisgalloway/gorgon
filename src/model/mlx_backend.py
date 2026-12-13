@@ -534,11 +534,11 @@ class MambaBlock(nn.Module):
 # --------------------------------------------------------------------------- #
 # Hybrid attention (#67): causal MHA with RoPE, parity-exact forward/step.
 # --------------------------------------------------------------------------- #
-def _rope_cos_sin(positions: Array, head_dim: int) -> Tuple[Array, Array]:
+def _rope_cos_sin(positions: Array, head_dim: int, base: float = 10000.0) -> Tuple[Array, Array]:
     """RoPE cos/sin for absolute `positions` (fp32). Computed on the fly (no stored
     buffer) so nothing extra lands in the parameter tree. Returns (T, head_dim) each."""
     half = head_dim // 2
-    inv_freq = mx.exp(-math.log(10000.0) * mx.arange(0, half, dtype=mx.float32) / half)
+    inv_freq = mx.exp(-math.log(float(base)) * mx.arange(0, half, dtype=mx.float32) / half)
     ang = positions.astype(mx.float32)[:, None] * inv_freq[None, :]   # (T, half)
     cos = mx.concatenate([mx.cos(ang), mx.cos(ang)], axis=-1)         # (T, head_dim)
     sin = mx.concatenate([mx.sin(ang), mx.sin(ang)], axis=-1)
@@ -1009,6 +1009,7 @@ class AttentionBlock(nn.Module):
         if self.use_output_gate:
             self.g_proj = nn.Linear(config.d_model, d_attn, bias=False)
         self.o_proj = nn.Linear(d_attn, config.d_model, bias=False)
+        self.rope_base = float(config.rope_base)
         # Opt-in MuonClip / telemetry QK-clip max pre-softmax logit tracking (#483,
         # mirrors cuda_backend.AttentionBlock). Strictly opt-in via
         # `set_qk_clip_tracking(True)` so lazy MLX graphs never accumulate unboundedly
@@ -1098,7 +1099,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).transpose(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(mx.arange(L), self.dr)
+        cos, sin = _rope_cos_sin(mx.arange(L), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
@@ -1144,7 +1145,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).transpose(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(mx.arange(L), self.dr)
+        cos, sin = _rope_cos_sin(mx.arange(L), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
@@ -1185,7 +1186,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, 1, self.H, self.Dh).transpose(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, 1, self.H, self.dr).transpose(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(mx.arange(t, t + 1), self.dr)
+        cos, sin = _rope_cos_sin(mx.arange(t, t + 1), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_t = _linear(self.w_dkv, xn, cd)
@@ -1224,7 +1225,7 @@ class AttentionBlock(nn.Module):
         L = x.shape[1]
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(mx.arange(L), self.Dh)
+        cos, sin = _rope_cos_sin(mx.arange(L), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
@@ -1262,7 +1263,7 @@ class AttentionBlock(nn.Module):
         L = x.shape[1]
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(mx.arange(L), self.Dh)
+        cos, sin = _rope_cos_sin(mx.arange(L), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
@@ -1284,7 +1285,7 @@ class AttentionBlock(nn.Module):
         t = k_cache.shape[2]                                 # absolute position
         xn = self.norm(x)                                    # x: (B, d_model)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,1,Dh), k/v:(B,H_kv,1,Dh) fp32
-        cos, sin = _rope_cos_sin(mx.arange(t, t + 1), self.Dh)
+        cos, sin = _rope_cos_sin(mx.arange(t, t + 1), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)

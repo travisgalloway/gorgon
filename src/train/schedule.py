@@ -81,8 +81,8 @@ class WSDSchedule:
     warmup_steps: int
     total_steps: int
     decay_steps: int
-    min_lr_ratio: float = 0.1  # floor as a fraction of base_lr; never 0
-    decay_shape: str = "sqrt"  # "sqrt" (1 - sqrt(p)) or "cosine" (0.5 * (1 + cos(pi * p)))
+    min_lr_ratio: float = 0.1  # floor as a fraction of base_lr; 0.0 allowed for linear (#490)
+    decay_shape: str = "sqrt"  # "sqrt" (1 - sqrt(p)), "cosine", or "linear" (1 - p)
 
     def __post_init__(self) -> None:
         # Fail fast on misconfiguration that would yield negative/increasing LRs.
@@ -96,12 +96,16 @@ class WSDSchedule:
             raise ValueError("decay_steps must be >= 0")
         if self.warmup_steps + self.decay_steps > self.total_steps:
             raise ValueError("warmup_steps + decay_steps must be <= total_steps")
-        if not 0 < self.min_lr_ratio <= 1:
-            raise ValueError("min_lr_ratio must be in (0, 1]")
-        if self.decay_shape not in ("sqrt", "cosine"):
+        if self.decay_shape not in ("sqrt", "cosine", "linear"):
             raise ValueError(
-                f"unknown decay_shape {self.decay_shape!r} (expected 'sqrt' or 'cosine')"
+                f"unknown decay_shape {self.decay_shape!r} (expected 'sqrt', 'cosine', or 'linear')"
             )
+        if self.decay_shape == "linear":
+            if not 0.0 <= self.min_lr_ratio <= 1.0:
+                raise ValueError("min_lr_ratio must be in [0, 1] for linear decay")
+        else:
+            if not 0.0 < self.min_lr_ratio <= 1.0:
+                raise ValueError("min_lr_ratio must be in (0, 1]")
 
     @property
     def decay_start(self) -> int:
@@ -129,10 +133,12 @@ class WSDSchedule:
             # Stable plateau at base_lr, between warmup and the decay window.
             return self.base_lr
 
-        # Decay from base_lr down to floor: 1-sqrt (WSD default) or cosine (#432).
+        # Decay from base_lr down to floor: 1-sqrt (WSD default), cosine (#432), or linear (#490).
         progress = min(1.0, (step - self.decay_start) / max(1, self.decay_steps))
         if self.decay_shape == "cosine":
             factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+        elif self.decay_shape == "linear":
+            factor = 1.0 - progress
         else:
             factor = 1.0 - math.sqrt(progress)
         return floor + (self.base_lr - floor) * factor
@@ -150,8 +156,10 @@ def make_schedule(cfg) -> Schedule:
     if cfg.lr_schedule == "wsd":
         decay_steps = max(1, int(round(cfg.decay_frac * cfg.total_steps)))
         decay_shape = getattr(cfg, "decay_shape", "sqrt")
+        min_lr_ratio = getattr(cfg, "min_lr_ratio", 0.1)
         return WSDSchedule(
             cfg.base_lr, cfg.warmup_steps, cfg.total_steps, decay_steps,
+            min_lr_ratio=min_lr_ratio,
             decay_shape=decay_shape,
         )
     raise ValueError(f"unknown lr_schedule {cfg.lr_schedule!r} (expected 'cosine' or 'wsd')")
