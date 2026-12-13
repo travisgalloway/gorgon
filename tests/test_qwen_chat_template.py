@@ -70,3 +70,41 @@ def test_empty_assistant_turn_yields_no_span():
 
 def test_chat_eos_is_im_end():
     assert chat_template.CHAT_EOS == IM_END == "<|im_end|>"
+
+
+def test_render_with_skills_progressive_disclosure():
+    skills = [
+        {
+            "name": "code-review",
+            "description": "Perform automated senior code review",
+            "path": ".agents/skills/code-review/SKILL.md",
+            "body": "DO NOT INLINE FULL SKILL BODY",
+        }
+    ]
+    # Without existing system turn: prepends system turn with <skills>
+    out = render([{"role": "user", "content": "Review my diff"}], skills=skills)
+    assert f"{IM_START}system\n" in out
+    assert chat_template.SKILLS_OPEN in out
+    assert chat_template.SKILLS_CLOSE in out
+    assert "code-review" in out
+    assert ".agents/skills/code-review/SKILL.md" in out
+    assert "view_file" in out
+    assert "update_plan" in out
+    assert "DO NOT INLINE FULL SKILL BODY" not in out
+
+    # With mode + existing system turn: appends <skills> without mutating caller list
+    msgs = [
+        {"role": "system", "content": "Base prompt"},
+        {"role": "user", "content": "hi"},
+    ]
+    formatted = chat_template.format_mode_messages(msgs, mode="reasoning", skills=skills)
+    assert msgs[0]["content"] == "Base prompt"
+    assert "Base prompt" in formatted[0]["content"]
+    assert chat_template.SKILLS_OPEN in formatted[0]["content"]
+
+
+def test_chat_template_exports_no_live_lsp_tools():
+    exported = [name.lower() for name in dir(chat_template)]
+    for forbidden in ("tsserver", "tsc", "lsp_", "diagnostics"):
+        assert not any(forbidden in name for name in exported)
+

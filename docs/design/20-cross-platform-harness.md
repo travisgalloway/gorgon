@@ -109,3 +109,24 @@ Because LSP logit masking is removed from live inference, the harness never bloc
 2. **Phase 2 — `gorgon-tools` + `gorgon-client` (Rust):** Implement native cross-platform file tools, Docker/Podman API + WASI sandbox drivers, and the streaming SSE/rewind client; add Linux/Windows/macOS CI build jobs.
 3. **Phase 3 — `gorgon-agent` (Rust):** Port the ReAct loop, context compaction, planning, and safety gates from `src/agent/`; verify parity on the agent benchmark suite, then retire `src/agent/` and `swift/Sources/MonicaLSP/`.
 4. **Phase 4 *(optional)* — `gorgon-tok` (Rust):** Port BPE + FIM/SPM packing and gate against the existing cross-platform byte-identity fixtures before retiring `swift/Sources/MonicaTokenizer/`.
+
+---
+
+## 6. Cross-Platform Tool, Skill & Search Provider Contracts (#496)
+
+The future Rust `gorgon-tools` and `gorgon-agent` crates MUST mirror the portable Python reference contracts in `src/data/tool_sources.py`, `src/data/chat_template.py`, `src/agent/search.py`, and `src/agent/runtime.py` identically across Linux, Windows, and macOS:
+
+1. **MCP Namespaced Tool Naming & Deferred Discovery**:
+   - External MCP tools use `mcp__<server>__<tool>` (`is_mcp_tool_name`, `validate_mcp_tool_name`, `parse_mcp_tool_name`, `format_mcp_tool_name`), with lowercase alphanumeric/underscore/hyphen segments and no extra `__` separators.
+   - At `MCP_DEFERRED_SERVER_THRESHOLD = 20` or more attached MCP servers, `select_mcp_tools` switches to deferred discovery by exposing `LIST_MCP_TOOLS_TOOL` (`list_mcp_tools`) and loading server schemas on demand.
+   - Schema validation failures return the structured recovery envelope from `format_schema_error_response` (`is_error`, `error_code`, `missing_parameters`, `expected_parameters`, `hint`).
+2. **Firecrawl-Style Web Extraction Schemas (`CODING_AGENT_TOOLS`)**:
+   - `SCRAPE_URL_TOOL` (`scrape_url`, `max_chars` default `12000`, max `24000`), `MAP_SITE_TOOL` (`map_site`, `limit` default `50`, max `200`), and `EXTRACT_STRUCTURED_TOOL` (`extract_structured`, required `url` + `schema`, `max_chars` default `12000`, max `24000`) sit alongside `web_search` and `fetch_web_page`.
+   - Every web ingress URL enforces HTTP/HTTPS (`^https?://`) and SSRF protection (blocking loopback, RFC 1918, link-local, and metadata hosts) before issuing requests.
+3. **`SKILL.md` Progressive Disclosure & No-Live-LSP Invariant**:
+   - System prompts render only compact `<skills>` metadata (`SKILLS_OPEN`/`SKILLS_CLOSE`, `render_skill_summary_block`) listing `name`, `description`, and `path`; agents load full `SKILL.md` instructions on demand via `view_file` and coordinate multi-step tasks with `update_plan`.
+   - Zero live-LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`) are registered in `CODING_AGENT_TOOLS` or the shipping Rust harness, preserving the `AGENTS.md` LSP-in-RLVR boundary.
+4. **Pluggable `SearchProvider` & Vertex AI Search / Gemini Agent Search**:
+   - `gorgon-tools` mirrors `SearchProvider` (`search(query, count) -> SearchResult` with optional `summary`), supporting `BraveSearchClient` (`brave`) and `GeminiAgentSearchClient` / `VertexAISearchClient` (`gemini_agent` / `vertex_ai`) selected via `GORGON_SEARCH_PROVIDER` (`create_search_provider`).
+   - Vertex AI Search targets Discovery Engine v1 REST (`global` or `{location}-discoveryengine.googleapis.com`) with `dataStores/{data_store_id}` or `engines/{engine_id}`, authenticating via injectable token provider, `GOOGLE_CLOUD_ACCESS_TOKEN` / `VERTEX_AI_SEARCH_ACCESS_TOKEN`, `VERTEX_AI_SEARCH_API_KEY`, or ADC, and injecting cleanly into `WorkspaceToolExecutor`, `AgentRuntime`, and `run_agent_loop`.
+

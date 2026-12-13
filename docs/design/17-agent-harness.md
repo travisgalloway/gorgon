@@ -406,3 +406,41 @@ For full-scale evaluation across hundreds of benchmark tasks with local models:
   - `a100`: NVIDIA A100-PCIE-80GB (80GB VRAM) at ~$1.89/hr (Secure). High memory bandwidth for concurrent large-context agent runs.
   - `h100`: NVIDIA H100-SXM-80GB (80GB VRAM) at ~$3.29/hr (Secure).
 - **Execution Safety Policy**: Autonomous subagents do not provision remote cloud GPU instances directly. The CLI provides `--cloud-spec` and `--dry-run` modes to output cloud compute parameters, runtime estimates, and launch commands for human review before deployment.
+
+---
+
+## 9. MCP, Firecrawl, `SKILL.md` Conventions & Pluggable Search Providers (#496)
+
+To keep Gorgon's tool-use data layer (`src/data/tool_sources.py`, `src/data/chat_template.py`) and agent runtime (`src/agent/search.py`, `src/agent/runtime.py`) aligned with modern multi-server agent conventions and enterprise Google Cloud search backends, the harness standardizes four contracts above the hardware seam.
+
+### 9.1 MCP Namespaced Tool Naming, Deferred Discovery & Schema-Error Recovery
+
+- **Namespaced identifiers (`src/data/tool_sources.py`)**: External MCP tools inside `<tools>` use the canonical `mcp__<server>__<tool>` format where `<server>` and `<tool>` are non-empty lowercase alphanumeric/underscore/hyphen segments without extra `__` separators. Helpers: `is_mcp_tool_name`, `validate_mcp_tool_name`, `parse_mcp_tool_name`, and `format_mcp_tool_name`.
+- **Deferred discovery at 20+ servers**: When `len(server_tools) >= MCP_DEFERRED_SERVER_THRESHOLD` (`20`), `select_mcp_tools(server_tools, loaded_servers=...)` (and `render_tool_system(..., mcp_server_tools=...)`) injects `LIST_MCP_TOOLS_TOOL` (`list_mcp_tools`, accepting optional `server` and `query` filters) and omits unrequested server tool schemas until loaded on demand. Below 20 servers, all MCP tool schemas are namespaced and inlined.
+- **Structured schema-error recovery**: `format_schema_error_response(call, tools)` returns a machine-readable error envelope (`is_error: true`, `error_code` in `{"invalid_call_format", "unknown_tool", "invalid_arguments", "missing_required_parameters"}`, `missing_parameters`, `expected_parameters`, and an actionable `hint`) so the model self-corrects invalid tool calls without wasting turns.
+
+### 9.2 Firecrawl-Style Web Extraction Schemas (`CODING_AGENT_TOOLS`)
+
+Alongside `WEB_SEARCH_TOOL` (`web_search`) and `FETCH_WEB_PAGE_TOOL` (`fetch_web_page`), `CODING_AGENT_TOOLS` registers three bounded extraction schemas:
+
+| Schema Constant | Tool Name | Required Args | Bounded Caps & SSRF Rules |
+|---|---|---|---|
+| `SCRAPE_URL_TOOL` | `scrape_url` | `url` | `url` matches `^https?://` (public hosts only; loopback/RFC 1918/link-local blocked); `formats` defaults to `["markdown"]`; `max_chars` default `12000`, max `24000`. |
+| `MAP_SITE_TOOL` | `map_site` | `url` | `url` matches `^https?://` (SSRF-validated); optional `search` keyword filter; `limit` default `50`, max `200`. |
+| `EXTRACT_STRUCTURED_TOOL` | `extract_structured` | `url`, `schema` | `url` matches `^https?://` (SSRF-validated); `schema` JSON-Schema object + optional `prompt`; `max_chars` default `12000`, max `24000`. |
+
+### 9.3 `SKILL.md` Progressive Disclosure & No-Live-LSP Invariant
+
+- **Compact `<skills>` summary block**: `SKILLS_OPEN` (`<skills>`), `SKILLS_CLOSE` (`</skills>`), and `render_skill_summary_block(skills)` emit only each skill's `name`, `description`, and `path` (e.g. `.agents/skills/<name>/SKILL.md`) — never inlining full `SKILL.md` bodies.
+- **On-demand loading & plan integration**: `render_tool_system(..., skills=...)` and ChatML `render(..., skills=...)` / `format_mode_messages(..., skills=...)` (`src/data/chat_template.py`) instruct the model to load full skill instructions on demand via `view_file` and track multi-step workflows via `update_plan`.
+- **No-live-LSP invariant (`AGENTS.md`)**: `CODING_AGENT_TOOLS` and chat/tool template exports strictly forbid live-LSP tool definitions (`tsserver`, `tsc`, `lsp_*`, `diagnostics`). `src/lsp/` remains exclusively on the Python/Linux RLVR reward verification path.
+
+### 9.4 Pluggable `SearchProvider` & Gemini Agent Search / Vertex AI Search
+
+- **Protocol (`src/agent/search.py`)**: `@runtime_checkable class SearchProvider(Protocol)` defines `search(self, query: str, count: int = DEFAULT_COUNT) -> SearchResult`. `SearchResult` carries an optional `summary: str | None = None` field; when `summary is None`, `to_json()` and `__str__()` preserve the exact JSON list output expected by `BraveSearchClient` callers.
+- **Providers & factory**:
+  - `BraveSearchClient` (default): Brave Search API (`BRAVE_SEARCH_API_KEY`).
+  - `GeminiAgentSearchClient` (alias `VertexAISearchClient`): Google Cloud Discovery Engine v1 `:search` REST API over pure stdlib `urllib.request` (zero mandatory cloud SDK dependency). Supports global (`https://discoveryengine.googleapis.com/v1/...`) and regional (`https://{location}-discoveryengine.googleapis.com/v1/...`) endpoints, `dataStores/{data_store_id}` or `engines/{engine_id}` targets, injectable `transport` and `token_provider`, credential precedence (`token_provider` → `GOOGLE_CLOUD_ACCESS_TOKEN` / `VERTEX_AI_SEARCH_ACCESS_TOKEN` → `VERTEX_AI_SEARCH_API_KEY` → optional lazy `google.auth` ADC), and `distill_vertex_search_response` (extracting `title`, `url`, capped `snippet`, and optional `summary.summaryText`).
+  - `create_search_provider(provider=None, **kwargs)` selects the provider from `GORGON_SEARCH_PROVIDER` (`brave` default, `gemini_agent`, or `vertex_ai`).
+- **Runtime injection (`src/agent/runtime.py`)**: `web_search(..., search_provider=...)`, `WorkspaceToolExecutor(..., search_provider=...)`, `AgentRuntime(..., search_provider=...)`, and `run_agent_loop(..., search_provider=...)` accept an injectable `SearchProvider`, forwarding `web_search` tool calls through the configured provider while recording standard `web_search` network telemetry events.
+

@@ -397,3 +397,499 @@ def test_web_search_helper_error():
     assert isinstance(output, str)
     assert output.startswith("Error:")
     assert "BRAVE_SEARCH_API_KEY is not set" in output
+
+
+# --------------------------------------------------------------------------- #
+# Pluggable SearchProvider & Gemini Agent Search / Vertex AI Search (#496)
+# --------------------------------------------------------------------------- #
+
+def test_search_provider_protocol_and_search_result_summary():
+    from src.agent import (
+        GeminiAgentSearchClient,
+        SearchProvider,
+        SearchResult,
+        VertexAISearchClient,
+    )
+
+    assert VertexAISearchClient is GeminiAgentSearchClient
+    assert isinstance(BraveSearchClient(api_key="k"), SearchProvider)
+    assert isinstance(GeminiAgentSearchClient(project_id="p", data_store_id="ds"), SearchProvider)
+
+    # Backward compatibility: summary=None serializes as JSON list
+    res_no_summary = SearchResult(records=[{"title": "T", "url": "https://a.test", "snippet": "S"}])
+    assert json.loads(res_no_summary.to_json()) == [{"title": "T", "url": "https://a.test", "snippet": "S"}]
+    assert json.loads(str(res_no_summary)) == [{"title": "T", "url": "https://a.test", "snippet": "S"}]
+
+    # With summary: serializes summary + results
+    res_summary = SearchResult(
+        records=[{"title": "T", "url": "https://a.test", "snippet": "S"}],
+        summary="Concise generative summary.",
+    )
+    parsed = json.loads(res_summary.to_json())
+    assert parsed["summary"] == "Concise generative summary."
+    assert parsed["results"] == [{"title": "T", "url": "https://a.test", "snippet": "S"}]
+    assert json.loads(str(res_summary)) == parsed
+
+
+def test_custom_search_provider_plugs_into_web_search():
+    from src.agent.search import SearchProvider, SearchResult
+
+    calls: list[tuple[str, int]] = []
+
+    class CustomProvider:
+        def search(self, query: str, count: int = 5) -> SearchResult:
+            calls.append((query, count))
+            return SearchResult(
+                records=[{"title": "Custom", "url": "https://custom.test", "snippet": f"Hit for {query}"}]
+            )
+
+    custom = CustomProvider()
+    assert isinstance(custom, SearchProvider)
+    with patch("src.agent.search.BraveSearchClient") as mock_brave:
+        out = web_search("gorgon moe", count=3, search_provider=custom)
+        mock_brave.assert_not_called()
+
+    assert calls == [("gorgon moe", 3)]
+    parsed = json.loads(out)
+    assert parsed[0]["title"] == "Custom"
+
+
+def test_vertex_endpoint_url_global_regional_and_validation(monkeypatch):
+    import pytest
+
+    from src.agent.search import GeminiAgentSearchClient
+
+    for env in (
+        "VERTEX_AI_SEARCH_PROJECT_ID",
+        "GOOGLE_CLOUD_PROJECT",
+        "VERTEX_AI_SEARCH_DATA_STORE_ID",
+        "VERTEX_AI_SEARCH_ENGINE_ID",
+        "VERTEX_AI_SEARCH_LOCATION",
+    ):
+        monkeypatch.delenv(env, raising=False)
+
+    # Global data store
+    c_global = GeminiAgentSearchClient(project_id="proj-1", location="global", data_store_id="ds-1")
+    assert c_global.build_endpoint_url() == (
+        "https://discoveryengine.googleapis.com/v1/projects/proj-1/locations/global"
+        "/collections/default_collection/dataStores/ds-1/servingConfigs/default_search:search"
+    )
+
+    # Regional engine
+    c_us = GeminiAgentSearchClient(project_id="proj-1", location="us", engine_id="eng-42")
+    assert c_us.build_endpoint_url() == (
+        "https://us-discoveryengine.googleapis.com/v1/projects/proj-1/locations/us"
+        "/collections/default_collection/engines/eng-42/servingConfigs/default_search:search"
+    )
+
+    c_eu = GeminiAgentSearchClient(project_id="proj-1", location="eu", data_store_id="ds-eu")
+    assert c_eu.build_endpoint_url().startswith("https://eu-discoveryengine.googleapis.com/v1/")
+
+    # Missing project_id or target identifier rejected cleanly without HTTP call
+    called = False
+
+    def fail_transport(_req, _timeout):
+        nonlocal called
+        called = True
+        return b"{}"
+
+    c_no_target = GeminiAgentSearchClient(project_id="proj-1", transport=fail_transport)
+    with pytest.raises(ValueError, match="data_store_id or engine_id"):
+        c_no_target.build_endpoint_url()
+    res_no_target = c_no_target.search("hello")
+    assert not res_no_target.is_success
+    assert "data_store_id or engine_id" in (res_no_target.error or "")
+    assert not called
+
+    c_no_proj = GeminiAgentSearchClient(data_store_id="ds-1", transport=fail_transport)
+    with pytest.raises(ValueError, match="project_id"):
+        c_no_proj.build_endpoint_url()
+    res_no_proj = c_no_proj.search("hello")
+    assert not res_no_proj.is_success
+    assert "project_id" in (res_no_proj.error or "")
+    assert not called
+
+
+def test_vertex_auth_resolution_token_provider_env_apikey_adc_and_missing(monkeypatch):
+    import sys
+    import types
+
+    from src.agent.search import GeminiAgentSearchClient
+
+    for env in (
+        "GOOGLE_CLOUD_ACCESS_TOKEN",
+        "VERTEX_AI_SEARCH_ACCESS_TOKEN",
+        "VERTEX_AI_SEARCH_API_KEY",
+    ):
+        monkeypatch.delenv(env, raising=False)
+
+    captured: list = []
+
+    def fake_transport(req, timeout):
+        captured.append((req, timeout))
+        return json.dumps({"results": []}).encode("utf-8")
+
+    # 1. Injectable token_provider
+    c1 = GeminiAgentSearchClient(
+        project_id="p",
+        data_store_id="ds",
+        token_provider=lambda: "injected-tok",
+        transport=fake_transport,
+    )
+    assert c1.search("q1").is_success
+    assert captured[-1][0].get_header("Authorization") == "Bearer injected-tok"
+
+    # 2. Env GOOGLE_CLOUD_ACCESS_TOKEN
+    monkeypatch.setenv("GOOGLE_CLOUD_ACCESS_TOKEN", "env-gcp-tok")
+    c2 = GeminiAgentSearchClient(project_id="p", data_store_id="ds", transport=fake_transport)
+    assert c2.search("q2").is_success
+    assert captured[-1][0].get_header("Authorization") == "Bearer env-gcp-tok"
+    monkeypatch.delenv("GOOGLE_CLOUD_ACCESS_TOKEN")
+
+    # 3. Env VERTEX_AI_SEARCH_API_KEY
+    monkeypatch.setenv("VERTEX_AI_SEARCH_API_KEY", "secret-api-key")
+    c3 = GeminiAgentSearchClient(project_id="p", data_store_id="ds", transport=fake_transport)
+    assert c3.search("q3").is_success
+    assert "key=secret-api-key" in captured[-1][0].full_url
+    assert captured[-1][0].get_header("Authorization") is None
+    monkeypatch.delenv("VERTEX_AI_SEARCH_API_KEY")
+
+    # 4. Optional lazy google.auth ADC
+    class FakeCreds:
+        valid = False
+        token = None
+
+        def refresh(self, _req):
+            self.valid = True
+            self.token = "adc-refreshed-tok"
+
+    fake_google = types.ModuleType("google")
+    fake_auth = types.ModuleType("google.auth")
+    fake_auth.default = lambda scopes=None: (FakeCreds(), "p")
+    fake_transport_mod = types.ModuleType("google.auth.transport")
+    fake_requests_mod = types.ModuleType("google.auth.transport.requests")
+    fake_requests_mod.Request = object
+    fake_google.auth = fake_auth
+    fake_auth.transport = fake_transport_mod
+    fake_transport_mod.requests = fake_requests_mod
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.auth", fake_auth)
+    monkeypatch.setitem(sys.modules, "google.auth.transport", fake_transport_mod)
+    monkeypatch.setitem(sys.modules, "google.auth.transport.requests", fake_requests_mod)
+
+    c4 = GeminiAgentSearchClient(project_id="p", data_store_id="ds", transport=fake_transport)
+    assert c4.search("q4").is_success
+    assert captured[-1][0].get_header("Authorization") == "Bearer adc-refreshed-tok"
+
+    # 5. Missing credentials returns structured error
+    monkeypatch.setattr("src.agent.search._resolve_adc_token", lambda: None)
+    c5 = GeminiAgentSearchClient(project_id="p", data_store_id="ds", transport=fake_transport)
+    res5 = c5.search("q5")
+    assert not res5.is_success
+    assert "credentials are not configured" in (res5.error or "")
+
+
+def test_distill_vertex_search_response_shapes_summary_and_caps():
+    from src.agent.search import distill_vertex_search_response
+
+    raw = {
+        "results": [
+            {
+                "document": {
+                    "name": "projects/p/documents/1",
+                    "derivedStructData": {
+                        "title": "<b>Vertex</b> Search Docs",
+                        "link": "https://cloud.google.com/search",
+                        "snippets": [{"snippet": "Use <b>Discovery Engine</b> &amp; REST."}],
+                    },
+                }
+            },
+            {
+                "document": {
+                    "derivedStructData": {
+                        "title": "Extractive Answer Doc",
+                        "link": "https://cloud.google.com/answers",
+                        "extractive_answers": [{"content": "Extracted answer body."}],
+                    }
+                }
+            },
+            {
+                "document": {
+                    "structData": {
+                        "title": "Struct Fallback",
+                        "url": "https://example.org/fallback",
+                        "description": "Word " * 100,
+                    }
+                }
+            },
+        ],
+        "summary": {
+            "summaryText": "Vertex AI Search supports <b>global</b> &amp; regional endpoints."
+        },
+    }
+
+    records, summary = distill_vertex_search_response(raw, count=3)
+    assert len(records) == 3
+    assert records[0] == {
+        "title": "Vertex Search Docs",
+        "url": "https://cloud.google.com/search",
+        "snippet": "Use Discovery Engine & REST.",
+    }
+    assert records[1]["snippet"] == "Extracted answer body."
+    assert len(records[2]["snippet"]) <= MAX_SNIPPET_CHARS
+    assert records[2]["snippet"].endswith("...")
+    assert summary == "Vertex AI Search supports global & regional endpoints."
+
+    # Count cap enforced
+    capped, _ = distill_vertex_search_response(raw, count=1)
+    assert len(capped) == 1
+
+
+def test_vertex_client_errors_timeout_and_caching():
+    from src.agent.search import GeminiAgentSearchClient
+
+    # Timeout
+    def timeout_transport(_req, _timeout):
+        raise TimeoutError("timed out")
+
+    c_to = GeminiAgentSearchClient(
+        project_id="p",
+        data_store_id="ds",
+        access_token="tok",
+        timeout_s=2.5,
+        transport=timeout_transport,
+    )
+    res_to = c_to.search("slow")
+    assert not res_to.is_success
+    assert "timed out after 2.5s" in (res_to.error or "")
+
+    # HTTP 403
+    def err_403_transport(_req, _timeout):
+        raise urllib.error.HTTPError(
+            url="https://discoveryengine.googleapis.com/v1/test",
+            code=403,
+            msg="Forbidden",
+            hdrs={},
+            fp=io.BytesIO(b""),
+        )
+
+    c_403 = GeminiAgentSearchClient(
+        project_id="p",
+        data_store_id="ds",
+        access_token="tok",
+        transport=err_403_transport,
+    )
+    res_403 = c_403.search("secret")
+    assert not res_403.is_success
+    assert "403" in (res_403.error or "")
+
+    # Caching + count cap in request body
+    calls = 0
+    seen_bodies: list[dict] = []
+
+    def ok_transport(req, _timeout):
+        nonlocal calls
+        calls += 1
+        seen_bodies.append(json.loads(req.data.decode("utf-8")))
+        return json.dumps({
+            "results": [
+                {
+                    "document": {
+                        "derivedStructData": {
+                            "title": "Doc 1",
+                            "link": "https://example.com/1",
+                            "htmlSnippet": "Snippet 1",
+                        }
+                    }
+                }
+            ],
+            "summary": {"summaryText": "Summary 1"},
+        }).encode("utf-8")
+
+    c_ok = GeminiAgentSearchClient(
+        project_id="p",
+        engine_id="eng",
+        access_token="tok",
+        transport=ok_transport,
+    )
+    r1 = c_ok.search("Gorgon Hybrid", count=50)
+    assert r1.is_success and not r1.cached
+    assert r1.summary == "Summary 1"
+    assert seen_bodies[0]["pageSize"] == 10  # clamped to MAX_COUNT
+    r2 = c_ok.search("gorgon hybrid", count=50)
+    assert r2.is_success and r2.cached and r2.summary == "Summary 1"
+    assert calls == 1
+
+
+def test_create_search_provider_factory(monkeypatch):
+    import pytest
+
+    from src.agent.search import GeminiAgentSearchClient, create_search_provider
+
+    monkeypatch.delenv("GORGON_SEARCH_PROVIDER", raising=False)
+    assert isinstance(create_search_provider(), BraveSearchClient)
+    assert isinstance(create_search_provider("brave"), BraveSearchClient)
+    assert isinstance(create_search_provider("gemini_agent"), GeminiAgentSearchClient)
+    assert isinstance(create_search_provider("vertex_ai"), GeminiAgentSearchClient)
+
+    monkeypatch.setenv("GORGON_SEARCH_PROVIDER", "gemini_agent")
+    assert isinstance(create_search_provider(), GeminiAgentSearchClient)
+
+    monkeypatch.setenv("GORGON_SEARCH_PROVIDER", "vertex_ai")
+    assert isinstance(create_search_provider(), GeminiAgentSearchClient)
+
+    with pytest.raises(ValueError, match="Unknown search provider"):
+        create_search_provider("unsupported_engine")
+
+
+def test_vertex_endpoint_url_rejects_ssrf_and_path_injection():
+    import pytest
+
+    from src.agent.search import GeminiAgentSearchClient
+
+    called = False
+
+    def fail_transport(_req, _timeout):
+        nonlocal called
+        called = True
+        return b"{}"
+
+    for bad_location in ("evil.com#", "us/../../x", "-us", "us-", "us?x=1", "us west"):
+        c = GeminiAgentSearchClient(
+            project_id="proj-1",
+            location=bad_location,
+            data_store_id="ds-1",
+            access_token="tok",
+            transport=fail_transport,
+        )
+        with pytest.raises(ValueError, match="location"):
+            c.build_endpoint_url()
+        res = c.search("hello")
+        assert res.is_success is False
+        assert res.records == []
+        assert "location" in (res.error or "")
+        assert not called
+
+    for bad_segment in ("../other", "proj/evil", "id?foo=1", "id#frag", "has space", ".", ".."):
+        c_proj = GeminiAgentSearchClient(
+            project_id=bad_segment,
+            data_store_id="ds-1",
+            access_token="tok",
+            transport=fail_transport,
+        )
+        with pytest.raises(ValueError, match="project_id"):
+            c_proj.build_endpoint_url()
+        res_proj = c_proj.search("hello")
+        assert res_proj.is_success is False
+        assert res_proj.records == []
+        assert not called
+
+        c_ds = GeminiAgentSearchClient(
+            project_id="proj-1",
+            data_store_id=bad_segment,
+            access_token="tok",
+            transport=fail_transport,
+        )
+        with pytest.raises(ValueError, match="data_store_id"):
+            c_ds.build_endpoint_url()
+        res_ds = c_ds.search("hello")
+        assert res_ds.is_success is False
+        assert res_ds.records == []
+        assert not called
+
+
+def test_vertex_token_provider_exception_and_secret_redaction():
+    from src.agent.search import GeminiAgentSearchClient
+
+    secret_key = "AIzaSySuperSecretKey12345"
+
+    # 1. token_provider raises an exception containing sensitive token/key text
+    def failing_provider():
+        raise RuntimeError(f"ADC refresh failed for https://auth.example?key={secret_key}")
+
+    c_tok_err = GeminiAgentSearchClient(
+        project_id="proj-1",
+        data_store_id="ds-1",
+        token_provider=failing_provider,
+    )
+    res_tok_err = c_tok_err.search("query")
+    assert res_tok_err.is_success is False
+    assert res_tok_err.records == []
+    assert "[REDACTED]" in (res_tok_err.error or "")
+    assert secret_key not in (res_tok_err.error or "")
+
+    # 2. URLError containing API key in error string is redacted
+    def url_err_transport(_req, _timeout):
+        raise urllib.error.URLError(
+            f"Connection failed to https://discoveryengine.googleapis.com/v1/x:search?key={secret_key}"
+        )
+
+    c_url_err = GeminiAgentSearchClient(
+        project_id="proj-1",
+        data_store_id="ds-1",
+        api_key=secret_key,
+        transport=url_err_transport,
+    )
+    res_url_err = c_url_err.search("query")
+    assert res_url_err.is_success is False
+    assert "[REDACTED]" in (res_url_err.error or "")
+    assert secret_key not in (res_url_err.error or "")
+
+    # 3. HTTPError (500) whose reason echoes the API key is redacted
+    def http_err_transport(_req, _timeout):
+        raise urllib.error.HTTPError(
+            url=f"https://discoveryengine.googleapis.com/v1/x:search?key={secret_key}",
+            code=500,
+            msg=f"Upstream failure for key={secret_key}",
+            hdrs={},
+            fp=io.BytesIO(b""),
+        )
+
+    c_http_err = GeminiAgentSearchClient(
+        project_id="proj-1",
+        data_store_id="ds-1",
+        api_key=secret_key,
+        transport=http_err_transport,
+    )
+    res_http_err = c_http_err.search("query")
+    assert res_http_err.is_success is False
+    assert "[REDACTED]" in (res_http_err.error or "")
+    assert secret_key not in (res_http_err.error or "")
+
+
+def test_distill_vertex_search_response_non_string_fields():
+    from src.agent.search import distill_vertex_search_response
+
+    raw = {
+        "results": [
+            {
+                "document": {
+                    "derivedStructData": {
+                        "title": 404,
+                        "link": "https://example.com/non-str",
+                        "snippets": [{"snippet": ["part1", "part2"]}],
+                    }
+                }
+            },
+            {
+                "document": {
+                    "structData": {
+                        "title": ["Structured", "Title"],
+                        "url": "https://example.com/struct",
+                        "description": 12345,
+                    }
+                }
+            },
+        ],
+        "summary": {"summaryText": 999},
+    }
+
+    records, summary = distill_vertex_search_response(raw, count=5)
+    assert len(records) == 2
+    assert records[0]["title"] == "404"
+    assert records[0]["snippet"] == "['part1', 'part2']"
+    assert records[1]["title"] == "['Structured', 'Title']"
+    assert records[1]["snippet"] == "12345"
+    assert summary == "999"
+
+

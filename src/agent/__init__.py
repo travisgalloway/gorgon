@@ -46,7 +46,16 @@ from .safety import (
     resolve_safe_workspace_path,
     run_file_diagnostics,
 )
-from .search import BraveSearchClient, SearchResult, web_search
+from .search import (
+    BraveSearchClient,
+    GeminiAgentSearchClient,
+    SearchProvider,
+    SearchResult,
+    VertexAISearchClient,
+    create_search_provider,
+    distill_vertex_search_response,
+    web_search,
+)
 
 __all__ = [
     "AgentRunResult",
@@ -64,18 +73,23 @@ __all__ = [
     "FetchResult",
     "FileReadRecord",
     "FileReadRegistry",
+    "GeminiAgentSearchClient",
     "InMemoryTrajectoryLogger",
     "JsonlTrajectoryLogger",
     "PageFetcherClient",
     "PlanItem",
     "PlanManager",
     "PlanningPolicy",
+    "SearchProvider",
     "SearchResult",
     "TaskExecutionResult",
     "ToolCall",
     "ToolObservation",
     "TrajectoryTelemetry",
+    "VertexAISearchClient",
     "WorkspaceToolExecutor",
+    "create_search_provider",
+    "distill_vertex_search_response",
     "estimate_tokens",
     "fetch_web_page",
     "format_diagnostic_summary",

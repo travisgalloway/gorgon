@@ -52,7 +52,7 @@ from .safety import (
     resolve_safe_workspace_path,
     run_file_diagnostics,
 )
-from .search import web_search
+from .search import SearchProvider, web_search
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Monica, an autonomous coding agent. Solve the user's task by exploring the codebase, "
@@ -485,6 +485,7 @@ class WorkspaceToolExecutor:
         ts_lsp_service: Any | None = None,
         plan_manager: PlanManager | None = None,
         sandbox: Any | None = None,
+        search_provider: SearchProvider | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_dir or os.getcwd()).resolve()
         self.timeout_s = float(timeout_s)
@@ -495,6 +496,7 @@ class WorkspaceToolExecutor:
         self.diagnostic_provider = diagnostic_provider
         self.ts_lsp_service = ts_lsp_service
         self.plan_manager = plan_manager
+        self.search_provider = search_provider
         if isinstance(sandbox, str):
             from src.runtime.sandbox import create_sandbox
 
@@ -841,9 +843,11 @@ class WorkspaceToolExecutor:
             return {"error": f"find_files failed: {e}", "is_error": True}
 
     def web_search(self, query: str, count: int = 5) -> str:
-        """Execute web search discovery query (#366, #368)."""
+        """Execute web search discovery query (#366, #368, #496)."""
         if not self.enable_web_tools:
             return "Error: Web tools are disabled in this executor."
+        if self.search_provider is not None:
+            return web_search(query=query, count=count, search_provider=self.search_provider)
         return web_search(query=query, count=count)
 
     def fetch_web_page(self, url: str) -> str:
@@ -1027,8 +1031,10 @@ class AgentRuntime:
         plan_manager: PlanManager | None = None,
         planning_policy: str | PlanningPolicy | None = None,
         sandbox: Any | None = None,
+        search_provider: SearchProvider | None = None,
     ) -> None:
         self.lm = lm
+        self.search_provider = search_provider
         raw_tools = list(tools) if tools is not None else list(CODING_AGENT_TOOLS)
         seen_tool_names = set()
         deduped_tools = []
@@ -1043,10 +1049,17 @@ class AgentRuntime:
         self.workspace_dir = workspace_dir
         if tool_executor is not None:
             self.tool_executor = tool_executor
+            if (
+                search_provider is not None
+                and hasattr(self.tool_executor, "search_provider")
+                and self.tool_executor.search_provider is None
+            ):
+                self.tool_executor.search_provider = search_provider
         else:
             self.tool_executor = WorkspaceToolExecutor(
                 workspace_dir=workspace_dir,
                 sandbox=sandbox,
+                search_provider=search_provider,
             )
 
         self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
@@ -1587,6 +1600,7 @@ def run_agent_loop(
     plan_manager: PlanManager | None = None,
     planning_policy: str | PlanningPolicy | None = None,
     sandbox: Any | None = None,
+    search_provider: SearchProvider | None = None,
 ) -> AgentRunResult:
     """Convenience functional wrapper around AgentRuntime."""
     runtime = AgentRuntime(
@@ -1605,5 +1619,6 @@ def run_agent_loop(
         plan_manager=plan_manager,
         planning_policy=planning_policy,
         sandbox=sandbox,
+        search_provider=search_provider,
     )
     return runtime.run(task)
