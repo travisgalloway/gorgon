@@ -42,6 +42,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-13 | A person can pack repository context by import-graph topological sort | done | n/a | n/a | done | Shipped | #359 | design/13 |
 | DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | done | n/a | n/a | n/a | Shipped | #469 | design/08 |
 | DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with line-level structural fallback and shard manifest provenance | done | n/a | n/a | n/a | Shipped | #490 | design/24 |
+| DATA-16 | A person can generate, verify, and ingest clean-license multi-lab OpenRouter synthetic Agent Skills (`SKILL.md`) and Firecrawl/web-search research-to-code SFT trajectories with hard budget caps and auditable provenance | done | n/a | n/a | n/a | Shipped | #495 | design/11, design/17 |
 
 ## Native tokenizer (`swift/`)
 

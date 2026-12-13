@@ -63,6 +63,7 @@ PORTABLE_MODULES = [
     "src.data.reasoning_sft",
     "src.data.tool_sources",
     "src.data.tool_sft",
+    "src.data.synthetic_sft",
     "src.agent",
     "src.agent.fetcher",
     "src.agent.search",
