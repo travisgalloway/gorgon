@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
 import re
+from pathlib import Path
 from typing import Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .corpus_registry import assert_dataset_allowed
@@ -58,6 +60,8 @@ SOURCE_LICENSES = {
     "nemotron_agentic_v1": "cc-by-4.0",
     "nemotron_swe_v1": "cc-by-4.0",
     "open_swe_traces": "cc-by-4.0",
+    "synthetic_skills_sft": "apache-2.0",
+    "synthetic_firecrawl_sft": "apache-2.0",
 }
 
 
@@ -1479,6 +1483,35 @@ def coding_agent_tool_records(max_examples: Optional[int] = None) -> Iterator[di
         yield r
 
 
+def load_synthetic_sft(
+    path: Optional[str | Path] = None,
+    *,
+    track: Optional[str] = None,
+    max_examples: Optional[int] = None,
+) -> Iterator[dict]:
+    """Stream verified synthetic Agent Skills / Firecrawl SFT rows from a local JSONL file (#495).
+
+    If `path` is omitted, looks up `GORGON_SYNTHETIC_SKILLS_SFT` (when `track == 'skills'`),
+    `GORGON_SYNTHETIC_FIRECRAWL_SFT` (when `track == 'firecrawl'`), or `GORGON_SYNTHETIC_SFT_PATH`.
+    """
+    from .synthetic_sft import load_synthetic_jsonl
+
+    resolved = path
+    if resolved is None:
+        if track == "skills":
+            resolved = os.environ.get("GORGON_SYNTHETIC_SKILLS_SFT") or os.environ.get("GORGON_SYNTHETIC_SFT_PATH")
+        elif track == "firecrawl":
+            resolved = os.environ.get("GORGON_SYNTHETIC_FIRECRAWL_SFT") or os.environ.get("GORGON_SYNTHETIC_SFT_PATH")
+        else:
+            resolved = os.environ.get("GORGON_SYNTHETIC_SFT_PATH")
+    if not resolved:
+        raise ValueError(
+            f"No JSONL path configured for synthetic SFT track={track!r}. "
+            "Pass path=... or set GORGON_SYNTHETIC_SKILLS_SFT / GORGON_SYNTHETIC_FIRECRAWL_SFT / GORGON_SYNTHETIC_SFT_PATH."
+        )
+    yield from load_synthetic_jsonl(resolved, track=track, max_examples=max_examples)
+
+
 # --------------------------------------------------------------------------- #
 # Aggregator
 # --------------------------------------------------------------------------- #
@@ -1493,6 +1526,8 @@ _LOADERS = {
     "nemotron_agentic_v1": lambda n: load_nemotron_agentic_v1(max_examples=n),
     "nemotron_swe_v1": lambda n: load_nemotron_swe_v1(max_examples=n),
     "open_swe_traces": lambda n: load_open_swe_traces(max_examples=n),
+    "synthetic_skills_sft": lambda n: load_synthetic_sft(track="skills", max_examples=n),
+    "synthetic_firecrawl_sft": lambda n: load_synthetic_sft(track="firecrawl", max_examples=n),
 }
 # NOTE: BFCL is eval-only (shared/eval/), intentionally NOT a loader here.
 

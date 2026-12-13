@@ -55,9 +55,12 @@ def _valid_rows(rows: Iterable[dict]) -> List[dict]:
         if not messages or messages[-1].get("role") != "assistant" \
                 or not (messages[-1].get("content") or "").strip():
             continue
-        out.append({"messages": [dict(m) for m in messages],
-                    "source": rec.get("source", "unknown"),
-                    "license": rec.get("license", "unknown")})
+        row_out = {"messages": [dict(m) for m in messages],
+                   "source": rec.get("source", "unknown"),
+                   "license": rec.get("license", "unknown")}
+        if isinstance(rec.get("provenance"), dict):
+            row_out["provenance"] = dict(rec["provenance"])
+        out.append(row_out)
     return out
 
 
