@@ -4,8 +4,10 @@ Hermetic — no network, no model. The OASST1 ranking pairs, SHP mapping, and on
 pair construction are the contract; verified end to end through `build_dpo_records`.
 """
 
-from src.data.dpo_sources import (SOURCE_LICENSES, build_oasst1_prefs, pairs_from_scored,
-                                  shp_to_pref)
+import pytest
+
+from src.data.dpo_sources import (SOURCE_LICENSES, build_oasst1_prefs, iter_clean_dpo,
+                                  pairs_from_scored, shp_to_pref)
 from src.data.dpo_data import build_dpo_records
 from src.data.tokenize import ByteTokenizer
 
@@ -75,3 +77,35 @@ def test_prefs_feed_build_dpo_records():
 
 def test_source_licenses_present():
     assert set(SOURCE_LICENSES) >= {"oasst1", "shp", "onpolicy"}
+
+
+def test_iter_clean_dpo_rejects_hard_excluded_datasets():
+    for blocked in (
+        "allenai/llama-3.1-tulu-3-8b-preference-mixture",
+        "HuggingFaceH4/ultrachat_200k",
+        "SWE-bench/SWE-smith-trajectories",
+    ):
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(iter_clean_dpo([blocked]))
+
+
+def test_dpo_sources_main_defaults_tokenizer_to_m12(monkeypatch, tmp_path):
+    from src.data import dpo_sources
+
+    seen = {}
+
+    def fake_load_tokenizer(tokenizer, model_id, byte_fallback):
+        seen["tokenizer"] = tokenizer
+        seen["model_id"] = model_id
+        seen["byte_fallback"] = byte_fallback
+        return ByteTokenizer()
+
+    def fake_iter_clean_dpo(sources, max_per_source=None):
+        yield pairs_from_scored("Q?", [("bad answer", 0.1), ("good answer", 0.9)])
+
+    monkeypatch.setattr(dpo_sources, "_load_tokenizer", fake_load_tokenizer)
+    monkeypatch.setattr(dpo_sources, "iter_clean_dpo", fake_iter_clean_dpo)
+    out_path = tmp_path / "dpo.jsonl"
+    dpo_sources.main(["--sources", "oasst1", "--out", str(out_path)])
+    assert seen == {"tokenizer": "m12", "model_id": None, "byte_fallback": False}
+    assert out_path.exists() and out_path.stat().st_size > 0

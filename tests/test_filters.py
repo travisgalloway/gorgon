@@ -159,19 +159,43 @@ def test_build_corpus_with_filters_drops_planted_bad_doc(tmp_path):
 def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
     from src.data.corpus_registry import (
         BASE_PRETRAIN_BLEND,
+        FORBIDDEN_DATASETS,
         HARD_EXCLUDED_DATASETS,
+        UPSTREAM_OFFICIAL_DOCS,
+        UPSTREAM_OFFICIAL_DOCS_LICENSES,
         WSD_ANNEAL_BLEND,
         assert_dataset_allowed,
+        check_dataset_exclusion,
         validate_blend_specs,
     )
+
+    assert FORBIDDEN_DATASETS is HARD_EXCLUDED_DATASETS
 
     for ds in HARD_EXCLUDED_DATASETS:
         with pytest.raises(ValueError, match="hard-excluded"):
             assert_dataset_allowed(ds)
 
+    # Commercial-model-distilled datasets and aliases are hard-excluded.
+    for commercial in (
+        "HuggingFaceH4/ultrachat_200k",
+        "ultrachat_200k",
+        "ultrachat",
+        "glaiveai/glaive-function-calling-v2",
+        "glaive-function-calling-v2",
+        "glaive",
+        "org/custom-ultrachat_200k-mirror",
+        "org/glaive-function-calling-v2-subset",
+    ):
+        hit = check_dataset_exclusion(commercial)
+        assert hit is not None and hit[0] == "commercial_distilled"
+        with pytest.raises(ValueError, match="commercial_distilled"):
+            assert_dataset_allowed(commercial)
+
     for approved in (
         "HuggingFaceTB/stack-edu",
         "nvidia/OpenCodeInstruct",
+        "nvidia/When2Call",
+        "nvidia/Nemotron-Post-Training-Dataset-v2",
         "open-thoughts/OpenThoughts3-1.2M",
         "agentica-org/DeepCoder-Preview-Dataset",
     ):
@@ -179,6 +203,28 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
 
     validate_blend_specs(BASE_PRETRAIN_BLEND)
     validate_blend_specs(WSD_ANNEAL_BLEND)
+
+    # Versioned dolma3_mix-6T-1025 and per-source official-docs licensing in blends.
+    base_by_name = {s.name: s for s in BASE_PRETRAIN_BLEND}
+    assert base_by_name["dolma3"].dataset == "allenai/dolma3_mix-6T-1025"
+    assert base_by_name["official-docs"].license == "per-source"
+
+    anneal_by_name = {s.name: s for s in WSD_ANNEAL_BLEND}
+    assert anneal_by_name["official-docs-anneal"].license == "per-source"
+    smoltalk2_spec = anneal_by_name["smoltalk2-qwen"]
+    assert smoltalk2_spec.subset == "SFT"
+    assert smoltalk2_spec.split == "smoltalk-everyday-convs-reasoning-Qwen3-32B"
+
+    # Accurate per-source licenses for upstream official docs.
+    assert UPSTREAM_OFFICIAL_DOCS_LICENSES == {
+        "typescript-website": "cc-by-4.0",
+        "mdn-content": "cc-by-sa-4.0",
+        "rust-book": "mit-or-apache-2.0",
+        "kubernetes-website": "cc-by-4.0",
+        "python-docs": "psfl",
+        "rfcs": "ietf-trust",
+    }
+    assert len(UPSTREAM_OFFICIAL_DOCS) == len(UPSTREAM_OFFICIAL_DOCS_LICENSES)
 
 
 def test_scrub_secrets_redacts_ips_jwts_and_sk_keys():

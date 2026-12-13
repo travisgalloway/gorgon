@@ -4,6 +4,8 @@ Offline via ByteTokenizer + handauthored_tool_records (no network, no backend)."
 
 import json
 import random
+import sys
+import types
 
 import pytest
 
@@ -13,13 +15,14 @@ from src.data.sft_loader import SFTLoader
 from src.data.tokenize import ByteTokenizer
 from src.data.tool_sft import _valid_rows, build_tool_sft
 from src.data.tool_sources import (
+    SOURCE_LICENSES,
     TOOL_CALL_OPEN,
     TOOL_RESPONSE_OPEN,
     build_abstention_messages,
     build_tool_messages,
-    glaive_row_to_messages,
     handauthored_tool_records,
     iter_tool_sft,
+    load_when2call,
     sample_distractors,
     toolace_row_to_messages,
     validate_call_against_tools,
@@ -239,22 +242,6 @@ def test_row_mappers_offline():
     })
     assert w2c is not None and TOOL_CALL_OPEN not in w2c["messages"][-1]["content"]
 
-    # glaive: minimal synthetic row with a FUNCTION CALL turn.
-    glaive_row = {
-        "system": '[{"name": "get_weather", "description": "Get weather", "parameters": {}}]',
-        "chat": (
-            "USER: What is the weather in Paris?\n"
-            'FUNCTION CALL: {"name": "get_weather", "arguments": {"city": "Paris"}}\n'
-            "ASSISTANT: It is sunny in Paris."
-        ),
-    }
-    grec = glaive_row_to_messages(glaive_row)
-    assert grec is not None
-    assert grec["source"] == "glaive"
-    # The final assistant turn has a non-empty response
-    assert grec["messages"][-1]["role"] == "assistant"
-    assert grec["messages"][-1]["content"].strip()
-
     # toolace: minimal synthetic multi-turn row with tool call JSON in assistant turn.
     toolace_row = {
         "tools": json.dumps([{"name": "search", "parameters": {}}]),
@@ -303,6 +290,35 @@ def test_validate_call_against_tools_unknown_name():
 def test_iter_tool_sft_unknown_source_raises():
     with pytest.raises(ValueError):
         list(iter_tool_sft(["bfcl"]))   # BFCL is eval-only, not a loader
+
+
+def test_tool_sources_exclude_glaive_and_claude_contaminated():
+    assert "glaive" not in SOURCE_LICENSES
+    for blocked in ("glaive", "glaiveai/glaive-function-calling-v2"):
+        with pytest.raises(ValueError, match="commercial_distilled"):
+            list(iter_tool_sft([blocked]))
+    for contaminated in ("SWE-bench/SWE-smith-trajectories", "SWE-Gym/SWE-Gym-trajectories"):
+        with pytest.raises(ValueError, match="claude_contaminated"):
+            list(iter_tool_sft([contaminated]))
+
+
+def test_load_when2call_uses_nvidia_repo_id(monkeypatch):
+    calls = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        return [{
+            "query": "What is 2+2?",
+            "tools": [{"name": "get_weather", "parameters": {}}],
+            "response": "2+2 is 4, no tool needed.",
+        }]
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=fake_load_dataset))
+    recs = list(load_when2call(max_examples=1))
+    assert len(recs) == 1
+    assert recs[0]["source"] == "when2call" and recs[0]["license"] == "cc-by-4.0"
+    assert calls[0][0] == ("nvidia/When2Call",)
+    assert calls[0][1]["streaming"] is True
 
 
 # --------------------------------------------------------------------------- #

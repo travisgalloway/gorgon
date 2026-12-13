@@ -277,7 +277,7 @@ When an edit or overwrite targets an unread existing file, the tool handler reje
 
 Upon writing or editing a file on disk, `WorkspaceToolExecutor` automatically invokes fast static analysis:
 - **Python (`.py`, `.pyi`)**: Executes `ruff check --output-format=json --stdin-filename <path> -` over stdin. If `ruff` is unavailable, falls back to `pyflakes` or `ast.parse` syntax checking. Syntax errors and linter issues are parsed into structured items (`line`, `column`, `message`, `code`, `severity`, `source`).
-- **TypeScript / JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`)**: Dispatches to `TsLspService` (or custom diagnostic providers), invoking `service.update(path, content)` and querying `service.diagnostics(path)`.
+- **TypeScript / JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`)**: Dispatches only to optional lightweight/custom diagnostic providers when configured; **LSP (`src/lsp/`, `tsserver`, `tsc`, `prettier`, `opengrep`) is strictly restricted to Python/Linux RLVR reward verification per `AGENTS.md` and is never invoked in live user-facing inference or the cross-platform Rust harness**.
 - **JSON (`.json`)**: Validates JSON syntax via standard library `json.loads`.
 - Findings are attached to the tool observation payload in `diagnostics` and summarized in `message`.
 
@@ -380,7 +380,7 @@ Milestone 12 tracks the operational execution runs of the autonomous ReAct codin
 Stage 1 tests the agent harness under operational stress in isolated sandbox workspaces:
 1. **Anti-Spin Circuit Breakers (#349)**: Monitors consecutive identical tool calls or failures. Injects corrective redirection warnings at 5 repeats and terminates execution early at 8 repeats (`status="circuit_breaker_tripped"`) without wasting the max turn budget.
 2. **Staged Context Compaction (#350)**: Applies rule-based soft elision to bulky middle observations at 60% usable context, and hard LLM summarization at 85% usable context. Preamble and the most recent turns are strictly preserved verbatim without context window blowup.
-3. **Post-Edit Diagnostic Feedback & Safety Gates (#351)**: Attaches immediate AST/LSP syntax diagnostics directly to file mutation tool observations. Rejects edits to unread files under read-before-write safety, and catches path traversal jailbreaks.
+3. **Post-Edit Diagnostic Feedback & Safety Gates (#351)**: Attaches immediate lightweight AST/linter syntax diagnostics directly to file mutation tool observations (without invoking live LSP — LSP runs strictly in Python/Linux RLVR verification per `AGENTS.md`). Rejects edits to unread files under read-before-write safety, and catches path traversal jailbreaks.
 4. **Out-of-History Plan Injection (#352)**: Maintains structured plans in external state, injecting active checklist blocks into prompt conditioning without accumulating noisy conversational turns. Triggers clean exit gate upon checklist completion.
 5. **Native Web Search & Page Fetch (#366-#368)**: Enforces compact search result schemas (<400 tokens), blocks loopback and RFC 1918 addresses via SSRF defense, and caps page fetch content at 12,000 characters.
 

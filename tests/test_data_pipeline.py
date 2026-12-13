@@ -241,11 +241,13 @@ def test_2026_rlvr_sources_and_docker_only_swe_task_extraction():
     with pytest.raises(ValueError, match="forbidden trajectory fields"):
         list(load_swe_smith_tasks(rows=[raw_swe], strict_reject_trajectories=True))
 
-    # Hard-excluded trajectory datasets must be rejected immediately.
+    # Hard-excluded trajectory & commercial-distilled datasets must be rejected immediately.
     with pytest.raises(ValueError, match="hard-excluded"):
         list(iter_rlvr_sources(["SWE-bench/SWE-smith-trajectories"]))
     with pytest.raises(ValueError, match="hard-excluded"):
         list(iter_rlvr_sources(["SWE-Gym"]))
+    with pytest.raises(ValueError, match="commercial_distilled"):
+        list(iter_rlvr_sources(["HuggingFaceH4/ultrachat_200k"]))
 
 
 def test_e2e_sample_base_and_anneal_with_real_decontam_blocklist(tmp_path):

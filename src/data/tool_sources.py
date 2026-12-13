@@ -11,8 +11,7 @@ Primary sources:
   abstention, and multi-turn ReAct)
 - `xlam` — Salesforce/xlam-function-calling-60k (CC-BY-4.0)
 - `toolace` — Team-ACE/ToolACE (Apache-2.0)
-- `when2call` — the restraint/abstention source (CC-BY-4.0)
-- `glaive` — glaiveai/glaive-function-calling-v2 (flagged: partly GPT-distilled)
+- `when2call` — nvidia/When2Call restraint/abstention source (CC-BY-4.0)
 
 BFCL is eval-only (shared/eval/), intentionally absent from _LOADERS.
 
@@ -31,14 +30,14 @@ import json
 import random
 from typing import Iterable, Iterator, List, Optional, Sequence, Set
 
+from .corpus_registry import assert_dataset_allowed
+
 TOOL_CALL_OPEN, TOOL_CALL_CLOSE = "<tool_call>", "</tool_call>"
 TOOL_RESPONSE_OPEN, TOOL_RESPONSE_CLOSE = "<tool_response>", "</tool_response>"
 TOOLS_OPEN, TOOLS_CLOSE = "<tools>", "</tools>"
 
 # Source -> license. Design-time best-effort; reconcile against dataset cards before a real run.
-# Glaive is partly GPT-distilled (conflicts with the no-commercial-distillation stance) -> flagged.
 SOURCE_LICENSES = {
-    "glaive": "apache-2.0-flagged-distilled",
     "xlam": "cc-by-4.0",
     "toolace": "apache-2.0",
     "when2call": "cc-by-4.0",
@@ -351,89 +350,6 @@ def build_abstention_messages(tools: List[dict], user: str, response: str, *,
 # Row mappers (pure, network-free, unit-tested) + lazy HF loaders
 # --------------------------------------------------------------------------- #
 
-def glaive_row_to_messages(row: dict, source: str = "glaive") -> Optional[dict]:
-    """glaiveai/glaive-function-calling-v2: parse the 'system' tool-schema block + the 'chat'
-    transcript, mapping FUNCTION CALL turns -> assistant <tool_call>, FUNCTION RESPONSE turns ->
-    user <tool_response>. Returns None on malformed rows (drop, never corrupt)."""
-    try:
-        system_text = (row.get("system") or "").strip()
-        chat_text = (row.get("chat") or "").strip()
-        if not chat_text:
-            return None
-
-        # Parse tools from the system field (after "SYSTEM: " prefix if present)
-        tools: List[dict] = []
-        if system_text:
-            # Try to extract a JSON array of tool definitions
-            start = system_text.find("[")
-            end = system_text.rfind("]")
-            if start != -1 and end != -1 and end > start:
-                try:
-                    tools = json.loads(system_text[start:end + 1])
-                except (json.JSONDecodeError, ValueError):
-                    tools = []
-
-        # Parse the chat transcript: lines alternate between USER/ASSISTANT/FUNCTION CALL/etc.
-        messages: List[dict] = []
-        if tools:
-            messages.append({"role": "system",
-                              "content": render_tool_system(tools)})
-
-        # Simple line-by-line parse of the glaive chat format
-        current_role: Optional[str] = None
-        current_lines: List[str] = []
-
-        def flush():
-            nonlocal current_role, current_lines
-            if current_role and current_lines:
-                content = "\n".join(current_lines).strip()
-                if content:
-                    messages.append({"role": current_role, "content": content})
-            current_role = None
-            current_lines = []
-
-        for line in chat_text.splitlines():
-            if line.startswith("USER:"):
-                flush()
-                current_role = "user"
-                current_lines = [line[5:].strip()]
-            elif line.startswith("ASSISTANT:"):
-                flush()
-                current_role = "assistant"
-                current_lines = [line[10:].strip()]
-            elif line.startswith("FUNCTION CALL:") or line.startswith("FUNCTION_CALL:"):
-                # Tool call from the assistant
-                flush()
-                current_role = "assistant"
-                raw = line.split(":", 1)[1].strip()
-                try:
-                    call_data = json.loads(raw)
-                    formatted = format_tool_call([call_data]) if isinstance(call_data, dict) else raw
-                except (json.JSONDecodeError, ValueError):
-                    formatted = raw
-                current_lines = [formatted]
-            elif line.startswith("FUNCTION RESPONSE:") or line.startswith("FUNCTION_RESPONSE:"):
-                flush()
-                current_role = "user"
-                raw = line.split(":", 1)[1].strip()
-                current_lines = [f"{TOOL_RESPONSE_OPEN}\n{raw}\n{TOOL_RESPONSE_CLOSE}"]
-            else:
-                if current_role:
-                    current_lines.append(line)
-        flush()
-
-        # Validate: must end in assistant, have at least user+assistant
-        if not messages or messages[-1]["role"] != "assistant":
-            return None
-        has_user = any(m["role"] == "user" for m in messages)
-        if not has_user:
-            return None
-
-        return _tag(messages, source)
-    except Exception:
-        return None
-
-
 def xlam_row_to_messages(row: dict, source: str = "xlam") -> Optional[dict]:
     """Salesforce/xlam-function-calling-60k: rows carry {query, tools, answers}. tools -> system
     <tools>; query -> user; answers (list of {name, arguments}) -> one assistant turn via
@@ -555,27 +471,13 @@ def when2call_row_to_messages(row: dict, source: str = "when2call") -> Optional[
         return None
 
 
-def load_glaive(split: str = "train", max_examples: Optional[int] = None) -> Iterator[dict]:
-    """Stream glaiveai/glaive-function-calling-v2 and map rows to tagged tool rows (lazy datasets)."""
-    from datasets import load_dataset  # pragma: no cover - network/optional extra
-
-    ds = load_dataset("glaiveai/glaive-function-calling-v2", split=split, streaming=True)
-    n = 0
-    for row in ds:
-        rec = glaive_row_to_messages(row, source="glaive")
-        if rec is None:
-            continue
-        yield rec
-        n += 1
-        if max_examples is not None and n >= max_examples:
-            break
-
-
 def load_xlam(split: str = "train", max_examples: Optional[int] = None) -> Iterator[dict]:
     """Stream Salesforce/xlam-function-calling-60k and map rows to tagged tool rows (lazy datasets)."""
+    dataset = "Salesforce/xlam-function-calling-60k"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    ds = load_dataset("Salesforce/xlam-function-calling-60k", split=split, streaming=True)
+    ds = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for row in ds:
         rec = xlam_row_to_messages(row, source="xlam")
@@ -589,9 +491,11 @@ def load_xlam(split: str = "train", max_examples: Optional[int] = None) -> Itera
 
 def load_toolace(split: str = "train", max_examples: Optional[int] = None) -> Iterator[dict]:
     """Stream Team-ACE/ToolACE and map rows to tagged tool rows (lazy datasets)."""
+    dataset = "Team-ACE/ToolACE"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    ds = load_dataset("Team-ACE/ToolACE", split=split, streaming=True)
+    ds = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for row in ds:
         rec = toolace_row_to_messages(row, source="toolace")
@@ -604,10 +508,12 @@ def load_toolace(split: str = "train", max_examples: Optional[int] = None) -> It
 
 
 def load_when2call(split: str = "train", max_examples: Optional[int] = None) -> Iterator[dict]:
-    """Stream When2Call and map rows to tagged abstention rows (lazy datasets)."""
+    """Stream nvidia/When2Call and map rows to tagged abstention rows (lazy datasets)."""
+    dataset = "nvidia/When2Call"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    ds = load_dataset("when2call/When2Call", split=split, streaming=True)
+    ds = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for row in ds:
         rec = when2call_row_to_messages(row, source="when2call")
@@ -702,7 +608,6 @@ def coding_agent_tool_records(max_examples: Optional[int] = None) -> Iterator[di
 _LOADERS = {
     "handauthored": lambda n: handauthored_tool_records(),
     "coding_agent": lambda n: coding_agent_tool_records(max_examples=n),
-    "glaive": lambda n: load_glaive(max_examples=n),
     "xlam": lambda n: load_xlam(max_examples=n),
     "toolace": lambda n: load_toolace(max_examples=n),
     "when2call": lambda n: load_when2call(max_examples=n),
@@ -713,6 +618,7 @@ _LOADERS = {
 def iter_tool_sft(sources: Iterable[str], max_per_source: Optional[int] = None) -> Iterator[dict]:
     """Concatenate tagged tool-use rows from the named sources."""
     for name in sources:
+        assert_dataset_allowed(name)
         if name not in _LOADERS:
             raise ValueError(f"unknown tool source {name!r} (have {sorted(_LOADERS)})")
         yield from _LOADERS[name](max_per_source)
