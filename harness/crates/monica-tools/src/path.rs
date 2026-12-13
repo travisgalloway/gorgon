@@ -101,6 +101,8 @@ impl WorkspaceRoot {
             self.canonical_root.join(req)
         };
 
+        validate_parent_dir_traversals(&candidate, req)?;
+
         let canonical = fs::canonicalize(&candidate).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 // Before reporting NotFound, check if the path lexically, via an existing
@@ -157,6 +159,8 @@ impl WorkspaceRoot {
             self.canonical_root.join(req)
         };
 
+        validate_parent_dir_traversals(&candidate, req)?;
+
         if candidate.exists() {
             return self.resolve_existing(req);
         }
@@ -204,6 +208,8 @@ impl WorkspaceRoot {
                 reason: "symbolic link loop detected".to_string(),
             });
         }
+
+        validate_parent_dir_traversals(candidate, original_req)?;
 
         // Walking up `candidate` directly handles both relative and absolute paths.
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -283,19 +289,18 @@ impl WorkspaceRoot {
                 return Ok(resolved);
             }
 
+            if matches!(cursor.components().next_back(), Some(Component::ParentDir)) {
+                return Err(ToolError::PathContainment {
+                    path: original_req.display().to_string(),
+                    reason: "parent traversal `..` in non-existent path is not allowed".to_string(),
+                });
+            }
             let Some(file_name) = cursor.file_name() else {
                 return Err(ToolError::PathContainment {
                     path: original_req.display().to_string(),
                     reason: "path has no existing ancestor inside workspace".to_string(),
                 });
             };
-            // Explicitly reject `..` components encountered while walking up a non-existent tail.
-            if file_name == ".." {
-                return Err(ToolError::PathContainment {
-                    path: original_req.display().to_string(),
-                    reason: "parent traversal `..` in non-existent path is not allowed".to_string(),
-                });
-            }
             tail.push(file_name.to_os_string());
             if !cursor.pop() {
                 return Err(ToolError::PathContainment {
@@ -305,6 +310,52 @@ impl WorkspaceRoot {
             }
         }
     }
+}
+
+/// Verifies that every `..` (`Component::ParentDir`) in `candidate` is preceded by an
+/// existing directory on disk.
+///
+/// On Windows, Win32 path APIs lexically collapse `nonexistent\..` before hitting the
+/// filesystem, which would otherwise let `nonexistent/../escape.rs` bypass missing-tail
+/// traversal rejection. Checking each `..` base explicitly enforces consistent POSIX-like
+/// containment semantics across all platforms.
+fn validate_parent_dir_traversals(candidate: &Path, original_req: &Path) -> Result<(), ToolError> {
+    let mut prefix = PathBuf::new();
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            if prefix.as_os_str().is_empty() {
+                return Err(ToolError::PathContainment {
+                    path: original_req.display().to_string(),
+                    reason: "parent traversal `..` has no existing base directory".to_string(),
+                });
+            }
+            match fs::metadata(&prefix) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(ToolError::PathContainment {
+                        path: original_req.display().to_string(),
+                        reason: "parent traversal `..` through non-directory path is not allowed"
+                            .to_string(),
+                    });
+                }
+                Err(err) if is_symlink_loop(&err) => {
+                    return Err(ToolError::InvalidPath {
+                        path: original_req.display().to_string(),
+                        reason: "symbolic link loop detected".to_string(),
+                    });
+                }
+                Err(_) => {
+                    return Err(ToolError::PathContainment {
+                        path: original_req.display().to_string(),
+                        reason: "parent traversal `..` in non-existent path is not allowed"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        prefix.push(comp);
+    }
+    Ok(())
 }
 
 fn is_symlink_loop(err: &std::io::Error) -> bool {
@@ -378,11 +429,28 @@ mod tests {
         assert!(target.starts_with(ws.root()));
         assert_eq!(ws.to_relative_posix(&target).unwrap(), "a/b/c/new.rs");
 
-        // Parent traversal inside non-existent tail must be rejected.
-        let err = ws
-            .resolve_for_write("nonexistent/../escape.rs")
+        // Parent traversal inside non-existent tail must be rejected even when the
+        // collapsed target or sibling directory exists (guards Windows lexical `..` collapse).
+        fs::create_dir_all(dir.path().join("existing_dir")).unwrap();
+        fs::write(dir.path().join("existing.rs"), "pub fn ok() {}\n").unwrap();
+
+        for bad in [
+            "nonexistent/../escape.rs",
+            "nonexistent/../existing.rs",
+            "nonexistent/../existing_dir/new.rs",
+            "existing.rs/../escape.rs",
+        ] {
+            let err = ws.resolve_for_write(bad).unwrap_err();
+            assert!(
+                matches!(err, ToolError::PathContainment { .. }),
+                "expected PathContainment for write `{bad}`, got {err:?}"
+            );
+        }
+
+        let err_existing = ws
+            .resolve_existing("nonexistent/../existing.rs")
             .unwrap_err();
-        assert!(matches!(err, ToolError::PathContainment { .. }));
+        assert!(matches!(err_existing, ToolError::PathContainment { .. }));
     }
 
     #[test]
