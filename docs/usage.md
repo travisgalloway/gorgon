@@ -330,6 +330,18 @@ still exactly what the last committed turn left behind and the next turn continu
 > and chat replies are *template-shaped but not reliably correct*. The POC goal is the learning
 > curve, not answer quality.
 
+### Stateful HTTP/SSE Model Server (`python -m src.serve.server`)
+
+For programmatic clients and the cross-platform Rust harness (`gorgon-client`), [`src/serve/server.py`](../src/serve/server.py) exposes persistent SSM + hybrid KV sessions, streaming delta decode over SSE (with zero live LSP logit masking), and $O(1)$ turn-boundary `snapshot`/`rewind` over localhost TCP or a POSIX Unix domain socket:
+
+```bash
+.venv/bin/python -m src.serve.server \
+    --config config/toy.yaml --byte-fallback \
+    --host 127.0.0.1 --port 8080 --max-concurrent 8 --rewind-depth 32
+```
+
+For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1/model/info` discovery, `POST`/`DELETE /v1/sessions`, multi-turn SSE `stream`, `snapshot`/`rewind` branching, and structured JSON error recovery — see [`runbooks/stateful-model-server.md`](runbooks/stateful-model-server.md).
+
 ### Embedding it in an app
 
 The CLI is thin glue over portable primitives in [`src/serve/`](../src/serve/) (no MLX/torch).
