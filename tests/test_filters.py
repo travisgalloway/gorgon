@@ -159,17 +159,23 @@ def test_build_corpus_with_filters_drops_planted_bad_doc(tmp_path):
 def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
     from src.data.corpus_registry import (
         BASE_PRETRAIN_BLEND,
+        BASE_PRETRAIN_SLICE_WEIGHTS,
+        DOMAIN_IDS,
+        FINEWEB_DEFAULT_SNAPSHOT,
         FORBIDDEN_DATASETS,
         HARD_EXCLUDED_DATASETS,
         UPSTREAM_OFFICIAL_DOCS,
         UPSTREAM_OFFICIAL_DOCS_LICENSES,
         WSD_ANNEAL_BLEND,
+        WSD_ANNEAL_SLICE_WEIGHTS,
         assert_dataset_allowed,
         check_dataset_exclusion,
+        domain_id_for,
         validate_blend_specs,
     )
 
     assert FORBIDDEN_DATASETS is HARD_EXCLUDED_DATASETS
+    assert FINEWEB_DEFAULT_SNAPSHOT == "CC-MAIN-2026-04"
 
     for ds in HARD_EXCLUDED_DATASETS:
         with pytest.raises(ValueError, match="hard-excluded"):
@@ -191,8 +197,45 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         with pytest.raises(ValueError, match="commercial_distilled"):
             assert_dataset_allowed(commercial)
 
+    # 2026 license-restricted / NC / gated datasets are hard-excluded.
+    for restricted in (
+        "Salesforce/APIGen-MT-5k",
+        "apigen-mt-5k",
+        "nvidia/Nemotron-Pretraining-Code-v2",
+        "nvidia/Nemotron-Pretraining-Code-v3",
+        "nvidia/Nemotron-AIQ-Agentic-Safety-Dataset",
+        "org/mirror-apigen-mt-5k-v1",
+        "org/nemotron-pretraining-code-v3-filtered",
+    ):
+        hit = check_dataset_exclusion(restricted)
+        assert hit is not None and hit[0] == "license_restricted"
+        with pytest.raises(ValueError, match="license_restricted"):
+            assert_dataset_allowed(restricted)
+
+    # Eval-only benchmarks are hard-excluded from training.
+    for eval_only in (
+        "benchflow/skillsbench",
+        "benchflow/skillsbench-data",
+        "ScaleAI/MCP-Atlas",
+        "org/skillsbench-fork",
+        "org/mcp-atlas-mirror",
+    ):
+        hit = check_dataset_exclusion(eval_only)
+        assert hit is not None and hit[0] == "eval_only"
+        with pytest.raises(ValueError, match="eval_only"):
+            assert_dataset_allowed(eval_only)
+
     for approved in (
+        "HuggingFaceCode/stack-v3-train",
         "HuggingFaceTB/stack-edu",
+        "FayeZC/SkillMD-138K",
+        "Agent-Ark/Toucan-1.5M",
+        "nvidia/Nemotron-Agentic-v1",
+        "nvidia/Nemotron-SWE-v1",
+        "nvidia/Open-SWE-Traces",
+        "inclusionAI/ASearcher-train-data",
+        "RLinf/Search-R1-Data",
+        "callanwu/WebWalkerQA",
         "nvidia/OpenCodeInstruct",
         "nvidia/When2Call",
         "nvidia/Nemotron-Post-Training-Dataset-v2",
@@ -204,27 +247,61 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
     validate_blend_specs(BASE_PRETRAIN_BLEND)
     validate_blend_specs(WSD_ANNEAL_BLEND)
 
-    # Versioned dolma3_mix-6T-1025 and per-source official-docs licensing in blends.
+    # Verify per-slice weight sums match configured slice weights.
+    for blend, slice_weights in (
+        (BASE_PRETRAIN_BLEND, BASE_PRETRAIN_SLICE_WEIGHTS),
+        (WSD_ANNEAL_BLEND, WSD_ANNEAL_SLICE_WEIGHTS),
+    ):
+        totals: dict[str, float] = {}
+        for spec in blend:
+            totals[spec.slice_name] = totals.get(spec.slice_name, 0.0) + spec.weight
+        assert set(totals) == set(slice_weights)
+        for sl, expected in slice_weights.items():
+            assert abs(totals[sl] - expected) < 1e-9
+
+    # Base Pretraining: Stack v3 all-language + FineWeb 2026 + Dolma3 + per-source official-docs.
     base_by_name = {s.name: s for s in BASE_PRETRAIN_BLEND}
+    assert "stack-v2-dedup" not in base_by_name
+    assert base_by_name["stack-v3-train"].dataset == "HuggingFaceCode/stack-v3-train"
+    assert base_by_name["stack-v3-train"].license == "odc-by"
+    assert base_by_name["stack-v3-train"].is_code is True
+    assert base_by_name["fineweb-v1.4"].subset == FINEWEB_DEFAULT_SNAPSHOT
     assert base_by_name["dolma3"].dataset == "allenai/dolma3_mix-6T-1025"
     assert base_by_name["official-docs"].license == "per-source"
 
+    # WSD Annealing: SkillMD-138K + per-source official-docs + SmolTalk2 Qwen3.
     anneal_by_name = {s.name: s for s in WSD_ANNEAL_BLEND}
+    assert anneal_by_name["skillmd-138k"].dataset == "FayeZC/SkillMD-138K"
+    assert anneal_by_name["skillmd-138k"].license == "cc-by-4.0"
+    assert anneal_by_name["skillmd-138k"].slice_name == "anneal_code"
     assert anneal_by_name["official-docs-anneal"].license == "per-source"
     smoltalk2_spec = anneal_by_name["smoltalk2-qwen"]
     assert smoltalk2_spec.subset == "SFT"
     assert smoltalk2_spec.split == "smoltalk-everyday-convs-reasoning-Qwen3-32B"
 
-    # Accurate per-source licenses for upstream official docs.
+    # Accurate per-source licenses for expanded 2026 upstream official docs.
     assert UPSTREAM_OFFICIAL_DOCS_LICENSES == {
         "typescript-website": "cc-by-4.0",
         "mdn-content": "cc-by-sa-4.0",
         "rust-book": "mit-or-apache-2.0",
+        "cargo-book": "mit-or-apache-2.0",
         "kubernetes-website": "cc-by-4.0",
         "python-docs": "psfl",
         "rfcs": "ietf-trust",
+        "mcp-spec": "mit",
+        "agent-skills-spec": "apache-2.0",
+        "firecrawl-docs": "mit",
     }
     assert len(UPSTREAM_OFFICIAL_DOCS) == len(UPSTREAM_OFFICIAL_DOCS_LICENSES)
+
+    # Arbitrary code languages map to DOMAIN_IDS["code"] when is_code=True.
+    for lang in ("zig", "elixir", "haskell", "ocaml", "clojure", "lean4"):
+        assert domain_id_for(lang, is_code=True) == DOMAIN_IDS["code"]
+        assert domain_id_for(lang, is_code=False) == DOMAIN_IDS["unknown"]
+    assert domain_id_for("stack-v3-train") == DOMAIN_IDS["code"]
+    assert domain_id_for("skillmd-138k") == DOMAIN_IDS["code_docs"]
+    assert domain_id_for(None, is_code=True) == DOMAIN_IDS["code"]
+    assert domain_id_for(None, is_code=False) == DOMAIN_IDS["unknown"]
 
 
 def test_scrub_secrets_redacts_ips_jwts_and_sk_keys():

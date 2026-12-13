@@ -24,6 +24,7 @@ revision (see `src/eval/external_sets.py`).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -46,6 +47,8 @@ _BUILTIN: Dict[str, Tuple[Path, Tuple[str, ...]]] = {
     "code_needle": (REPO_ROOT / "eval_sets/code_needle/haystack.jsonl", ("text",)),
     "gsm8k": (REPO_ROOT / "eval_sets/math/gsm8k.jsonl", ("prompt", "answer")),
     "math": (REPO_ROOT / "eval_sets/math/math.jsonl", ("prompt", "answer")),
+    "skills_bench_canary": (REPO_ROOT / "eval_sets/decontam/skillsbench_canary.jsonl", ("text",)),
+    "mcp_atlas": (REPO_ROOT / "eval_sets/decontam/mcp_atlas_canary.jsonl", ("text",)),
 }
 
 
@@ -63,10 +66,19 @@ def all_source_names() -> List[str]:
     return sorted(_BUILTIN) + [f"external:{n}" for n in sorted(EXTERNAL_SETS)]
 
 
+from src.eval.external_sets import read_jsonl as _read_jsonl
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _texts_for(name: str, *, allow_network: bool) -> Tuple[List[str], dict]:
     """Return `(texts, provenance)` for one source name."""
-    from src.eval.code_suite import read_jsonl
-
     if name.startswith("external:"):
         from src.eval.external_sets import get_external_set, load_external
 
@@ -95,7 +107,7 @@ def _texts_for(name: str, *, allow_network: bool) -> Tuple[List[str], dict]:
     if not path.exists():
         raise SystemExit(f"source {name!r}: {path} does not exist — a missing eval set must "
                          "not silently shrink the blocklist")
-    rows = read_jsonl(path)
+    rows = _read_jsonl(path)
     texts = [row.get(f) for row in rows for f in fields]
     return [t for t in texts if t], {
         "source": str(path.relative_to(REPO_ROOT)),
@@ -126,8 +138,6 @@ def main() -> int:
         for name in all_source_names():
             print(name)
         return 0
-
-    from src.eval.code_suite import sha256_file
 
     names = ([s.strip() for s in args.sets.split(",") if s.strip()]
              if args.sets else all_source_names())
@@ -160,7 +170,7 @@ def main() -> int:
 
     manifest = {
         "blocklist": str(args.out.name),
-        "sha256": sha256_file(args.out),
+        "sha256": _sha256_file(args.out),
         "n_lines": len(lines),
         "min_words": args.min_words,
         "allow_network": args.allow_network,

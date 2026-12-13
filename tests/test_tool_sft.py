@@ -641,3 +641,264 @@ def test_no_live_lsp_tools_in_coding_agent_tools():
             assert bad not in name, f"Live-LSP tool {name!r} violates AGENTS.md boundary"
 
 
+# --------------------------------------------------------------------------- #
+# 2026 Coding Agent, MCP & SWE SFT Loaders (#494)
+# --------------------------------------------------------------------------- #
+
+def test_toucan_1_5m_mcp_namespacing_and_chatml_formatting():
+    from src.data.tool_sources import (
+        _LOADERS,
+        TOOLS_CLOSE,
+        TOOLS_OPEN,
+        load_toucan_1_5m,
+        toucan_row_to_messages,
+        validate_mcp_tool_name,
+    )
+
+    assert SOURCE_LICENSES["toucan_1_5m"] == "apache-2.0"
+    assert "toucan_1_5m" in _LOADERS
+
+    fixture_row = {
+        "server": "GitHub",
+        "tools": [
+            {
+                "name": "createIssue",
+                "description": "Create a GitHub issue",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"repo": {"type": "string"}, "title": {"type": "string"}},
+                    "required": ["repo", "title"],
+                },
+            },
+            {
+                "server": "filesystem",
+                "name": "read_file",
+                "description": "Read file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        ],
+        "messages": [
+            {"role": "user", "content": "Open an issue on acme/app titled 'Fix parser'."},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "createIssue",
+                            "arguments": json.dumps({"repo": "acme/app", "title": "Fix parser"}),
+                        }
+                    }
+                ],
+            },
+            {"role": "tool", "content": json.dumps({"issue_number": 42, "status": "open"})},
+            {"role": "assistant", "content": "Created issue #42 on acme/app."},
+        ],
+    }
+
+    recs = list(load_toucan_1_5m(rows=[fixture_row]))
+    assert len(recs) == 1
+    rec = recs[0]
+    assert rec["source"] == "toucan_1_5m"
+    assert rec["license"] == "apache-2.0"
+
+    sys_content = rec["messages"][0]["content"]
+    assert TOOLS_OPEN in sys_content and TOOLS_CLOSE in sys_content
+    tools_json = json.loads(sys_content.split(TOOLS_OPEN, 1)[1].split(TOOLS_CLOSE, 1)[0].strip())
+    tool_names = [t["name"] for t in tools_json]
+    assert tool_names == ["mcp__github__createissue", "mcp__filesystem__read_file"]
+    assert all(validate_mcp_tool_name(n) for n in tool_names)
+
+    # Assistant tool_call rewritten to valid mcp__<server>__<tool>
+    call_turn = rec["messages"][2]["content"]
+    assert TOOL_CALL_OPEN in call_turn
+    call_obj = json.loads(call_turn.split(TOOL_CALL_OPEN, 1)[1].split("</tool_call>", 1)[0].strip())
+    assert call_obj["name"] == "mcp__github__createissue"
+    assert validate_mcp_tool_name(call_obj["name"])
+
+    # Tool result rendered as user <tool_response>
+    assert rec["messages"][3]["role"] == "user"
+    assert TOOL_RESPONSE_OPEN in rec["messages"][3]["content"]
+    assert rec["messages"][-1]["role"] == "assistant"
+    assert toucan_row_to_messages({"messages": []}) is None
+
+    # Mixed-case mcp__<Server>__<Tool> must normalize without double-prefixing (mcp__mcp__...)
+    mixed_case_row = {
+        "tools": [
+            {
+                "name": "mcp__GitHub__List_Issues",
+                "description": "List GitHub issues",
+                "parameters": {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]},
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "List issues on acme/app."},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "mcp__GitHub__List_Issues", "arguments": json.dumps({"repo": "acme/app"})}}
+                ],
+            },
+            {"role": "tool", "content": "[]"},
+            {"role": "assistant", "content": "No open issues found."},
+        ],
+    }
+    mc_rec = toucan_row_to_messages(mixed_case_row)
+    assert mc_rec is not None
+    mc_sys = mc_rec["messages"][0]["content"]
+    mc_tools = json.loads(mc_sys.split(TOOLS_OPEN, 1)[1].split(TOOLS_CLOSE, 1)[0].strip())
+    assert mc_tools[0]["name"] == "mcp__github__list_issues"
+    mc_call = json.loads(mc_rec["messages"][2]["content"].split(TOOL_CALL_OPEN, 1)[1].split("</tool_call>", 1)[0].strip())
+    assert mc_call["name"] == "mcp__github__list_issues"
+
+    # Defensive Claude/proprietary row rejection on Toucan
+    assert toucan_row_to_messages({**fixture_row, "model": "claude-3-7-sonnet"}) is None
+    assert toucan_row_to_messages({**fixture_row, "metadata": json.dumps({"teacher_model": "gpt-4o"})}) is None
+
+    # assert_dataset_allowed enforced before reading
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(load_toucan_1_5m(dataset="Salesforce/APIGen-MT-5k", rows=[fixture_row]))
+
+
+def test_nemotron_agentic_and_swe_v1_loaders():
+    from src.data.tool_sources import (
+        _LOADERS,
+        load_nemotron_agentic_v1,
+        load_nemotron_swe_v1,
+        nemotron_agentic_row_to_messages,
+        nemotron_swe_row_to_messages,
+    )
+
+    assert SOURCE_LICENSES["nemotron_agentic_v1"] == "cc-by-4.0"
+    assert SOURCE_LICENSES["nemotron_swe_v1"] == "cc-by-4.0"
+    assert "nemotron_agentic_v1" in _LOADERS and "nemotron_swe_v1" in _LOADERS
+
+    agentic_row = {
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Search web",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                },
+            }
+        ],
+        "messages": [
+            {"role": "system", "content": "You are a helpful coding agent."},
+            {"role": "user", "content": "Find RFC 9110 status codes."},
+            {"role": "assistant", "tool_calls": [{"name": "web_search", "arguments": {"query": "RFC 9110 status codes"}}]},
+            {"role": "tool", "content": "200 OK, 404 Not Found"},
+            {"role": "assistant", "content": "RFC 9110 defines 200 OK and 404 Not Found."},
+        ],
+    }
+    swe_row = {
+        "tools": [{"name": "execute_bash", "parameters": {"type": "object", "required": ["command"]}}],
+        "conversations": [
+            {"from": "human", "value": "Run pytest on tests/test_parser.py."},
+            {"from": "gpt", "value": json.dumps({"name": "execute_bash", "arguments": {"command": "pytest tests/test_parser.py"}})},
+            {"from": "observation", "value": "3 passed in 0.12s"},
+            {"from": "gpt", "value": "All 3 parser tests passed."},
+        ],
+    }
+
+    ag = list(load_nemotron_agentic_v1(rows=[agentic_row, {"messages": []}]))
+    assert len(ag) == 1
+    assert ag[0]["source"] == "nemotron_agentic_v1" and ag[0]["license"] == "cc-by-4.0"
+    assert TOOL_CALL_OPEN in ag[0]["messages"][2]["content"]
+    assert TOOL_RESPONSE_OPEN in ag[0]["messages"][3]["content"]
+
+    sw = list(load_nemotron_swe_v1(rows=[swe_row, {"conversations": [{"from": "human", "value": "only user"}]}]))
+    assert len(sw) == 1
+    assert sw[0]["source"] == "nemotron_swe_v1" and sw[0]["license"] == "cc-by-4.0"
+    assert TOOL_CALL_OPEN in sw[0]["messages"][2]["content"]
+    assert TOOL_RESPONSE_OPEN in sw[0]["messages"][3]["content"]
+
+    assert nemotron_agentic_row_to_messages({}) is None
+    assert nemotron_swe_row_to_messages({}) is None
+
+    # Defensive Claude/proprietary row rejection on Nemotron Agentic/SWE
+    assert nemotron_agentic_row_to_messages({**agentic_row, "model": "claude-opus-4"}) is None
+    assert nemotron_agentic_row_to_messages({**agentic_row, "teacher_model": "gpt-4o-2024-11-20"}) is None
+    assert nemotron_swe_row_to_messages({**swe_row, "generator": "anthropic/claude-3-7-sonnet"}) is None
+    assert nemotron_swe_row_to_messages({**swe_row, "metadata": json.dumps({"llm": "openai/o4-mini"})}) is None
+
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(load_nemotron_swe_v1(dataset="SWE-bench/SWE-smith-trajectories", rows=[swe_row]))
+    with pytest.raises(ValueError, match="eval_only"):
+        list(load_nemotron_agentic_v1(dataset="ScaleAI/MCP-Atlas", rows=[agentic_row]))
+
+
+def test_open_swe_traces_strict_open_weight_provenance_filter():
+    from src.data.tool_sources import (
+        _LOADERS,
+        is_open_weight_provenance,
+        load_open_swe_traces,
+        open_swe_traces_row_to_messages,
+    )
+
+    assert SOURCE_LICENSES["open_swe_traces"] == "cc-by-4.0"
+    assert "open_swe_traces" in _LOADERS
+
+    for allowed_model in (
+        "Qwen/Qwen3-Coder-480B-A35B-Instruct",
+        "Qwen3",
+        "deepseek-ai/DeepSeek-R1",
+        "MiniMax-M1-80k",
+        "zai-org/GLM-4.5",
+        "openai/gpt-oss-120b",
+        "yi-34b",
+    ):
+        assert is_open_weight_provenance(allowed_model) is True
+
+    for rejected_model in (
+        "claude-3-7-sonnet-20250219",
+        "anthropic/claude-opus-4",
+        "claude-haiku-3.5",
+        "gpt-4o-2024-11-20",
+        "gpt-5-trying",
+        "mystery-trying",
+        "openai/o3-mini",
+        "o4-mini",
+        "o1-preview",
+        "grok-3",
+        "google/gemini-2.5-pro",
+        "unknown-model",
+        "",
+        None,
+    ):
+        assert is_open_weight_provenance(rejected_model) is False
+
+    base_msgs = [
+        {"role": "user", "content": "Fix off-by-one bug in slice."},
+        {"role": "assistant", "content": "Updated slice upper bound from len(xs) to len(xs) - 1."},
+    ]
+    mixed_rows = [
+        {"model": "Qwen/Qwen3-Coder-480B-A35B-Instruct", "messages": base_msgs},
+        {"teacher_model": "deepseek-ai/DeepSeek-V3", "messages": base_msgs},
+        {"generator": "MiniMax-M1", "messages": base_msgs},
+        {"source_model": "GLM-4.5-Air", "messages": base_msgs},
+        # Must ALL be dropped:
+        {"model": "claude-3-7-sonnet", "messages": base_msgs},
+        {"teacher": "anthropic/claude-opus-4", "messages": base_msgs},
+        {"model": "gpt-4o", "messages": base_msgs},
+        {"model": "gemini-2.5-pro", "messages": base_msgs},
+        {"model": "mystery-proprietary-v1", "messages": base_msgs},
+        {"messages": base_msgs},  # missing provenance
+        # Conflicting multi-field provenance & JSON-string metadata must be dropped:
+        {"model": "Qwen3", "teacher_model": "claude-3-7-sonnet", "messages": base_msgs},
+        {"model": "Qwen/Qwen3-Coder", "metadata": json.dumps({"generator": "claude-opus-4"}), "messages": base_msgs},
+    ]
+
+    recs = list(load_open_swe_traces(rows=mixed_rows))
+    assert len(recs) == 4
+    assert all(r["source"] == "open_swe_traces" and r["license"] == "cc-by-4.0" for r in recs)
+    assert open_swe_traces_row_to_messages({"model": "claude-sonnet-4", "messages": base_msgs}) is None
+
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(load_open_swe_traces(dataset="benchflow/skillsbench", rows=mixed_rows))
+
+

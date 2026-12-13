@@ -1,8 +1,9 @@
-"""Central 2026 clean-license corpus registry and hard-exclusion enforcement (#469).
+"""Central 2026 clean-license corpus registry and hard-exclusion enforcement (#469, #494).
 
 Single source of truth for:
-- Hard-excluded datasets (Claude-contaminated trajectories, commercial-model-distilled corpora, & license-restricted/non-commercial splits).
-- Multi-language Stack-v2 configuration (TypeScript anchor + 7 secondary languages).
+- Hard-excluded datasets (Claude-contaminated trajectories, commercial-model-distilled corpora,
+  license-restricted/non-commercial splits, and eval-only held-out benchmarks).
+- All-language Stack-v3 pretraining configuration (plus backward-compatible Stack-v2 constants).
 - Stage A (Base Pretraining, ~85-88%) and Stage B (WSD Annealing, final 12-15%) curriculum blends.
 - Canonical domain-to-uint8 ID mapping for `.domains` shard sidecars.
 
@@ -106,6 +107,63 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
         "license_restricted",
         "gated training-only terms",
     ),
+    "salesforce/apigen-mt-5k": (
+        "license_restricted",
+        "CC-BY-NC-4.0 non-commercial license",
+    ),
+    "apigen-mt-5k": (
+        "license_restricted",
+        "CC-BY-NC-4.0 non-commercial license",
+    ),
+    "nvidia/nemotron-pretraining-code-v2": (
+        "license_restricted",
+        "gated/restricted pretraining code terms",
+    ),
+    "nemotron-pretraining-code-v2": (
+        "license_restricted",
+        "gated/restricted pretraining code terms",
+    ),
+    "nvidia/nemotron-pretraining-code-v3": (
+        "license_restricted",
+        "gated/restricted pretraining code terms",
+    ),
+    "nemotron-pretraining-code-v3": (
+        "license_restricted",
+        "gated/restricted pretraining code terms",
+    ),
+    "nvidia/nemotron-aiq-agentic-safety-dataset": (
+        "license_restricted",
+        "safety eval/restricted dataset",
+    ),
+    "nemotron-aiq-agentic-safety-dataset": (
+        "license_restricted",
+        "safety eval/restricted dataset",
+    ),
+    # Eval-only held-out benchmarks (never train on these)
+    "benchflow/skillsbench": (
+        "eval_only",
+        "held-out SkillsBench evaluation benchmark",
+    ),
+    "skillsbench": (
+        "eval_only",
+        "held-out SkillsBench evaluation benchmark",
+    ),
+    "benchflow/skillsbench-data": (
+        "eval_only",
+        "held-out SkillsBench evaluation data",
+    ),
+    "skillsbench-data": (
+        "eval_only",
+        "held-out SkillsBench evaluation data",
+    ),
+    "scaleai/mcp-atlas": (
+        "eval_only",
+        "held-out ScaleAI MCP-Atlas evaluation benchmark",
+    ),
+    "mcp-atlas": (
+        "eval_only",
+        "held-out ScaleAI MCP-Atlas evaluation benchmark",
+    ),
     # Commercial-model-distilled corpora
     "huggingfaceh4/ultrachat_200k": (
         "commercial_distilled",
@@ -148,6 +206,12 @@ _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("logiqa-2.0", "license_restricted", "CC-BY-NC-SA-4.0 non-commercial license"),
     ("nemotron-cc-v2", "license_restricted", "gated training-only terms"),
     ("nemotron-cc-math-v1", "license_restricted", "gated training-only terms"),
+    ("apigen-mt-5k", "license_restricted", "CC-BY-NC-4.0 non-commercial license"),
+    ("nemotron-pretraining-code-v2", "license_restricted", "gated/restricted pretraining code terms"),
+    ("nemotron-pretraining-code-v3", "license_restricted", "gated/restricted pretraining code terms"),
+    ("nemotron-aiq-agentic-safety-dataset", "license_restricted", "safety eval/restricted dataset"),
+    ("skillsbench", "eval_only", "held-out SkillsBench evaluation benchmark"),
+    ("mcp-atlas", "eval_only", "held-out ScaleAI MCP-Atlas evaluation benchmark"),
     ("ultrachat_200k", "commercial_distilled", "distilled from commercial models (GPT-3.5-Turbo)"),
     ("glaive-function-calling-v2", "commercial_distilled", "distilled from commercial models"),
 )
@@ -205,10 +269,16 @@ DOMAIN_IDS: Dict[str, int] = {
 ID_TO_DOMAIN: Dict[int, str] = {v: k for k, v in DOMAIN_IDS.items()}
 
 
-def domain_id_for(domain: str | int | None) -> int:
-    """Normalize a domain name or integer to its canonical uint8 ID (0..255)."""
+def domain_id_for(domain: str | int | None, *, is_code: bool = False) -> int:
+    """Normalize a domain name or integer to its canonical uint8 ID (0..255).
+
+    When ``is_code=True``, any non-empty language or source tag that does not
+    explicitly name another canonical domain maps to ``DOMAIN_IDS["code"]`` so
+    all-language code corpora (e.g. Zig, Elixir, Haskell, OCaml) are supported
+    without a static language allowlist.
+    """
     if domain is None:
-        return DOMAIN_IDS["unknown"]
+        return DOMAIN_IDS["code"] if is_code else DOMAIN_IDS["unknown"]
     if isinstance(domain, int):
         if 0 <= domain <= 255:
             return domain
@@ -217,16 +287,32 @@ def domain_id_for(domain: str | int | None) -> int:
     if key in DOMAIN_IDS:
         return DOMAIN_IDS[key]
     # Map common source/lang aliases to canonical domain buckets.
-    if key in ("typescript", "python", "rust", "go", "java", "cpp", "c++", "sql", "bash", "stack-v2", "stack-edu"):
+    if key in (
+        "typescript",
+        "python",
+        "rust",
+        "go",
+        "java",
+        "cpp",
+        "c++",
+        "sql",
+        "bash",
+        "stack-v2",
+        "stack-v3",
+        "stack-v3-train",
+        "stack-edu",
+    ):
         return DOMAIN_IDS["code"]
     if key in ("fineweb", "fineweb-edu", "finewiki", "essential-web", "dolma3", "en", "prose"):
         return DOMAIN_IDS["web_prose"]
     if key in ("finemath", "megamath", "math", "logic", "folio", "proofwriter", "musr", "reasoning"):
         return DOMAIN_IDS["math_reasoning"]
-    if key in ("docs", "architecture", "stackexchange", "peps", "irc"):
+    if key in ("docs", "architecture", "stackexchange", "peps", "irc", "skillmd", "skillmd-138k"):
         return DOMAIN_IDS["code_docs"]
     if key in ("sft", "qa", "instruct", "opencodeinstruct", "smoltalk2", "dolci"):
         return DOMAIN_IDS["sft_qa"]
+    if is_code and key:
+        return DOMAIN_IDS["code"]
     return DOMAIN_IDS["unknown"]
 
 
@@ -245,6 +331,9 @@ class SourceSpec:
     is_code: bool = False
 
 
+#: Default 2026 Common Crawl snapshot for `HuggingFaceFW/fineweb`.
+FINEWEB_DEFAULT_SNAPSHOT: str = "CC-MAIN-2026-04"
+
 #: Stage A — Base Pretraining (~85-88% of tokens).
 #: Slice weights sum to 1.0:
 #:   filtered_repo_code (0.45) + code_web_docs (0.10) + recent_web_prose (0.28) + math_logic (0.17)
@@ -256,9 +345,9 @@ BASE_PRETRAIN_SLICE_WEIGHTS: Dict[str, float] = {
 }
 
 BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
-    # Filtered & Repo Code (45%)
+    # Filtered & Repo Code (45%) — full-dataset all-language permissive-filtered Stack v3
     SourceSpec("stack-edu", "HuggingFaceTB/stack-edu", "odc-by", "code", "filtered_repo_code", 0.22, is_code=True),
-    SourceSpec("stack-v2-dedup", "bigcode/the-stack-v2-dedup", "permissive", "code", "filtered_repo_code", 0.18, is_code=True),
+    SourceSpec("stack-v3-train", "HuggingFaceCode/stack-v3-train", "odc-by", "code", "filtered_repo_code", 0.18, is_code=True),
     SourceSpec("common-pile-stackv2-edu", "common-pile/stackv2_edu_filtered", "odc-by", "code", "filtered_repo_code", 0.05, is_code=True),
     # Code Web, Docs & Architecture (10%)
     SourceSpec("opc-fineweb-code", "OpenCoder-LLM/opc-fineweb-code-corpus", "odc-by", "code_docs", "code_web_docs", 0.04, is_code=False),
@@ -267,7 +356,7 @@ BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
     SourceSpec("common-pile-ubuntu-irc", "common-pile/ubuntu_irc", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.01, is_code=False),
     SourceSpec("official-docs", "upstream/official-docs", "per-source", "official_docs", "code_web_docs", 0.02, is_code=False),
     # Recent Web & English Prose (28%)
-    SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.08, subset="CC-MAIN-2025-26"),
+    SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.08, subset=FINEWEB_DEFAULT_SNAPSHOT),
     SourceSpec("fineweb-edu", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "recent_web_prose", 0.07),
     SourceSpec("essential-web", "EssentialAI/essential-web-v1.0", "odc-by", "web_prose", "recent_web_prose", 0.05),
     SourceSpec("finewiki", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "recent_web_prose", 0.02),
@@ -293,10 +382,11 @@ WSD_ANNEAL_SLICE_WEIGHTS: Dict[str, float] = {
 }
 
 WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
-    # Top-tier repo-DAG packed code (45%)
-    SourceSpec("stack-edu-anneal", "HuggingFaceTB/stack-edu", "odc-by", "code", "anneal_code", 0.25, is_code=True),
+    # Top-tier repo-DAG packed code + permissive SkillMD docs (45%)
+    SourceSpec("stack-edu-anneal", "HuggingFaceTB/stack-edu", "odc-by", "code", "anneal_code", 0.22, is_code=True),
     SourceSpec("official-docs-anneal", "upstream/official-docs", "per-source", "official_docs", "anneal_code", 0.10, is_code=False),
     SourceSpec("opc-annealing", "OpenCoder-LLM/opc-annealing-corpus", "odc-by", "code", "anneal_code", 0.10, is_code=True),
+    SourceSpec("skillmd-138k", "FayeZC/SkillMD-138K", "cc-by-4.0", "code_docs", "anneal_code", 0.03, is_code=False),
     # High-purity web & docs forgetting anchor (20%)
     SourceSpec("fineweb-edu-anneal", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "anneal_web_anchor", 0.08),
     SourceSpec("finewiki-anneal", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "anneal_web_anchor", 0.06),
@@ -320,14 +410,18 @@ WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
     SourceSpec("dolci-instruct-sft", "allenai/Dolci-Instruct-SFT", "odc-by", "sft_qa", "anneal_sft_qa", 0.04),
 )
 
-#: Approved direct upstream official documentation sources.
+#: Approved direct upstream official documentation sources (2026 snapshots).
 UPSTREAM_OFFICIAL_DOCS: Tuple[Tuple[str, str, str], ...] = (
     ("typescript-website", "https://github.com/microsoft/TypeScript-Website", "cc-by-4.0"),
     ("mdn-content", "https://github.com/mdn/content", "cc-by-sa-4.0"),
     ("rust-book", "https://github.com/rust-lang/book", "mit-or-apache-2.0"),
+    ("cargo-book", "https://github.com/rust-lang/cargo", "mit-or-apache-2.0"),
     ("kubernetes-website", "https://github.com/kubernetes/website", "cc-by-4.0"),
     ("python-docs", "https://github.com/python/cpython", "psfl"),
     ("rfcs", "https://www.rfc-editor.org", "ietf-trust"),
+    ("mcp-spec", "https://github.com/modelcontextprotocol/modelcontextprotocol", "mit"),
+    ("agent-skills-spec", "https://github.com/agentskills/agentskills", "apache-2.0"),
+    ("firecrawl-docs", "https://github.com/mendableai/firecrawl-docs", "mit"),
 )
 
 #: Programmatic per-source license lookup for `UPSTREAM_OFFICIAL_DOCS`.

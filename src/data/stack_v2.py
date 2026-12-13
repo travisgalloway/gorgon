@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Seque
 
 from .corpus import Record
 from .corpus_registry import STACK_V2_LANGUAGES, assert_dataset_allowed
-from .filters import license_ok, normalize_license
+from .filters import is_permissive, license_ok, normalize_license
 
 #: The public Software Heritage content bucket (unauthenticated reads are NOT possible —
 #: SWH requires a signed request even for public objects, hence real AWS creds below).
@@ -194,4 +194,153 @@ def iter_stack_v2_multilang(
             config=config_name,
             lang=lang_tag,
             rows=lang_rows,
+        )
+
+
+def _extract_permissive_license(
+    row: Mapping[str, Any],
+    *,
+    keys: Tuple[str, ...] = ("detected_licenses", "license", "repo_license"),
+) -> Optional[str]:
+    """Return a normalized permissive license from ``row``, or ``None`` if absent/non-permissive.
+
+    For list-valued fields (e.g. ``detected_licenses``), requires at least one non-empty
+    license entry and requires **all** non-empty entries to be permissive (rejecting
+    copyleft, unknown, or empty license metadata). An explicit empty list/set on
+    ``detected_licenses`` does not fall back to secondary keys, and any conflicting
+    non-permissive entry across ``keys`` rejects the row.
+    """
+    chosen: Optional[str] = None
+    for key in keys:
+        if key not in row:
+            continue
+        val = row.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            if not val.strip():
+                continue
+            norm = normalize_license(val)
+            if not is_permissive(norm):
+                return None
+            if chosen is None:
+                chosen = norm
+        elif isinstance(val, (list, tuple, set)):
+            cleaned = [normalize_license(str(item)) for item in val if str(item or "").strip()]
+            if not cleaned:
+                if key == "detected_licenses":
+                    return None
+                continue
+            if not all(is_permissive(item) for item in cleaned):
+                return None
+            if chosen is None:
+                chosen = cleaned[0]
+        else:
+            return None
+    return chosen
+
+
+def iter_stack_v3_all_langs(
+    *,
+    limit: int = -1,
+    streaming: bool = True,
+    dataset: str = "HuggingFaceCode/stack-v3-train",
+    split: str = "train",
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Record]:
+    """Stream full-dataset, all-language permissive-filtered code from Stack v3 (#494).
+
+    Unlike legacy Stack v2, there is NO 8-language restriction and no SWH S3 fetch step:
+    rows carry inline ``content``/``text`` and ``detected_licenses``. Every arbitrary
+    language tag (Zig, Elixir, Haskell, TypeScript, Python, etc.) is preserved verbatim
+    (lowercased) with ``meta["is_code"] = True`` and ``meta["domain"] = "code"``.
+    Rows with copyleft, unknown, or missing licenses are dropped.
+    """
+    assert_dataset_allowed(dataset)
+
+    if rows is None:
+        from datasets import load_dataset
+
+        rows = load_dataset(dataset, split=split, streaming=streaming)
+
+    n = 0
+    for row in rows:
+        if limit >= 0 and n >= limit:
+            break
+        text = row.get("content") or row.get("text") or ""
+        if not isinstance(text, str) or not text.strip():
+            continue
+        lic = _extract_permissive_license(row, keys=("detected_licenses", "license", "repo_license"))
+        if lic is None:
+            continue
+        raw_lang = row.get("lang") or row.get("language") or row.get("programming_language") or "code"
+        lang_tag = str(raw_lang).strip().lower() or "code"
+        n += 1
+        yield Record(
+            text=text,
+            source="stack-v3-train",
+            lang=lang_tag,
+            license=lic,
+            meta={
+                "is_code": True,
+                "domain": "code",
+                "slice": "filtered_repo_code",
+                "dataset": dataset,
+                "repo": row.get("repo_name") or row.get("repo"),
+                "path": row.get("path"),
+                "detected_licenses": row.get("detected_licenses"),
+            },
+        )
+
+
+def iter_skillmd_permissive(
+    *,
+    limit: int = -1,
+    streaming: bool = True,
+    dataset: str = "FayeZC/SkillMD-138K",
+    split: str = "train",
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Record]:
+    """Stream permissive-repo-licensed SKILL.md documents from ``FayeZC/SkillMD-138K`` (#494).
+
+    Although the dataset compilation is CC-BY-4.0, individual SKILL.md files inherit their
+    source repository's license. This loader strictly filters each row by permissive
+    repository license (``repo_license`` / ``repository_license`` / ``license`` /
+    ``detected_licenses``) and drops copyleft, unknown, or unlicensed rows.
+    """
+    assert_dataset_allowed(dataset)
+
+    if rows is None:
+        from datasets import load_dataset
+
+        rows = load_dataset(dataset, split=split, streaming=streaming)
+
+    n = 0
+    for row in rows:
+        if limit >= 0 and n >= limit:
+            break
+        text = row.get("content") or row.get("text") or row.get("markdown") or row.get("body") or ""
+        if not isinstance(text, str) or not text.strip():
+            continue
+        lic = _extract_permissive_license(
+            row,
+            keys=("repo_license", "repository_license", "license", "detected_licenses"),
+        )
+        if lic is None:
+            continue
+        lang_tag = str(row.get("lang") or row.get("language") or "markdown").strip().lower() or "markdown"
+        n += 1
+        yield Record(
+            text=text,
+            source="skillmd-138k",
+            lang=lang_tag,
+            license=lic,
+            meta={
+                "is_code": False,
+                "domain": "code_docs",
+                "slice": "anneal_code",
+                "dataset": dataset,
+                "repo": row.get("repo_name") or row.get("repo"),
+                "path": row.get("path") or row.get("file_path"),
+            },
         )

@@ -178,28 +178,52 @@ def near_dedup(records: Iterable[Record], threshold: float = 0.8, num_perm: int 
 
 
 # --------------------------------------------------------------------------- #
-# Benchmark decontamination (13-gram + 7-gram)
+# Benchmark decontamination (13-gram + 7-gram + canary substring guards)
 # --------------------------------------------------------------------------- #
-class Decontaminator:
-    """Holds the eval-benchmark n-gram set; flags training docs that overlap it."""
 
-    def __init__(self, ngrams: Set[str], ngram_sizes: Tuple[int, ...] = (13, 7)):
+#: Built-in benchmark canary markers that always trigger decontamination drops (#494).
+DEFAULT_CANARY_STRINGS: Tuple[str, ...] = (
+    "skills-bench-canary",
+    "scaleai/mcp-atlas",
+)
+
+
+class Decontaminator:
+    """Holds the eval-benchmark n-gram set and canary strings; flags contaminated docs."""
+
+    def __init__(
+        self,
+        ngrams: Set[str],
+        ngram_sizes: Tuple[int, ...] = (13, 7),
+        canaries: Iterable[str] = DEFAULT_CANARY_STRINGS,
+    ):
         self.ngrams = ngrams
         self.sizes = ngram_sizes
+        self.canaries: Tuple[str, ...] = tuple(
+            c.strip().lower() for c in canaries if isinstance(c, str) and c.strip()
+        )
 
     @classmethod
-    def from_texts(cls, texts: Iterable[str], ngram_sizes: Tuple[int, ...] = (13, 7),
-                   ) -> "Decontaminator":
+    def from_texts(
+        cls,
+        texts: Iterable[str],
+        ngram_sizes: Tuple[int, ...] = (13, 7),
+        canaries: Iterable[str] = DEFAULT_CANARY_STRINGS,
+    ) -> "Decontaminator":
         grams: Set[str] = set()
         for t in texts:
             words = t.lower().split()
             for n in ngram_sizes:
                 for i in range(len(words) - n + 1):
                     grams.add(" ".join(words[i:i + n]))
-        return cls(grams, ngram_sizes)
+        return cls(grams, ngram_sizes, canaries=canaries)
 
     def contaminated(self, text: str) -> bool:
-        words = text.lower().split()
+        lower = text.lower()
+        for canary in self.canaries:
+            if canary in lower:
+                return True
+        words = lower.split()
         for n in self.sizes:
             for i in range(len(words) - n + 1):
                 if " ".join(words[i:i + n]) in self.ngrams:

@@ -71,10 +71,20 @@ non-empty unless the row is an infill whose suffix carries the context.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .code_suite import read_jsonl
+
+def read_jsonl(path) -> List[dict]:
+    """Read a JSONL file back into a list of dicts (blank lines skipped)."""
+    out: List[dict] = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+    return out
 
 #: Repo root, so fixture paths resolve regardless of the caller's cwd.
 _REPO_ROOT = Path(__file__).resolve().parents[2]

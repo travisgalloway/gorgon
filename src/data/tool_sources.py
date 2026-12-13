@@ -54,6 +54,10 @@ SOURCE_LICENSES = {
     "when2call": "cc-by-4.0",
     "handauthored": "cc0",
     "coding_agent": "cc0",
+    "toucan_1_5m": "apache-2.0",
+    "nemotron_agentic_v1": "cc-by-4.0",
+    "nemotron_swe_v1": "cc-by-4.0",
+    "open_swe_traces": "cc-by-4.0",
 }
 
 
@@ -873,6 +877,533 @@ def load_when2call(split: str = "train", max_examples: Optional[int] = None) -> 
 
 
 # --------------------------------------------------------------------------- #
+# 2026 Coding Agent, MCP & SWE SFT Loaders (#494)
+# --------------------------------------------------------------------------- #
+
+#: Approved open-weight teacher tokens for row-level provenance filtering (`nvidia/Open-SWE-Traces`).
+OPEN_WEIGHT_TEACHER_PREFIXES: Tuple[str, ...] = (
+    "qwen",
+    "deepseek",
+    "minimax",
+    "glm",
+    "gpt-oss",
+    "kimi",
+    "llama",
+    "mistral",
+    "yi",
+    "gemma",
+)
+
+#: Boundary-aware regex for approved open-weight teacher tokens.
+_OPEN_WEIGHT_TEACHER_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(tok) for tok in OPEN_WEIGHT_TEACHER_PREFIXES)
+    + r")(?![a-z])",
+    re.IGNORECASE,
+)
+
+#: Forbidden proprietary / Claude teacher regexes — always rejected regardless of other fields.
+_FORBIDDEN_TEACHER_RE = re.compile(
+    r"(?:claude|anthropic|sonnet|opus|haiku|gemini|gpt-5|gpt-4|gpt-3|chatgpt|codex|grok|(?<![a-z0-9])o[134](?![a-z0-9]))",
+    re.IGNORECASE,
+)
+
+#: Provenance metadata keys inspected across row and nested metadata dicts.
+_PROVENANCE_KEYS: Tuple[str, ...] = (
+    "model",
+    "model_name",
+    "teacher",
+    "teacher_model",
+    "generator",
+    "generator_model",
+    "source_model",
+    "agent_model",
+    "llm",
+)
+
+
+def _extract_provenance_values(row: dict) -> List[str]:
+    """Collect all non-empty provenance strings from `row` and `row['metadata']`."""
+    if not isinstance(row, dict):
+        return []
+    raw_meta = row.get("metadata")
+    meta: dict = {}
+    if isinstance(raw_meta, dict):
+        meta = raw_meta
+    elif isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            pass
+    values: List[str] = []
+    for container in (row, meta):
+        for key in _PROVENANCE_KEYS:
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                values.append(val.strip())
+            elif isinstance(val, (list, tuple)):
+                for item in val:
+                    if isinstance(item, str) and item.strip():
+                        values.append(item.strip())
+    return values
+
+
+def _has_forbidden_provenance(row: dict) -> bool:
+    """Return True if any present provenance field in `row` or `metadata` is proprietary/forbidden."""
+    for val in _extract_provenance_values(row):
+        norm = val.lower()
+        if _FORBIDDEN_TEACHER_RE.search(norm):
+            return True
+        if "openai" in norm and "gpt-oss" not in norm:
+            return True
+    return False
+
+
+def is_open_weight_provenance(model_name: Optional[str]) -> bool:
+    """Return True iff `model_name` explicitly identifies an approved open-weight teacher.
+
+    Strictly rejects missing/empty/unknown provenance and any Claude or proprietary-model
+    identifier (`claude-*`, `anthropic`, `sonnet`, `opus`, `haiku`, `gpt-5*`, `gpt-4*`, `gpt-3*`,
+    `chatgpt`, `codex`, `grok`, `o1`, `o3`, `o4`, `openai` non-`gpt-oss`, `gemini`).
+    Allows `openai/gpt-oss-*` open-weight models.
+    """
+    if not isinstance(model_name, str) or not model_name.strip():
+        return False
+    norm = model_name.strip().lower()
+    if _FORBIDDEN_TEACHER_RE.search(norm):
+        return False
+    if "openai" in norm and "gpt-oss" not in norm:
+        return False
+    return _OPEN_WEIGHT_TEACHER_RE.search(norm) is not None
+
+
+def _sanitize_mcp_segment(raw: str) -> str:
+    """Normalize an arbitrary server or tool identifier into a valid `_MCP_SEGMENT_RE` token."""
+    s = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower())
+    s = re.sub(r"_{2,}", "_", s)
+    s = re.sub(r"-{2,}", "-", s)
+    s = s.strip("_-")
+    if not s or _MCP_SEGMENT_RE.match(s) is None:
+        return "default"
+    return s
+
+
+def _normalize_tool_schema(tool: dict) -> Optional[dict]:
+    """Normalize OpenAI-style `{type: 'function', function: {...}}` or flat `{name, ...}` schemas."""
+    if not isinstance(tool, dict):
+        return None
+    if isinstance(tool.get("function"), dict):
+        fn = dict(tool["function"])
+        name = fn.get("name")
+        if not name:
+            return None
+        out = {
+            "name": str(name),
+            "description": str(fn.get("description") or ""),
+            "parameters": fn.get("parameters") or {"type": "object", "properties": {}, "required": []},
+        }
+        for k in ("server", "server_name", "mcp_server"):
+            if tool.get(k):
+                out[k] = tool[k]
+        return out
+    name = tool.get("name")
+    if not name:
+        return None
+    out = dict(tool)
+    out["name"] = str(name)
+    out.setdefault("parameters", {"type": "object", "properties": {}, "required": []})
+    return out
+
+
+def _parse_json_or_list(raw) -> List:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    if isinstance(raw, list):
+        return list(raw)
+    return []
+
+
+def _extract_turn_tool_calls(turn: dict) -> List[dict]:
+    """Extract normalized `[{name, arguments}]` calls from OpenAI or raw-JSON assistant turns."""
+    calls: List[dict] = []
+    raw_calls = turn.get("tool_calls")
+    if isinstance(raw_calls, str):
+        try:
+            raw_calls = json.loads(raw_calls)
+        except Exception:
+            raw_calls = None
+    if isinstance(raw_calls, list):
+        for tc in raw_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            name = fn.get("name")
+            if not name:
+                continue
+            args = fn.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    args = {"raw": args}
+            if not isinstance(args, dict):
+                args = {"value": args}
+            calls.append({"name": str(name), "arguments": args})
+        if calls:
+            return calls
+
+    fn_call = turn.get("function_call")
+    if isinstance(fn_call, dict) and fn_call.get("name"):
+        args = fn_call.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {"raw": args}
+        if not isinstance(args, dict):
+            args = {"value": args}
+        return [{"name": str(fn_call["name"]), "arguments": args}]
+
+    content = (turn.get("content") or turn.get("value") or "").strip()
+    if TOOL_CALL_OPEN in content and TOOL_CALL_CLOSE in content:
+        for block in re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", content, flags=re.DOTALL):
+            try:
+                obj = json.loads(block)
+                if isinstance(obj, dict) and obj.get("name"):
+                    args = obj.get("arguments", {})
+                    if not isinstance(args, dict):
+                        args = {"value": args}
+                    calls.append({"name": str(obj["name"]), "arguments": args})
+            except Exception:
+                continue
+        if calls:
+            return calls
+
+    if content.startswith("{") or content.startswith("["):
+        try:
+            obj = json.loads(content)
+            if isinstance(obj, dict) and obj.get("name"):
+                args = obj.get("arguments", {})
+                if not isinstance(args, dict):
+                    args = {"value": args}
+                return [{"name": str(obj["name"]), "arguments": args}]
+            if isinstance(obj, list) and all(isinstance(x, dict) and x.get("name") for x in obj):
+                return [
+                    {"name": str(x["name"]), "arguments": x.get("arguments") if isinstance(x.get("arguments"), dict) else {}}
+                    for x in obj
+                ]
+        except Exception:
+            pass
+    return []
+
+
+def _agent_conversations_to_messages(row: dict, *, source: str) -> Optional[dict]:
+    """Convert multi-turn agent/SWE tool conversations into Gorgon ChatML format."""
+    if not isinstance(row, dict) or _has_forbidden_provenance(row):
+        return None
+    try:
+        conversations = _parse_json_or_list(
+            row.get("messages") or row.get("conversations") or row.get("trajectory")
+        )
+        if not conversations:
+            return None
+
+        raw_tools = _parse_json_or_list(row.get("tools") or row.get("functions"))
+        tools: List[dict] = []
+        for t in raw_tools:
+            norm = _normalize_tool_schema(t)
+            if norm is not None:
+                tools.append(norm)
+
+        system_preamble: Optional[str] = None
+        messages: List[dict] = []
+
+        for turn in conversations:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role") or turn.get("from") or "").strip().lower()
+            content = str(turn.get("content") or turn.get("value") or "").strip()
+
+            if role == "system":
+                if system_preamble is None and content:
+                    system_preamble = content
+                continue
+
+            if role in ("user", "human"):
+                if content:
+                    messages.append({"role": "user", "content": content})
+            elif role in ("assistant", "gpt", "model", "bot"):
+                calls = _extract_turn_tool_calls(turn)
+                if calls:
+                    messages.append({"role": "assistant", "content": format_tool_call(calls)})
+                elif content:
+                    messages.append({"role": "assistant", "content": content})
+            elif role in ("tool", "function", "observation"):
+                if content:
+                    messages.append({"role": "user", "content": format_tool_response([content])})
+
+        if tools:
+            messages.insert(
+                0,
+                {"role": "system", "content": render_tool_system(tools, preamble=system_preamble)},
+            )
+        elif system_preamble:
+            messages.insert(0, {"role": "system", "content": system_preamble})
+
+        if not messages or messages[-1]["role"] != "assistant":
+            return None
+        if not any(m["role"] == "user" for m in messages):
+            return None
+
+        return _tag(messages, source)
+    except Exception:
+        return None
+
+
+def toucan_row_to_messages(row: dict, source: str = "toucan_1_5m") -> Optional[dict]:
+    """Convert an `Agent-Ark/Toucan-1.5M` row into MCP-namespaced Gorgon ChatML (#494).
+
+    Every declared tool in `<tools>` and every call in `<tool_call>` is namespaced as
+    `mcp__<server>__<tool>` via `format_mcp_tool_name()` and validated via
+    `validate_mcp_tool_name()`. Tool outputs render inside `<tool_response>` user turns.
+    """
+    if not isinstance(row, dict) or _has_forbidden_provenance(row):
+        return None
+    try:
+        conversations = _parse_json_or_list(
+            row.get("messages") or row.get("conversations") or row.get("trajectory")
+        )
+        if not conversations:
+            return None
+
+        default_server = str(
+            row.get("server") or row.get("server_name") or row.get("mcp_server") or "mcp"
+        )
+        raw_tools = _parse_json_or_list(
+            row.get("tools") or row.get("mcp_tools") or row.get("available_tools") or row.get("functions")
+        )
+
+        def _namespace_name(raw_name: str, explicit_server: Optional[str] = None) -> str:
+            if validate_mcp_tool_name(raw_name):
+                return raw_name
+            srv = explicit_server
+            tool_part = raw_name
+            if not srv:
+                candidate = raw_name
+                if candidate.lower().startswith(MCP_TOOL_PREFIX):
+                    candidate = candidate[len(MCP_TOOL_PREFIX):]
+                    tool_part = candidate
+                for sep in ("__", ".", ":", "/"):
+                    if sep in candidate:
+                        left, right = candidate.split(sep, 1)
+                        if left.strip() and right.strip():
+                            srv, tool_part = left, right
+                            break
+            server_seg = _sanitize_mcp_segment(srv or default_server)
+            tool_seg = _sanitize_mcp_segment(tool_part)
+            formatted = format_mcp_tool_name(server_seg, tool_seg)
+            if not validate_mcp_tool_name(formatted):
+                raise ValueError(f"Failed to format valid MCP tool name from {raw_name!r}")
+            return formatted
+
+        namespaced_tools: List[dict] = []
+        name_map: dict[str, str] = {}
+        for t in raw_tools:
+            norm = _normalize_tool_schema(t)
+            if norm is None:
+                continue
+            raw_name = norm["name"]
+            explicit_srv = (
+                norm.pop("server", None)
+                or norm.pop("server_name", None)
+                or norm.pop("mcp_server", None)
+            )
+            ns_name = _namespace_name(raw_name, str(explicit_srv) if explicit_srv else None)
+            norm["name"] = ns_name
+            namespaced_tools.append(norm)
+            name_map[raw_name] = ns_name
+            name_map[raw_name.lower()] = ns_name
+
+        system_preamble: Optional[str] = None
+        messages: List[dict] = []
+        for turn in conversations:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role") or turn.get("from") or "").strip().lower()
+            content = str(turn.get("content") or turn.get("value") or "").strip()
+
+            if role == "system":
+                if system_preamble is None and content:
+                    system_preamble = content
+                continue
+
+            if role in ("user", "human"):
+                if content:
+                    messages.append({"role": "user", "content": content})
+            elif role in ("assistant", "gpt", "model", "bot"):
+                calls = _extract_turn_tool_calls(turn)
+                if calls:
+                    rewritten: List[dict] = []
+                    for c in calls:
+                        raw_cname = str(c["name"])
+                        ns_cname = (
+                            name_map.get(raw_cname)
+                            or name_map.get(raw_cname.lower())
+                            or _namespace_name(raw_cname)
+                        )
+                        if not validate_mcp_tool_name(ns_cname):
+                            return None
+                        rewritten.append({"name": ns_cname, "arguments": c.get("arguments", {})})
+                    messages.append({"role": "assistant", "content": format_tool_call(rewritten)})
+                elif content:
+                    messages.append({"role": "assistant", "content": content})
+            elif role in ("tool", "function", "observation"):
+                if content:
+                    messages.append({"role": "user", "content": format_tool_response([content])})
+
+        if namespaced_tools:
+            messages.insert(
+                0,
+                {"role": "system", "content": render_tool_system(namespaced_tools, preamble=system_preamble)},
+            )
+        elif system_preamble:
+            messages.insert(0, {"role": "system", "content": system_preamble})
+
+        if not messages or messages[-1]["role"] != "assistant":
+            return None
+        if not any(m["role"] == "user" for m in messages):
+            return None
+
+        return _tag(messages, source)
+    except Exception:
+        return None
+
+
+def nemotron_agentic_row_to_messages(row: dict, source: str = "nemotron_agentic_v1") -> Optional[dict]:
+    """Convert an `nvidia/Nemotron-Agentic-v1` row into Gorgon tool ChatML (#494)."""
+    return _agent_conversations_to_messages(row, source=source)
+
+
+def nemotron_swe_row_to_messages(row: dict, source: str = "nemotron_swe_v1") -> Optional[dict]:
+    """Convert an `nvidia/Nemotron-SWE-v1` row into Gorgon tool ChatML (#494)."""
+    return _agent_conversations_to_messages(row, source=source)
+
+
+def open_swe_traces_row_to_messages(row: dict, source: str = "open_swe_traces") -> Optional[dict]:
+    """Convert an `nvidia/Open-SWE-Traces` row into Gorgon tool ChatML with open-weight guard (#494).
+
+    Strictly requires row-level open-weight teacher provenance (`is_open_weight_provenance`)
+    and drops any row generated by Claude, proprietary models, or unknown/missing teachers.
+    """
+    if not isinstance(row, dict):
+        return None
+    provenance_values = _extract_provenance_values(row)
+    if not provenance_values or not all(is_open_weight_provenance(v) for v in provenance_values):
+        return None
+    return _agent_conversations_to_messages(row, source=source)
+
+
+def load_toucan_1_5m(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "Agent-Ark/Toucan-1.5M",
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `Agent-Ark/Toucan-1.5M` (Apache-2.0) into MCP-namespaced ChatML rows (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        rec = toucan_row_to_messages(row, source="toucan_1_5m")
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            break
+
+
+def load_nemotron_agentic_v1(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "nvidia/Nemotron-Agentic-v1",
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `nvidia/Nemotron-Agentic-v1` (CC-BY-4.0) into Gorgon tool ChatML rows (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        rec = nemotron_agentic_row_to_messages(row, source="nemotron_agentic_v1")
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            break
+
+
+def load_nemotron_swe_v1(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "nvidia/Nemotron-SWE-v1",
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `nvidia/Nemotron-SWE-v1` (CC-BY-4.0) into Gorgon tool ChatML rows (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        rec = nemotron_swe_row_to_messages(row, source="nemotron_swe_v1")
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            break
+
+
+def load_open_swe_traces(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "nvidia/Open-SWE-Traces",
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `nvidia/Open-SWE-Traces` (CC-BY-4.0) with strict open-weight provenance filtering (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        rec = open_swe_traces_row_to_messages(row, source="open_swe_traces")
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            break
+
+
+# --------------------------------------------------------------------------- #
 # Handauthored offline set (checked in, CC0) — offline coverage
 # --------------------------------------------------------------------------- #
 
@@ -958,6 +1489,10 @@ _LOADERS = {
     "xlam": lambda n: load_xlam(max_examples=n),
     "toolace": lambda n: load_toolace(max_examples=n),
     "when2call": lambda n: load_when2call(max_examples=n),
+    "toucan_1_5m": lambda n: load_toucan_1_5m(max_examples=n),
+    "nemotron_agentic_v1": lambda n: load_nemotron_agentic_v1(max_examples=n),
+    "nemotron_swe_v1": lambda n: load_nemotron_swe_v1(max_examples=n),
+    "open_swe_traces": lambda n: load_open_swe_traces(max_examples=n),
 }
 # NOTE: BFCL is eval-only (shared/eval/), intentionally NOT a loader here.
 

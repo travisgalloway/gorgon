@@ -219,6 +219,8 @@ James buys 3 packs of cards with 15 cards each. He gives 10 cards to his brother
 Natalia sold 48 / 2 = 24 clips in May. In total, 48 + 24 = 72. #### 72
 Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May?
 Sam runs 3 miles on Monday, 4 miles on Wednesday, and 5 miles on Friday. If his goal is 15 miles for the week, how many miles must he run on Saturday?
+ScaleAI/MCP-Atlas evaluation trajectory prompt testing mcp tool invocation schema recovery and cross-server orchestration
+ScaleAI/MCP-Atlas held-out model context protocol evaluation benchmark task for multi-server tool discovery and execution
 There are 4 boxes of pencils. Each box contains 12 pencils. If 8 pencils are broken, how many usable pencils are there?
 Total pencils = 4 * 12 = 48. Usable = 48 - 8 = 40. #### 40
 Total spent = 45 + 35 = 80. Remaining = 100 - 80 = 20. #### 20
@@ -227,6 +229,7 @@ What is the area of a right triangle with base 6 and height 8?
 What is the sum of the interior angles of a pentagon in degrees?
 When a nested route handler registers a wildcard parameter after a static segment, the router incorrectly shadows sibling static routes during radix tree lookup and returns HTTP 404 instead of matching the exact static handler.
 You are given a string consisting of opening and closing parentheses and square brackets. Determine the length of the longest contiguous substring that forms a valid balanced bracket sequence.
+benchflow/skillsbench-data skills-bench-canary evaluation harness prompt verifying progressive skill disclosure and multi-step tool execution across repositories
 class BankAccount { private balance = 0; deposit(amount: number): void { this.balance += amount; } getBalance(): number { return this.balance; } } const acct = new BankAccount(); acct.deposit(100); const b = acct.
 class BankAccount { private balance = 0; deposit(amount: number): void { this.balance += amount; } } const acct = new BankAccount(); acct.
 class Cache<T> { private store = new Map<string, T>(); set(key: string, value: T): void { this.store.set(key, value); } get(key: string): T | undefined { return this.store.get(key); } } const cache = new Cache<number>(); cache.set("a", 1); const v = cache.
@@ -483,3 +486,4 @@ interface User { name: string; age: number; } const u: User = { name: "Ada", age
 interface Vehicle { wheels: number; } interface Truck extends Vehicle { payloadKg: number; } const truck: Truck = { wheels: 6, payloadKg: 2000 }; const p = truck.
 interface Wallet { address: string; balanceCents: number; } function loadWallet(): Wallet { return { address: "0xabc", balanceCents: 500 }; } const w = loadWallet(); const bal = w.
 interface WeatherReading { celsius: number; humidity: number; } const reading: WeatherReading = { celsius: 21, humidity: 55 }; const h = reading.
+skills-bench-canary benchmark evaluation task instruction for held-out agent skills assessment in benchflow skillsbench suite

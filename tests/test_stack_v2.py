@@ -189,3 +189,53 @@ def test_datatrove_swh_blob_uses_unified_authenticated_client(monkeypatch):
     monkeypatch.setattr(stack_v2, "resolve_swh_s3", lambda: None)
     with pytest.raises(RuntimeError, match="AWS credentials"):
         datatrove_pipeline._download_swh_blob("b99")
+
+
+def test_iter_stack_v3_all_langs_filters_permissive_and_preserves_arbitrary_langs():
+    from src.data.corpus_registry import DOMAIN_IDS, domain_id_for
+    from src.data.stack_v2 import iter_stack_v3_all_langs
+
+    fixture_rows = [
+        {"content": "const std = @import(\"std\");\npub fn main() void {}\n", "lang": "Zig", "detected_licenses": ["MIT"], "repo_name": "ziglang/ex", "path": "src/main.zig"},
+        {"content": "defmodule Foo do\n  def bar, do: :ok\nend\n", "language": "Elixir", "detected_licenses": ["Apache-2.0"], "repo_name": "elixir/ex", "path": "lib/foo.ex"},
+        {"content": "module Main where\nmain :: IO ()\nmain = putStrLn \"hi\"\n", "programming_language": "Haskell", "detected_licenses": ["BSD-3-Clause"], "repo_name": "hs/ex", "path": "Main.hs"},
+        {"content": "export const add = (a: number, b: number) => a + b;\n", "lang": "TypeScript", "detected_licenses": ["MIT", "Apache-2.0"], "repo_name": "ts/ex", "path": "index.ts"},
+        {"content": "def f(x: int) -> int:\n    return x + 1\n", "lang": "Python", "detected_licenses": ["ISC"], "repo_name": "py/ex", "path": "app.py"},
+        # Must be dropped: GPL, AGPL, mixed copyleft, unknown, empty licenses
+        {"content": "fn bad_gpl() {}\n", "lang": "Rust", "detected_licenses": ["GPL-3.0"]},
+        {"content": "fn bad_mixed() {}\n", "lang": "Rust", "detected_licenses": ["MIT", "GPL-3.0"]},
+        {"content": "fn bad_unknown() {}\n", "lang": "OCaml", "detected_licenses": ["unknown"]},
+        {"content": "fn bad_empty() {}\n", "lang": "OCaml", "detected_licenses": []},
+        {"content": "fn bad_empty_fallback() {}\n", "lang": "OCaml", "detected_licenses": [], "license": "MIT"},
+        {"content": "fn bad_conflict() {}\n", "lang": "OCaml", "detected_licenses": ["MIT"], "license": "GPL-3.0"},
+        {"content": "fn bad_missing() {}\n", "lang": "OCaml"},
+    ]
+
+    recs = list(iter_stack_v3_all_langs(rows=fixture_rows))
+    assert [r.lang for r in recs] == ["zig", "elixir", "haskell", "typescript", "python"]
+    assert all(r.source == "stack-v3-train" for r in recs)
+    assert all(r.meta["is_code"] is True for r in recs)
+    assert all(domain_id_for(r.lang, is_code=r.meta["is_code"]) == DOMAIN_IDS["code"] for r in recs)
+
+    # Limit enforcement
+    limited = list(iter_stack_v3_all_langs(rows=fixture_rows, limit=2))
+    assert len(limited) == 2 and [r.lang for r in limited] == ["zig", "elixir"]
+
+
+def test_iter_skillmd_permissive_filters_by_repo_license():
+    from src.data.stack_v2 import iter_skillmd_permissive
+
+    fixture_rows = [
+        {"content": "# TypeScript Strict Mode Skill\nAlways enable strict null checks.\n", "repo_license": "MIT", "repo_name": "org/ts-skill", "path": "SKILL.md"},
+        {"content": "# Cargo Workspace Skill\nRun cargo nextest across members.\n", "repository_license": "Apache-2.0", "repo_name": "org/rust-skill", "path": "SKILL.md"},
+        {"content": "# GPL Skill\nShould be dropped.\n", "repo_license": "GPL-3.0", "repo_name": "org/gpl-skill"},
+        {"content": "# Unknown License Skill\nShould be dropped.\n", "repo_license": "unknown", "repo_name": "org/unk-skill"},
+        {"content": "# Unlicensed Skill\nShould be dropped.\n", "repo_name": "org/no-lic-skill"},
+    ]
+
+    recs = list(iter_skillmd_permissive(rows=fixture_rows))
+    assert len(recs) == 2
+    assert [r.license for r in recs] == ["mit", "apache-2.0"]
+    assert all(r.source == "skillmd-138k" for r in recs)
+    assert all(r.meta["domain"] == "code_docs" and r.meta["slice"] == "anneal_code" for r in recs)
+    assert all(r.meta["is_code"] is False for r in recs)
