@@ -109,7 +109,7 @@ src/train/                 loop · schedule (warmup+cosine, WSD) · checkpoint �
                            sft · dpo · grpo · verifiers
 src/eval/                  val_loss (Tier-1) · olmes_adapter (Tier-2 lm-eval) · long_context · probes
 src/conformance/           forward_step_parity · backend_parity · doc_boundary_parity (fp32 guards)
-src/serve/                 sessions · rewind · sampling · generate · spec_decode
+src/serve/                 sessions · rewind · sampling · generate · spec_decode · server (HTTP/SSE seam)
 scripts/train.py           pretrain driver       scripts/generate.py   serve + chat CLI
 scripts/smoke_test.py      milestone-4 gate
 scripts/sft.py dpo.py rlvr.py   post-training    scripts/eval_olmes.py lm-eval harness
@@ -275,7 +275,8 @@ python scripts/generate.py --config config/poc.yaml --weights runs/poc/weights.s
 
 At ~100M params expect roughly grammatical English, weak semantics — the goal is the learning
 curve, not answer quality. See [`docs/usage.md`](docs/usage.md) for flags, sampling tips, and
-embedding the generation core in an app.
+embedding the generation core in an app, or [`docs/runbooks/stateful-model-server.md`](docs/runbooks/stateful-model-server.md)
+for the stateful HTTP/SSE model server workflows (`python -m src.serve.server`).
 
 ### Eval (M6, Tier-2)
 

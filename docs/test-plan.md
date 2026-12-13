@@ -183,6 +183,12 @@ including 183 `tests/test_*.py` + `conftest.py` + 2 Swift native runners).
 | AGENT-6 | `test_agent_search.py`, `test_agent_fetcher.py`, `test_agent_web_tools.py` | `test_agent_search_integration.py` | none | SSRF-safe redirect handling, hostname/IP/DNS validation, Firecrawl schemas (`scrape_url`, `map_site`, `extract_structured`), `SearchProvider` protocol, `GeminiAgentSearchClient`/`VertexAISearchClient` global/regional Discovery Engine v1 URLs, token/API-key/ADC auth, snippet/summary distillation, `GORGON_SEARCH_PROVIDER` factory, and injectable `AgentRuntime`/`WorkspaceToolExecutor` search providers (#496) | no CI job runs the tools against live network egress (mocked only) |
 | AGENT-7 | `test_agent_benchmark.py` | none | `scripts/run_agent_benchmark.py` (POC and MVP runs, #371) | task-execution-result scoring, cloud run-spec resolution | exercised via a `DeterministicBenchmarkAgent` test double, not a live trained-model generation server |
 
+## Cross-platform Rust harness (`harness/`)
+
+| ID | Unit | Integration | E2E | Edge cases covered | Gaps |
+|----|------|-------------|-----|--------------------|------|
+| HARNESS-1 | `test_serve_server.py` (`StatefulModelService`, CLI parser/validation), `test_import_guard.py` (`src.serve.server` hardware-seam + LSP-isolation guards) | `test_serve_server.py` (loopback HTTP/SSE 5-endpoint contract, `DELETE /v1/sessions/{id}`, POSIX Unix domain socket, structured `400`/`404`/`405`/`409` JSON error envelopes, portable & real MLX/CUDA streaming + turn-boundary snapshot/rewind parity against `SessionStore` + `SessionHistory`) | none (Rust `gorgon-client` consumer ships in HARNESS-2 / `#466`) | fresh-session parallel `prefill` vs live/rewound delta `step`, `max_new_tokens=0` delta ingest, `eos_ids` termination, seeded sampling + repetition-control token-context restoration on rewind, repeated branching snapshot immutability, LRU session & snapshot eviction, rewind-disabled (`rewind_depth=0`) guards, mid-SSE client disconnect cleanup, dedicated model-worker thread affinity for MLX Metal streams, zero live LSP logit masking (`lsp_masking: false`) | CUDA/torch parity test runs on CPU-torch/CUDA hosts and skips when `torch` is not installed; continuous cross-session batching is out of scope for the Day-1 seam |
+
 ## Conformance
 
 | ID | Unit | Integration | E2E | Edge cases covered | Gaps |

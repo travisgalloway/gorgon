@@ -177,6 +177,7 @@ PORTABLE_MODULES = [
     "src.serve.rewind",
     "src.serve.sampling",
     "src.serve.generate",
+    "src.serve.server",
     "src.serve.spec_decode",
     "src.serve.grammar",
 ]
