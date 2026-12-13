@@ -199,32 +199,38 @@ def quant_targets(
     state_dict: Dict[str, np.ndarray], group_size: int, bits: int,
     head_bits: Optional[int] = None,
     exclude: Tuple[str, ...] = ("dt_proj", "router"),
+    int8_patterns: Tuple[str, ...] = (),
 ) -> Dict[str, int]:
     """Which module paths to quantize, and at what bit-width, for the MLX on-disk
     format. Starts from `is_quantizable` (2-D float, the heavy GEMM/embedding weights)
     and narrows it:
 
-      - drop any name containing a token in `exclude` (default `dt_proj`, `router` —
-        `dt_proj` is the load-bearing dt path, `router` decides argmax routing and is
-        tiny; both would otherwise slip through `is_quantizable`'s shape-only test);
+      - drop any name containing a dot-delimited path segment in `exclude` (default
+        `dt_proj`, `router` — `dt_proj` is the load-bearing dt path, `router` decides
+        argmax routing and is tiny; both would otherwise slip through `is_quantizable`'s
+        shape-only test). Exact segment matching prevents short tokens like `"D"` from
+        accidentally excluding unrelated weights such as `w_D_proj` or `Dense`;
       - drop any tensor whose last axis is not evenly divisible by `group_size` (MLX
         has no ragged-group fallback on this path — unlike `_effective_group_size`,
         which is for the OTHER quant scheme and must not be reused here);
       - `head_bits`, if given, overrides the bit-width for `embedding.weight`
         specifically (the tied head shares that tensor — see module docstring note in
         the plan/design doc — so this is the lever for keeping the head at a higher
-        precision than the rest of the model).
+        precision than the rest of the model);
+      - `int8_patterns`, if given, keeps matching module paths (e.g. `x_proj` for
+        SSM `B`/`C` projections) at 8-bit even when `bits=4`.
 
     Returns `{module_path: bits}` keyed by MODULE path (e.g. `"layers.0.mamba.in_proj"`),
     not parameter name (`"...in_proj.weight"`) — that is what the Swift
     `MLXNN.quantize(filter:)` callback matches against.
     """
     out: Dict[str, int] = {}
+    exclude_set = set(exclude)
     for name, arr in state_dict.items():
         arr = np.asarray(arr)
         if not is_quantizable(name, arr):
             continue
-        if any(tok in name for tok in exclude):
+        if any(seg in exclude_set for seg in name.split(".")):
             continue
         cols = arr.shape[-1]
         if group_size <= 0 or cols % group_size != 0:
@@ -232,10 +238,38 @@ def quant_targets(
         assert name.endswith(".weight"), (
             f"quant_targets expects a '*.weight' parameter name, got {name!r}")
         module_path = name[: -len(".weight")]
-        bits_for_this = (
-            head_bits if (head_bits is not None and module_path == "embedding") else bits)
+        if head_bits is not None and module_path == "embedding":
+            bits_for_this = head_bits
+        elif int8_patterns and any(tok in module_path.split(".") for tok in int8_patterns):
+            bits_for_this = 8
+        else:
+            bits_for_this = bits
         out[module_path] = bits_for_this
     return out
+
+
+def w4_kv8_quant_targets(
+    state_dict: Dict[str, np.ndarray], group_size: int = 64,
+) -> Dict[str, int]:
+    """W4+KV8 mixed-precision target policy (#462, MambaQuant / Quamba2).
+
+    - W4 (`bits=4`, `group_size=64`): `in_proj`, `out_proj`, attention projections
+      (`qkv_proj`, `o_proj`, `g_proj`, MLA linears), and MoE expert linears
+      (`experts.*.gate/up/down`, `shared_experts.*.gate/up/down`).
+    - INT8 (`bits=8`): `embedding` (tied LM head), untied `lm_head`, and `x_proj`
+      (SSM `B`/`C` projections).
+    - FP16/FP32 (excluded): `dt_proj`, `A_log`, `D`, `conv`/`conv1d`, `router`,
+      `norm`, biases, and any non-2-D tensor or tensor whose last dim is not
+      divisible by `group_size`.
+    """
+    return quant_targets(
+        state_dict,
+        group_size=group_size,
+        bits=4,
+        head_bits=8,
+        exclude=("dt_proj", "router", "conv", "conv1d", "A_log", "D", "norm"),
+        int8_patterns=("x_proj", "lm_head"),
+    )
 
 
 def quantize_portable_state_dict(

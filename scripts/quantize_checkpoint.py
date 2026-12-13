@@ -25,11 +25,21 @@ from pathlib import Path
 
 import numpy as np
 
-from src.eval.quantize import quant_error, quant_targets, quantize_portable_state_dict
+from src.eval.quant_rotations import (
+    ALLOWED_ROTATION_METHODS,
+    apply_offline_rotations,
+    validate_rotation_method,
+)
+from src.eval.quantize import (
+    quant_error,
+    quant_targets,
+    quantize_portable_state_dict,
+    w4_kv8_quant_targets,
+)
 from src.train.checkpoint import load_config_sidecar, load_weights_dict, save_weights
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", type=Path, required=True,
@@ -42,16 +52,33 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--head-bits", type=int, default=None,
                     help="override bits for embedding.weight (the tied head); "
                          "defaults to 8 automatically when --bits 4 (see design doc)")
-    args = ap.parse_args()
-    if args.head_bits is None and args.bits == 4:
+    ap.add_argument("--w4-kv8-policy", action="store_true",
+                    help="apply W4+KV8 mixed-precision policy (#462): W4 (g64) for "
+                         "in_proj/out_proj/attention/MoE experts, INT8 for embedding "
+                         "and x_proj (B/C), FP16/FP32 for dt_proj/A_log/D/conv/router/norm")
+    ap.add_argument("--rotation-method", type=str, default="none",
+                    help=f"offline outlier suppression before quantization: "
+                         f"{', '.join(ALLOWED_ROTATION_METHODS)} "
+                         "(plain Hadamard/QuaRot is explicitly forbidden on Mamba-2)")
+    ap.add_argument("--smooth-alpha", type=float, default=0.5,
+                    help="Smooth-Fused migration strength in [0.0, 1.0] (default: 0.5)")
+    args = ap.parse_args(argv)
+    try:
+        args.rotation_method = validate_rotation_method(args.rotation_method)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from exc
+    if args.w4_kv8_policy:
+        args.bits = 4
+        args.head_bits = 8
+    elif args.head_bits is None and args.bits == 4:
         args.head_bits = 8
     if args.out is None:
         args.out = args.weights.with_suffix(f".q{args.bits}.safetensors")
     return args
 
 
-def main() -> None:
-    args = _parse_args()
+def main(argv=None) -> None:
+    args = _parse_args(argv)
 
     sd = load_weights_dict(str(args.weights))
     config = load_config_sidecar(str(args.weights))
@@ -62,8 +89,16 @@ def main() -> None:
             f"reconstructed by the Swift/Python loaders (only the quant block would "
             f"be written); re-run with weights that carry their config sidecar")
 
-    targets = quant_targets(sd, group_size=args.group_size, bits=args.bits,
-                            head_bits=args.head_bits)
+    if args.rotation_method != "none":
+        sd = apply_offline_rotations(
+            sd, config, method=args.rotation_method, alpha=args.smooth_alpha
+        )
+
+    if args.w4_kv8_policy:
+        targets = w4_kv8_quant_targets(sd, group_size=args.group_size)
+    else:
+        targets = quant_targets(sd, group_size=args.group_size, bits=args.bits,
+                                head_bits=args.head_bits)
     if not targets:
         raise SystemExit(
             f"no quantizable tensors found for group_size={args.group_size} "
@@ -74,7 +109,8 @@ def main() -> None:
 
     print(f"[quantize_checkpoint] {args.weights} -> {args.out}")
     print(f"[quantize_checkpoint] bits={args.bits} group_size={args.group_size} "
-          f"head_bits={args.head_bits}  {len(targets)} targets")
+          f"head_bits={args.head_bits} rotation={args.rotation_method} "
+          f"w4_kv8={args.w4_kv8_policy}  {len(targets)} targets")
 
     orig_bytes = 0
     packed_bytes_total = 0

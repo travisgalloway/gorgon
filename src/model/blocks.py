@@ -146,6 +146,10 @@ class MambaConfig:
     # multiplies post-SDPA output by sigmoid(g_proj(x_n)) in fp32 before o_proj.
     # False = OFF (default).
     attn_output_gate: bool = False
+    # Optional KV-cache quantization bit-width (#462, W4+KV8). None = OFF (byte-identical
+    # fp32/compute-dtype attention); 8 = per-token per-head symmetric INT8 KV quantization
+    # across forward, prefill, and step (including MLA latent c_kv when use_mla=True).
+    kv_cache_bits: Optional[int] = None
 
     # --- block composition mode (#489) ---
     # "sequential" (default, byte-identical): each layer i is a single sublayer
@@ -742,6 +746,11 @@ class MambaConfig:
             raise ValueError(
                 f"attn_output_gate must be a bool, got {type(self.attn_output_gate).__name__}"
             )
+        if self.kv_cache_bits is not None:
+            if not _is_int(self.kv_cache_bits) or self.kv_cache_bits != 8:
+                raise ValueError(
+                    f"kv_cache_bits={self.kv_cache_bits!r} must be None (disabled) or 8 (KV8)"
+                )
         if self.n_kv_heads is not None:
             if not isinstance(self.n_kv_heads, int) or isinstance(self.n_kv_heads, bool) or self.n_kv_heads <= 0:
                 raise ValueError(f"n_kv_heads={self.n_kv_heads} must be a positive integer or None")

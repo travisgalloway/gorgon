@@ -114,6 +114,7 @@ PORTABLE_MODULES = [
     "src.train.logging",
     "src.eval.val_loss",
     "src.eval.quantize",
+    "src.eval.quant_rotations",
     "src.eval.long_context",
     "src.eval.fim_eval",
     "src.eval.code_suite",

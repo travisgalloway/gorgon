@@ -959,6 +959,15 @@ def _softmax_lastdim(scores: Array) -> Array:
     return w / mx.sum(w, axis=-1, keepdims=True)
 
 
+def _quantize_kv8(x: Array) -> Array:
+    """Per-token per-head symmetric INT8 fake-quantization for KV8 cache (#462)."""
+    x32 = _f32(x)
+    absmax = mx.max(mx.abs(x32), axis=-1, keepdims=True)
+    scale = mx.maximum(absmax, 1e-7) / 127.0
+    q = mx.clip(mx.round(x32 / scale), -127.0, 127.0)
+    return q * scale
+
+
 class AttentionBlock(nn.Module):
     """Pre-norm causal multi-head attention with RoPE (the hybrid's attention layer).
 
@@ -979,6 +988,7 @@ class AttentionBlock(nn.Module):
         self.n_rep = self.H // self.H_kv
         self.use_qk_norm = bool(config.attn_qk_norm)
         self.use_output_gate = bool(config.attn_output_gate)
+        self.kv_cache_bits = config.kv_cache_bits
         d_attn = self.H * self.Dh
         d_kv = self.H_kv * self.Dh
         self.norm = RMSNorm(config.d_model)
@@ -1092,6 +1102,8 @@ class AttentionBlock(nn.Module):
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
+        if self.kv_cache_bits == 8:
+            c_kv = _cast(_quantize_kv8(c_kv), cd)
         kc = _linear(self.w_uk, c_kv, cd)
         kc = _f32(kc).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
         v = _linear(self.w_uv, c_kv, cd)
@@ -1100,6 +1112,8 @@ class AttentionBlock(nn.Module):
         kr = _linear(self.w_kr, xn, cd)
         kr = _f32(kr).reshape(B, 1, L, self.dr)
         kr = _apply_rope(kr, cos, sin)
+        if self.kv_cache_bits == 8:
+            kr = _quantize_kv8(kr)
 
         scale = 1.0 / math.sqrt(self.Dh + self.dr)
         scores_c = qc @ kc.transpose(0, 1, 3, 2)
@@ -1134,6 +1148,8 @@ class AttentionBlock(nn.Module):
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
+        if self.kv_cache_bits == 8:
+            c_kv = _cast(_quantize_kv8(c_kv), cd)
         c_kv_f32 = _f32(c_kv).reshape(B, 1, L, self.dc)
         kc = _linear(self.w_uk, c_kv, cd)
         kc = _f32(kc).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
@@ -1143,6 +1159,8 @@ class AttentionBlock(nn.Module):
         kr = _linear(self.w_kr, xn, cd)
         kr = _f32(kr).reshape(B, 1, L, self.dr)
         kr = _apply_rope(kr, cos, sin)
+        if self.kv_cache_bits == 8:
+            kr = _quantize_kv8(kr)
 
         scale = 1.0 / math.sqrt(self.Dh + self.dr)
         scores_c = qc @ kc.transpose(0, 1, 3, 2)
@@ -1171,10 +1189,14 @@ class AttentionBlock(nn.Module):
         qr = _apply_rope(qr, cos, sin)
 
         c_t = _linear(self.w_dkv, xn, cd)
+        if self.kv_cache_bits == 8:
+            c_t = _cast(_quantize_kv8(c_t), cd)
         c_t_f32 = _f32(c_t).reshape(B, 1, 1, self.dc)
         kr_t = _linear(self.w_kr, xn, cd)
         kr_t_f32 = _f32(kr_t).reshape(B, 1, 1, self.dr)
         kr_t_f32 = _apply_rope(kr_t_f32, cos, sin)
+        if self.kv_cache_bits == 8:
+            kr_t_f32 = _quantize_kv8(kr_t_f32)
 
         c_kv_cache = mx.concatenate([c_kv_cache, c_t_f32], axis=2)
         k_r_cache = mx.concatenate([k_r_cache, kr_t_f32], axis=2)
@@ -1204,6 +1226,8 @@ class AttentionBlock(nn.Module):
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
         cos, sin = _rope_cos_sin(mx.arange(L), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.kv_cache_bits == 8:
+            k, v = _quantize_kv8(k), _quantize_kv8(v)
         k_attn = mx.repeat(k, self.n_rep, axis=1) if self.n_rep > 1 else k
         v_attn = mx.repeat(v, self.n_rep, axis=1) if self.n_rep > 1 else v
         scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
@@ -1240,6 +1264,8 @@ class AttentionBlock(nn.Module):
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
         cos, sin = _rope_cos_sin(mx.arange(L), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.kv_cache_bits == 8:
+            k, v = _quantize_kv8(k), _quantize_kv8(v)
         k_attn = mx.repeat(k, self.n_rep, axis=1) if self.n_rep > 1 else k
         v_attn = mx.repeat(v, self.n_rep, axis=1) if self.n_rep > 1 else v
         scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
@@ -1260,6 +1286,8 @@ class AttentionBlock(nn.Module):
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,1,Dh), k/v:(B,H_kv,1,Dh) fp32
         cos, sin = _rope_cos_sin(mx.arange(t, t + 1), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.kv_cache_bits == 8:
+            k, v = _quantize_kv8(k), _quantize_kv8(v)
         k_cache = mx.concatenate([k_cache, k], axis=2)       # (B,H_kv,t+1,Dh)
         v_cache = mx.concatenate([v_cache, v], axis=2)
         k_attn = mx.repeat(k_cache, self.n_rep, axis=1) if self.n_rep > 1 else k_cache
