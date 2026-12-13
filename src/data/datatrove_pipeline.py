@@ -223,12 +223,14 @@ def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bo
                    drop_minified: bool = False, drop_autogen: bool = False, scrub: bool = False,
                    code_syntax_filter: bool = False,
                    prettier: bool = False, prettier_argv: Optional[List[str]] = None,
-                   decontaminator=None, thresholds: QualityThresholds = DEFAULT_THRESHOLDS,
+                   decontaminator=None, enforce_canaries: bool = True,
+                   thresholds: QualityThresholds = DEFAULT_THRESHOLDS,
                    output_filename: str = "${rank}.jsonl.gz",
                    compression: str | None = "gzip") -> list:
     """Stages 2–5 as a datatrove pipeline: reader -> enabled filters/scrub/prettier/decontam -> cleaned JSONL shards
     under `<out_uri>/cleaned`. `out_uri` is a `storage.py` class root (`file://` local,
-    `s3://monica-training/...` on a pod). Filters are opt-in, mirroring `corpus.build_corpus`."""
+    `s3://monica-training/...` on a pod). Benchmark canary decontamination is enforced by default
+    (`enforce_canaries=True`) even when `decontaminator is None`, mirroring `corpus.build_corpus`."""
     from datatrove.pipeline.writers import JsonlWriter
 
     blocks = _custom_blocks(thresholds)
@@ -245,8 +247,12 @@ def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bo
         steps.append(blocks["SecretScrubber"]())
     if prettier:
         steps.append(blocks["PrettierFormatter"](prettier_argv=prettier_argv))
-    if decontaminator is not None:
-        steps.append(blocks["DecontaminationFilter"](decontaminator))
+    active_decon = decontaminator
+    if active_decon is None and enforce_canaries:
+        from .dedup import default_canary_decontaminator
+        active_decon = default_canary_decontaminator()
+    if active_decon is not None:
+        steps.append(blocks["DecontaminationFilter"](active_decon))
     cleaned_dir = f"{str(out_uri).rstrip('/')}/cleaned"
     steps.append(JsonlWriter(output_folder=_folder(cleaned_dir), output_filename=output_filename,
                              compression=compression))

@@ -51,6 +51,7 @@ def test_source_list_covers_the_builtin_and_external_sets():
     assert "code_recall" in names and "code_needle" in names
     assert "gsm8k" in names and "math" in names
     assert "skills_bench_canary" in names and "mcp_atlas" in names
+    assert "mcp_universe" in names and "firecrawl_scrape_v1" in names
     assert "external:safim" in names
     assert "external:multipl-e-humaneval-ts" in names
     assert "external:multipl-e-mbpp-ts" in names
@@ -90,6 +91,8 @@ def test_manifest_sha256_matches_the_file_it_describes(tmp_path):
     assert manifest["allow_network"] is False
     assert manifest["sources"]["skills_bench_canary"]["n_lines"] >= 2
     assert manifest["sources"]["mcp_atlas"]["n_lines"] >= 2
+    assert manifest["sources"]["mcp_universe"]["n_lines"] >= 2
+    assert manifest["sources"]["firecrawl_scrape_v1"]["n_lines"] >= 2
     # Each external source records its pin status, so the exact revision a build drew on —
     # or the fact that it used the offline fixture instead — is visible in the artifact
     # itself rather than only in the source table (#304 filled every pin).

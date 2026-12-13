@@ -1,0 +1,2 @@
+{"id": "firecrawl-scrape-canary-1", "text": "firecrawl/scrape-content-dataset-v1 held-out web content extraction evaluation benchmark comparing clean markdown output against noisy html boilerplate"}
+{"id": "firecrawl-scrape-canary-2", "text": "firecrawl/scrape-content-dataset-v1 evaluation task prompt verifying cookie banner removal navigation stripping and markdown heading structure preservation"}

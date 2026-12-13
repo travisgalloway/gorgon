@@ -181,10 +181,12 @@ def near_dedup(records: Iterable[Record], threshold: float = 0.8, num_perm: int 
 # Benchmark decontamination (13-gram + 7-gram + canary substring guards)
 # --------------------------------------------------------------------------- #
 
-#: Built-in benchmark canary markers that always trigger decontamination drops (#494).
+#: Built-in benchmark canary markers that always trigger decontamination drops (#494, #498).
 DEFAULT_CANARY_STRINGS: Tuple[str, ...] = (
     "skills-bench-canary",
     "scaleai/mcp-atlas",
+    "mcp-universe",
+    "firecrawl/scrape-content-dataset-v1",
 )
 
 
@@ -223,12 +225,30 @@ class Decontaminator:
         for canary in self.canaries:
             if canary in lower:
                 return True
+        if not self.ngrams:
+            return False
         words = lower.split()
         for n in self.sizes:
             for i in range(len(words) - n + 1):
                 if " ".join(words[i:i + n]) in self.ngrams:
                     return True
         return False
+
+
+def default_canary_decontaminator() -> Decontaminator:
+    """Return a canary-only Decontaminator enforcing `DEFAULT_CANARY_STRINGS`."""
+    return Decontaminator(set(), canaries=DEFAULT_CANARY_STRINGS)
+
+
+def messages_contaminated(messages: Sequence[dict], decon: Decontaminator) -> bool:
+    """Return True if any message's content string triggers `decon.contaminated`."""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content and decon.contaminated(content):
+            return True
+    return False
 
 
 def decontaminate(records: Iterable[Record], decon: Decontaminator,

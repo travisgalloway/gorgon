@@ -143,17 +143,33 @@ def _row_schema_valid(messages: List[dict]) -> bool:
 
 def build_tool_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen3",
                    model_id: Optional[str] = None, seq_len: int = 8192,
-                   byte_fallback: bool = False, max_seq_len: int = 8192) -> dict:
+                   byte_fallback: bool = False, max_seq_len: int = 8192,
+                   decontaminator=None, enforce_canaries: bool = True) -> dict:
     """Build the shared tool-use SFT corpus end to end: verbatim cleaned rows, then tokenize +
     response-mask under Qwen ChatML into shared/sft/tokenized/<tok>-<k>/tool.jsonl + tool-manifest.json.
     Returns the manifest dict. Masking is INLINED (the reasoning_sft precedent), NOT via
     instruct_sft._record_from_messages, to keep JSON content verbatim."""
+    from .dedup import default_canary_decontaminator, messages_contaminated
+
     out_root = Path(out_root)
     cleaned_path = storage.sft_cleaned_dir(out_root, "tool") / "records.jsonl"
     tok_dir = storage.sft_tokenized_dir(out_root, tokenizer, seq_len)
     tokenized_path = tok_dir / "tool.jsonl"
 
     valid = _valid_rows(rows)
+
+    active_decon = decontaminator
+    if active_decon is None and enforce_canaries:
+        active_decon = default_canary_decontaminator()
+    n_decontam_dropped = 0
+    if active_decon is not None:
+        clean_valid: List[dict] = []
+        for row in valid:
+            if messages_contaminated(row["messages"], active_decon):
+                n_decontam_dropped += 1
+            else:
+                clean_valid.append(row)
+        valid = clean_valid
 
     n_schema_invalid = 0
     schema_ok: List[dict] = []
@@ -216,6 +232,7 @@ def build_tool_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen3",
         "n_records": n_records,
         "n_skipped": n_skipped,
         "n_schema_invalid": n_schema_invalid,
+        "n_decontam_dropped": n_decontam_dropped,
         "n_tokens": n_tokens,
         "n_abstention": n_abstention,
         "n_with_distractors": n_with_distractors,

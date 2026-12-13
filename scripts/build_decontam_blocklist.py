@@ -49,6 +49,8 @@ _BUILTIN: Dict[str, Tuple[Path, Tuple[str, ...]]] = {
     "math": (REPO_ROOT / "eval_sets/math/math.jsonl", ("prompt", "answer")),
     "skills_bench_canary": (REPO_ROOT / "eval_sets/decontam/skillsbench_canary.jsonl", ("text",)),
     "mcp_atlas": (REPO_ROOT / "eval_sets/decontam/mcp_atlas_canary.jsonl", ("text",)),
+    "mcp_universe": (REPO_ROOT / "eval_sets/decontam/mcp_universe_canary.jsonl", ("text",)),
+    "firecrawl_scrape_v1": (REPO_ROOT / "eval_sets/decontam/firecrawl_scrape_canary.jsonl", ("text",)),
 }
 
 
