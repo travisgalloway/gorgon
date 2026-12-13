@@ -160,6 +160,8 @@ PORTABLE_MODULES = [
     "src.lsp.masked_decode",
     "src.lsp.oracle",
     "src.lsp.ts_boundaries",
+    "src.lsp.process_reward",
+    "src.lsp.cli_diagnostics",
     "src.conformance.forward_step_parity",
     "src.conformance.backend_parity",
     "src.conformance.doc_boundary_parity",
@@ -200,6 +202,33 @@ def _run_guard(modules):
 def test_portable_modules_do_not_import_backends():
     res = _run_guard(PORTABLE_MODULES)
     assert res.returncode == 0, f"seam guard failed:\n{res.stderr}"
+
+
+LSP_ISOLATED_MODULES = [
+    m for m in PORTABLE_MODULES
+    if m == "src.agent"
+    or m.startswith(("src.serve.", "src.agent.", "src.runtime."))
+]
+
+
+def _run_lsp_isolation_guard(modules):
+    """Import `modules` in a fresh interpreter; fail if `src.lsp` lands in sys.modules."""
+    code = (
+        "import sys, importlib\n"
+        f"for mod in {modules!r}:\n"
+        "    importlib.import_module(mod)\n"
+        "leaked = sorted(m for m in sys.modules if m == 'src.lsp' or m.startswith('src.lsp.'))\n"
+        "assert not leaked, f'src.lsp leaked into inference/agent/runtime modules: {leaked}'\n"
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    return subprocess.run([sys.executable, "-c", code],
+                          cwd=repo_root, capture_output=True, text=True)
+
+
+def test_inference_and_agent_modules_do_not_import_lsp():
+    assert LSP_ISOLATED_MODULES, "LSP_ISOLATED_MODULES must not be empty"
+    res = _run_lsp_isolation_guard(LSP_ISOLATED_MODULES)
+    assert res.returncode == 0, f"LSP isolation guard failed:\n{res.stderr}"
 
 
 @pytest.mark.skipif(not HAVE_MLX, reason="mlx unavailable")

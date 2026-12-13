@@ -207,3 +207,34 @@ from src.train.verifiers.schema_evolution import (
     parse_proto_schema,
     resolve_contract_diff_toolchains,
 )
+
+# --------------------------------------------------------------------------- #
+# #497 -- RLCSF-Style Diagnostic-Delta Process Rewards (lazy exports; zero
+# eager `src.lsp` top-level imports when importing `src.train.verifiers`).
+# --------------------------------------------------------------------------- #
+_LSP_PROCESS_REWARD_EXPORTS = {
+    "DiagnosticEntry": "src.lsp.process_reward",
+    "DiagnosticSnapshot": "src.lsp.process_reward",
+    "EditSafetyReport": "src.lsp.process_reward",
+    "ProcessRewardConfig": "src.lsp.process_reward",
+    "SnapshotCache": "src.lsp.process_reward",
+    "StepProcessReward": "src.lsp.process_reward",
+    "aggregate_rollout_process_rewards": "src.lsp.process_reward",
+    "assess_edit_safety": "src.lsp.process_reward",
+    "build_diagnostic_snapshot": "src.lsp.process_reward",
+    "compute_diagnostic_delta_reward": "src.lsp.process_reward",
+    "extract_declared_symbols": "src.lsp.process_reward",
+    "hash_source_content": "src.lsp.process_reward",
+    "CLI_DIAGNOSTIC_COMMANDS": "src.lsp.cli_diagnostics",
+    "format_execute_bash_observation": "src.lsp.cli_diagnostics",
+    "parse_cli_diagnostics": "src.lsp.cli_diagnostics",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LSP_PROCESS_REWARD_EXPORTS.get(name)
+    if mod_name is not None:
+        import importlib
+        mod = importlib.import_module(mod_name)
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

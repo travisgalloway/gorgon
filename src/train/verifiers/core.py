@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 
 if TYPE_CHECKING:
     from src.lsp.diagnostics import Diagnostic
+    from src.lsp.process_reward import DiagnosticSnapshot, ProcessRewardConfig, StepProcessReward
 
 _WS = re.compile(r"\s+")
 _NUM = re.compile(r"-?\d+(?:\.\d+)?")
@@ -372,11 +373,19 @@ class LspVerifier:
 
     def __init__(self, *, kind: str = "ts", timeout_s: float = 10.0,
                 ignore_module_resolution: bool = True, hatches: str = "superset",
-                oracle=None, on_error: str = "raise", fail_fast: bool = False, **reward_kwargs):
+                oracle=None, on_error: str = "raise", fail_fast: bool = False,
+                process_config: Optional["ProcessRewardConfig"] = None,
+                snapshot_cache_size: int = 4096,
+                guard_symbol_deletion: bool = True,
+                **reward_kwargs):
         if hatches not in _HATCH_MODES:
             raise ValueError(f"unknown hatches mode {hatches!r} (want one of {_HATCH_MODES})")
         if on_error not in ("raise", "skip"):
             raise ValueError(f"on_error must be 'raise' or 'skip', got {on_error!r}")
+        if snapshot_cache_size < 0:
+            raise ValueError(
+                f"snapshot_cache_size must be >= 0, got {snapshot_cache_size}"
+            )
         self.kind = kind
         self.timeout_s = timeout_s
         self.ignore_module_resolution = ignore_module_resolution
@@ -384,8 +393,12 @@ class LspVerifier:
         self.on_error = on_error
         self.fail_fast = fail_fast
         self.reward_kwargs = reward_kwargs
+        self.process_config = process_config
+        self.snapshot_cache_size = snapshot_cache_size
+        self.guard_symbol_deletion = guard_symbol_deletion
 
         self._oracle = oracle
+        self._snapshot_cache = None
         self._closed = False
         self._lock = threading.Lock()
 
@@ -399,11 +412,176 @@ class LspVerifier:
         self._diag_total = 0
         self._reward_total = 0.0
 
+        # #497 step-level process-reward telemetry
+        self._n_steps = 0
+        self._n_safety_blocked = 0
+        self._error_delta_total = 0
+        self._step_reward_total = 0.0
+
     def _ensure_oracle(self):
         if self._oracle is None:
             from src.lsp.oracle import CompositeOracle
             self._oracle = CompositeOracle(self.kind, timeout_s=self.timeout_s)
         return self._oracle
+
+    def _ensure_snapshot_cache(self):
+        if self._snapshot_cache is None:
+            from src.lsp.process_reward import SnapshotCache
+            self._snapshot_cache = SnapshotCache(max_entries=self.snapshot_cache_size)
+        return self._snapshot_cache
+
+    def _active_sources(self, oracle) -> Tuple[str, ...]:
+        sources_active = getattr(oracle, "sources_active", None)
+        if sources_active:
+            return tuple(sorted({str(s) for s in sources_active}))
+        if self.kind == "both":
+            return ("opengrep", "ts")
+        return (self.kind,)
+
+    def _effective_process_config(
+        self,
+        config: Optional["ProcessRewardConfig"],
+    ) -> "ProcessRewardConfig":
+        if config is not None:
+            return config
+        if self.process_config is not None:
+            return self.process_config
+        from src.lsp.process_reward import ProcessRewardConfig
+        return ProcessRewardConfig(
+            hatches_mode=self.hatches,
+            guard_symbol_deletion=self.guard_symbol_deletion,
+        )
+
+    def snapshot(self, source: str | Mapping[str, str]) -> "DiagnosticSnapshot":
+        """Build or retrieve a content-hashed `DiagnosticSnapshot` for `source`
+        using the bounded `SnapshotCache` and active LSP/opengrep oracle."""
+        from src.lsp.diagnostics import MODULE_RESOLUTION_CODES, drop_codes
+        from src.lsp.process_reward import (
+            _flatten_source,
+            build_diagnostic_snapshot,
+            hash_source_content,
+        )
+
+        content_hash = hash_source_content(source)
+        with self._lock:
+            oracle = self._ensure_oracle()
+            active_sources = self._active_sources(oracle)
+            cache = self._ensure_snapshot_cache()
+            cached = cache.get(content_hash, active_sources)
+            if cached is not None:
+                return cached
+
+            diagnose = oracle.diagnostics
+            if self.ignore_module_resolution:
+                diagnose = drop_codes(diagnose, MODULE_RESOLUTION_CODES)
+
+            flat_source = _flatten_source(source)
+            diags = diagnose(flat_source)
+            snap = build_diagnostic_snapshot(source, diags, sources=active_sources)
+            cache.put(snap)
+            return snap
+
+    def step_reward(
+        self,
+        before_source: str | Mapping[str, str],
+        after_source: str | Mapping[str, str],
+        *,
+        anchors: Sequence[str] = (),
+        config: Optional["ProcessRewardConfig"] = None,
+    ) -> Optional["StepProcessReward"]:
+        """Compute bounded step-level diagnostic-delta process reward for an edit
+        transition (`before_source -> after_source`) using cached content-hashed
+        snapshots and anti-reward-hacking edit-safety guards (#497).
+
+        Returns `None` only when `on_error="skip"` and the oracle call raised.
+        """
+        from src.lsp.process_reward import compute_diagnostic_delta_reward
+
+        cfg = self._effective_process_config(config)
+        try:
+            before_snap = self.snapshot(before_source)
+            after_snap = self.snapshot(after_source)
+        except Exception:
+            with self._lock:
+                self._n_oracle_errors += 1
+            if self.on_error == "skip":
+                return None
+            raise
+
+        result = compute_diagnostic_delta_reward(
+            before_source,
+            after_source,
+            before_snap,
+            after_snap,
+            anchors=anchors,
+            config=cfg,
+        )
+        with self._lock:
+            self._n_steps += 1
+            if result.capped_by_safety:
+                self._n_safety_blocked += 1
+            self._error_delta_total += result.error_delta
+            self._step_reward_total += result.reward
+        return result
+
+    def step_reward_from_cli(
+        self,
+        before_source: str | Mapping[str, str],
+        after_source: str | Mapping[str, str],
+        *,
+        tool: str,
+        before_output: str,
+        after_output: str,
+        anchors: Sequence[str] = (),
+        config: Optional["ProcessRewardConfig"] = None,
+    ) -> "StepProcessReward":
+        """Compute bounded step-level diagnostic-delta process reward directly from
+        `execute_bash` CLI compiler/linter/test outputs (`tsc`, `cargo`, `ruff`,
+        `pytest`) without invoking a live LSP server (#497)."""
+        from src.lsp.cli_diagnostics import parse_cli_diagnostics
+        from src.lsp.process_reward import (
+            _flatten_source,
+            build_diagnostic_snapshot,
+            compute_diagnostic_delta_reward,
+        )
+
+        cfg = self._effective_process_config(config)
+        before_flat = _flatten_source(before_source)
+        after_flat = _flatten_source(after_source)
+        before_diags = parse_cli_diagnostics(tool, before_output, source=before_flat)
+        after_diags = parse_cli_diagnostics(tool, after_output, source=after_flat)
+
+        tool_key = (tool or "").strip().lower()
+        canonical_source = "cargo" if tool_key == "cargo_check" else tool_key
+        tool_language = {
+            "tsc": "ts",
+            "cargo": "rust",
+            "ruff": "python",
+            "pytest": "python",
+        }.get(canonical_source)
+        before_snap = build_diagnostic_snapshot(
+            before_source, before_diags, sources=(canonical_source,)
+        )
+        after_snap = build_diagnostic_snapshot(
+            after_source, after_diags, sources=(canonical_source,)
+        )
+
+        result = compute_diagnostic_delta_reward(
+            before_source,
+            after_source,
+            before_snap,
+            after_snap,
+            anchors=anchors,
+            language=tool_language,
+            config=cfg,
+        )
+        with self._lock:
+            self._n_steps += 1
+            if result.capped_by_safety:
+                self._n_safety_blocked += 1
+            self._error_delta_total += result.error_delta
+            self._step_reward_total += result.reward
+        return result
 
     def reward(self, completion: str, reference: Optional[str] = None, *,
               prompt: str = "") -> Optional[float]:
@@ -464,9 +642,13 @@ class LspVerifier:
         `n_degenerate`, `n_oracle_errors`, `hatch_counts` (name -> count),
         `degenerate_reasons` (reason -> count), `mean_diagnostics`,
         `mean_reward`, plus the oracle's own `n_calls`/`wall_s`/`ts_stats`/
-        `opengrep_stats` (each `None` if no oracle has been constructed yet)."""
+        `opengrep_stats` (each `None` if no oracle has been constructed yet),
+        and #497 step-level process-reward telemetry (`n_steps`, `n_safety_blocked`,
+        `cache_hits`, `cache_misses`, `mean_error_delta`, `mean_step_reward`)."""
         n = self._n_samples
+        n_steps = self._n_steps
         oracle = self._oracle
+        cache = self._snapshot_cache
         return {
             "n_samples": n,
             "n_clean": self._n_clean,
@@ -481,6 +663,12 @@ class LspVerifier:
             "wall_s": oracle.wall_s if oracle is not None else 0.0,
             "ts_stats": oracle.ts_stats if oracle is not None else None,
             "opengrep_stats": oracle.opengrep_stats if oracle is not None else None,
+            "n_steps": n_steps,
+            "n_safety_blocked": self._n_safety_blocked,
+            "cache_hits": cache.hits if cache is not None else 0,
+            "cache_misses": cache.misses if cache is not None else 0,
+            "mean_error_delta": (self._error_delta_total / n_steps) if n_steps else 0.0,
+            "mean_step_reward": (self._step_reward_total / n_steps) if n_steps else 0.0,
         }
 
     def close(self) -> None:
