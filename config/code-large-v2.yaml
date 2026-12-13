@@ -29,11 +29,14 @@ attn_qk_norm: true     # per-head RMSNorm on Q and K before RoPE
 attn_output_gate: true # SDPA Output Gating (NeurIPS 2025, arXiv:2505.06708)
 
 # Sparse MoE (attached to every paired layer: 1:1 mixer:FFN)
-n_experts: 32          # 32 routed experts per layer
-top_k: 4               # top-4 routing per token
-n_shared_experts: 1    # 1 shared expert (DeepSeek-V2/V3 form)
-moe_d_ff: 1024         # SwiGLU expert hidden width
-moe_balance_rate: 0.001 # Loss-Free-Balancing active
+n_experts: 32            # 32 routed experts per layer
+top_k: 4                 # top-4 routing per token
+n_shared_experts: 1      # 1 shared expert (DeepSeek-V2/V3 form)
+moe_d_ff: 1024           # SwiGLU expert hidden width
+moe_balance_rate: 0.001  # Loss-Free-Balancing active
+moe_balance_mode: id     # ID Balancing (#491, arXiv:2609.39137)
+moe_balance_anneal_frac: 0.04  # gamma -> 0.0 over final 4% of tokens (#491)
+moe_seq_aux_loss_alpha: 0.0001 # DeepSeek-V3 sequence-wise balance loss (#491)
 
 # Engram conditional N-gram memory (#461, arXiv:2601.07372)
 use_engram: true

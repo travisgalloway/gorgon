@@ -96,7 +96,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-11 | A person can run a WSD decay-phase general-knowledge replay buffer alongside the code corpus | done | n/a | n/a | n/a | Shipped | #364 | design/05 |
 | TRAIN-12 | A person can execute the POC dense baseline tranche and sparse upcycle to Small MoE on real CUDA GPUs ‡ | done | done | done | n/a | In progress | #421, #422, #430, #431, #432 | design/16 |
 | TRAIN-13 | A person can train with Polar Express polynomial orthogonalization, Moonlight RMS/WD & MuonClip QK-clip pretraining defaults, and first-MoE-layer `MaxVio`/`MinVio` load-span telemetry | n/a | n/a | done | n/a | Shipped | #457, #487 | design/21, design/24 |
-| TRAIN-14 | A person can balance MoE experts with global-batch count sync and exact quantile / PID updates | done | done | done | n/a | Shipped | #458 | design/21 |
+| TRAIN-14 | A person can balance MoE experts with global-batch count sync, exact quantile / PID / ID Balancing updates, late-stage `gamma -> 0.0` bias-rate annealing, and optional sequence-wise balance loss (`alpha = 1e-4`) | done | done | done | n/a | Shipped | #458, #491 | design/21, design/24 |
 | TRAIN-15 | A person can sparse-upcycle with Drop-Upcycling partial FFN re-initialization | done | n/a | n/a | n/a | Shipped | #459 | design/21 |
 | TRAIN-16 | A person can orchestrate DP-sharded multi-GPU pretraining with async R2 preemption sync, WSD cosine decay, and canonical weight consolidation ‡ | done | done | done | n/a | Shipped | #430, #431, #432 | design/16 |
 

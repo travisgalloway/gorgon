@@ -34,30 +34,166 @@ state.
 from __future__ import annotations
 
 
-_VALID_MODES = ("sign", "quantile", "pid")
+import math
+
+
+_VALID_MODES = ("sign", "quantile", "pid", "id")
 _PID_INTEGRAL_CLAMP = 10.0
+
+
+def annealed_balance_rate(
+    base_rate: float, progress: float, anneal_frac: float = 0.04
+) -> float:
+    """Linearly decay the effective MoE bias-update rate `gamma` to 0.0 over the final
+    `anneal_frac` fraction of training tokens (#491, DeepSeek-V3 3.5-5% window).
+
+    - `anneal_frac == 0.0`: disabled, always returns `base_rate`.
+    - `progress <= 1.0 - anneal_frac`: returns `base_rate`.
+    - `1.0 - anneal_frac < progress < 1.0`: linear decay to 0.0.
+    - `progress >= 1.0`: returns `0.0`.
+    """
+    if (
+        isinstance(progress, bool)
+        or not isinstance(progress, (int, float))
+        or not math.isfinite(progress)
+    ):
+        raise ValueError(f"progress={progress!r} must be a finite float")
+    if (
+        isinstance(anneal_frac, bool)
+        or not isinstance(anneal_frac, (int, float))
+        or not math.isfinite(anneal_frac)
+        or not (0.0 <= anneal_frac <= 1.0)
+    ):
+        raise ValueError(
+            f"anneal_frac={anneal_frac!r} must be a finite float in [0.0, 1.0]"
+        )
+    base = float(base_rate)
+    if anneal_frac <= 0.0:
+        return base
+    prog = float(progress)
+    start = 1.0 - float(anneal_frac)
+    if prog <= start:
+        return base
+    if prog >= 1.0:
+        return 0.0
+    return base * ((1.0 - prog) / float(anneal_frac))
+
+
+def sequence_aux_loss(probs, topk_mask, alpha: float = 1e-4) -> float:
+    """Portable reference DeepSeek-V3 sequence-wise complementary balance loss (#491,
+    arXiv:2412.19437, §2.1.2). Pure Python (no numpy/torch/mlx imports).
+
+    Accepts `probs` and binary `topk_mask` of shape `(B, T, E)` (or `(T, E)` for a
+    single sequence):
+        f_{b,i} = (E / (k * T)) * sum_t m_{b,t,i}
+        P_{b,i} = (1 / T) * sum_t p_{b,t,i}
+        L_Bal   = alpha * (1 / B) * sum_b sum_i f_{b,i} * P_{b,i}
+
+    At uniform expert selection (`f_i == 1.0` for all i), `sum_i f_i * P_i == 1.0`,
+    so `L_Bal == alpha`. When `alpha == 0.0`, returns `0.0`.
+    """
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or alpha < 0.0
+    ):
+        raise ValueError(f"alpha={alpha!r} must be a finite float >= 0.0")
+    alpha_f = float(alpha)
+    if alpha_f == 0.0:
+        return 0.0
+    if len(probs) == 0:
+        return 0.0
+    # Normalize 2D (T, E) -> 3D (1, T, E)
+    first = probs[0]
+    if len(first) > 0 and not hasattr(first[0], "__len__"):
+        probs_batch = [probs]
+        mask_batch = [topk_mask]
+    else:
+        probs_batch = probs
+        mask_batch = topk_mask
+
+    if len(probs_batch) != len(mask_batch):
+        raise ValueError(
+            f"batch size mismatch: probs has {len(probs_batch)}, topk_mask has {len(mask_batch)}"
+        )
+
+    batch_losses = []
+    for seq_p, seq_m in zip(probs_batch, mask_batch):
+        T = len(seq_p)
+        if T == 0:
+            batch_losses.append(0.0)
+            continue
+        if len(seq_m) != T:
+            raise ValueError(f"seq_len mismatch: probs has {T}, topk_mask has {len(seq_m)}")
+        E = len(seq_p[0])
+        if E == 0:
+            batch_losses.append(0.0)
+            continue
+        p_sum = [0.0] * E
+        m_sum = [0.0] * E
+        for t in range(T):
+            row_p = seq_p[t]
+            row_m = seq_m[t]
+            if len(row_p) != E or len(row_m) != E:
+                raise ValueError(
+                    f"expert dim mismatch at t={t}: expected {E}, got probs={len(row_p)}, mask={len(row_m)}"
+                )
+            for i in range(E):
+                p_sum[i] += float(row_p[i])
+                m_sum[i] += float(row_m[i])
+        total_sel = sum(m_sum)
+        if total_sel <= 0.0:
+            batch_losses.append(0.0)
+            continue
+        seq_dot = 0.0
+        for i in range(E):
+            f_i = (E * m_sum[i]) / total_sel
+            p_i = p_sum[i] / T
+            seq_dot += f_i * p_i
+        batch_losses.append(alpha_f * seq_dot)
+
+    return sum(batch_losses) / len(batch_losses) if batch_losses else 0.0
 
 
 class MoEBalancer:
     def __init__(self, n_layers: int, n_experts: int, rate: float = 1e-3,
-                 mode: str = "sign", ki: float = 0.1, kd: float = 0.05):
+                 mode: str = "sign", ki: float = 0.1, kd: float = 0.05,
+                 anneal_frac: float = 0.0):
         if mode not in _VALID_MODES:
             raise ValueError(
                 f"unknown moe_balance_mode {mode!r} (expected one of {_VALID_MODES})"
             )
         if ki < 0.0 or kd < 0.0:
             raise ValueError(f"PID gains must be >= 0.0, got ki={ki}, kd={kd}")
+        if (
+            isinstance(anneal_frac, bool)
+            or not isinstance(anneal_frac, (int, float))
+            or not math.isfinite(anneal_frac)
+            or not (0.0 <= anneal_frac <= 1.0)
+        ):
+            raise ValueError(
+                f"anneal_frac={anneal_frac!r} must be a finite float in [0.0, 1.0]"
+            )
         self.n_layers = int(n_layers)
         self.n_experts = int(n_experts)
+        self.base_rate = float(rate)
         self.rate = float(rate)
+        self.anneal_frac = float(anneal_frac)
         self.mode = mode
         self.ki = float(ki)
         self.kd = float(kd)
         self.bias: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
         self._integral: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
         self._prev_error: list = [[0.0] * self.n_experts for _ in range(self.n_layers)]
+        self._has_prev: list[bool] = [False] * self.n_layers
         self._acc_loads: list | None = None
         self.frozen: bool = False
+
+    def set_progress(self, progress: float) -> float:
+        """Update the effective bias rate `self.rate` for training `progress` in [0, 1]."""
+        self.rate = annealed_balance_rate(self.base_rate, progress, self.anneal_frac)
+        return self.rate
 
     def accumulate(self, micro_loads: list) -> None:
         """Accumulate per-micro-batch expert load counts across a global batch (#458).
@@ -93,17 +229,20 @@ class MoEBalancer:
         `loads` is `[n_layers][n_experts]` (this step's global-batch routed-token counts,
         per MoE layer in layer order). Pure Python; no numpy/backend.
 
-        Modes (#458):
+        Modes (#458, #491):
           - `"sign"` (default): unit step `rate * sign(mean - count)` (byte-identical to #213).
           - `"quantile"`: exact global-batch quantile margin `rate * clip((1/E - f_i) * E, -1, 1)`.
           - `"pid"`: proportional-integral-derivative feedback on normalized load error
             `(mean - count) / mean` with anti-windup integral clamp.
+          - `"id"`: ID Balancing (arXiv:2609.39137) — magnitude-aware Integral + conditional
+            Derivative without oscillatory proportional jumps; suppresses derivative kicks
+            across zero-crossings.
 
-        All three modes are invariant to a uniform positive scale on `loads`, keeping
+        All four modes are invariant to a uniform positive scale on `loads`, keeping
         `grad_checkpoint` double-counting harmless (#213 D5).
         """
         self._check_shape(loads, "loads")
-        if self.frozen:
+        if self.frozen or self.rate <= 0.0:
             return
         for layer_idx, (layer_bias, layer_loads) in enumerate(zip(self.bias, loads)):
             if not layer_loads:
@@ -128,6 +267,29 @@ class MoEBalancer:
                     elif margin < -1.0:
                         margin = -1.0
                     layer_bias[i] += self.rate * margin
+            elif self.mode == "id":
+                total = sum(layer_loads)
+                if total <= 0:
+                    continue
+                mean = total / len(layer_loads)
+                layer_prev = self._prev_error[layer_idx]
+                has_prev = self._has_prev[layer_idx]
+                for i, load in enumerate(layer_loads):
+                    err = (mean - load) / mean
+                    if err > 1.0:
+                        err = 1.0
+                    elif err < -1.0:
+                        err = -1.0
+                    if has_prev and (err * layer_prev[i] > 0.0):
+                        deriv = err - layer_prev[i]
+                        raw = err + self.kd * deriv
+                        if raw * err < 0.0:
+                            raw = 0.0
+                    else:
+                        raw = err
+                    layer_bias[i] += self.rate * raw
+                    layer_prev[i] = err
+                self._has_prev[layer_idx] = True
             else:  # "pid"
                 mean = sum(layer_loads) / len(layer_loads)
                 if mean <= 0:
@@ -211,6 +373,9 @@ class MoEBalancer:
         if self.mode == "pid":
             out["integral"] = [list(r) for r in self._integral]
             out["prev_error"] = [list(r) for r in self._prev_error]
+        elif self.mode == "id":
+            out["prev_error"] = [list(r) for r in self._prev_error]
+            out["has_prev"] = list(self._has_prev)
         return out
 
     def load_state_dict(self, state: dict) -> None:
@@ -243,8 +408,18 @@ class MoEBalancer:
             self._prev_error = [
                 list(row) if row else [0.0] * self.n_experts for row in state["prev_error"]
             ]
+            if "has_prev" in state and state["has_prev"] is not None:
+                hp = state["has_prev"]
+                if len(hp) != self.n_layers:
+                    raise ValueError(
+                        f"has_prev has {len(hp)} entries, expected n_layers={self.n_layers}."
+                    )
+                self._has_prev = [bool(v) for v in hp]
+            else:
+                self._has_prev = [bool(row) for row in state["prev_error"]]
         else:
             self._prev_error = [[0.0] * self.n_experts for _ in range(self.n_layers)]
+            self._has_prev = [False] * self.n_layers
 
 
 def moe_routing_metrics(stats: list) -> dict:
@@ -309,6 +484,7 @@ def balancer_for_config(cfg) -> "MoEBalancer | None":
         mode=getattr(cfg, "moe_balance_mode", "sign"),
         ki=getattr(cfg, "moe_balance_ki", 0.1),
         kd=getattr(cfg, "moe_balance_kd", 0.05),
+        anneal_frac=getattr(cfg, "moe_balance_anneal_frac", 0.0),
     )
 
 

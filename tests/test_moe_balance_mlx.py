@@ -19,7 +19,12 @@ import numpy as np
 import pytest
 
 from src.model.blocks import MambaConfig
-from src.train.moe_balance import MoEBalancer, attach_balancer, balancer_for_config
+from src.train.moe_balance import (
+    MoEBalancer,
+    attach_balancer,
+    balancer_for_config,
+    sequence_aux_loss,
+)
 
 # Per-test skip marker, NOT a module-level `importorskip`: the latter runs at import
 # time and would skip the whole module on a non-Mac host (matches tests/test_moe.py).
@@ -494,3 +499,127 @@ def test_grad_checkpoint_doubles_the_counts_and_changes_nothing_else():
     b_plain.update(plain)
     b_ckpt.update(checkpointed)
     assert b_plain.biases() == b_ckpt.biases()
+
+
+# --------------------------------------------------------------------------- #
+# Sequence-wise complementary balance loss + ID Balancing (#491)
+# --------------------------------------------------------------------------- #
+@requires_mlx
+def test_mlx_seq_aux_loss_matches_portable_reference():
+    """MLX MoEBlock.forward_with_aux matches portable `sequence_aux_loss` to fp32 precision."""
+    from src.model.mlx_backend import MoEBlock
+
+    cfg = _cfg(moe_seq_aux_loss_alpha=1e-4)
+    mx.random.seed(0)
+    block = MoEBlock(cfg)
+    x = mx.random.normal((3, cfg.seq_len, cfg.d_model))
+    xn = block.norm(x)
+    _, aux = block.forward_with_aux(x)
+    mx.eval(aux)
+
+    logits = np.array(block.router(xn).astype(mx.float32))
+    probs = np.exp(logits - logits.max(-1, keepdims=True))
+    probs /= probs.sum(-1, keepdims=True)
+    keep, _ = _reference_moe(block, xn)
+    ref = sequence_aux_loss(probs.tolist(), keep.astype(np.float32).tolist(), alpha=1e-4)
+    assert float(aux) == pytest.approx(ref, rel=1e-5, abs=1e-7)
+
+
+@requires_mlx
+@pytest.mark.parametrize("grad_checkpoint", [False, True])
+@pytest.mark.parametrize("block_mode", ["sequential", "paired"])
+def test_mlx_seq_aux_loss_finite_nonzero_router_grads(grad_checkpoint, block_mode):
+    """Sequence-wise aux loss backpropagates finite non-zero gradients into every MoE
+    router weight in MLX, including under `grad_checkpoint=True` and paired blocks."""
+    import mlx.nn as nn
+    from src.model.mlx_backend import MLXMambaModel
+
+    over = dict(
+        moe_seq_aux_loss_alpha=1e-4,
+        grad_checkpoint=grad_checkpoint,
+        block_mode=block_mode,
+    )
+    if block_mode == "paired":
+        over["moe_every"] = None
+    cfg = _cfg(**over)
+    mx.random.seed(0)
+    model = MLXMambaModel(cfg)
+    for b in model.moe_blocks():
+        b.router.weight = mx.random.normal(b.router.weight.shape) * 0.5
+
+    rng = np.random.default_rng(7)
+    tokens = rng.integers(0, cfg.vocab_size, size=(2, cfg.seq_len))
+
+    def aux_only_loss(m, toks):
+        _ = m.forward(toks)
+        aux = m.pop_moe_seq_aux_loss()
+        assert aux is not None
+        return aux
+
+    val, grads = nn.value_and_grad(model, aux_only_loss)(model, tokens)
+    mx.eval(val, grads)
+    assert model.pop_moe_seq_aux_loss() is None  # cleared on pop
+    assert float(val) >= 1e-4 - 1e-7
+
+    router_grads = [
+        (k, g) for k, g in tree_flatten(grads) if k.endswith("router.weight")
+    ]
+    assert len(router_grads) == cfg.n_moe_layers
+    for k, g in router_grads:
+        assert bool(mx.all(mx.isfinite(g)).item()), f"non-finite grad on {k}"
+        assert float(mx.sum(mx.abs(g)).item()) > 0.0, f"zero grad on {k}"
+
+
+@requires_mlx
+def test_mlx_seq_aux_loss_alpha_zero_byte_identical_and_train_step_integration():
+    """`alpha=0.0` adds zero aux loss (byte-identical to baseline); `alpha=1e-4` adds
+    `moe_seq_aux_loss` in both `make_train_step` and `make_sft_train_step`."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.mlx_train_step import make_sft_train_step, make_train_step
+
+    rng = np.random.default_rng(3)
+    tokens = rng.integers(0, 32, size=(2, 17))
+    mb_pre = [(tokens[:, :-1], tokens[:, 1:])]
+    mask = np.ones((2, 16), dtype=np.float32)
+    mb_sft = [(tokens[:, :-1], tokens[:, 1:], mask)]
+
+    mx.random.seed(0)
+    m_def = MLXMambaModel(_cfg())
+    opt_def = optim.AdamW(learning_rate=1e-3)
+    out_def = make_train_step(m_def, opt_def)(m_def, mb_pre, 1e-3)
+
+    mx.random.seed(0)
+    m_zero = MLXMambaModel(_cfg(moe_seq_aux_loss_alpha=0.0))
+    opt_zero = optim.AdamW(learning_rate=1e-3)
+    out_zero = make_train_step(m_zero, opt_zero)(m_zero, mb_pre, 1e-3)
+
+    assert "moe_seq_aux_loss" not in out_zero
+    assert m_zero.pop_moe_seq_aux_loss() is None
+    assert out_zero["loss"] == out_def["loss"]
+
+    mx.random.seed(0)
+    m_aux = MLXMambaModel(_cfg(moe_seq_aux_loss_alpha=1e-4, grad_checkpoint=True))
+    opt_aux = optim.AdamW(learning_rate=1e-3)
+    out_aux = make_train_step(m_aux, opt_aux)(m_aux, mb_pre, 1e-3)
+    assert "moe_seq_aux_loss" in out_aux
+    assert out_aux["moe_seq_aux_loss"] > 0.0
+
+    mx.random.seed(0)
+    m_sft = MLXMambaModel(_cfg(moe_seq_aux_loss_alpha=1e-4, grad_checkpoint=True))
+    opt_sft = optim.AdamW(learning_rate=1e-3)
+    out_sft = make_sft_train_step(m_sft, opt_sft)(m_sft, mb_sft, 1e-3)
+    assert "moe_seq_aux_loss" in out_sft
+    assert out_sft["moe_seq_aux_loss"] > 0.0
+
+
+@requires_mlx
+def test_mlx_id_balancing_decollapses_routing():
+    """End-to-end MLX training with `moe_balance_mode='id'` de-collapses routing."""
+    var_off, _, _ = _train_and_probe(_cfg(moe_balance_rate=None), seed=0, steps=250)
+    var_id, metrics_id, _ = _train_and_probe(
+        _cfg(moe_balance_rate=0.05, moe_balance_mode="id"), seed=0, steps=250
+    )
+    assert "moe_util_var" in metrics_id
+    assert max(var_id) * 3 < max(var_off), (
+        f"ID balanced variance {var_id} not materially below unbalanced {var_off}"
+    )

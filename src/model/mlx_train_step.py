@@ -122,6 +122,8 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     #213) is the Loss-Free-Balancing policy; None (the default) for dense/hybrid models
     and for MoE configs with `moe_balance_rate` unset.
     """
+    step_seq_aux: list[mx.array] = []
+
     def loss_fn(model, inputs, targets):
         if getattr(model.config, "mtp_depth", 0) > 0:
             logits, aux_logits = model.forward_with_mtp(inputs)
@@ -143,6 +145,12 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
             t = mx.array(targets).reshape(-1).astype(mx.int32)
             ce = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32),
                                          t, reduction="mean")
+        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            aux = pop_aux() if pop_aux is not None else None
+            if aux is not None:
+                step_seq_aux.append(mx.stop_gradient(aux))
+                ce = ce + aux
         return ce * scaler.scale if scaler else ce
 
     value_and_grad = nn.value_and_grad(model, loss_fn)
@@ -152,8 +160,19 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
         return value_and_grad(model, inputs, targets)
 
     def train_step(model, micro_batches, lr: float) -> dict:
-        return _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
-                                    lr, grad_clip, scaler, balancer)
+        step_seq_aux.clear()
+        try:
+            out = _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
+                                       lr, grad_clip, scaler, balancer)
+            if step_seq_aux and not out.get("skipped", False):
+                mx.eval(*step_seq_aux)
+                out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
+            return out
+        finally:
+            step_seq_aux.clear()
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            if pop_aux is not None:
+                pop_aux()
 
     return train_step
 
@@ -168,6 +187,8 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
     Accumulation, fp16 scaling/overflow-skip, clipping, and the optimizer step are shared
     with pretraining via `_accumulate_and_step`. `balancer` (#213) as in `make_train_step`.
     """
+    step_seq_aux: list[mx.array] = []
+
     def loss_fn(model, inputs, targets, mask):
         if getattr(model.config, "mtp_depth", 0) > 0:
             alpha = float(getattr(model.config, "mtp_soft_kl_weight", 0.0))
@@ -210,6 +231,12 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                                          t, reduction="none")    # (B*L,)
             m = mx.array(mask).reshape(-1).astype(mx.float32)
             loss = (ce * m).sum() / mx.maximum(m.sum(), 1.0)     # response-token mean
+        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            aux = pop_aux() if pop_aux is not None else None
+            if aux is not None:
+                step_seq_aux.append(mx.stop_gradient(aux))
+                loss = loss + aux
         return loss * scaler.scale if scaler else loss
 
     value_and_grad = nn.value_and_grad(model, loss_fn)
@@ -219,8 +246,19 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
         return value_and_grad(model, inputs, targets, mask)
 
     def train_step(model, micro_batches, lr: float) -> dict:
-        return _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
-                                    lr, grad_clip, scaler, balancer)
+        step_seq_aux.clear()
+        try:
+            out = _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
+                                       lr, grad_clip, scaler, balancer)
+            if step_seq_aux and not out.get("skipped", False):
+                mx.eval(*step_seq_aux)
+                out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
+            return out
+        finally:
+            step_seq_aux.clear()
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            if pop_aux is not None:
+                pop_aux()
 
     return train_step
 
