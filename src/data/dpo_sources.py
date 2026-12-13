@@ -21,6 +21,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from .corpus_registry import assert_dataset_allowed
+
 # SHP: human Reddit preferences (not model-distilled) — clean for our purpose.
 SOURCE_LICENSES = {"oasst1": "apache-2.0", "shp": "open", "onpolicy": "cc0"}
 
@@ -66,9 +68,11 @@ def build_oasst1_prefs(rows: Iterable[dict], lang: Optional[str] = "en") -> Iter
 def load_oasst1_prefs(split: str = "train", lang: Optional[str] = "en",
                       max_examples: Optional[int] = None) -> Iterator[dict]:
     """Load OASST1 and pair ranked sibling replies (lazy `datasets`; materializes split)."""
+    dataset = "OpenAssistant/oasst1"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    rows = load_dataset("OpenAssistant/oasst1", split=split)
+    rows = load_dataset(dataset, split=split)
     for i, rec in enumerate(build_oasst1_prefs(rows, lang=lang)):
         if max_examples is not None and i >= max_examples:
             break
@@ -92,9 +96,11 @@ def shp_to_pref(row: dict) -> Optional[dict]:
 
 def load_shp_slice(split: str = "train", max_examples: Optional[int] = None) -> Iterator[dict]:
     """Stream SHP from the Hub (lazy `datasets`)."""
+    dataset = "stanfordnlp/SHP"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    ds = load_dataset("stanfordnlp/SHP", split=split, streaming=True)
+    ds = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for row in ds:
         if max_examples is not None and n >= max_examples:
@@ -138,27 +144,41 @@ def iter_clean_dpo(sources: Iterable[str], max_per_source: Optional[int] = None,
                    ) -> Iterator[dict]:
     """Concatenate preference rows from the named clean-license sources (HF-backed)."""
     for name in sources:
+        assert_dataset_allowed(name)
         if name not in _LOADERS:
             raise ValueError(f"unknown DPO source {name!r} (have {sorted(_LOADERS)}; "
                              "on-policy pairs come from scripts/gen_onpolicy_prefs.py)")
         yield from _LOADERS[name](max_per_source)
 
 
-def main() -> None:
+def _load_tokenizer(tokenizer: str, model_id: Optional[str], byte_fallback: bool):
+    from .tokenize import (ByteTokenizer, load_m12_tokenizer, load_olmo_tokenizer,
+                           load_qwen3_tokenizer, load_qwen25_tokenizer,
+                           load_starcoder2_tokenizer)
+    if byte_fallback:
+        return ByteTokenizer()
+    loaders = {"m12": load_m12_tokenizer, "qwen3": load_qwen3_tokenizer,
+               "qwen25": load_qwen25_tokenizer, "olmo": load_olmo_tokenizer,
+               "starcoder2": load_starcoder2_tokenizer}
+    return loaders[tokenizer](model_id)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sources", nargs="+", default=["oasst1"], choices=tuple(_LOADERS))
     ap.add_argument("--out", type=Path, required=True, help="output DPO JSONL")
     ap.add_argument("--max-per-source", type=int, default=None)
     ap.add_argument("--max-seq-len", type=int, default=1024)
+    ap.add_argument("--tokenizer", choices=("m12", "qwen3", "qwen25", "olmo", "starcoder2"),
+                    default="m12", help="tokenizer loader (default: M12 49,152-vocab)")
     ap.add_argument("--byte-fallback", action="store_true", help="offline testing only")
     ap.add_argument("--model-id", default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     from .dpo_data import write_dpo_jsonl
-    from .tokenize import ByteTokenizer, load_olmo_tokenizer
 
-    tok = ByteTokenizer() if args.byte_fallback else load_olmo_tokenizer(args.model_id)
+    tok = _load_tokenizer(args.tokenizer, args.model_id, args.byte_fallback)
     rows = iter_clean_dpo(args.sources, max_per_source=args.max_per_source)
     write_dpo_jsonl(rows, tok, args.out, max_seq_len=args.max_seq_len)
 

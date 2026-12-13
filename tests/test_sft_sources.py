@@ -4,9 +4,13 @@ Hermetic — no network. The OASST1 tree reconstruction and the format/license t
 the contract; verified end to end through `build_sft_records`.
 """
 
-from src.data.sft_sources import (HANDAUTHORED, SOURCE_LICENSES, build_oasst1_threads,
-                                  flan_to_messages, handauthored_records, iter_clean_sft,
-                                  ultrachat_row_to_messages)
+import sys
+import types
+import pytest
+
+from src.data.sft_sources import (HANDAUTHORED, SMOLTALK2_CONFIG, SMOLTALK2_QWEN3_SPLITS,
+                                  SOURCE_LICENSES, build_oasst1_threads,
+                                  flan_to_messages, handauthored_records, iter_clean_sft)
 from src.data.sft_data import build_sft_records
 from src.data.tokenize import ByteTokenizer
 
@@ -75,28 +79,60 @@ def test_sources_feed_build_sft_records():
     assert any(r["loss_mask"] for r in out)               # response tokens supervised
 
 
-def test_source_licenses_cover_loaders():
-    assert set(SOURCE_LICENSES) >= {"oasst1", "flan", "dolly", "handauthored", "ultrachat"}
+def test_source_licenses_cover_loaders_and_exclude_ultrachat():
+    assert set(SOURCE_LICENSES) >= {"oasst1", "flan", "dolly", "handauthored"}
+    assert "ultrachat" not in SOURCE_LICENSES
+    for blocked in ("ultrachat", "HuggingFaceH4/ultrachat_200k"):
+        with pytest.raises(ValueError, match="commercial_distilled"):
+            list(iter_clean_sft([blocked]))
 
 
-def test_ultrachat_row_to_messages():
-    row = {"messages": [{"role": "user", "content": "Hi"},
-                        {"role": "assistant", "content": "Hello!"}]}
-    rec = ultrachat_row_to_messages(row)
-    assert rec is not None
-    assert rec["source"] == "ultrachat" and rec["license"] == "mit"
-    assert rec["messages"] == [{"role": "user", "content": "Hi"},
-                               {"role": "assistant", "content": "Hello!"}]
+def test_nemotron_v2_and_smoltalk2_sft_config_passed_to_load_dataset(monkeypatch):
+    from src.data.sft_sources import load_nemotron_post_training, load_smoltalk2_qwen
+
+    calls = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        if args[0] == "nvidia/Nemotron-Post-Training-Dataset-v2":
+            return [{"license": "cc-by-4.0",
+                     "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}]
+        return [{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]}]
+
+    fake_mod = types.SimpleNamespace(load_dataset=fake_load_dataset)
+    monkeypatch.setitem(sys.modules, "datasets", fake_mod)
+
+    nemo = list(load_nemotron_post_training(max_examples=1))
+    assert len(nemo) == 1 and nemo[0]["license"] == "cc-by-4.0"
+    assert calls[0][0] == ("nvidia/Nemotron-Post-Training-Dataset-v2",)
+    assert calls[0][1]["streaming"] is True
+
+    smol = list(load_smoltalk2_qwen(max_examples=1))
+    assert len(smol) == 1 and smol[0]["source"] == "smoltalk2_qwen"
+    assert calls[1][0] == ("HuggingFaceTB/smoltalk2", SMOLTALK2_CONFIG)
+    assert calls[1][1]["split"] in SMOLTALK2_QWEN3_SPLITS
+    assert calls[1][1]["streaming"] is True
+
+    with pytest.raises(ValueError, match="not an approved Qwen split"):
+        list(load_smoltalk2_qwen(split="llama3_70b_sft"))
 
 
-def test_ultrachat_row_to_messages_skips_malformed():
-    assert ultrachat_row_to_messages({}) is None
-    assert ultrachat_row_to_messages({"messages": "not-a-list"}) is None
-    assert ultrachat_row_to_messages(
-        {"messages": [{"role": "user", "content": "only a question"}]}) is None
-    assert ultrachat_row_to_messages(
-        {"messages": [{"role": "user", "content": ""},
-                      {"role": "assistant", "content": "ok"}]}) is None
+def test_sft_sources_main_defaults_tokenizer_to_m12(monkeypatch, tmp_path):
+    from src.data import sft_sources
+
+    seen = {}
+
+    def fake_load_tokenizer(tokenizer, model_id, byte_fallback):
+        seen["tokenizer"] = tokenizer
+        seen["model_id"] = model_id
+        seen["byte_fallback"] = byte_fallback
+        return ByteTokenizer()
+
+    monkeypatch.setattr(sft_sources, "_load_tokenizer", fake_load_tokenizer)
+    out_path = tmp_path / "sft.jsonl"
+    sft_sources.main(["--sources", "handauthored", "--out", str(out_path)])
+    assert seen == {"tokenizer": "m12", "model_id": None, "byte_fallback": False}
+    assert out_path.exists() and out_path.stat().st_size > 0
 
 
 def test_architecture_records_are_clean_and_cover_system_design():

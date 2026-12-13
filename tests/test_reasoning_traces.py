@@ -1,8 +1,12 @@
 """Reasoning-trace sources + <think>/<answer> formatting (#96). Pure stdlib (no backend/network)."""
 
+import sys
+import types
+import pytest
+
 from src.data.reasoning_traces import (ANSWER_CLOSE, ANSWER_OPEN, SOURCE_LICENSES, THINK_CLOSE,
                                        THINK_OPEN, format_trace, handauthored_trace_records,
-                                       iter_reasoning_traces, mot_row_to_messages,
+                                       iter_reasoning_traces, load_topup, mot_row_to_messages,
                                        openthoughts_row_to_messages, trace_to_messages)
 
 
@@ -74,3 +78,27 @@ def test_openthoughts_row_skips_incomplete():
 
 def test_source_licenses_cover_openthoughts():
     assert "openthoughts" in SOURCE_LICENSES
+
+
+def test_load_topup_and_iter_reasoning_traces_reject_excluded_before_download(monkeypatch):
+    called = []
+
+    def fail_load_dataset(*args, **kwargs):
+        called.append((args, kwargs))
+        raise AssertionError("load_dataset must not be called for excluded datasets")
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=fail_load_dataset))
+
+    excluded = (
+        "SWE-bench/SWE-smith-trajectories",
+        "R2E-Gym/R2E-Gym-trajectories",
+        "HuggingFaceH4/ultrachat_200k",
+        "glaiveai/glaive-function-calling-v2",
+        "facebook/natural_reasoning",
+    )
+    for ds in excluded:
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(load_topup(ds))
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(iter_reasoning_traces([ds]))
+    assert called == []

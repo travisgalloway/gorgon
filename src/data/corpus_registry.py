@@ -1,7 +1,7 @@
 """Central 2026 clean-license corpus registry and hard-exclusion enforcement (#469).
 
 Single source of truth for:
-- Hard-excluded datasets (Claude-contaminated trajectories & license-restricted/non-commercial splits).
+- Hard-excluded datasets (Claude-contaminated trajectories, commercial-model-distilled corpora, & license-restricted/non-commercial splits).
 - Multi-language Stack-v2 configuration (TypeScript anchor + 7 secondary languages).
 - Stage A (Base Pretraining, ~85-88%) and Stage B (WSD Annealing, final 12-15%) curriculum blends.
 - Canonical domain-to-uint8 ID mapping for `.domains` shard sidecars.
@@ -17,7 +17,7 @@ from typing import Dict, Mapping, Sequence, Tuple
 
 
 #: Hard-excluded dataset identifiers (lowercased) mapped to exclusion category + reason.
-#: Every corpus, SFT, reasoning, and RLVR loader MUST call `assert_dataset_allowed()`
+#: Every corpus, SFT, tool, reasoning, DPO, and RLVR loader MUST call `assert_dataset_allowed()`
 #: before downloading or iterating rows.
 HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
     # Claude-contaminated trajectory sets
@@ -106,9 +106,37 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
         "license_restricted",
         "gated training-only terms",
     ),
+    # Commercial-model-distilled corpora
+    "huggingfaceh4/ultrachat_200k": (
+        "commercial_distilled",
+        "distilled from commercial models (GPT-3.5-Turbo)",
+    ),
+    "ultrachat_200k": (
+        "commercial_distilled",
+        "distilled from commercial models (GPT-3.5-Turbo)",
+    ),
+    "ultrachat": (
+        "commercial_distilled",
+        "distilled from commercial models (GPT-3.5-Turbo)",
+    ),
+    "glaiveai/glaive-function-calling-v2": (
+        "commercial_distilled",
+        "distilled from commercial models",
+    ),
+    "glaive-function-calling-v2": (
+        "commercial_distilled",
+        "distilled from commercial models",
+    ),
+    "glaive": (
+        "commercial_distilled",
+        "distilled from commercial models",
+    ),
 }
 
-#: Substring markers that always indicate a forbidden trajectory dataset.
+#: Canonical alias for `HARD_EXCLUDED_DATASETS`.
+FORBIDDEN_DATASETS: Mapping[str, Tuple[str, str]] = HARD_EXCLUDED_DATASETS
+
+#: Substring markers that always indicate a forbidden dataset.
 _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("swe-smith-trajectories", "claude_contaminated", "contains Claude-generated agent trajectories"),
     ("swe-gym", "claude_contaminated", "SWE-Gym trajectories are Claude-contaminated"),
@@ -120,6 +148,8 @@ _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("logiqa-2.0", "license_restricted", "CC-BY-NC-SA-4.0 non-commercial license"),
     ("nemotron-cc-v2", "license_restricted", "gated training-only terms"),
     ("nemotron-cc-math-v1", "license_restricted", "gated training-only terms"),
+    ("ultrachat_200k", "commercial_distilled", "distilled from commercial models (GPT-3.5-Turbo)"),
+    ("glaive-function-calling-v2", "commercial_distilled", "distilled from commercial models"),
 )
 
 
@@ -235,13 +265,13 @@ BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
     SourceSpec("common-pile-stackexchange", "common-pile/stackexchange_filtered", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.02, is_code=False),
     SourceSpec("common-pile-peps", "common-pile/python_enhancement_proposals_filtered", "cc0-1.0", "code_docs", "code_web_docs", 0.01, is_code=False),
     SourceSpec("common-pile-ubuntu-irc", "common-pile/ubuntu_irc", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.01, is_code=False),
-    SourceSpec("official-docs", "upstream/official-docs", "mit", "official_docs", "code_web_docs", 0.02, is_code=False),
+    SourceSpec("official-docs", "upstream/official-docs", "per-source", "official_docs", "code_web_docs", 0.02, is_code=False),
     # Recent Web & English Prose (28%)
     SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.08, subset="CC-MAIN-2025-26"),
     SourceSpec("fineweb-edu", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "recent_web_prose", 0.07),
     SourceSpec("essential-web", "EssentialAI/essential-web-v1.0", "odc-by", "web_prose", "recent_web_prose", 0.05),
     SourceSpec("finewiki", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "recent_web_prose", 0.02),
-    SourceSpec("dolma3", "allenai/dolma3_mix-6T", "odc-by", "web_prose", "recent_web_prose", 0.04),
+    SourceSpec("dolma3", "allenai/dolma3_mix-6T-1025", "odc-by", "web_prose", "recent_web_prose", 0.04),
     SourceSpec("common-pile-comma", "common-pile/comma_v0.1_training_dataset", "odc-by", "web_prose", "recent_web_prose", 0.02),
     # Math, Logic & English Reasoning (17%)
     SourceSpec("finemath", "HuggingFaceTB/finemath", "odc-by", "math_reasoning", "math_logic", 0.06, subset="finemath-3plus"),
@@ -265,7 +295,7 @@ WSD_ANNEAL_SLICE_WEIGHTS: Dict[str, float] = {
 WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
     # Top-tier repo-DAG packed code (45%)
     SourceSpec("stack-edu-anneal", "HuggingFaceTB/stack-edu", "odc-by", "code", "anneal_code", 0.25, is_code=True),
-    SourceSpec("official-docs-anneal", "upstream/official-docs", "mit", "official_docs", "anneal_code", 0.10, is_code=False),
+    SourceSpec("official-docs-anneal", "upstream/official-docs", "per-source", "official_docs", "anneal_code", 0.10, is_code=False),
     SourceSpec("opc-annealing", "OpenCoder-LLM/opc-annealing-corpus", "odc-by", "code", "anneal_code", 0.10, is_code=True),
     # High-purity web & docs forgetting anchor (20%)
     SourceSpec("fineweb-edu-anneal", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "anneal_web_anchor", 0.08),
@@ -277,19 +307,33 @@ WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
     SourceSpec("openthoughts3", "open-thoughts/OpenThoughts3-1.2M", "apache-2.0", "math_reasoning", "anneal_math_reasoning", 0.06),
     # Clean QA & code instruction formatting (15%)
     SourceSpec("opencodeinstruct", "nvidia/OpenCodeInstruct", "cc-by-4.0", "sft_qa", "anneal_sft_qa", 0.06),
-    SourceSpec("smoltalk2-qwen", "HuggingFaceTB/smoltalk2", "apache-2.0", "sft_qa", "anneal_sft_qa", 0.05),
+    SourceSpec(
+        "smoltalk2-qwen",
+        "HuggingFaceTB/smoltalk2",
+        "apache-2.0",
+        "sft_qa",
+        "anneal_sft_qa",
+        0.05,
+        subset="SFT",
+        split="smoltalk-everyday-convs-reasoning-Qwen3-32B",
+    ),
     SourceSpec("dolci-instruct-sft", "allenai/Dolci-Instruct-SFT", "odc-by", "sft_qa", "anneal_sft_qa", 0.04),
 )
 
 #: Approved direct upstream official documentation sources.
 UPSTREAM_OFFICIAL_DOCS: Tuple[Tuple[str, str, str], ...] = (
-    ("typescript-website", "https://github.com/microsoft/TypeScript-Website", "mit"),
+    ("typescript-website", "https://github.com/microsoft/TypeScript-Website", "cc-by-4.0"),
     ("mdn-content", "https://github.com/mdn/content", "cc-by-sa-4.0"),
-    ("rust-book", "https://github.com/rust-lang/book", "apache-2.0"),
+    ("rust-book", "https://github.com/rust-lang/book", "mit-or-apache-2.0"),
     ("kubernetes-website", "https://github.com/kubernetes/website", "cc-by-4.0"),
     ("python-docs", "https://github.com/python/cpython", "psfl"),
     ("rfcs", "https://www.rfc-editor.org", "ietf-trust"),
 )
+
+#: Programmatic per-source license lookup for `UPSTREAM_OFFICIAL_DOCS`.
+UPSTREAM_OFFICIAL_DOCS_LICENSES: Dict[str, str] = {
+    name: lic for name, _url, lic in UPSTREAM_OFFICIAL_DOCS
+}
 
 
 def validate_blend_specs(specs: Sequence[SourceSpec]) -> None:

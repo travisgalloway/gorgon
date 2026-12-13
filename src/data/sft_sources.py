@@ -25,7 +25,7 @@ from .corpus_registry import assert_dataset_allowed
 
 # Source -> license, for the clean-license accounting (CC-BY-SA flagged share-alike).
 SOURCE_LICENSES = {"oasst1": "apache-2.0", "flan": "apache-2.0",
-                   "dolly": "cc-by-sa-3.0", "handauthored": "cc0", "ultrachat": "mit",
+                   "dolly": "cc-by-sa-3.0", "handauthored": "cc0",
                    "architecture": "cc0", "code": "cc0",
                    "opencodeinstruct": "cc-by-4.0",
                    "smoltalk2_qwen": "apache-2.0",
@@ -83,9 +83,11 @@ def load_oasst1(split: str = "train", lang: Optional[str] = "en",
     """Load OASST1 from the Hub and reconstruct multi-turn threads (lazy `datasets`). The
     split is materialized, not streamed — thread reconstruction needs the whole message
     tree (random access by message_id)."""
+    dataset = "OpenAssistant/oasst1"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    rows = load_dataset("OpenAssistant/oasst1", split=split)
+    rows = load_dataset(dataset, split=split)
     out = build_oasst1_threads(rows, lang=lang)
     for i, rec in enumerate(out):
         if max_examples is not None and i >= max_examples:
@@ -109,9 +111,11 @@ def flan_to_messages(row: dict) -> Optional[dict]:
 def load_flan_slice(split: str = "train", max_examples: Optional[int] = None,
                     config: str = "default") -> Iterator[dict]:
     """Stream a FLAN slice from the Hub (lazy `datasets`)."""
+    dataset = "Muennighoff/flan"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    ds = load_dataset("Muennighoff/flan", config, split=split, streaming=True)
+    ds = load_dataset(dataset, config, split=split, streaming=True)
     for i, row in enumerate(ds):
         if max_examples is not None and i >= max_examples:
             break
@@ -121,49 +125,15 @@ def load_flan_slice(split: str = "train", max_examples: Optional[int] = None,
 
 
 # --------------------------------------------------------------------------- #
-# UltraChat — multi-turn chat rows that already carry a `messages` list
-# --------------------------------------------------------------------------- #
-def ultrachat_row_to_messages(row: dict) -> Optional[dict]:
-    """A `HuggingFaceH4/ultrachat_200k` row (a `{messages: [{role, content}, ...]}` list) ->
-    a tagged `{messages}` example (or None if malformed/empty)."""
-    msgs = row.get("messages")
-    if not isinstance(msgs, (list, tuple)):
-        return None
-    out: List[dict] = []
-    for m in msgs:
-        role = m.get("role")
-        content = (m.get("content") or "").strip()
-        if role in ("system", "user", "assistant") and content:
-            out.append({"role": role, "content": content})
-    if out and out[0]["role"] in ("system", "user") and out[-1]["role"] == "assistant":
-        return _tag(out, "ultrachat")
-    return None
-
-
-def load_ultrachat(split: str = "train_sft", max_examples: Optional[int] = None) -> Iterator[dict]:
-    """Stream HuggingFaceH4/ultrachat_200k and map rows to tagged chat rows (lazy `datasets`)."""
-    from datasets import load_dataset  # pragma: no cover - network/optional extra
-
-    ds = load_dataset("HuggingFaceH4/ultrachat_200k", split=split, streaming=True)
-    n = 0
-    for row in ds:
-        rec = ultrachat_row_to_messages(row)
-        if rec is None:
-            continue
-        yield rec
-        n += 1
-        if max_examples is not None and n >= max_examples:
-            break
-
-
-# --------------------------------------------------------------------------- #
 # Dolly — reuse the existing instruction/response shape (flagged CC-BY-SA)
 # --------------------------------------------------------------------------- #
 def load_dolly(max_examples: Optional[int] = None) -> Iterator[dict]:
     """Stream Dolly-15k as instruction/response rows, license-tagged (lazy `datasets`)."""
+    dataset = "databricks/databricks-dolly-15k"
+    assert_dataset_allowed(dataset)
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
-    ds = load_dataset("databricks/databricks-dolly-15k", split="train", streaming=True)
+    ds = load_dataset(dataset, split="train", streaming=True)
     for i, row in enumerate(ds):
         if max_examples is not None and i >= max_examples:
             break
@@ -420,10 +390,19 @@ def _is_qwen_smoltalk2_row(row: dict, split: str) -> bool:
     return False
 
 
+SMOLTALK2_CONFIG = "SFT"
+SMOLTALK2_QWEN3_SPLITS = (
+    "smoltalk-everyday-convs-reasoning-Qwen3-32B",
+    "smoltalk-systemchats-Qwen3-32B",
+    "smoltalk-multilingual8-Qwen3-32B",
+)
+
+
 def load_smoltalk2_qwen(
-    split: str = "qwen3_32b_sft",
+    split: str = SMOLTALK2_QWEN3_SPLITS[0],
     max_examples: Optional[int] = None,
     *,
+    config: str = SMOLTALK2_CONFIG,
     rows: Optional[Iterable[dict]] = None,
 ) -> Iterator[dict]:
     """Stream `HuggingFaceTB/smoltalk2` strictly restricted to approved Qwen splits (#469)."""
@@ -433,7 +412,7 @@ def load_smoltalk2_qwen(
         if "qwen" not in split.lower():
             raise ValueError(f"SmolTalk2 split {split!r} is not an approved Qwen split")
         from datasets import load_dataset
-        rows = load_dataset(dataset, split=split, streaming=True)
+        rows = load_dataset(dataset, config, split=split, streaming=True)
     n = 0
     for row in rows:
         if not _is_qwen_smoltalk2_row(row, split):
@@ -453,8 +432,8 @@ def load_nemotron_post_training(
     *,
     rows: Optional[Iterable[dict]] = None,
 ) -> Iterator[dict]:
-    """Stream `nvidia/Nemotron-Post-Training-Dataset` strictly filtered to `cc-by-4.0` (#469)."""
-    dataset = "nvidia/Nemotron-Post-Training-Dataset"
+    """Stream `nvidia/Nemotron-Post-Training-Dataset-v2` strictly filtered to `cc-by-4.0` (#469)."""
+    dataset = "nvidia/Nemotron-Post-Training-Dataset-v2"
     assert_dataset_allowed(dataset)
     if rows is None:
         from datasets import load_dataset
@@ -504,7 +483,6 @@ _LOADERS = {
     "flan": lambda n: load_flan_slice(max_examples=n),
     "dolly": lambda n: load_dolly(max_examples=n),
     "handauthored": lambda n: handauthored_records(),
-    "ultrachat": lambda n: load_ultrachat(max_examples=n),
     "architecture": lambda n: architecture_records(max_examples=n),
     "code": lambda n: code_records(max_examples=n),
     "opencodeinstruct": lambda n: load_opencodeinstruct(max_examples=n),
@@ -524,7 +502,19 @@ def iter_clean_sft(sources: Iterable[str], max_per_source: Optional[int] = None,
         yield from _LOADERS[name](max_per_source)
 
 
-def main() -> None:
+def _load_tokenizer(tokenizer: str, model_id: Optional[str], byte_fallback: bool):
+    from .tokenize import (ByteTokenizer, load_m12_tokenizer, load_olmo_tokenizer,
+                           load_qwen3_tokenizer, load_qwen25_tokenizer,
+                           load_starcoder2_tokenizer)
+    if byte_fallback:
+        return ByteTokenizer()
+    loaders = {"m12": load_m12_tokenizer, "qwen3": load_qwen3_tokenizer,
+               "qwen25": load_qwen25_tokenizer, "olmo": load_olmo_tokenizer,
+               "starcoder2": load_starcoder2_tokenizer}
+    return loaders[tokenizer](model_id)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sources", nargs="+", default=["handauthored"],
@@ -533,14 +523,15 @@ def main() -> None:
     ap.add_argument("--max-per-source", type=int, default=None)
     ap.add_argument("--max-seq-len", type=int, default=1024,
                     help="drop examples longer than this (bounds SFTLoader batch padding)")
+    ap.add_argument("--tokenizer", choices=("m12", "qwen3", "qwen25", "olmo", "starcoder2"),
+                    default="m12", help="tokenizer loader (default: M12 49,152-vocab)")
     ap.add_argument("--byte-fallback", action="store_true", help="offline testing only")
     ap.add_argument("--model-id", default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     from .sft_data import write_sft_jsonl
-    from .tokenize import ByteTokenizer, load_olmo_tokenizer
 
-    tok = ByteTokenizer() if args.byte_fallback else load_olmo_tokenizer(args.model_id)
+    tok = _load_tokenizer(args.tokenizer, args.model_id, args.byte_fallback)
     rows = iter_clean_sft(args.sources, max_per_source=args.max_per_source)
     write_sft_jsonl(rows, tok, args.out, max_seq_len=args.max_seq_len)
 
