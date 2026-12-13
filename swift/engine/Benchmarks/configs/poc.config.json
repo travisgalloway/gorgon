@@ -39,6 +39,8 @@
   "moe_balance_mode": "sign",
   "moe_balance_ki": 0.1,
   "moe_balance_kd": 0.05,
+  "moe_balance_anneal_frac": 0.0,
+  "moe_seq_aux_loss_alpha": 0.0,
   "n_shared_experts": 0,
   "moe_impl": "auto",
   "fp8_experts": false,
