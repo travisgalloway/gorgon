@@ -1,0 +1,34 @@
+[package]
+name = "monica-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform native Rust workspace tools and container/WASI sandbox drivers for Gorgon"
+
+[features]
+default = []
+wasi = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
+[dependencies]
+bytes.workspace = true
+globset.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+wasmtime = { workspace = true, optional = true }
+wasmtime-wasi = { workspace = true, optional = true }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+
+[lints]
+workspace = true
