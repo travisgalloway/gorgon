@@ -1159,6 +1159,15 @@ def _softmax_lastdim(scores: Array) -> Array:
     return w / torch.sum(w, dim=-1, keepdim=True)
 
 
+def _quantize_kv8(x: Array) -> Array:
+    """Per-token per-head symmetric INT8 fake-quantization for KV8 cache (#462)."""
+    x32 = _f32(x)
+    absmax = x32.abs().amax(dim=-1, keepdim=True)
+    scale = absmax.clamp(min=1e-7) / 127.0
+    q = torch.round(x32 / scale).clamp(-127.0, 127.0)
+    return q * scale
+
+
 class AttentionBlock(nn.Module):
     """Pre-norm causal multi-head attention with RoPE (mirror of mlx_backend.AttentionBlock).
 
@@ -1176,6 +1185,7 @@ class AttentionBlock(nn.Module):
         self.n_rep = self.H // self.H_kv
         self.use_qk_norm = bool(config.attn_qk_norm)
         self.use_output_gate = bool(config.attn_output_gate)
+        self.kv_cache_bits = config.kv_cache_bits
         d_attn = self.H * self.Dh
         d_kv = self.H_kv * self.Dh
         self.norm = RMSNorm(config.d_model)
@@ -1308,6 +1318,8 @@ class AttentionBlock(nn.Module):
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
+        if self.kv_cache_bits == 8:
+            c_kv = _cast(_quantize_kv8(c_kv), cd)
         kc = _linear(self.w_uk, c_kv, cd)
         kc = _f32(kc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
         v = _linear(self.w_uv, c_kv, cd)
@@ -1316,6 +1328,8 @@ class AttentionBlock(nn.Module):
         kr = _linear(self.w_kr, xn, cd)
         kr = _f32(kr).reshape(B, 1, L, self.dr)
         kr = _apply_rope(kr, cos, sin)
+        if self.kv_cache_bits == 8:
+            kr = _quantize_kv8(kr)
 
         q_full = torch.cat([qc, qr], dim=-1).to(cd)
         k_full = torch.cat([kc, kr.expand(-1, self.H, -1, -1)], dim=-1).to(cd)
@@ -1348,6 +1362,8 @@ class AttentionBlock(nn.Module):
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
+        if self.kv_cache_bits == 8:
+            c_kv = _cast(_quantize_kv8(c_kv), cd)
         c_kv_f32 = _f32(c_kv).reshape(B, 1, L, self.dc)
         kc = _linear(self.w_uk, c_kv, cd)
         kc = _f32(kc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
@@ -1357,6 +1373,8 @@ class AttentionBlock(nn.Module):
         kr = _linear(self.w_kr, xn, cd)
         kr = _f32(kr).reshape(B, 1, L, self.dr)
         kr = _apply_rope(kr, cos, sin)
+        if self.kv_cache_bits == 8:
+            kr = _quantize_kv8(kr)
 
         q_full = torch.cat([qc, qr], dim=-1).to(cd)
         k_full = torch.cat([kc, kr.expand(-1, self.H, -1, -1)], dim=-1).to(cd)
@@ -1382,10 +1400,14 @@ class AttentionBlock(nn.Module):
         qr = _apply_rope(qr, cos, sin)
 
         c_t = _linear(self.w_dkv, xn, cd)
+        if self.kv_cache_bits == 8:
+            c_t = _cast(_quantize_kv8(c_t), cd)
         c_t_f32 = _f32(c_t).reshape(B, 1, 1, self.dc)
         kr_t = _linear(self.w_kr, xn, cd)
         kr_t_f32 = _f32(kr_t).reshape(B, 1, 1, self.dr)
         kr_t_f32 = _apply_rope(kr_t_f32, cos, sin)
+        if self.kv_cache_bits == 8:
+            kr_t_f32 = _quantize_kv8(kr_t_f32)
 
         c_kv_cache = torch.cat([c_kv_cache, c_t_f32], dim=2)
         k_r_cache = torch.cat([k_r_cache, kr_t_f32], dim=2)
@@ -1415,6 +1437,8 @@ class AttentionBlock(nn.Module):
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
         cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.kv_cache_bits == 8:
+            k, v = _quantize_kv8(k), _quantize_kv8(v)
         k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
         v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
         # SDPA (#144): fuses QKᵀ/softmax/AV and never materializes the (B,H,L,L) score
@@ -1458,6 +1482,8 @@ class AttentionBlock(nn.Module):
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
         cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.kv_cache_bits == 8:
+            k, v = _quantize_kv8(k), _quantize_kv8(v)
         k_cache, v_cache = k, v                              # fp32 caches, pre-repeat & pre-cast
         k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
         v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
@@ -1477,6 +1503,8 @@ class AttentionBlock(nn.Module):
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,1,Dh), k/v:(B,H_kv,1,Dh) fp32
         cos, sin = _rope_cos_sin(torch.arange(t, t + 1, device=x.device), self.Dh)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+        if self.kv_cache_bits == 8:
+            k, v = _quantize_kv8(k), _quantize_kv8(v)
         k_cache = torch.cat([k_cache, k], dim=2)             # (B,H_kv,t+1,Dh)
         v_cache = torch.cat([v_cache, v], dim=2)
         k_attn = k_cache.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cache

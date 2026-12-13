@@ -12,6 +12,7 @@ verdict and does NOT raise; the caller's `assert result["ok"]` is the real gate.
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -21,6 +22,9 @@ from .tolerances import load_tolerance_contract
 # int8 is expected to be nearly lossless; int4 tolerates real but bounded drift.
 # Loaded from the shared Python/Swift JSON contract (`config/parity_tolerances.json`, #482).
 QUANT_THRESHOLDS: dict[int, dict[str, float]] = load_tolerance_contract()["quant_thresholds"]
+
+# W4+KV8 relative BPB degradation ceiling (#462): <= 2% vs FP16 reference.
+DEFAULT_MAX_REL_BPB_DEGRADATION: float = 0.02
 
 
 def _log_softmax_f64(logits: np.ndarray) -> np.ndarray:
@@ -78,3 +82,80 @@ def check_quant_parity(fp_logits: np.ndarray, q_logits: np.ndarray, bits: int,
     ok = bool(top1_agreement >= thr["top1"] and mean_kl <= thr["kl"])
     return {"top1_agreement": top1_agreement, "mean_kl": mean_kl,
             "max_abs_drift": max_abs_drift, "ok": ok}
+
+
+def check_bpb_degradation(
+    fp_bpb: float,
+    q_bpb: float,
+    *,
+    max_rel_degradation: float = DEFAULT_MAX_REL_BPB_DEGRADATION,
+) -> dict:
+    """Verify quantized BPB stays within `max_rel_degradation` (default 2%) of FP16 BPB (#462).
+
+    Mirrors `check_quant_parity`: returns the verdict dict and NEVER raises.
+    Rejects non-finite, boolean, or non-positive BPB inputs with `ok=False` and `"error"`.
+    """
+    if (
+        isinstance(fp_bpb, bool)
+        or isinstance(q_bpb, bool)
+        or isinstance(max_rel_degradation, bool)
+        or not isinstance(fp_bpb, (int, float, np.floating, np.integer))
+        or not isinstance(q_bpb, (int, float, np.floating, np.integer))
+        or not isinstance(max_rel_degradation, (int, float, np.floating, np.integer))
+    ):
+        return {
+            "fp_bpb": float("nan"),
+            "q_bpb": float("nan"),
+            "abs_bpb_delta": float("nan"),
+            "rel_bpb_delta": float("nan"),
+            "max_rel_degradation": float("nan"),
+            "ok": False,
+            "error": "fp_bpb, q_bpb, and max_rel_degradation must be real numbers (not bool)",
+        }
+
+    fp_val = float(fp_bpb)
+    q_val = float(q_bpb)
+    lim_val = float(max_rel_degradation)
+
+    if not math.isfinite(fp_val) or fp_val <= 0.0:
+        return {
+            "fp_bpb": fp_val,
+            "q_bpb": q_val,
+            "abs_bpb_delta": float("nan"),
+            "rel_bpb_delta": float("nan"),
+            "max_rel_degradation": lim_val,
+            "ok": False,
+            "error": f"fp_bpb must be finite and > 0, got {fp_bpb!r}",
+        }
+    if not math.isfinite(q_val) or q_val <= 0.0:
+        return {
+            "fp_bpb": fp_val,
+            "q_bpb": q_val,
+            "abs_bpb_delta": float("nan"),
+            "rel_bpb_delta": float("nan"),
+            "max_rel_degradation": lim_val,
+            "ok": False,
+            "error": f"q_bpb must be finite and > 0, got {q_bpb!r}",
+        }
+    if not math.isfinite(lim_val) or lim_val < 0.0:
+        return {
+            "fp_bpb": fp_val,
+            "q_bpb": q_val,
+            "abs_bpb_delta": q_val - fp_val,
+            "rel_bpb_delta": (q_val - fp_val) / fp_val,
+            "max_rel_degradation": lim_val,
+            "ok": False,
+            "error": f"max_rel_degradation must be finite and >= 0, got {max_rel_degradation!r}",
+        }
+
+    abs_delta = q_val - fp_val
+    rel_delta = abs_delta / fp_val
+    ok = bool(rel_delta <= lim_val + 1e-12)
+    return {
+        "fp_bpb": fp_val,
+        "q_bpb": q_val,
+        "abs_bpb_delta": abs_delta,
+        "rel_bpb_delta": rel_delta,
+        "max_rel_degradation": lim_val,
+        "ok": ok,
+    }

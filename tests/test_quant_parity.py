@@ -5,7 +5,12 @@ correctly. No backend required."""
 import numpy as np
 import pytest
 
-from src.conformance.quant_parity import QUANT_THRESHOLDS, check_quant_parity
+from src.conformance.quant_parity import (
+    DEFAULT_MAX_REL_BPB_DEGRADATION,
+    QUANT_THRESHOLDS,
+    check_bpb_degradation,
+    check_quant_parity,
+)
 
 
 def _logits(seed, shape=(2, 8, 32)):
@@ -69,3 +74,53 @@ def test_default_threshold_table_shape():
     # int4's bar is looser than int8's on both axes.
     assert QUANT_THRESHOLDS[4]["top1"] < QUANT_THRESHOLDS[8]["top1"]
     assert QUANT_THRESHOLDS[4]["kl"] > QUANT_THRESHOLDS[8]["kl"]
+
+
+# --------------------------------------------------------------------------- #
+# check_bpb_degradation (#462)
+# --------------------------------------------------------------------------- #
+def test_bpb_degradation_passes_within_two_percent_and_on_improvement():
+    assert DEFAULT_MAX_REL_BPB_DEGRADATION == pytest.approx(0.02)
+
+    # Exactly +1.5% -> ok
+    r_ok = check_bpb_degradation(1.0, 1.015)
+    assert r_ok["ok"] is True
+    assert r_ok["abs_bpb_delta"] == pytest.approx(0.015)
+    assert r_ok["rel_bpb_delta"] == pytest.approx(0.015)
+    assert r_ok["max_rel_degradation"] == pytest.approx(0.02)
+
+    # Boundary +2.0% -> ok
+    r_edge = check_bpb_degradation(2.0, 2.04)
+    assert r_edge["ok"] is True
+    assert r_edge["rel_bpb_delta"] == pytest.approx(0.02)
+
+    # Improvement (q_bpb < fp_bpb) -> ok
+    r_better = check_bpb_degradation(1.5, 1.48)
+    assert r_better["ok"] is True
+    assert r_better["rel_bpb_delta"] < 0.0
+
+
+def test_bpb_degradation_fails_above_two_percent():
+    r_fail = check_bpb_degradation(1.0, 1.021)
+    assert r_fail["ok"] is False
+    assert r_fail["rel_bpb_delta"] == pytest.approx(0.021)
+
+
+@pytest.mark.parametrize(
+    "fp_bpb,q_bpb,limit",
+    [
+        (0.0, 1.0, 0.02),
+        (-1.0, 1.0, 0.02),
+        (1.0, 0.0, 0.02),
+        (1.0, -0.5, 0.02),
+        (float("nan"), 1.0, 0.02),
+        (1.0, float("inf"), 0.02),
+        (1.0, 1.01, -0.01),
+        (True, 1.0, 0.02),
+        (1.0, False, 0.02),
+    ],
+)
+def test_bpb_degradation_rejects_invalid_inputs_without_raising(fp_bpb, q_bpb, limit):
+    res = check_bpb_degradation(fp_bpb, q_bpb, max_rel_degradation=limit)
+    assert res["ok"] is False
+    assert "error" in res

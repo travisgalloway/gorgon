@@ -74,7 +74,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-14 | A person can run an architecture ablation sweep and an AR-harness ablation comparison | done | done | done | n/a | Shipped | #219, #200, #201 | design/13 |
 | MODEL-15 | A person gets a fused Metal SSD-scan/conv kernel on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443 | design/14 |
 | MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) with `uint64` wraparound parity | done | done | done | n/a | Shipped | #461, #482 | design/19, design/23 |
-| MODEL-17 | A person can apply Quamba2 / MambaQuant outlier rotations for W4+KV8 quantization | none | none | none | n/a | Planned | #462 | design/21 |
+| MODEL-17 | A person can apply Quamba2 / MambaQuant outlier rotations for W4+KV8 quantization | done | done | done | n/a | Shipped | #462 | design/21 |
 | MODEL-18 | A person can train sequential MTP heads with Soft-MTP KL gradient recovery (`mtp_soft_kl_weight`) | done | done | done | n/a | Shipped | #463 | design/21 |
 | MODEL-19 | A person can benchmark the Option C Phase-Rotated Trapezoidal GDN-2 backbone vs Mamba-2 | done | done | done | n/a | Shipped | #464 | design/22 |
 | MODEL-20 | A person can build and train a paired `[Mixer + MoE]` v2 backbone (`code-large-v2.yaml`) with GQA, per-head QK-Norm, and SDPA Output Gating | done | done | done | n/a | Shipped | #489 | design/24 |

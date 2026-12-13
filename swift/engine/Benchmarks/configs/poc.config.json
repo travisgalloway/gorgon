@@ -27,6 +27,7 @@
   "n_kv_heads": null,
   "attn_qk_norm": false,
   "attn_output_gate": false,
+  "kv_cache_bits": null,
   "block_mode": "sequential",
   "use_mla": false,
   "mla_latent_dim": null,

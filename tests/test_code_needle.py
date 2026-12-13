@@ -5,9 +5,11 @@ import pytest
 
 from src.eval.code_needle import (
     DEFAULT_DEPTHS,
+    LONG_CONTEXT_DRIFT_LENS,
     bucket_name,
     build_needle_instances,
     evaluate_code_needle,
+    evaluate_code_needle_state_drift,
     needle_text,
     query_text,
 )
@@ -174,3 +176,127 @@ def test_batching_does_not_change_a_score():
                                 depths=(0.0, 1.0))["records"]
     for a, b in zip(one, many):
         assert a["ce_nats"] == pytest.approx(b["ce_nats"], rel=1e-12)
+
+
+# --------------------------------------------------------------------------------------- #
+# Long-context state-drift gate (#462)
+# --------------------------------------------------------------------------------------- #
+class _FakeRecurrentConfig:
+    n_layers = 2
+    block_mode = "sequential"
+    use_engram = False
+
+    def is_attention_layer(self, i: int) -> bool:
+        return i == 1
+
+    def is_moe_layer(self, i: int) -> bool:
+        return False
+
+
+class _StubStatefulModel(StubCausalModel):
+    def __init__(self, state_matrix: np.ndarray, *, vocab_size: int = 256, seed: int = 0):
+        super().__init__(vocab_size=vocab_size, seed=seed)
+        self.config = _FakeRecurrentConfig()
+        self._state_matrix = np.asarray(state_matrix, dtype=np.float32)
+
+    def prefill(self, inputs, last_only: bool = True):
+        logits = self.forward(inputs)
+        # Layer 0 = Mamba (conv_s, S_s), Layer 1 = Attention (k, v)
+        conv_s = np.zeros((1, 4, 8), dtype=np.float32)
+        kv_s = (np.zeros((1, 2, 1, 4), dtype=np.float32), np.zeros((1, 2, 1, 4), dtype=np.float32))
+        state = [(conv_s, self._state_matrix.copy()), kv_s]
+        return logits[:, -1:] if last_only else logits, state
+
+
+def test_long_context_drift_ladder_builds_32k_to_128k_instances():
+    assert LONG_CONTEXT_DRIFT_LENS == (32768, 65536, 131072)
+    instances = _build(context_lens=LONG_CONTEXT_DRIFT_LENS, depths=(0.5,))
+    assert [inst.context_len for inst in instances] == [32768, 65536, 131072]
+    assert [inst.tokens.size for inst in instances] == [32768, 65536, 131072]
+
+
+def test_state_drift_gate_passes_within_ceiling_and_fails_on_excess_nan_or_empty():
+    instances = _build(context_lens=(512,), depths=(0.5,))
+    base_state = np.ones((1, 2, 4, 4), dtype=np.float32)
+
+    fp_m = _StubStatefulModel(base_state, seed=0)
+    q_close = _StubStatefulModel(base_state * 1.05, seed=0)
+    q_far = _StubStatefulModel(base_state * 2.0, seed=0)
+    q_nan = _StubStatefulModel(np.full_like(base_state, float("nan")), seed=0)
+
+    res_ok = evaluate_code_needle_state_drift(
+        fp_m, q_close, instances, max_rel_state_drift=0.25,
+        context_lens=(512,), depths=(0.5,),
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["max_rel_state_drift"] == pytest.approx(0.05, rel=1e-4)
+    assert "layer_0" in res_ok["per_layer_max_drift"]
+    assert "layer_1" not in res_ok["per_layer_max_drift"]  # attention layer skipped
+
+    res_far = evaluate_code_needle_state_drift(
+        fp_m, q_far, instances, max_rel_state_drift=0.25,
+        context_lens=(512,), depths=(0.5,),
+    )
+    assert res_far["ok"] is False
+    assert res_far["max_rel_state_drift"] == pytest.approx(1.0, rel=1e-4)
+
+    res_nan = evaluate_code_needle_state_drift(
+        fp_m, q_nan, instances, max_rel_state_drift=0.25,
+        context_lens=(512,), depths=(0.5,),
+    )
+    assert res_nan["ok"] is False
+    assert "non-finite" in res_nan["error"]
+
+    # Anti-vacuous on empty instances
+    res_empty = evaluate_code_needle_state_drift(
+        fp_m, q_close, [], max_rel_state_drift=0.25,
+        context_lens=(512,), depths=(0.5,),
+    )
+    assert res_empty["ok"] is False
+    assert "empty" in res_empty["error"]
+
+
+@pytest.mark.parametrize("bad_ce_delta", [float("nan"), float("inf"), -0.1, True, False, "0.5"])
+def test_state_drift_gate_rejects_invalid_max_ce_delta(bad_ce_delta):
+    instances = _build(context_lens=(512,), depths=(0.5,))
+    base_state = np.ones((1, 2, 4, 4), dtype=np.float32)
+    fp_m = _StubStatefulModel(base_state, seed=0)
+    q_m = _StubStatefulModel(base_state, seed=0)
+
+    res = evaluate_code_needle_state_drift(
+        fp_m, q_m, instances, max_rel_state_drift=0.25, max_ce_delta=bad_ce_delta,
+        context_lens=(512,), depths=(0.5,),
+    )
+    assert res["ok"] is False
+    assert "max_ce_delta" in res["error"]
+
+
+def test_state_drift_gate_reports_both_ce_and_drift_errors():
+    instances = _build(context_lens=(512,), depths=(0.5,))
+    base_state = np.ones((1, 2, 4, 4), dtype=np.float32)
+
+    # Perfect oracle logits for fp_m vs random logits for q_m ensures q_ce - fp_ce > 0.01
+    class _OracleStatefulModel(_ScriptedModel):
+        def __init__(self, script, state_matrix):
+            super().__init__(script)
+            self.config = _FakeRecurrentConfig()
+            self._state_matrix = np.asarray(state_matrix, dtype=np.float32)
+
+        def prefill(self, inputs, last_only: bool = True):
+            logits = self.forward(inputs)
+            conv_s = np.zeros((1, 4, 8), dtype=np.float32)
+            kv_s = (np.zeros((1, 2, 1, 4), dtype=np.float32), np.zeros((1, 2, 1, 4), dtype=np.float32))
+            return logits[:, -1:] if last_only else logits, [(conv_s, self._state_matrix.copy()), kv_s]
+
+    fp_m = _OracleStatefulModel(instances[0].tokens[1:], base_state)
+    q_m = _StubStatefulModel(base_state * 3.0, seed=1)
+
+    res = evaluate_code_needle_state_drift(
+        fp_m, q_m, instances, max_rel_state_drift=0.25, max_ce_delta=0.01,
+        context_lens=(512,), depths=(0.5,),
+    )
+    assert res["ok"] is False
+    assert "max_ce_delta" in res["error"]
+    assert "max_rel_state_drift" in res["error"]
+
+
