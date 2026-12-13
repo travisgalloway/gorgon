@@ -89,15 +89,21 @@ def _record_from_messages(messages: List[dict], tokenizer, max_seq_len: Optional
     return {"input_ids": seq[:-1], "target_ids": seq[1:], "loss_mask": mask}
 
 
-def _write_cleaned(rows: Iterable[dict], path: Path) -> List[dict]:
+def _write_cleaned(rows: Iterable[dict], path: Path, *, decontaminator=None,
+                   decontam_stats: Optional[dict] = None) -> List[dict]:
     """Write the tokenizer-agnostic `{messages, source, license}` rows as JSONL; return them
     (materialized so they can be re-iterated for tokenization)."""
+    from .dedup import messages_contaminated
     path.parent.mkdir(parents=True, exist_ok=True)
     kept: List[dict] = []
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         for rec in rows:
             messages = _messages_of(rec)
             if not messages or messages[-1]["role"] != "assistant":
+                continue
+            if decontaminator is not None and messages_contaminated(messages, decontaminator):
+                if decontam_stats is not None:
+                    decontam_stats["n_decontam_dropped"] = decontam_stats.get("n_decontam_dropped", 0) + 1
                 continue
             row = {"messages": messages, "source": rec.get("source", "unknown"),
                    "license": rec.get("license", "unknown")}
@@ -120,7 +126,8 @@ def _load_tokenizer(tokenizer: str, model_id: Optional[str], byte_fallback: bool
 
 def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen3",
                        model_id: Optional[str] = None, seq_len: int = 8192,
-                       byte_fallback: bool = False, max_seq_len: int = 8192) -> dict:
+                       byte_fallback: bool = False, max_seq_len: int = 8192,
+                       decontaminator=None, enforce_canaries: bool = True) -> dict:
     """Build the shared instruct SFT corpus end to end: write cleaned chat rows, then tokenize +
     response-mask them under the Qwen chat template into the `shared/sft/tokenized/<tok>-<k>` prefix
     with a manifest. Returns the manifest dict."""
@@ -129,7 +136,14 @@ def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen
     tok_dir = storage.sft_tokenized_dir(out_root, tokenizer, seq_len)
     tokenized_path = tok_dir / "instruct.jsonl"
 
-    cleaned_rows = _write_cleaned(rows, cleaned_path)
+    active_decon = decontaminator
+    if active_decon is None and enforce_canaries:
+        from .dedup import default_canary_decontaminator
+        active_decon = default_canary_decontaminator()
+    decontam_stats: dict = {"n_decontam_dropped": 0}
+
+    cleaned_rows = _write_cleaned(rows, cleaned_path, decontaminator=active_decon,
+                                  decontam_stats=decontam_stats)
 
     tok = _load_tokenizer(tokenizer, model_id, byte_fallback)
     tok_dir.mkdir(parents=True, exist_ok=True)
@@ -152,6 +166,7 @@ def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen
         "max_seq_len": max_seq_len,
         "n_records": stats.get("kept", 0),
         "n_skipped": stats.get("skipped", 0),
+        "n_decontam_dropped": decontam_stats["n_decontam_dropped"],
         "n_tokens": n_tokens,
         "sources": sources,
         "cleaned_path": str(cleaned_path),

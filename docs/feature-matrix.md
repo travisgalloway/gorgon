@@ -144,6 +144,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | EVAL-13 | A person can run a technical-prose and general-knowledge recall probe | done | n/a | n/a | n/a | Shipped | #363 | design/06 |
 | EVAL-14 | A person can measure a local-hardware headline metric, Mamba-2 hybrid vs a same-size transformer | done | done | n/a | n/a | Shipped | #104 | benchmarks |
 | EVAL-15 | A person can measure MoE expert specialization and routing overlap for non-code domains ‡ | done | n/a | n/a | n/a | In progress | #365, #423 | design/13 |
+| EVAL-16 | A person can run the decontaminated agentic eval suite (MCP-Atlas, MCP-Universe, SkillsBench paired eval, Firecrawl `scrape-content-dataset-v1`) with enforced eval-only isolation and default-on canary decontamination across pretrain, mid-train, and SFT builders | done | n/a | n/a | n/a | Shipped | #498 | design/20 |
 
 ## LSP / structural-signal integration
 

@@ -232,15 +232,17 @@ def build_corpus(records: Iterable[Record], out_uri, *, min_chars: int = 1,
                  quality: bool = False, license_filter: bool = False,
                  drop_minified: bool = False, drop_autogen: bool = False,
                  scrub: bool = False, dedup: str | None = None, near_threshold: float = 0.8,
-                 decontaminator=None, shard_size_mb: int = 128, compression: str = "zstd",
+                 decontaminator=None, enforce_canaries: bool = True,
+                 shard_size_mb: int = 128, compression: str = "zstd",
                  stats=None, dedup_stats=None) -> List[str]:
-    """The Stage 2–5 flow end to end: normalize -> filter -> (dedup) -> (decontaminate) ->
+    """The Stage 2–5 flow end to end: normalize -> filter -> (dedup) -> decontaminate ->
     write Parquet shards. Returns the shard paths written; pass a `filters.FilterStats` as
-    `stats` and a `dedup.DedupStats` as `dedup_stats` to collect drop counts. All Stage 3–5
-    work is opt-in (the #69 local gate is unchanged).
+    `stats` and a `dedup.DedupStats` as `dedup_stats` to collect drop counts.
 
     `dedup`: None | "exact" | "minhash" ("minhash" runs exact first, then MinHash-LSH).
-    `decontaminator`: an optional `dedup.Decontaminator` (benchmark n-gram stripping).
+    `decontaminator`: an optional `dedup.Decontaminator` (benchmark n-gram + canary stripping).
+    `enforce_canaries`: when True (default) and `decontaminator` is None, still enforces
+    built-in benchmark canary decontamination (`default_canary_decontaminator()`).
     `compression`: forwarded to `write_shards` — see its docstring for the snappy-for-Swift
     contract (#247)."""
     cleaned = filter_records(normalize(records), min_chars=min_chars, quality=quality,
@@ -253,9 +255,13 @@ def build_corpus(records: Iterable[Record], out_uri, *, min_chars: int = 1,
             cleaned = near_dedup(cleaned, threshold=near_threshold, stats=dedup_stats)
     elif dedup is not None:
         raise ValueError(f"unknown dedup mode: {dedup!r} (use None/'exact'/'minhash')")
-    if decontaminator is not None:
+    active_decon = decontaminator
+    if active_decon is None and enforce_canaries:
+        from .dedup import default_canary_decontaminator
+        active_decon = default_canary_decontaminator()
+    if active_decon is not None:
         from .dedup import decontaminate
-        cleaned = decontaminate(cleaned, decontaminator, stats=dedup_stats)
+        cleaned = decontaminate(cleaned, active_decon, stats=dedup_stats)
     return write_shards(cleaned, out_uri, shard_size_mb=shard_size_mb, compression=compression)
 
 

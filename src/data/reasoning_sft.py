@@ -74,9 +74,11 @@ def _load_tokenizer(tokenizer: str, model_id: Optional[str], byte_fallback: bool
 
 def build_reasoning_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen3",
                         model_id: Optional[str] = None, seq_len: int = 8192,
-                        chunk_align: int = 64, byte_fallback: bool = False) -> dict:
+                        chunk_align: int = 64, byte_fallback: bool = False,
+                        decontaminator=None, enforce_canaries: bool = True) -> dict:
     """Build the reasoning-trace SFT corpus: cleaned rows, masked JSONL records, and the atomic
     chunk-aligned packed `.bin`/`.bounds` artifact. Returns the summary manifest dict."""
+    from .dedup import default_canary_decontaminator, messages_contaminated
     from .pack import packing_dtype_for
     from .shard import pack_atomic
 
@@ -87,6 +89,19 @@ def build_reasoning_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwe
     packed_dir = tok_dir / "reasoning-packed"
 
     valid = _valid_rows(rows)
+
+    active_decon = decontaminator
+    if active_decon is None and enforce_canaries:
+        active_decon = default_canary_decontaminator()
+    n_decontam_dropped = 0
+    if active_decon is not None:
+        clean_valid: List[dict] = []
+        for row in valid:
+            if messages_contaminated(row["messages"], active_decon):
+                n_decontam_dropped += 1
+            else:
+                clean_valid.append(row)
+        valid = clean_valid
 
     # Cleaned (tokenizer-agnostic) — newlines preserved.
     cleaned_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +168,7 @@ def build_reasoning_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwe
         "n_traces": len(valid),
         "n_masked_records": n_records,
         "n_overlength_dropped": n_overlength,
+        "n_decontam_dropped": n_decontam_dropped,
         "n_tokens": n_tokens,
         "packed_n_documents": pack_manifest["n_documents"],
         "packed_n_sequences": pack_manifest["n_sequences"],

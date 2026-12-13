@@ -164,6 +164,22 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
         "eval_only",
         "held-out ScaleAI MCP-Atlas evaluation benchmark",
     ),
+    "salesforce/mcp-universe": (
+        "eval_only",
+        "held-out MCP-Universe evaluation benchmark",
+    ),
+    "mcp-universe": (
+        "eval_only",
+        "held-out MCP-Universe evaluation benchmark",
+    ),
+    "firecrawl/scrape-content-dataset-v1": (
+        "eval_only",
+        "held-out Firecrawl scrape-content-v1 evaluation benchmark",
+    ),
+    "scrape-content-dataset-v1": (
+        "eval_only",
+        "held-out Firecrawl scrape-content-v1 evaluation benchmark",
+    ),
     # Commercial-model-distilled corpora
     "huggingfaceh4/ultrachat_200k": (
         "commercial_distilled",
@@ -194,6 +210,15 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
 #: Canonical alias for `HARD_EXCLUDED_DATASETS`.
 FORBIDDEN_DATASETS: Mapping[str, Tuple[str, str]] = HARD_EXCLUDED_DATASETS
 
+#: Canonical eval-only agentic benchmark dataset identifiers that must remain hard-excluded.
+AGENTIC_EVAL_ONLY_DATASETS: Tuple[str, ...] = (
+    "ScaleAI/MCP-Atlas",
+    "Salesforce/MCP-Universe",
+    "benchflow/skillsbench",
+    "benchflow/skillsbench-data",
+    "firecrawl/scrape-content-dataset-v1",
+)
+
 #: Substring markers that always indicate a forbidden dataset.
 _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("swe-smith-trajectories", "claude_contaminated", "contains Claude-generated agent trajectories"),
@@ -212,6 +237,8 @@ _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("nemotron-aiq-agentic-safety-dataset", "license_restricted", "safety eval/restricted dataset"),
     ("skillsbench", "eval_only", "held-out SkillsBench evaluation benchmark"),
     ("mcp-atlas", "eval_only", "held-out ScaleAI MCP-Atlas evaluation benchmark"),
+    ("mcp-universe", "eval_only", "held-out MCP-Universe evaluation benchmark"),
+    ("scrape-content-dataset-v1", "eval_only", "held-out Firecrawl scrape-content-v1 evaluation benchmark"),
     ("ultrachat_200k", "commercial_distilled", "distilled from commercial models (GPT-3.5-Turbo)"),
     ("glaive-function-calling-v2", "commercial_distilled", "distilled from commercial models"),
 )

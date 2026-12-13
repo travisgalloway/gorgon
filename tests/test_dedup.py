@@ -105,10 +105,14 @@ def test_decontaminate_canary_strings_reject_skillsbench_and_mcp_atlas():
 
     assert "skills-bench-canary" in DEFAULT_CANARY_STRINGS
     assert "scaleai/mcp-atlas" in DEFAULT_CANARY_STRINGS
+    assert "mcp-universe" in DEFAULT_CANARY_STRINGS
+    assert "firecrawl/scrape-content-dataset-v1" in DEFAULT_CANARY_STRINGS
 
     decon = Decontaminator.from_texts([])
     assert decon.contaminated("some doc embedding skills-bench-canary token")
     assert decon.contaminated("eval reference to ScaleAI/MCP-Atlas benchmark")
+    assert decon.contaminated("eval reference to Salesforce/MCP-Universe benchmark")
+    assert decon.contaminated("row from firecrawl/scrape-content-dataset-v1")
     assert not decon.contaminated("regular typescript function export const add = (a, b) => a + b;")
 
     st = DedupStats()
@@ -116,10 +120,12 @@ def test_decontaminate_canary_strings_reject_skillsbench_and_mcp_atlas():
         "clean rust code fn main() {}",
         "contains SKILLS-BENCH-CANARY marker",
         "mentions scaleai/mcp-atlas suite",
+        "mentions MCP-Universe suite",
+        "mentions firecrawl/scrape-content-dataset-v1 suite",
     ])
     kept = list(decontaminate(docs, decon, stats=st))
     assert [r.text for r in kept] == ["clean rust code fn main() {}"]
-    assert st.dropped_decontam == 2
+    assert st.dropped_decontam == 4
 
 
 # --- build_corpus integration --------------------------------------------------------
