@@ -77,6 +77,40 @@ def test_coding_agent_tools_includes_web_search_and_fetch():
     assert not validate_call_against_tools({"name": "fetch_web_page", "arguments": {}}, CODING_AGENT_TOOLS)
 
 
+def test_coding_agent_tools_includes_firecrawl_extraction_schemas():
+    """Verify scrape_url, map_site, and extract_structured schemas are registered in CODING_AGENT_TOOLS."""
+    by_name = {t["name"]: t for t in CODING_AGENT_TOOLS}
+    for name in ("scrape_url", "map_site", "extract_structured"):
+        assert name in by_name
+        url_prop = by_name[name]["parameters"]["properties"]["url"]
+        assert url_prop["pattern"] == "^https?://"
+
+    assert by_name["scrape_url"]["parameters"]["properties"]["max_chars"]["default"] == 12000
+    assert by_name["map_site"]["parameters"]["properties"]["limit"]["default"] == 50
+    assert by_name["map_site"]["parameters"]["properties"]["limit"]["maximum"] == 200
+    assert by_name["extract_structured"]["parameters"]["properties"]["max_chars"]["default"] == 12000
+
+    assert validate_call_against_tools(
+        {"name": "scrape_url", "arguments": {"url": "https://example.com"}},
+        CODING_AGENT_TOOLS,
+    )
+    assert validate_call_against_tools(
+        {"name": "map_site", "arguments": {"url": "https://example.com", "limit": 20}},
+        CODING_AGENT_TOOLS,
+    )
+    assert validate_call_against_tools(
+        {
+            "name": "extract_structured",
+            "arguments": {"url": "https://example.com", "schema": {"type": "object"}},
+        },
+        CODING_AGENT_TOOLS,
+    )
+    assert not validate_call_against_tools(
+        {"name": "extract_structured", "arguments": {"url": "https://example.com"}},
+        CODING_AGENT_TOOLS,
+    )
+
+
 def test_sample_distractors_with_coding_agent_tools():
     """Verify distractor sampling works correctly alongside CODING_AGENT_TOOLS."""
     import random
@@ -353,3 +387,77 @@ def test_run_agent_loop_convenience_wrapper_with_web_tools(tmp_path: Path):
     assert res.status == "completed"
     assert res.success is True
     assert isinstance(res.telemetry, TrajectoryTelemetry)
+
+
+def test_agent_runtime_and_run_agent_loop_injectable_search_provider(tmp_path: Path):
+    """Verify injectable SearchProvider flows through AgentRuntime, WorkspaceToolExecutor, and run_agent_loop."""
+    from src.agent.search import GeminiAgentSearchClient
+
+    captured_urls: list[str] = []
+
+    def fake_transport(req, _timeout):
+        captured_urls.append(req.full_url)
+        return json.dumps({
+            "results": [
+                {
+                    "document": {
+                        "derivedStructData": {
+                            "title": "Vertex Grounded Doc",
+                            "link": "https://cloud.google.com/vertex-doc",
+                            "snippets": [{"snippet": "Grounded snippet from Gemini Agent Search."}],
+                        }
+                    }
+                }
+            ],
+            "summary": {"summaryText": "Use Discovery Engine v1 for enterprise search."},
+        }).encode("utf-8")
+
+    provider = GeminiAgentSearchClient(
+        project_id="test-proj",
+        location="us",
+        engine_id="gorgon-eng",
+        token_provider=lambda: "test-token",
+        transport=fake_transport,
+    )
+
+    # 1. Direct WorkspaceToolExecutor injection
+    executor = WorkspaceToolExecutor(workspace_dir=tmp_path, search_provider=provider)
+    direct_out = executor.execute("web_search", {"query": "discovery engine", "count": 2})
+    assert "Vertex Grounded Doc" in direct_out
+    assert "Use Discovery Engine v1 for enterprise search." in direct_out
+    assert captured_urls[-1].startswith("https://us-discoveryengine.googleapis.com/v1/")
+
+    # 2. End-to-end run_agent_loop -> AgentRuntime -> WorkspaceToolExecutor -> injected search_provider
+    provider.clear_cache()
+    turn_counter = 0
+
+    def mock_lm(messages: list[dict]) -> str:
+        nonlocal turn_counter
+        turn_counter += 1
+        if turn_counter == 1:
+            return (
+                "<think>Search using the injected Vertex provider.</think>\n"
+                f"{TOOL_CALL_OPEN}\n"
+                '{"name": "web_search", "arguments": {"query": "enterprise search api", "count": 2}}\n'
+                f"{TOOL_CALL_CLOSE}"
+            )
+        last_obs = messages[-1]["content"]
+        assert "Vertex Grounded Doc" in last_obs
+        assert "Use Discovery Engine v1 for enterprise search." in last_obs
+        return "Completed search via injected GeminiAgentSearchClient."
+
+    result = run_agent_loop(
+        task="Look up enterprise search API docs",
+        lm=mock_lm,
+        workspace_dir=tmp_path,
+        search_provider=provider,
+        max_turns=3,
+    )
+    assert result.status == "completed"
+    assert result.success is True
+    assert result.telemetry.web_search_count == 1
+    assert len(result.telemetry.network_events) == 1
+    assert result.telemetry.network_events[0]["tool"] == "web_search"
+    assert result.telemetry.network_events[0]["query"] == "enterprise search api"
+    assert result.telemetry.network_events[0]["is_error"] is False
+

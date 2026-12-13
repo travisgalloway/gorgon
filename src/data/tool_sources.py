@@ -26,15 +26,26 @@ Offline path: `handauthored_tool_records()` + `--byte-fallback`.
 
 from __future__ import annotations
 
+import copy
 import json
 import random
-from typing import Iterable, Iterator, List, Optional, Sequence, Set
+import re
+from typing import Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .corpus_registry import assert_dataset_allowed
 
 TOOL_CALL_OPEN, TOOL_CALL_CLOSE = "<tool_call>", "</tool_call>"
 TOOL_RESPONSE_OPEN, TOOL_RESPONSE_CLOSE = "<tool_response>", "</tool_response>"
 TOOLS_OPEN, TOOLS_CLOSE = "<tools>", "</tools>"
+SKILLS_OPEN, SKILLS_CLOSE = "<skills>", "</skills>"
+
+# MCP tool naming and deferred discovery conventions (#496)
+MCP_TOOL_PREFIX = "mcp__"
+MCP_DEFERRED_SERVER_THRESHOLD = 20
+_MCP_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]|_(?=[a-z0-9-]))*$")
+_MCP_TOOL_NAME_RE = re.compile(
+    r"^mcp__([a-z0-9](?:[a-z0-9-]|_(?=[a-z0-9-]))*)__([a-z0-9](?:[a-z0-9-]|_(?=[a-z0-9-]))*)$"
+)
 
 # Source -> license. Design-time best-effort; reconcile against dataset cards before a real run.
 SOURCE_LICENSES = {
@@ -52,14 +63,250 @@ def _tag(messages: List[dict], source: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# MCP naming, deferred discovery & schema-error recovery (#496)
+# --------------------------------------------------------------------------- #
+
+def is_mcp_tool_name(name: str) -> bool:
+    """Return True iff `name` matches the namespaced MCP format `mcp__<server>__<tool>`."""
+    return isinstance(name, str) and _MCP_TOOL_NAME_RE.match(name) is not None
+
+
+def validate_mcp_tool_name(name: str) -> bool:
+    """Validate that `name` conforms to `mcp__<server>__<tool>` with lowercase segments."""
+    return is_mcp_tool_name(name)
+
+
+def parse_mcp_tool_name(name: str) -> Tuple[str, str]:
+    """Parse `mcp__<server>__<tool>` into `(server, tool)`. Raises ValueError if malformed."""
+    if not isinstance(name, str):
+        raise ValueError(f"Invalid MCP tool name {name!r}: expected str")
+    match = _MCP_TOOL_NAME_RE.match(name)
+    if match is None:
+        raise ValueError(
+            f"Invalid MCP tool name {name!r}: expected 'mcp__<server>__<tool>' with non-empty "
+            "lowercase alphanumeric/underscore/hyphen segments and no extra '__' separators"
+        )
+    return match.group(1), match.group(2)
+
+
+def format_mcp_tool_name(server: str, tool: str) -> str:
+    """Format `(server, tool)` as `mcp__<server>__<tool>`. Raises ValueError if invalid."""
+    if not isinstance(server, str) or _MCP_SEGMENT_RE.match(server) is None:
+        raise ValueError(
+            f"Invalid MCP server segment {server!r}: expected non-empty lowercase "
+            "alphanumeric/underscore/hyphen segment without '__'"
+        )
+    if not isinstance(tool, str) or _MCP_SEGMENT_RE.match(tool) is None:
+        raise ValueError(
+            f"Invalid MCP tool segment {tool!r}: expected non-empty lowercase "
+            "alphanumeric/underscore/hyphen segment without '__'"
+        )
+    return f"{MCP_TOOL_PREFIX}{server}__{tool}"
+
+
+LIST_MCP_TOOLS_TOOL: dict = {
+    "name": "list_mcp_tools",
+    "description": (
+        "Discover and load MCP tool schemas on demand when 20 or more MCP servers are attached. "
+        "Optionally filter by server name or keyword query."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "server": {
+                "type": "string",
+                "description": "Optional MCP server name to load tool schemas for",
+            },
+            "query": {
+                "type": "string",
+                "description": "Optional keyword filter to search MCP tool names or descriptions",
+            },
+        },
+        "required": [],
+    },
+}
+
+
+def select_mcp_tools(
+    server_tools: dict[str, List[dict]],
+    *,
+    loaded_servers: Iterable[str] = (),
+    threshold: int = MCP_DEFERRED_SERVER_THRESHOLD,
+) -> List[dict]:
+    """Select MCP tool schemas to inline in `<tools>` with deferred discovery at `threshold` servers.
+
+    When fewer than `threshold` MCP servers are attached, all server tool schemas are namespaced
+    (`mcp__<server>__<tool>`) and returned inline. When `len(server_tools) >= threshold`, returns
+    `LIST_MCP_TOOLS_TOOL` plus namespaced schemas only for servers present in `loaded_servers`.
+    """
+    def _namespace_server_tools(server: str, schemas: Sequence[dict]) -> List[dict]:
+        out: List[dict] = []
+        for schema in schemas:
+            if not isinstance(schema, dict) or not schema.get("name"):
+                continue
+            raw_name = str(schema["name"])
+            if is_mcp_tool_name(raw_name):
+                namespaced = raw_name
+            else:
+                namespaced = format_mcp_tool_name(server, raw_name)
+            entry = dict(schema)
+            entry["name"] = namespaced
+            out.append(entry)
+        return out
+
+    if len(server_tools) < threshold:
+        selected: List[dict] = []
+        for server, schemas in server_tools.items():
+            selected.extend(_namespace_server_tools(server, schemas))
+        return selected
+
+    loaded_set = set(loaded_servers)
+    selected = [copy.deepcopy(LIST_MCP_TOOLS_TOOL)]
+    for server, schemas in server_tools.items():
+        if server in loaded_set:
+            selected.extend(_namespace_server_tools(server, schemas))
+    return selected
+
+
+def format_schema_error_response(call: dict, tools: List[dict]) -> dict:
+    """Build a structured schema-error recovery payload for an invalid tool call.
+
+    Returns a dict with `is_error`, `error_code`, `error`, `missing_parameters`,
+    `expected_parameters`, and an actionable `hint` guiding the model to recover.
+    """
+    by_name = {t.get("name"): t for t in tools if isinstance(t, dict) and t.get("name")}
+    if not isinstance(call, dict):
+        return {
+            "is_error": True,
+            "error_code": "invalid_call_format",
+            "error": "Tool call payload must be a JSON object with 'name' and 'arguments'.",
+            "missing_parameters": [],
+            "expected_parameters": [],
+            "hint": "Emit a JSON object matching {\"name\": \"<tool_name>\", \"arguments\": {...}}.",
+        }
+
+    name = call.get("name")
+    tool = by_name.get(name)
+    if tool is None:
+        available = sorted(str(k) for k in by_name)
+        hint = (
+            "Call `list_mcp_tools` to discover deferred MCP tools, or choose a declared tool name."
+            if "list_mcp_tools" in by_name
+            else f"Choose one of the declared tools: {', '.join(available[:10])}."
+        )
+        return {
+            "is_error": True,
+            "error_code": "unknown_tool",
+            "error": f"Unknown tool {name!r}.",
+            "missing_parameters": [],
+            "expected_parameters": [],
+            "available_tools": available,
+            "hint": hint,
+        }
+
+    params = tool.get("parameters") or {}
+    properties = params.get("properties") or {}
+    expected_params = sorted(properties.keys()) if isinstance(properties, dict) else []
+    required = params.get("required") or []
+    required_list = list(required) if isinstance(required, list) else []
+
+    arguments = call.get("arguments")
+    if not isinstance(arguments, dict):
+        return {
+            "is_error": True,
+            "error_code": "invalid_arguments",
+            "error": f"Tool {name!r} requires 'arguments' to be a JSON object.",
+            "missing_parameters": required_list,
+            "expected_parameters": expected_params,
+            "hint": f"Retry {name!r} with a JSON object for 'arguments' including required fields: {required_list}.",
+        }
+
+    missing = [r for r in required_list if r not in arguments]
+    if missing:
+        return {
+            "is_error": True,
+            "error_code": "missing_required_parameters",
+            "error": f"Tool {name!r} is missing required parameter(s): {', '.join(missing)}.",
+            "missing_parameters": missing,
+            "expected_parameters": expected_params,
+            "hint": (
+                f"Retry {name!r} supplying all required parameters ({', '.join(missing)}). "
+                f"Expected schema properties: {', '.join(expected_params)}."
+            ),
+        }
+
+    return {
+        "is_error": False,
+        "error_code": None,
+        "error": None,
+        "missing_parameters": [],
+        "expected_parameters": expected_params,
+        "hint": "",
+    }
+
+
+def render_skill_summary_block(skills: Sequence[dict[str, str]]) -> str:
+    """Render a compact `<skills>` metadata summary block for progressive SKILL.md disclosure.
+
+    Lists only `name`, `description`, and `path` so agents load full `SKILL.md` instructions on
+    demand via `view_file` and track multi-step workflows via `update_plan`.
+    """
+    entries: List[str] = []
+    for skill in skills:
+        if not isinstance(skill, dict):
+            continue
+        name = str(skill.get("name") or "").strip()
+        description = str(skill.get("description") or "").strip()
+        path = str(skill.get("path") or "").strip()
+        if not name:
+            continue
+        line = f"- {name}: {description}" if description else f"- {name}"
+        if path:
+            line += f" (path: {path})"
+        entries.append(line)
+    if not entries:
+        return ""
+    header = (
+        "Available skills (load full SKILL.md instructions on demand using `view_file` on the "
+        "skill path, and track multi-step workflows with `update_plan`):"
+    )
+    return f"{SKILLS_OPEN}\n{header}\n" + "\n".join(entries) + f"\n{SKILLS_CLOSE}"
+
+
+# --------------------------------------------------------------------------- #
 # Formatting helpers (the tool analog of `format_trace`)
 # --------------------------------------------------------------------------- #
 
-def render_tool_system(tools: List[dict], *, preamble: Optional[str] = None) -> str:
-    """System content listing callable tools: optional preamble + `<tools>[{schema}, ...]</tools>`.
+def render_tool_system(
+    tools: List[dict],
+    *,
+    preamble: Optional[str] = None,
+    skills: Optional[Sequence[dict[str, str]]] = None,
+    mcp_server_tools: Optional[dict[str, List[dict]]] = None,
+    loaded_mcp_servers: Iterable[str] = (),
+    mcp_deferred_threshold: int = MCP_DEFERRED_SERVER_THRESHOLD,
+) -> str:
+    """System content listing callable tools: optional preamble + `<tools>[{schema}, ...]</tools>`
+    and optional `<skills>...</skills>` progressive disclosure block.
     Tools are JSON-serialized verbatim (sort_keys=False, no whitespace collapse)."""
-    body = f"{TOOLS_OPEN}\n{json.dumps(list(tools))}\n{TOOLS_CLOSE}"
-    return f"{preamble.strip()}\n{body}" if preamble else body
+    effective_tools = list(tools)
+    if mcp_server_tools:
+        effective_tools.extend(
+            select_mcp_tools(
+                mcp_server_tools,
+                loaded_servers=loaded_mcp_servers,
+                threshold=mcp_deferred_threshold,
+            )
+        )
+    parts: List[str] = []
+    if preamble:
+        parts.append(preamble.strip())
+    parts.append(f"{TOOLS_OPEN}\n{json.dumps(effective_tools)}\n{TOOLS_CLOSE}")
+    if skills:
+        skill_block = render_skill_summary_block(skills)
+        if skill_block:
+            parts.append(skill_block)
+    return "\n".join(parts)
 
 
 def format_tool_call(calls: List[dict]) -> str:
@@ -160,7 +407,104 @@ FETCH_WEB_PAGE_TOOL: dict = {
     },
 }
 
-# Standard developer / coding agent tools (#306, #368)
+# Firecrawl-style web extraction tool schemas (#496)
+SCRAPE_URL_TOOL: dict = {
+    "name": "scrape_url",
+    "description": (
+        "Scrape a public HTTP/HTTPS URL into clean markdown or structured formats. "
+        "Enforces SSRF validation (blocks private/loopback/link-local hosts) and bounded output caps."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https?://",
+                "description": "Public HTTP/HTTPS URL to scrape (SSRF-validated; private IPs blocked)",
+            },
+            "formats": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["markdown", "html", "links"]},
+                "default": ["markdown"],
+                "description": "Output formats to extract (default: ['markdown'])",
+            },
+            "max_chars": {
+                "type": "integer",
+                "default": 12000,
+                "maximum": 24000,
+                "description": "Maximum characters returned to preserve harness context budget (default: 12000, max: 24000)",
+            },
+        },
+        "required": ["url"],
+    },
+}
+
+MAP_SITE_TOOL: dict = {
+    "name": "map_site",
+    "description": (
+        "Discover and return bounded links from a public HTTP/HTTPS site root or documentation prefix. "
+        "Enforces SSRF validation and bounded result limits."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https?://",
+                "description": "Public HTTP/HTTPS base URL to map (SSRF-validated; private IPs blocked)",
+            },
+            "search": {
+                "type": "string",
+                "description": "Optional keyword filter to narrow discovered URLs",
+            },
+            "limit": {
+                "type": "integer",
+                "default": 50,
+                "maximum": 200,
+                "description": "Maximum number of URLs to return (default: 50, max: 200)",
+            },
+        },
+        "required": ["url"],
+    },
+}
+
+EXTRACT_STRUCTURED_TOOL: dict = {
+    "name": "extract_structured",
+    "description": (
+        "Extract schema-validated structured JSON fields from a public HTTP/HTTPS URL. "
+        "Enforces SSRF validation (HTTP/HTTPS public hosts only) and bounded output caps."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https?://",
+                "description": "Public HTTP/HTTPS URL to extract structured data from (SSRF-validated)",
+            },
+            "schema": {
+                "type": "object",
+                "description": "JSON Schema object defining the structured fields to extract",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "Optional extraction instructions guiding field selection",
+            },
+            "max_chars": {
+                "type": "integer",
+                "default": 12000,
+                "maximum": 24000,
+                "description": "Maximum characters of extracted JSON payload (default: 12000, max: 24000)",
+            },
+        },
+        "required": ["url", "schema"],
+    },
+}
+
+# Standard developer / coding agent tools (#306, #368, #496)
 CODING_AGENT_TOOLS: List[dict] = [
     {
         "name": "execute_bash",
@@ -235,6 +579,9 @@ CODING_AGENT_TOOLS: List[dict] = [
     },
     WEB_SEARCH_TOOL,
     FETCH_WEB_PAGE_TOOL,
+    SCRAPE_URL_TOOL,
+    MAP_SITE_TOOL,
+    EXTRACT_STRUCTURED_TOOL,
 ]
 
 # Native plan state mutation tool schema (#352)

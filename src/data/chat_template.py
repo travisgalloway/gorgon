@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from typing import List, Optional, Sequence, Tuple
 
+from .tool_sources import SKILLS_CLOSE, SKILLS_OPEN, render_skill_summary_block
+
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 #: The Qwen chat EOS — the cross-cutting SFT == RL == serving invariant (see module docstring).
@@ -85,22 +87,46 @@ def get_mode_for_prompt(
     return default_mode
 
 
+def _inject_skills_into_messages(
+    messages: List[dict],
+    skills: Optional[Sequence[dict[str, str]]],
+) -> List[dict]:
+    """Attach a compact `<skills>` summary block to the system turn without mutating inputs."""
+    if not skills:
+        return list(messages)
+    skill_block = render_skill_summary_block(skills)
+    if not skill_block:
+        return list(messages)
+
+    out = [dict(m) for m in messages]
+    for msg in out:
+        if msg.get("role") == "system":
+            existing = str(msg.get("content") or "").strip()
+            if SKILLS_OPEN not in existing:
+                msg["content"] = f"{existing}\n{skill_block}" if existing else skill_block
+            return out
+    return [{"role": "system", "content": skill_block}] + out
+
+
 def format_mode_messages(
     messages: List[dict],
     *,
     mode: str = MODE_DIRECT,
     system_prompt: Optional[str] = None,
+    skills: Optional[Sequence[dict[str, str]]] = None,
 ) -> List[dict]:
-    """Ensure messages list includes a system prompt tailored for mode."""
+    """Ensure messages list includes a system prompt tailored for mode and optional `<skills>` summary."""
     if mode not in VALID_MODES:
         raise ValueError(f"unknown mode {mode!r}, expected one of {VALID_MODES}")
     has_system = any(m.get("role") == "system" for m in messages)
     if has_system:
-        return list(messages)
-    prompt = system_prompt or (
-        SYSTEM_PROMPT_REASONING if mode == MODE_REASONING else SYSTEM_PROMPT_DIRECT
-    )
-    return [{"role": "system", "content": prompt}] + list(messages)
+        result = [dict(m) for m in messages]
+    else:
+        prompt = system_prompt or (
+            SYSTEM_PROMPT_REASONING if mode == MODE_REASONING else SYSTEM_PROMPT_DIRECT
+        )
+        result = [{"role": "system", "content": prompt}] + [dict(m) for m in messages]
+    return _inject_skills_into_messages(result, skills)
 
 
 def _render_turn(role: str, content: str) -> str:
@@ -116,6 +142,7 @@ def render(
     add_generation_prompt: bool = False,
     mode: Optional[str] = None,
     system_prompt: Optional[str] = None,
+    skills: Optional[Sequence[dict[str, str]]] = None,
 ) -> str:
     """Render a conversation to one ChatML string.
 
@@ -124,10 +151,18 @@ def render(
     (the open turn the model continues from at serving time) — the exact prefix that the matching
     `response_spans` assistant span begins after.
     When `mode` is specified ("direct" or "reasoning"), adds mode-appropriate system instructions
-    if none is present in `messages`.
+    if none is present in `messages`. When `skills` is provided, injects a compact `<skills>`
+    progressive-disclosure summary block into the system turn.
     """
     if mode is not None:
-        messages = format_mode_messages(messages, mode=mode, system_prompt=system_prompt)
+        messages = format_mode_messages(
+            messages,
+            mode=mode,
+            system_prompt=system_prompt,
+            skills=skills,
+        )
+    elif skills:
+        messages = _inject_skills_into_messages(messages, skills)
     parts = [_render_turn(m["role"], m["content"]) for m in messages]
     text = "\n".join(parts)
     if add_generation_prompt:

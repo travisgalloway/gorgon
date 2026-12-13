@@ -391,3 +391,253 @@ def test_coding_agent_tool_records_cover_developer_tools():
         assert any(m["role"] == "system" and "execute_bash" in m["content"] for m in r["messages"])
         assert any(m["role"] == "assistant" and "<tool_call>" in m["content"] for m in r["messages"])
 
+
+# --------------------------------------------------------------------------- #
+# MCP naming, deferred discovery & schema-error recovery (#496)
+# --------------------------------------------------------------------------- #
+
+def test_mcp_tool_name_format_validate_and_parse():
+    from src.data.tool_sources import (
+        format_mcp_tool_name,
+        is_mcp_tool_name,
+        parse_mcp_tool_name,
+        validate_mcp_tool_name,
+    )
+
+    formatted = format_mcp_tool_name("github", "create_issue")
+    assert formatted == "mcp__github__create_issue"
+    assert is_mcp_tool_name(formatted) is True
+    assert validate_mcp_tool_name(formatted) is True
+    assert parse_mcp_tool_name(formatted) == ("github", "create_issue")
+
+    # Hyphens and digits allowed in lowercase segments
+    assert validate_mcp_tool_name("mcp__linear-v2__list_issues_1") is True
+    assert parse_mcp_tool_name("mcp__linear-v2__list_issues_1") == ("linear-v2", "list_issues_1")
+
+    malformed = [
+        "",
+        "github__create_issue",
+        "mcp__",
+        "mcp__github__",
+        "mcp____create_issue",
+        "mcp__GitHub__create_issue",
+        "mcp__github__create issue",
+        "mcp__github__extra__sep",
+        "mcp___leading__tool",
+        "mcp__server___tool",
+        "mcp__github___create_issue",
+        "mcp__github__create_",
+    ]
+    for bad in malformed:
+        assert is_mcp_tool_name(bad) is False, f"expected {bad!r} to be invalid"
+        assert validate_mcp_tool_name(bad) is False
+        with pytest.raises(ValueError):
+            parse_mcp_tool_name(bad)
+
+    with pytest.raises(ValueError):
+        format_mcp_tool_name("BadServer", "tool")
+    with pytest.raises(ValueError):
+        format_mcp_tool_name("server", "bad__tool")
+    with pytest.raises(ValueError):
+        format_mcp_tool_name("github_", "create_issue")
+    with pytest.raises(ValueError):
+        format_mcp_tool_name("github", "create_")
+
+
+def test_mcp_deferred_discovery_threshold_and_render_tool_system():
+    from src.data.tool_sources import (
+        LIST_MCP_TOOLS_TOOL,
+        MCP_DEFERRED_SERVER_THRESHOLD,
+        render_tool_system,
+        select_mcp_tools,
+    )
+
+    assert MCP_DEFERRED_SERVER_THRESHOLD == 20
+    assert LIST_MCP_TOOLS_TOOL["name"] == "list_mcp_tools"
+
+    # Below threshold (19 servers): all tools are namespaced and inlined
+    small_servers = {
+        f"srv{i}": [{"name": "ping", "description": "Ping", "parameters": {"type": "object", "required": []}}]
+        for i in range(19)
+    }
+    inlined = select_mcp_tools(small_servers)
+    inlined_names = [t["name"] for t in inlined]
+    assert "list_mcp_tools" not in inlined_names
+    assert len(inlined_names) == 19
+    assert "mcp__srv0__ping" in inlined_names
+    assert "mcp__srv18__ping" in inlined_names
+
+    # At threshold (20 servers): deferred discovery activates
+    large_servers = {
+        f"srv{i}": [{"name": "ping", "description": "Ping", "parameters": {"type": "object", "required": []}}]
+        for i in range(20)
+    }
+    deferred = select_mcp_tools(large_servers)
+    assert [t["name"] for t in deferred] == ["list_mcp_tools"]
+
+    # Returned LIST_MCP_TOOLS_TOOL is a deep copy; mutating it must not mutate the module constant
+    deferred[0]["name"] = "mutated_name"
+    deferred[0]["parameters"]["required"].append("server")
+    assert LIST_MCP_TOOLS_TOOL["name"] == "list_mcp_tools"
+    assert LIST_MCP_TOOLS_TOOL["parameters"]["required"] == []
+
+    # Loaded servers are included alongside list_mcp_tools
+    partial = select_mcp_tools(large_servers, loaded_servers=["srv3", "srv7"])
+    assert [t["name"] for t in partial] == ["list_mcp_tools", "mcp__srv3__ping", "mcp__srv7__ping"]
+
+    # render_tool_system integrates deferred MCP discovery
+    rendered = render_tool_system([], mcp_server_tools=large_servers, loaded_mcp_servers=["srv1"])
+    assert "list_mcp_tools" in rendered
+    assert "mcp__srv1__ping" in rendered
+    assert "mcp__srv0__ping" not in rendered
+
+
+def test_format_schema_error_response_unknown_and_missing_params():
+    from src.data.tool_sources import LIST_MCP_TOOLS_TOOL, format_schema_error_response
+
+    tools = [
+        {
+            "name": "mcp__github__create_issue",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                "required": ["repo", "title"],
+            },
+        },
+        LIST_MCP_TOOLS_TOOL,
+    ]
+
+    # Unknown tool
+    err_unknown = format_schema_error_response({"name": "mcp__jira__get", "arguments": {}}, tools)
+    assert err_unknown["is_error"] is True
+    assert err_unknown["error_code"] == "unknown_tool"
+    assert "list_mcp_tools" in err_unknown["hint"]
+
+    # Missing required parameter
+    err_missing = format_schema_error_response(
+        {"name": "mcp__github__create_issue", "arguments": {"repo": "org/app"}},
+        tools,
+    )
+    assert err_missing["is_error"] is True
+    assert err_missing["error_code"] == "missing_required_parameters"
+    assert err_missing["missing_parameters"] == ["title"]
+    assert set(err_missing["expected_parameters"]) == {"repo", "title", "body"}
+    assert "title" in err_missing["hint"]
+
+    # Non-dict arguments
+    err_args = format_schema_error_response(
+        {"name": "mcp__github__create_issue", "arguments": "not-a-dict"},
+        tools,
+    )
+    assert err_args["is_error"] is True
+    assert err_args["error_code"] == "invalid_arguments"
+    assert err_args["missing_parameters"] == ["repo", "title"]
+
+
+# --------------------------------------------------------------------------- #
+# Firecrawl-style web extraction schemas (#496)
+# --------------------------------------------------------------------------- #
+
+def test_firecrawl_extraction_schemas_in_coding_agent_tools():
+    from src.data.tool_sources import (
+        CODING_AGENT_TOOLS,
+        EXTRACT_STRUCTURED_TOOL,
+        MAP_SITE_TOOL,
+        SCRAPE_URL_TOOL,
+    )
+
+    tool_names = [t["name"] for t in CODING_AGENT_TOOLS]
+    for expected in ("scrape_url", "map_site", "extract_structured"):
+        assert expected in tool_names
+
+    # SSRF HTTP/HTTPS and bounded output caps
+    assert SCRAPE_URL_TOOL["parameters"]["properties"]["url"]["pattern"] == "^https?://"
+    assert SCRAPE_URL_TOOL["parameters"]["properties"]["max_chars"]["default"] == 12000
+    assert MAP_SITE_TOOL["parameters"]["properties"]["limit"]["default"] == 50
+    assert MAP_SITE_TOOL["parameters"]["properties"]["limit"]["maximum"] == 200
+    assert EXTRACT_STRUCTURED_TOOL["parameters"]["properties"]["max_chars"]["default"] == 12000
+
+    # Validation checks
+    assert validate_call_against_tools(
+        {"name": "scrape_url", "arguments": {"url": "https://example.com/docs"}},
+        CODING_AGENT_TOOLS,
+    )
+    assert not validate_call_against_tools(
+        {"name": "scrape_url", "arguments": {}},
+        CODING_AGENT_TOOLS,
+    )
+    assert validate_call_against_tools(
+        {"name": "map_site", "arguments": {"url": "https://example.com", "limit": 25}},
+        CODING_AGENT_TOOLS,
+    )
+    assert not validate_call_against_tools(
+        {"name": "map_site", "arguments": {"limit": 25}},
+        CODING_AGENT_TOOLS,
+    )
+    assert validate_call_against_tools(
+        {
+            "name": "extract_structured",
+            "arguments": {"url": "https://example.com/api", "schema": {"type": "object"}},
+        },
+        CODING_AGENT_TOOLS,
+    )
+    assert not validate_call_against_tools(
+        {"name": "extract_structured", "arguments": {"url": "https://example.com/api"}},
+        CODING_AGENT_TOOLS,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# SKILL.md progressive disclosure & no live-LSP tools invariant (#496)
+# --------------------------------------------------------------------------- #
+
+def test_skill_summary_block_and_render_tool_system_progressive_disclosure():
+    from src.data.tool_sources import (
+        SKILLS_CLOSE,
+        SKILLS_OPEN,
+        render_skill_summary_block,
+        render_tool_system,
+    )
+
+    skills = [
+        {
+            "name": "openspec-apply-change",
+            "description": "Implement tasks from an OpenSpec change",
+            "path": ".agents/skills/openspec-apply-change/SKILL.md",
+            "body": "SECRET FULL BODY THAT MUST NOT BE INLINED",
+        },
+    ]
+    block = render_skill_summary_block(skills)
+    assert block.startswith(SKILLS_OPEN)
+    assert block.endswith(SKILLS_CLOSE)
+    assert "openspec-apply-change" in block
+    assert ".agents/skills/openspec-apply-change/SKILL.md" in block
+    assert "view_file" in block
+    assert "update_plan" in block
+    assert "SECRET FULL BODY THAT MUST NOT BE INLINED" not in block
+
+    rendered = render_tool_system(
+        [{"name": "view_file", "parameters": {"type": "object", "required": ["path"]}}],
+        preamble="You are Gorgon.",
+        skills=skills,
+    )
+    assert SKILLS_OPEN in rendered and SKILLS_CLOSE in rendered
+    assert "openspec-apply-change" in rendered
+    assert "SECRET FULL BODY THAT MUST NOT BE INLINED" not in rendered
+    assert render_skill_summary_block([]) == ""
+
+
+def test_no_live_lsp_tools_in_coding_agent_tools():
+    from src.data.tool_sources import CODING_AGENT_TOOLS
+
+    forbidden_substrings = ("tsserver", "tsc", "lsp", "diagnostic", "language_server")
+    for tool in CODING_AGENT_TOOLS:
+        name = tool["name"].lower()
+        for bad in forbidden_substrings:
+            assert bad not in name, f"Live-LSP tool {name!r} violates AGENTS.md boundary"
+
+

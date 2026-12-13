@@ -34,7 +34,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-5 | A person can sync a corpus to and from R2/S3 | done | n/a | n/a | n/a | Shipped | — | infrastructure |
 | DATA-6 | A person can build a scale corpus with datatrove | done | n/a | n/a | n/a | Shipped | #193 | design/08 |
 | DATA-7 | A person can build the TS LSP-clean Stack-v2 corpus | done | n/a | n/a | n/a | In progress | #252, #418, #419, #420 | design/08 |
-| DATA-8 | A person can build an SFT corpus (instruct/reasoning/tool) and train on it | done | n/a | n/a | n/a | Shipped | #306 | design/11 |
+| DATA-8 | A person can build an SFT corpus (instruct/reasoning/tool, including MCP naming/deferred discovery, Firecrawl extraction schemas, and `SKILL.md` progressive disclosure) and train on it | done | n/a | n/a | n/a | Shipped | #306, #496 | design/11, design/17 |
 | DATA-9 | A person can build a DPO preference set | done | n/a | n/a | n/a | Shipped | — | design/11 |
 | DATA-10 | A person can build a decontamination blocklist | done | n/a | n/a | n/a | Shipped | — | design/08 |
 | DATA-11 | A person can sweep vocab size against a sample | done | n/a | n/a | n/a | Shipped | #251 | design/08 |
@@ -194,7 +194,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | AGENT-3 | A person can run the agent loop under deterministic safety gates (read-before-write, post-edit diagnostics, workspace containment) | done | n/a | n/a | n/a | Shipped | #351 | design/17 |
 | AGENT-4 | A person can drive the agent loop with capability-adaptive planning scaffolding | done | n/a | n/a | n/a | Shipped | #352 | design/17 |
 | AGENT-5 | A person can execute agent tools and RLVR verifiers inside a containerized sandbox with read-only test-harness mounting outside the writable workspace | done | n/a | n/a | n/a | Shipped | #353, #488 | design/18, design/24 |
-| AGENT-6 | A person can give the agent loop native web tools (web_search, fetch_web_page) with SSRF guards | done | n/a | n/a | n/a | Shipped | #366, #367, #368 | design/17 |
+| AGENT-6 | A person can give the agent loop native web tools (`web_search`, `fetch_web_page`, `scrape_url`, `map_site`, `extract_structured`) with SSRF guards and pluggable `SearchProvider` backends (`BraveSearchClient`, `GeminiAgentSearchClient`/`VertexAISearchClient` via `GORGON_SEARCH_PROVIDER`) | done | n/a | n/a | n/a | Shipped | #366, #367, #368, #496 | design/17, design/20 |
 | AGENT-7 | A person can run an autonomous coding-agent benchmark harness (POC and MVP runs) ‡ | done | n/a | n/a | n/a | Shipped | #371 | design/17 |
 
 ## Cross-platform Rust harness (`harness/`)
