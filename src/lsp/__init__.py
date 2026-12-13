@@ -34,5 +34,17 @@ module per arm:
 - `oracle.py` — `CompositeOracle`, the `TscRunner`-contract-compatible drop-in that
   wires one or both arms behind `--oracle {ts,opengrep,both}`; `"ts"` is the default.
 
+**RLVR Process Rewards & CLI Alignment (#497)** (strictly RLVR-only; never imported by
+`src/serve/`, `src/agent/`, `src/runtime/`, or the Rust harness):
+
+- `process_reward.py` — RLCSF-style deterministic content-hashed `DiagnosticSnapshot`
+  bundles, bounded LRU `SnapshotCache`, structural + lexical anti-reward-hacking edit
+  safety guards (`assess_edit_safety`, `extract_declared_symbols`), bounded step-level
+  diagnostic-delta process rewards (`compute_diagnostic_delta_reward`), and rollout
+  aggregation (`aggregate_rollout_process_rewards`).
+- `cli_diagnostics.py` — pure CLI compiler/linter/test-runner parsers (`tsc --noEmit`,
+  `cargo check`, `ruff check`, `pytest`) and `format_execute_bash_observation` aligning
+  RLVR rollouts with standard `execute_bash` tool observations.
+
 See `docs/design/12-lsp-in-the-loop.md` for the design writeup and measurement.
 """

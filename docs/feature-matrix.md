@@ -109,7 +109,7 @@ real hardware checkpoints and eval artifacts are recorded.
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | POST-1 | A person can run supervised fine-tuning | done | done | done | done | Shipped | #195, #101 | design/11 |
 | POST-2 | A person can run DPO | done | done | done | n/a | Shipped | — | design/11 |
-| POST-3 | A person can run GRPO/RLVR against a verifier reward | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439 | design/11 |
+| POST-3 | A person can run GRPO/RLVR against a verifier reward | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439, #497 | design/11 |
 | POST-4 | A person can generate on-policy preference pairs | done | done | n/a | n/a | Shipped | — | design/11 |
 | POST-5 | A person can train RLVR with GSPO (`3e-4 / 4e-4`), SAPO soft gating, Rollout Routing Replay (R3) + FP32 router guard, train-vs-rollout KL telemetry, and DAPO dynamic sampling | done | done | done | n/a | Shipped | #460, #488 | design/21, design/24 |
 
@@ -162,6 +162,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | LSP-9 | A person can run the LSP harness natively, no Python runtime | n/a | n/a | n/a | done | Shipped | #197 | design/13 |
 | LSP-10 | A person can get TS diagnostics without the LSP client debounce | done | n/a | n/a | none | Shipped | #279 | design/12 |
 | LSP-11 | A person can compare a discrete-diffusion generation path against the autoregressive path | done | n/a | n/a | n/a | Shipped | #204 | design/12 |
+| LSP-12 | A person can score multi-step coding RLVR rollouts with content-hashed diagnostic-delta process rewards, anti-reward-hacking edit-safety guards, and `execute_bash` CLI compiler diagnostic alignment (strictly RLVR-only) | done | n/a | n/a | n/a | Shipped | #497 | design/12 |
 
 ## Swift engine (`swift/engine/`)
 

@@ -1279,3 +1279,38 @@ In-generation distribution feedback (AR Both Loops) achieves matched accuracy ag
    - **Accuracy**: AR Both Loops outperforms Guided Diffusion by +11.5 percentage points in clean rate (0.792 vs 0.677) and +9.5 percentage points in error avoidance (0.940 vs 0.845).
    - **Compute Penalty**: Guided Diffusion pays 268.0 forward tokens per item due to iterative multi-step re-evaluation over the canvas (a 66.5% compute penalty compared to AR Both Loops).
    - **Architectural Validation**: These results confirm the MHM pivot decision (#198): the single-path Autoregressive Mamba-2 Hybrid MoE decisively outperforms the parked diffusion arm (#203) in both accuracy and compute efficiency.
+
+## RLCSF-Style Content-Hashed Diagnostic-Delta Process Rewards (#497)
+
+Inspired by RLCSF / Lanser-CLI (`arXiv:2510.22907`), #497 upgrades `src/lsp/` and `LspVerifier` (`src/train/verifiers/core.py`) from single-shot final-state scoring to deterministic, step-level diagnostic-delta process rewards for multi-step coding RLVR rollouts while enforcing strict RLVR-only isolation.
+
+### 1. Deterministic Content-Hashed Diagnostic Snapshots (`src/lsp/process_reward.py`)
+
+- **Canonical hashing (`hash_source_content`, `build_diagnostic_snapshot`)**: Normalizes line endings (`\r\n`/`\r` → `\n`) for single files and POSIX-normalized sorted path lists for multi-file mappings, producing deterministic SHA-256 `content_hash`, `diagnostics_hash` (over canonically sorted `DiagnosticEntry` records), and `bundle_hash`.
+- **Snapshot metadata**: Tracks severity counts (`error_count`, `warning_count`, `info_count`, `hint_count`), sorted `code_counts`, active source provenance, and best-effort quoted `symbol` extraction, with JSON round-trip (`to_dict`/`from_dict`).
+- **Bounded LRU deduplication (`SnapshotCache`)**: Keyed by `(content_hash, active_sources)` with configurable `max_entries` (default `4096`), eliminating redundant oracle calls on repeated edit states while reporting `cache_hits` / `cache_misses` telemetry.
+
+### 2. Bounded Step-Level Diagnostic-Delta Rewards & Anti-Reward-Hacking Guards
+
+- **Shaped delta formula (`compute_diagnostic_delta_reward`, `ProcessRewardConfig`)**:
+  - Identical `content_hash` returns exact `0.0` (`is_noop=True`).
+  - Asymmetric regression weighting (`regress_scale >= resolve_scale > 0`, default `0.35` vs `0.25`) guarantees introduce-then-fix oscillations yield negative net return.
+  - Clean-resolution bonus (`clean_bonus = 0.15`) applies only when safely dropping `error_count` from `> 0` to `0`.
+  - Rewards are strictly clamped to `[min_step_reward, max_step_reward]` (default `[-1.0, 1.0]`) and aggregate across multi-step rollouts via `aggregate_rollout_process_rewards(...)` for composition with `src/train/grpo.py::execution_gated_reward`.
+- **Five structural & lexical edit-safety guards (`assess_edit_safety`)**:
+  1. `degenerate_after`: rejects empty, whitespace-only, comment-only (TS/JS and Python), or `< 2` code-char outputs.
+  2. `new_escape_hatch:<name>`: diffs `after - before` across TS #225 hatches and multi-language CLI hatches (`# type: ignore`, `# noqa`, `pass`/`...` stub, `raise NotImplementedError`, `#[allow(...)]`, `todo!()`, `unimplemented!()`) so pre-existing prompt hatches are never falsely penalized.
+  3. `deleted_anchor:<anchor>`: enforces caller-injected target preservation via `deletion_of_target` (commenting out counts as deletion).
+  4. `deleted_symbol:<name>`: extracts declared TS/JS, Python, and Rust symbols (`extract_declared_symbols`) and blocks deleting or commenting out failing functions (configurable via `guard_symbol_deletion`).
+  5. `excessive_code_deletion`: flags disproportionate non-comment code shrinkage (`retention_ratio < 0.5` and `> 80` deleted code chars).
+  - Any unsafe edit short-circuits to `unsafe_penalty` (`-1.0`, `capped_by_safety=True`), strictly dominating any diagnostic reduction.
+
+### 3. `execute_bash` CLI Compiler Diagnostic Alignment (`src/lsp/cli_diagnostics.py`)
+
+- Pure stdlib parsers normalize standard CLI tool outputs (`tsc --noEmit --pretty false`, `cargo check --message-format=short` and human rustc format, `ruff check --output-format=concise`, `pytest -q --tb=short`) into the same `Diagnostic` / `DiagnosticSnapshot` contract (`LspVerifier.step_reward_from_cli`).
+- `format_execute_bash_observation(...)` preserves the exact `execute_bash` tool schema (`exit_code`, `stdout`, `stderr`, `is_error`) from `src/agent/runtime.py` with zero LSP wire-format leakage, ensuring RLVR policy behavior transfers directly to the zero-LSP Rust `gorgon-agent` harness.
+
+### 4. Strict RLVR-Only Isolation Boundary
+
+- `src/lsp/process_reward.py` and `src/lsp/cli_diagnostics.py` are registered in `tests/test_import_guard.py::PORTABLE_MODULES` (zero `mlx`/`torch`/`bitsandbytes` imports).
+- `tests/test_import_guard.py::test_inference_and_agent_modules_do_not_import_lsp` verifies in a fresh interpreter subprocess that importing all `src.serve.*`, `src.agent.*`, and `src.runtime.*` modules never loads `src.lsp`.
