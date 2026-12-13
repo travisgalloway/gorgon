@@ -33,5 +33,5 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 walkdir = "2"
-wasmtime = { version = "27", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
-wasmtime-wasi = "27"
+wasmtime = { version = "44", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
+wasmtime-wasi = "44"

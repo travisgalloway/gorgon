@@ -37,8 +37,8 @@ pub struct WasiExecResult {
 mod imp {
     use super::*;
     use wasmtime::{Config, Engine, Linker, Module, Store, Trap};
-    use wasmtime_wasi::pipe::MemoryOutputPipe;
-    use wasmtime_wasi::preview1::{self, WasiP1Ctx};
+    use wasmtime_wasi::p1::{self, WasiP1Ctx};
+    use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
     use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
 
     const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
@@ -89,7 +89,7 @@ mod imp {
                 .map_err(|err| ToolError::SandboxError(format!("failed to set fuel: {err}")))?;
 
             let mut linker: Linker<WasiP1Ctx> = Linker::new(&self.engine);
-            preview1::add_to_linker_sync(&mut linker, |ctx| ctx)
+            p1::add_to_linker_sync(&mut linker, |ctx| ctx)
                 .map_err(|err| ToolError::SandboxError(format!("failed to link WASI: {err}")))?;
 
             let instance = linker.instantiate(&mut store, &module).map_err(|err| {
