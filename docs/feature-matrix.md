@@ -41,6 +41,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-12 | A person can train with FIM and a length curriculum | done | done | done | done | Shipped | #216 | design/13 |
 | DATA-13 | A person can pack repository context by import-graph topological sort | done | n/a | n/a | done | Shipped | #359 | design/13 |
 | DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | done | n/a | n/a | n/a | Shipped | #469 | design/08 |
+| DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with line-level structural fallback and shard manifest provenance | done | n/a | n/a | n/a | Shipped | #490 | design/24 |
 
 ## Native tokenizer (`swift/`)
 
@@ -99,6 +100,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-14 | A person can balance MoE experts with global-batch count sync, exact quantile / PID / ID Balancing updates, late-stage `gamma -> 0.0` bias-rate annealing, and optional sequence-wise balance loss (`alpha = 1e-4`) | done | done | done | n/a | Shipped | #458, #491 | design/21, design/24 |
 | TRAIN-15 | A person can sparse-upcycle with Drop-Upcycling partial FFN re-initialization | done | n/a | n/a | n/a | Shipped | #459 | design/21 |
 | TRAIN-16 | A person can orchestrate DP-sharded multi-GPU pretraining with async R2 preemption sync, WSD cosine decay, and canonical weight consolidation ‡ | done | done | done | n/a | Shipped | #430, #431, #432 | design/16 |
+| TRAIN-17 | A person can configure a 3-stage WSD curriculum (`stable_core`/`mid_train_long_ctx`/`anneal_decay`) with linear decay to `0.0`, attention `rope_base` (`10k -> 1M`), and portable annealing checkpoint souping | done | done | done | n/a | Shipped | #490 | design/24 |
 
 ## Post-training
 

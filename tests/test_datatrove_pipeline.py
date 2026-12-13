@@ -542,3 +542,157 @@ def test_datatrove_pipeline_forwards_is_code_to_domain_id_for(tmp_path):
     doms2 = open_shard_domains(packed_dir, "part-00000")
     assert doms2 is not None
     assert set(int(x) for x in doms2) == {DOMAIN_IDS["code"]}
+
+
+def test_run_tokenization_packing_ast_fim_determinism_and_manifest(tmp_path):
+    """AST-FIM packing produces byte-identical shards across seeded runs and records FIM provenance (#490)."""
+    from src.data.datatrove_pipeline import run_tokenization_packing
+
+    docs = [
+        {
+            "text": (
+                "export function greet(name: string): string {\n"
+                "  const msg = `Hello, ${name}!`;\n"
+                "  return msg;\n"
+                "}\n"
+            ),
+            "domain": "code",
+            "language": "typescript",
+            "is_code": True,
+        },
+        {
+            "text": (
+                "This paragraph is plain prose documentation and must never be masked by AST-FIM.\n"
+                "It provides context for the code repository.\n"
+            ),
+            "domain": "prose",
+            "is_code": False,
+        },
+        {
+            "text": (
+                "def fib(n: int) -> int:\n"
+                "    if n <= 1:\n"
+                "        return n\n"
+                "    return fib(n - 1) + fib(n - 2)\n"
+            ),
+            "domain": "code",
+            "language": "python",
+            "is_code": True,
+        },
+    ]
+
+    out1 = tmp_path / "ast_run_1"
+    out2 = tmp_path / "ast_run_2"
+    m1 = run_tokenization_packing(
+        docs=docs,
+        shards_out_uri=out1,
+        seq_len=64,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        tokenize_bin=tmp_path / "nonexistent-tok-bin",
+        r2_upload=False,
+    )
+    m2 = run_tokenization_packing(
+        docs=docs,
+        shards_out_uri=out2,
+        seq_len=64,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        tokenize_bin=tmp_path / "nonexistent-tok-bin",
+        r2_upload=False,
+    )
+
+    assert m1["fim_mode"] == "ast"
+    assert m1["fim_rate"] == pytest.approx(1.0)
+    assert m1["ast_node_rate"] == pytest.approx(0.70)
+    assert m1["fim_seed"] == 42
+    assert m1["fim_metadata"]["skipped_non_code_docs"] == 1
+    assert m1["fim_metadata"]["fim_applied_docs"] == 2
+    assert len(m1["shards"]) >= 1
+    assert [s["sha256"] for s in m1["shards"]] == [s["sha256"] for s in m2["shards"]]
+    assert [s["bounds_sha256"] for s in m1["shards"]] == [s["bounds_sha256"] for s in m2["shards"]]
+    assert (out1 / "part-00000.domains").read_bytes() == (out2 / "part-00000.domains").read_bytes()
+
+
+def test_run_tokenization_packing_ast_fim_passes_fim_off_to_monica_tokenize(tmp_path, monkeypatch):
+    """When monica-tokenize is invoked under fim_mode='ast', --fim-mode off is passed so FIM is never doubled (#490)."""
+    import subprocess
+    from src.data.datatrove_pipeline import run_tokenization_packing
+    from src.data.shard import pack_sequences
+    from src.data.tokenize import ByteTokenizer
+
+    fake_bin = tmp_path / "monica-tokenize"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_tok = tmp_path / "tokenizer.json"
+    fake_tok.write_text("{}", encoding="utf-8")
+
+    captured_cmd = []
+
+    def _fake_run(cmd, capture_output=True, text=True):
+        captured_cmd.extend(cmd)
+        out_dir = Path(cmd[cmd.index("--out") + 1])
+        in_file = Path(cmd[cmd.index("--in") + 1])
+        lines = [json.loads(line)["text"] for line in in_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        tok = ByteTokenizer()
+        pack_sequences([tok.encode(t) for t in lines], out_dir, seq_len=32, tokenizer="code")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    out_dir = tmp_path / "swift_ast_out"
+    manifest = run_tokenization_packing(
+        docs=[
+            {"text": "def f(x: int) -> int:\n    return x + 1\n" * 3, "domain": "code", "language": "python"},
+        ],
+        shards_out_uri=out_dir,
+        seq_len=32,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=7,
+        tokenize_bin=fake_bin,
+        tokenizer_path=fake_tok,
+        r2_upload=False,
+    )
+
+    assert captured_cmd[captured_cmd.index("--fim-mode") + 1] == "off"
+    assert captured_cmd[captured_cmd.index("--fim-rate") + 1] == "0.0"
+    assert manifest["fim_mode"] == "ast"
+    assert manifest["ast_node_rate"] == pytest.approx(0.70)
+    # Temporary AST-FIM input JSONL must never leak into staging_dir / shards_out_uri.
+    assert not (out_dir / "ast_fim_input.jsonl").exists()
+
+
+def test_run_tokenization_packing_ast_fim_language_only_code_doc(tmp_path):
+    """Code docs with `language` but no `domain`/`is_code` are transformed by AST-FIM and tagged as code."""
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.datatrove_pipeline import run_tokenization_packing
+    from src.data.shard import open_shard_domains
+
+    out_dir = tmp_path / "lang_only_ast"
+    docs = [
+        {"text": "def f():\n    return 1\n", "language": "python"},
+        {"text": "def g(x: int) -> int:\n    return x + 1\n", "language": "python"},
+    ]
+    manifest = run_tokenization_packing(
+        docs=docs,
+        shards_out_uri=out_dir,
+        seq_len=32,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        tokenize_bin=tmp_path / "nonexistent-tok-bin",
+        r2_upload=False,
+    )
+    assert manifest["fim_metadata"]["code_docs"] == 2
+    assert manifest["fim_metadata"]["skipped_non_code_docs"] == 0
+    assert manifest["fim_metadata"]["fim_applied_docs"] == 2
+    doms = open_shard_domains(out_dir, manifest["shards"][0]["name"])
+    assert doms is not None
+    assert set(int(x) for x in doms) == {DOMAIN_IDS["code"]}
+

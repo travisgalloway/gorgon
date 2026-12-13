@@ -203,3 +203,251 @@ def test_describe_reports_every_stage():
     lines = _c3().describe()
     assert len(lines) == 3
     assert "seq_len=64" in lines[0] and "first_step=75" in lines[2]
+
+
+# --- 3-stage WSD curriculum & RoPE base (#490) ------------------------------
+def test_code_large_v2_yaml_loads_and_validates_wsd_curriculum():
+    from pathlib import Path
+    from src.model.blocks import load_config
+    from src.train.curriculum import WSDCurriculumConfig, parse_wsd_curriculum, to_length_curriculum
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "code-large-v2.yaml"
+    cfg = load_config(cfg_path)
+    assert cfg.rope_base == 10000.0
+    assert cfg.wsd_curriculum is not None
+
+    wsd = parse_wsd_curriculum(cfg.wsd_curriculum)
+    assert isinstance(wsd, WSDCurriculumConfig)
+    assert [s.name for s in wsd.stages] == ["stable_core", "mid_train_long_ctx", "anneal_decay"]
+    assert sum(s.fraction for s in wsd.stages) == pytest.approx(1.0)
+
+    s1, s2, s3 = wsd.stages
+    assert s1.fraction == pytest.approx(0.78) and s1.seq_len == 8192 and s1.rope_base == 10000.0
+    assert s1.lr_phase == "stable" and s1.fim_mode == "ast" and s1.repo_dag_sorted is False
+    assert s2.fraction == pytest.approx(0.12) and s2.seq_len == 32768 and s2.rope_base == 1000000.0
+    assert s2.lr_phase == "stable" and s2.repo_dag_sorted is True
+    assert s3.fraction == pytest.approx(0.10) and s3.seq_len == 65536 and s3.rope_base == 1000000.0
+    assert s3.lr_phase == "decay" and s3.decay_shape == "linear" and s3.min_lr_ratio == 0.0
+
+    lc = to_length_curriculum(wsd, base_batch_size=16, grad_accum=1, total_steps=1000)
+    assert [s.seq_len for s in lc.stages] == [8192, 32768, 65536]
+    assert [s.steps for s in lc.stages] == [780, 120, 100]
+    assert lc.stages[-1].until_frac == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("bad_stages, match", [
+    (
+        [
+            {"name": "s1", "fraction": 0.50, "seq_len": 4096, "rope_base": 10000.0},
+            {"name": "s2", "fraction": 0.30, "seq_len": 8192, "rope_base": 1000000.0},
+        ],
+        "sum to 1.0",
+    ),
+    (
+        [
+            {"name": "s1", "fraction": 0.50, "seq_len": 0, "rope_base": 10000.0},
+            {"name": "s2", "fraction": 0.50, "seq_len": 8192, "rope_base": 10000.0},
+        ],
+        "seq_len must be an int >= 1",
+    ),
+    (
+        [
+            {"name": "s1", "fraction": 0.50, "seq_len": 8192, "rope_base": 10000.0},
+            {"name": "s2", "fraction": 0.50, "seq_len": 4096, "rope_base": 10000.0},
+        ],
+        "seq_len=4096 must be monotonically non-decreasing",
+    ),
+    (
+        [
+            {"name": "s1", "fraction": 0.50, "seq_len": 8192, "rope_base": 1000000.0},
+            {"name": "s2", "fraction": 0.50, "seq_len": 32768, "rope_base": 10000.0},
+        ],
+        "rope_base=10000.0 must be monotonically non-decreasing",
+    ),
+    (
+        [
+            {"name": "s1", "fraction": 0.50, "seq_len": 8192, "lr_phase": "decay", "decay_shape": "linear", "min_lr_ratio": 0.0},
+            {"name": "s2", "fraction": 0.50, "seq_len": 16384, "lr_phase": "stable"},
+        ],
+        "cannot follow a 'decay' stage",
+    ),
+    (
+        [{"name": "s1", "fraction": True, "seq_len": 8192}],
+        "fraction must be numeric",
+    ),
+    (
+        [{"name": "s1", "fraction": 1.0, "seq_len": 8192, "rope_base": True}],
+        "rope_base must be numeric",
+    ),
+    (
+        [{"name": "s1", "fraction": 1.0, "seq_len": 8192, "batch_size": True}],
+        "batch_size must be an int >= 1",
+    ),
+])
+def test_wsd_curriculum_validation_rejects_bad_configs(bad_stages, match):
+    from src.train.curriculum import parse_wsd_curriculum
+
+    with pytest.raises(ValueError, match=match):
+        parse_wsd_curriculum({"stages": bad_stages})
+
+
+def test_mamba_config_rejects_invalid_rope_base():
+    from src.model.blocks import MambaConfig
+
+    with pytest.raises(ValueError, match="rope_base"):
+        MambaConfig(d_model=64, n_layers=2, head_dim=16, rope_base=0.0).validate()
+    with pytest.raises(ValueError, match="rope_base"):
+        MambaConfig(d_model=64, n_layers=2, head_dim=16, rope_base=-100.0).validate()
+
+
+def test_rope_base_changes_frequencies_and_backend_parity():
+    import numpy as np
+
+    have_torch = False
+    have_mlx = False
+    try:
+        import torch
+        from src.model.cuda_backend import _rope_cos_sin as cuda_rope
+        have_torch = True
+    except ImportError:
+        pass
+    try:
+        import mlx.core as mx
+        from src.model.mlx_backend import _rope_cos_sin as mlx_rope
+        have_mlx = True
+    except ImportError:
+        pass
+
+    if not have_torch and not have_mlx:
+        pytest.skip("neither torch nor mlx installed in this environment")
+
+    pos_np = np.arange(16, dtype=np.int32)
+    head_dim = 32
+    results = {}
+
+    if have_torch:
+        c10k, s10k = cuda_rope(torch.from_numpy(pos_np), head_dim, base=10000.0)
+        c1m, s1m = cuda_rope(torch.from_numpy(pos_np), head_dim, base=1000000.0)
+        assert not np.allclose(c10k.numpy(), c1m.numpy(), atol=1e-4)
+        results["cuda"] = (c1m.numpy(), s1m.numpy())
+
+    if have_mlx:
+        c10k, s10k = mlx_rope(mx.array(pos_np), head_dim, base=10000.0)
+        c1m, s1m = mlx_rope(mx.array(pos_np), head_dim, base=1000000.0)
+        assert not np.allclose(np.asarray(c10k), np.asarray(c1m), atol=1e-4)
+        results["mlx"] = (np.asarray(c1m), np.asarray(s1m))
+
+    if "cuda" in results and "mlx" in results:
+        np.testing.assert_allclose(results["cuda"][0], results["mlx"][0], rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(results["cuda"][1], results["mlx"][1], rtol=1e-4, atol=1e-5)
+
+
+def test_wsd_stage_spec_rejects_bool_batch_size():
+    from src.train.curriculum import WSDStageSpec
+
+    with pytest.raises(ValueError, match="batch_size must be an int >= 1"):
+        WSDStageSpec(name="s1", fraction=1.0, seq_len=8192, batch_size=True)
+
+
+def test_model_level_rope_base_parity(tmp_path):
+    """Model-level rope_base parity: 1e6 vs 1e4 logits differ, forward==step & prefill==decode hold, and cuda==mlx agrees."""
+    import dataclasses
+    import numpy as np
+
+    have_torch = False
+    have_mlx = False
+    try:
+        import torch
+        from src.model.cuda_backend import CUDAMambaModel
+        have_torch = True
+    except ImportError:
+        pass
+    try:
+        import mlx.core  # noqa: F401
+        from src.model.mlx_backend import MLXMambaModel
+        have_mlx = True
+    except ImportError:
+        pass
+
+    if not have_torch and not have_mlx:
+        pytest.skip("neither torch nor mlx installed in this environment")
+
+    from src.conformance.backend_parity import check_backend_parity
+    from src.conformance.forward_step_parity import check_forward_step_parity
+    from src.conformance.prefill_decode_parity import check_prefill_decode_parity
+    from src.model.blocks import MambaConfig
+
+    cfg_10k = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        d_state=16,
+        expand=2,
+        d_conv=4,
+        head_dim=32,
+        vocab_size=128,
+        seq_len=32,
+        attn_every=2,
+        n_attn_heads=2,
+        n_kv_heads=2,
+        rope_base=10000.0,
+    )
+    cfg_1m = dataclasses.replace(cfg_10k, rope_base=1_000_000.0)
+    cfg_10k.validate()
+    cfg_1m.validate()
+
+    tokens = np.random.default_rng(7).integers(0, cfg_10k.vocab_size, size=(1, 12)).astype(np.int32)
+    weights_path = str(tmp_path / "hybrid_rope_weights.safetensors")
+
+    if have_torch:
+        torch.manual_seed(0)
+        seed_model = CUDAMambaModel(cfg_10k)
+        seed_model.save(weights_path)
+    else:
+        seed_model = MLXMambaModel(cfg_10k)
+        seed_model.save(weights_path)
+
+    models_1m = {}
+    if have_torch:
+        to_np_torch = lambda x: x.detach().cpu().numpy()
+        m_10k = CUDAMambaModel(cfg_10k)
+        m_10k.load(weights_path)
+        m_1m = CUDAMambaModel(cfg_1m)
+        m_1m.load(weights_path)
+        with torch.no_grad():
+            logits_10k = to_np_torch(m_10k.forward(tokens))
+            logits_1m = to_np_torch(m_1m.forward(tokens))
+            assert not np.allclose(logits_10k, logits_1m, atol=1e-4)
+            fs = check_forward_step_parity(m_1m, tokens, to_numpy=to_np_torch, rtol=1e-4, atol=1e-5)
+            assert fs["ok"], fs
+            pd = check_prefill_decode_parity(m_1m, tokens, to_numpy=to_np_torch, rtol=1e-4, atol=1e-5)
+            assert pd["ok"], pd
+        models_1m["cuda"] = (m_1m, to_np_torch)
+
+    if have_mlx:
+        to_np_mlx = lambda x: np.array(x)
+        m_10k = MLXMambaModel(cfg_10k)
+        m_10k.load(weights_path)
+        m_1m = MLXMambaModel(cfg_1m)
+        m_1m.load(weights_path)
+        logits_10k = to_np_mlx(m_10k.forward(tokens))
+        logits_1m = to_np_mlx(m_1m.forward(tokens))
+        assert not np.allclose(logits_10k, logits_1m, atol=1e-4)
+        fs = check_forward_step_parity(m_1m, tokens, to_numpy=to_np_mlx, rtol=1e-4, atol=1e-5)
+        assert fs["ok"], fs
+        pd = check_prefill_decode_parity(m_1m, tokens, to_numpy=to_np_mlx, rtol=1e-4, atol=1e-5)
+        assert pd["ok"], pd
+        models_1m["mlx"] = (m_1m, to_np_mlx)
+
+    if "cuda" in models_1m and "mlx" in models_1m:
+        with torch.no_grad():
+            parity = check_backend_parity(
+                models_1m["mlx"][0],
+                models_1m["cuda"][0],
+                tokens,
+                to_numpy_a=models_1m["mlx"][1],
+                to_numpy_b=models_1m["cuda"][1],
+                rtol=1e-4,
+                atol=1e-5,
+            )
+        assert parity["ok"], parity
+

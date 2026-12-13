@@ -1338,6 +1338,7 @@ def generate_tokenization_manifest(
     fim_mode: str = "joint",
     fim_rate: float = 0.5,
     fim_seed: int = 42,
+    ast_node_rate: Optional[float] = None,
     repo_dag_sorted: bool = True,
     clean_manifest: Optional[Dict[str, Any]] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
@@ -1376,6 +1377,9 @@ def generate_tokenization_manifest(
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
+    if ast_node_rate is not None or fim_mode == "ast":
+        manifest["ast_node_rate"] = float(ast_node_rate if ast_node_rate is not None else 0.70)
+
     if clean_manifest:
         for k in ("clean_rate", "filter_rate", "deduplication", "decontamination", "pii_scrubbing", "prettier", "language_mix", "source_breakdown"):
             if k in clean_manifest:
@@ -1406,6 +1410,8 @@ def run_tokenization_packing(
     fim_mode: str = "joint",
     fim_rate: float = 0.5,
     fim_seed: int = 42,
+    ast_node_rate: float = 0.70,
+    fim_format_mode: str = "psm",
     chunk_align: int | None = None,
     repo_manifest: str | Path | None = None,
     target_token_count: int = 52_428_800_000,
@@ -1527,6 +1533,7 @@ def run_tokenization_packing(
     from src.data.shard import emit_domains_from_bounds, pack_sequences
     doc_domains: List[int] = []
     docs_list: List[str] = []
+    doc_records: List[Dict[str, Any]] = []
     if local_cleaned_file and Path(local_cleaned_file).is_file():
         with open(local_cleaned_file, "r", encoding="utf-8") as rf:
             for line in rf:
@@ -1536,43 +1543,88 @@ def run_tokenization_packing(
                     obj = json.loads(line)
                     text_val = obj.get("text", "") if isinstance(obj, dict) else str(obj)
                     md = (obj.get("metadata") or {}) if isinstance(obj, dict) else {}
-                    dom = (
+                    explicit_dom = (
                         obj.get("domain") or md.get("domain")
                         or obj.get("source") or md.get("source")
+                    ) if isinstance(obj, dict) else None
+                    lang = (
+                        obj.get("language") or md.get("language")
                         or obj.get("lang") or md.get("lang")
-                        or "unknown"
-                    ) if isinstance(obj, dict) else "unknown"
-                    is_code = bool(obj.get("is_code") or md.get("is_code")) if isinstance(obj, dict) else False
+                        or obj.get("ext") or md.get("ext")
+                    ) if isinstance(obj, dict) else None
+                    dom = explicit_dom or lang or "unknown"
+                    is_code = (
+                        obj.get("is_code") if (isinstance(obj, dict) and "is_code" in obj)
+                        else md.get("is_code") if (isinstance(md, dict) and "is_code" in md)
+                        else None
+                    )
                 except Exception:
                     text_val = line
+                    explicit_dom = None
                     dom = "unknown"
-                    is_code = False
+                    lang = None
+                    is_code = None
                 if text_val:
                     docs_list.append(text_val)
-                    doc_domains.append(domain_id_for(dom, is_code=is_code))
+                    doc_domains.append(domain_id_for(dom, is_code=bool(is_code)))
+                    rec: Dict[str, Any] = {"text": text_val}
+                    if explicit_dom is not None:
+                        rec["domain"] = explicit_dom
+                    if lang is not None:
+                        rec["language"] = lang
+                    if is_code is not None:
+                        rec["is_code"] = bool(is_code)
+                    doc_records.append(rec)
+
+    ast_fim_stats: Optional[Dict[str, Any]] = None
+    pack_input_file = local_cleaned_file
+    cli_fim_mode = str(fim_mode)
+    cli_fim_rate = str(fim_rate)
+    transformed_records: Optional[List[Dict[str, Any]]] = None
+    if str(fim_mode).lower() == "ast":
+        from src.data.ast_fim import apply_ast_fim_to_docs
+
+        transformed_records, ast_fim_stats = apply_ast_fim_to_docs(
+            doc_records,
+            seed=fim_seed,
+            fim_rate=fim_rate,
+            ast_node_rate=ast_node_rate,
+            format_mode=fim_format_mode,
+        )
+        docs_list = [str(r["text"]) for r in transformed_records]
+        # Pass --fim-mode off to monica-tokenize so FIM is never double-applied.
+        cli_fim_mode = "off"
+        cli_fim_rate = "0.0"
 
     # 3b. Execute monica-tokenize pack
     if tok_bin is not None and tok_bin.exists() and tok_json is not None and tok_json.exists():
-        cmd = [
-            str(tok_bin), "pack",
-            "--tokenizer", str(tok_json),
-            "--out", str(staging_dir),
-            "--seq-len", str(seq_len),
-            "--shard-size-mb", str(shard_size_mb),
-            "--fim-mode", str(fim_mode),
-            "--fim-rate", str(fim_rate),
-            "--fim-seed", str(fim_seed),
-        ]
-        if repo_manifest and Path(repo_manifest).exists():
-            cmd.extend(["--repo-manifest", str(repo_manifest)])
-        elif local_cleaned_file:
-            cmd.extend(["--in", str(local_cleaned_file)])
-        if chunk_align:
-            cmd.extend(["--chunk-align", str(chunk_align)])
+        with tempfile.TemporaryDirectory(prefix="gorgon_ast_fim_") as ast_tmp_dir:
+            if transformed_records is not None:
+                pack_input_file = Path(ast_tmp_dir) / "ast_fim_input.jsonl"
+                with open(pack_input_file, "w", encoding="utf-8") as wf:
+                    for rec in transformed_records:
+                        wf.write(json.dumps(rec) + "\n")
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"monica-tokenize pack failed: {res.stderr} " + str(res.stdout))
+            cmd = [
+                str(tok_bin), "pack",
+                "--tokenizer", str(tok_json),
+                "--out", str(staging_dir),
+                "--seq-len", str(seq_len),
+                "--shard-size-mb", str(shard_size_mb),
+                "--fim-mode", cli_fim_mode,
+                "--fim-rate", cli_fim_rate,
+                "--fim-seed", str(fim_seed),
+            ]
+            if repo_manifest and Path(repo_manifest).exists():
+                cmd.extend(["--repo-manifest", str(repo_manifest)])
+            elif pack_input_file:
+                cmd.extend(["--in", str(pack_input_file)])
+            if chunk_align:
+                cmd.extend(["--chunk-align", str(chunk_align)])
+
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"monica-tokenize pack failed: {res.stderr} " + str(res.stdout))
         emit_domains_from_bounds(staging_dir, doc_domains)
     else:
         # Fallback to python pack_sequences if binary is unavailable
@@ -1581,7 +1633,8 @@ def run_tokenization_packing(
         tokenized = [tok.encode(d) for d in docs_list]
         pack_sequences(tokenized, staging_dir, seq_len=seq_len,
                        shard_size_mb=shard_size_mb, tokenizer="code",
-                       doc_domains=doc_domains)
+                       doc_domains=doc_domains,
+                       fim_metadata=ast_fim_stats)
 
     # 4. Read raw manifest emitted by pack
     raw_manifest_path = staging_dir / "manifest.json"
@@ -1590,10 +1643,12 @@ def run_tokenization_packing(
     raw_manifest = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
 
     # 5. Document total token count (>50B tokens) in enriched manifest
-    extra_meta = {"destination_uri": shards_out_str}
+    extra_meta: Dict[str, Any] = {"destination_uri": shards_out_str}
     if raw_manifest.get("has_domains"):
         extra_meta["has_domains"] = True
         extra_meta["domain_map"] = raw_manifest.get("domain_map", {})
+    if ast_fim_stats is not None:
+        extra_meta["fim_metadata"] = ast_fim_stats
     manifest = generate_tokenization_manifest(
         str(staging_dir),
         shards=raw_manifest.get("shards", []),
@@ -1607,6 +1662,7 @@ def run_tokenization_packing(
         fim_mode=fim_mode,
         fim_rate=fim_rate,
         fim_seed=fim_seed,
+        ast_node_rate=ast_node_rate if str(fim_mode).lower() == "ast" else None,
         clean_manifest=clean_manifest_data,
         extra_metadata=extra_meta,
     )

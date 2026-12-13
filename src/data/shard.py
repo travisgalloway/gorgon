@@ -25,7 +25,7 @@ import hashlib
 import json
 from array import array
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -53,7 +53,8 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
                    shard_size_mb: int = 512, prefix: str = "part", tokenizer: str = "",
                    chunk_align: int | None = None, pad_id: int = 0, dtype=DTYPE,
                    doc_domains: Optional[Iterable[int | str]] = None,
-                   domain_map: Optional[Dict[str, int]] = None) -> dict:
+                   domain_map: Optional[Dict[str, int]] = None,
+                   fim_metadata: Optional[Dict[str, Any]] = None) -> dict:
     """Pack per-document token lists into fixed `seq_len` sequences across few large shards,
     writing token `.bin` + doc-boundary `.bounds` sidecars + a `manifest.json`. The final
     partial sequence (< seq_len) is dropped. Returns the manifest dict.
@@ -157,6 +158,12 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
     if dom_buf is not None:
         manifest["has_domains"] = True
         manifest["domain_map"] = resolved_domain_map
+    if fim_metadata is not None:
+        fim_meta = dict(fim_metadata)
+        manifest["fim_metadata"] = fim_meta
+        for k in ("fim_mode", "fim_rate", "ast_node_rate", "fim_seed"):
+            if k in fim_meta:
+                manifest[k] = fim_meta[k]
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
 
@@ -165,7 +172,8 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
                 shard_size_mb: int = 512, prefix: str = "part", tokenizer: str = "",
                 chunk_align: int | None = None, pad_id: int = 0, dtype=DTYPE,
                 doc_domains: Optional[Iterable[int | str]] = None,
-                domain_map: Optional[Dict[str, int]] = None) -> dict:
+                domain_map: Optional[Dict[str, int]] = None,
+                fim_metadata: Optional[Dict[str, Any]] = None) -> dict:
     """Pack per-document token lists into fixed `seq_len` sequences such that **no document spans a
     sequence boundary** — the atomic-packing guarantee #96 needs for reasoning traces.
 
@@ -274,6 +282,12 @@ def pack_atomic(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int = 
     if dom_buf is not None:
         manifest["has_domains"] = True
         manifest["domain_map"] = resolved_domain_map
+    if fim_metadata is not None:
+        fim_meta = dict(fim_metadata)
+        manifest["fim_metadata"] = fim_meta
+        for k in ("fim_mode", "fim_rate", "ast_node_rate", "fim_seed"):
+            if k in fim_meta:
+                manifest[k] = fim_meta[k]
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
 

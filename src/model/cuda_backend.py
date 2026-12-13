@@ -664,12 +664,12 @@ class MambaBlock(nn.Module):
 # --------------------------------------------------------------------------- #
 # Hybrid attention (#67): causal MHA with RoPE — torch port of the MLX block.
 # --------------------------------------------------------------------------- #
-def _rope_cos_sin(positions: Array, head_dim: int) -> Tuple[Array, Array]:
+def _rope_cos_sin(positions: Array, head_dim: int, base: float = 10000.0) -> Tuple[Array, Array]:
     """RoPE cos/sin for absolute `positions` (fp32). Computed on the fly (no buffer),
     so the parameter set matches MLX exactly. Returns (T, head_dim) each."""
     half = head_dim // 2
     device = positions.device
-    inv_freq = torch.exp(-math.log(10000.0)
+    inv_freq = torch.exp(-math.log(float(base))
                          * torch.arange(0, half, dtype=torch.float32, device=device) / half)
     ang = positions.to(torch.float32)[:, None] * inv_freq[None, :]    # (T, half)
     cos = torch.cat([torch.cos(ang), torch.cos(ang)], dim=-1)         # (T, head_dim)
@@ -1186,6 +1186,7 @@ class AttentionBlock(nn.Module):
         self.use_qk_norm = bool(config.attn_qk_norm)
         self.use_output_gate = bool(config.attn_output_gate)
         self.kv_cache_bits = config.kv_cache_bits
+        self.rope_base = float(config.rope_base)
         d_attn = self.H * self.Dh
         d_kv = self.H_kv * self.Dh
         self.norm = RMSNorm(config.d_model)
@@ -1314,7 +1315,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).permute(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr)
+        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
@@ -1358,7 +1359,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).permute(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr)
+        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
@@ -1396,7 +1397,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, 1, self.H, self.Dh).permute(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, 1, self.H, self.dr).permute(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(torch.arange(t, t + 1, device=x.device), self.dr)
+        cos, sin = _rope_cos_sin(torch.arange(t, t + 1, device=x.device), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_t = _linear(self.w_dkv, xn, cd)
@@ -1435,7 +1436,7 @@ class AttentionBlock(nn.Module):
         L = x.shape[1]
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh)
+        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
@@ -1480,7 +1481,7 @@ class AttentionBlock(nn.Module):
         L = x.shape[1]
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh)
+        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
@@ -1501,7 +1502,7 @@ class AttentionBlock(nn.Module):
         t = k_cache.shape[2]                                 # absolute position
         xn = self.norm(x)                                    # x: (B, d_model)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,1,Dh), k/v:(B,H_kv,1,Dh) fp32
-        cos, sin = _rope_cos_sin(torch.arange(t, t + 1, device=x.device), self.Dh)
+        cos, sin = _rope_cos_sin(torch.arange(t, t + 1, device=x.device), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)

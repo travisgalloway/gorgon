@@ -77,3 +77,50 @@ def test_make_schedule_selects():
     assert wsd.decay_steps == round(cfg_wsd.decay_frac * cfg_wsd.total_steps)
     with pytest.raises(ValueError):
         make_schedule(cfg_bad)
+
+
+def test_wsd_linear_decay_to_zero():
+    s = WSDSchedule(
+        base_lr=1.0,
+        warmup_steps=10,
+        total_steps=100,
+        decay_steps=20,
+        min_lr_ratio=0.0,
+        decay_shape="linear",
+    )
+    assert s.phase_at(5) == "warmup"
+    assert s.phase_at(50) == "stable"
+    assert s.lr_at(50) == 1.0
+    assert s.phase_at(80) == "decay"
+    assert math.isclose(s.lr_at(80), 1.0, abs_tol=1e-12)
+    assert math.isclose(s.lr_at(90), 0.5, abs_tol=1e-12)
+    assert math.isclose(s.lr_at(95), 0.25, abs_tol=1e-12)
+    assert math.isclose(s.lr_at(100), 0.0, abs_tol=1e-12)
+
+
+def test_wsd_linear_validation_and_legacy_preserved():
+    with pytest.raises(ValueError):
+        WSDSchedule(base_lr=1.0, warmup_steps=10, total_steps=100, decay_steps=20,
+                    min_lr_ratio=0.0, decay_shape="sqrt")
+    with pytest.raises(ValueError):
+        WSDSchedule(base_lr=1.0, warmup_steps=10, total_steps=100, decay_steps=20,
+                    min_lr_ratio=0.0, decay_shape="cosine")
+    with pytest.raises(ValueError):
+        WSDSchedule(base_lr=1.0, warmup_steps=10, total_steps=100, decay_steps=20,
+                    min_lr_ratio=-0.01, decay_shape="linear")
+
+    cfg_linear = SimpleNamespace(
+        lr_schedule="wsd",
+        base_lr=3e-4,
+        warmup_steps=10,
+        total_steps=100,
+        decay_frac=0.1,
+        decay_shape="linear",
+        min_lr_ratio=0.0,
+    )
+    sched = make_schedule(cfg_linear)
+    assert isinstance(sched, WSDSchedule)
+    assert sched.decay_shape == "linear"
+    assert sched.min_lr_ratio == 0.0
+    assert math.isclose(sched.lr_at(100), 0.0, abs_tol=1e-12)
+

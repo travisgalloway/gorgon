@@ -23,7 +23,8 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Optional
+import math
+from typing import Any, Mapping, Optional, Sequence
 
 
 @dataclass(frozen=True)
@@ -231,3 +232,224 @@ def build_curriculum(spec: str, *, base_seq_len: int, base_batch_size: int,
         prev_frac = frac
 
     return LengthCurriculum(stages=tuple(stages), grad_accum=grad_accum)
+
+
+# --------------------------------------------------------------------------- #
+# 3-Stage WSD Pretraining Curriculum (#490)
+# --------------------------------------------------------------------------- #
+
+_VALID_LR_PHASES = ("stable", "decay")
+_VALID_DECAY_SHAPES = ("linear", "sqrt", "cosine")
+
+
+@dataclass(frozen=True)
+class WSDStageSpec:
+    """One declarative stage of a multi-stage WSD pretraining curriculum (#490)."""
+
+    name: str
+    fraction: float
+    seq_len: int
+    rope_base: float = 10000.0
+    lr_phase: str = "stable"
+    decay_shape: Optional[str] = None
+    min_lr_ratio: Optional[float] = None
+    fim_mode: str = "ast"
+    fim_rate: float = 0.50
+    ast_node_rate: float = 0.70
+    repo_dag_sorted: bool = False
+    batch_size: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(f"WSD stage name must be a non-empty string, got {self.name!r}")
+        if not (isinstance(self.fraction, (int, float)) and not isinstance(self.fraction, bool)):
+            raise ValueError(f"WSD stage {self.name!r}: fraction must be numeric, got {self.fraction!r}")
+        if not (math.isfinite(self.fraction) and 0.0 < float(self.fraction) <= 1.0):
+            raise ValueError(f"WSD stage {self.name!r}: fraction must be in (0, 1], got {self.fraction!r}")
+        if not (isinstance(self.seq_len, int) and not isinstance(self.seq_len, bool)) or self.seq_len < 1:
+            raise ValueError(f"WSD stage {self.name!r}: seq_len must be an int >= 1, got {self.seq_len!r}")
+        if not (isinstance(self.rope_base, (int, float)) and not isinstance(self.rope_base, bool)):
+            raise ValueError(f"WSD stage {self.name!r}: rope_base must be numeric, got {self.rope_base!r}")
+        if not (math.isfinite(self.rope_base) and float(self.rope_base) > 0.0):
+            raise ValueError(f"WSD stage {self.name!r}: rope_base must be finite and > 0, got {self.rope_base!r}")
+        if self.lr_phase not in _VALID_LR_PHASES:
+            raise ValueError(
+                f"WSD stage {self.name!r}: lr_phase must be one of {_VALID_LR_PHASES}, got {self.lr_phase!r}"
+            )
+        if self.decay_shape is not None and self.decay_shape not in _VALID_DECAY_SHAPES:
+            raise ValueError(
+                f"WSD stage {self.name!r}: decay_shape must be one of {_VALID_DECAY_SHAPES}, got {self.decay_shape!r}"
+            )
+        if self.min_lr_ratio is not None:
+            ratio = float(self.min_lr_ratio)
+            shape = self.decay_shape or "sqrt"
+            if shape == "linear":
+                if not (0.0 <= ratio <= 1.0):
+                    raise ValueError(
+                        f"WSD stage {self.name!r}: min_lr_ratio must be in [0, 1] for linear decay, got {ratio}"
+                    )
+            else:
+                if not (0.0 < ratio <= 1.0):
+                    raise ValueError(
+                        f"WSD stage {self.name!r}: min_lr_ratio must be in (0, 1] for {shape} decay, got {ratio}"
+                    )
+        if not (0.0 <= float(self.fim_rate) <= 1.0):
+            raise ValueError(f"WSD stage {self.name!r}: fim_rate must be in [0, 1], got {self.fim_rate!r}")
+        if not (0.0 <= float(self.ast_node_rate) <= 1.0):
+            raise ValueError(f"WSD stage {self.name!r}: ast_node_rate must be in [0, 1], got {self.ast_node_rate!r}")
+        if self.batch_size is not None and (
+            isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size < 1
+        ):
+            raise ValueError(f"WSD stage {self.name!r}: batch_size must be an int >= 1, got {self.batch_size!r}")
+
+
+@dataclass(frozen=True)
+class WSDCurriculumConfig:
+    """Validated multi-stage WSD pretraining curriculum (#490)."""
+
+    stages: tuple[WSDStageSpec, ...]
+
+    def __post_init__(self) -> None:
+        if not self.stages:
+            raise ValueError("wsd_curriculum requires at least one stage")
+        seen_names: set[str] = set()
+        total_frac = 0.0
+        prev_seq = 0
+        prev_rope = 0.0
+        seen_decay = False
+        for i, stage in enumerate(self.stages):
+            if stage.name in seen_names:
+                raise ValueError(f"wsd_curriculum stage {i} ({stage.name!r}): duplicate stage name")
+            seen_names.add(stage.name)
+            total_frac += float(stage.fraction)
+            if stage.seq_len < prev_seq:
+                raise ValueError(
+                    f"wsd_curriculum stage {i} ({stage.name!r}): seq_len={stage.seq_len} "
+                    f"must be monotonically non-decreasing (previous={prev_seq})"
+                )
+            if float(stage.rope_base) < prev_rope:
+                raise ValueError(
+                    f"wsd_curriculum stage {i} ({stage.name!r}): rope_base={stage.rope_base} "
+                    f"must be monotonically non-decreasing (previous={prev_rope})"
+                )
+            if stage.lr_phase == "decay":
+                seen_decay = True
+            elif seen_decay:
+                raise ValueError(
+                    f"wsd_curriculum stage {i} ({stage.name!r}): lr_phase='stable' cannot follow a 'decay' stage"
+                )
+            prev_seq = stage.seq_len
+            prev_rope = float(stage.rope_base)
+
+        if abs(total_frac - 1.0) > 1e-6:
+            raise ValueError(
+                f"wsd_curriculum stage fractions must sum to 1.0 (got {total_frac:.6f})"
+            )
+
+    def stage_by_name(self, name: str) -> WSDStageSpec:
+        for stage in self.stages:
+            if stage.name == name:
+                return stage
+        raise KeyError(f"unknown WSD curriculum stage {name!r}")
+
+    def to_length_curriculum(
+        self,
+        *,
+        base_seq_len: Optional[int] = None,
+        base_batch_size: int = 1,
+        grad_accum: int = 1,
+        total_tokens: Optional[int] = None,
+        total_steps: Optional[int] = None,
+    ) -> LengthCurriculum:
+        """Convert this WSD curriculum into a concrete `LengthCurriculum`."""
+        return to_length_curriculum(
+            self,
+            base_seq_len=base_seq_len,
+            base_batch_size=base_batch_size,
+            grad_accum=grad_accum,
+            total_tokens=total_tokens,
+            total_steps=total_steps,
+        )
+
+
+def parse_wsd_curriculum(raw: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> WSDCurriculumConfig:
+    """Parse and validate a declarative `wsd_curriculum` dict or list of stage dicts."""
+    if isinstance(raw, Mapping):
+        raw_stages = raw.get("stages")
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        raw_stages = raw
+    else:
+        raise ValueError(f"wsd_curriculum must be a mapping with 'stages' or a sequence, got {type(raw).__name__}")
+
+    if not isinstance(raw_stages, Sequence) or isinstance(raw_stages, (str, bytes)) or len(raw_stages) == 0:
+        raise ValueError("wsd_curriculum['stages'] must be a non-empty list of stage mappings")
+
+    specs: list[WSDStageSpec] = []
+    for idx, entry in enumerate(raw_stages):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"wsd_curriculum stage {idx} must be a mapping, got {type(entry).__name__}")
+        if "name" not in entry or "fraction" not in entry or "seq_len" not in entry:
+            raise ValueError(
+                f"wsd_curriculum stage {idx} must define 'name', 'fraction', and 'seq_len'"
+            )
+        raw_fraction = entry["fraction"]
+        if isinstance(raw_fraction, bool) or not isinstance(raw_fraction, (int, float)):
+            raise ValueError(
+                f"wsd_curriculum stage {idx}: fraction must be numeric, got {raw_fraction!r}"
+            )
+        raw_rope_base = entry.get("rope_base", 10000.0)
+        if isinstance(raw_rope_base, bool) or not isinstance(raw_rope_base, (int, float)):
+            raise ValueError(
+                f"wsd_curriculum stage {idx}: rope_base must be numeric, got {raw_rope_base!r}"
+            )
+        specs.append(
+            WSDStageSpec(
+                name=str(entry["name"]),
+                fraction=float(raw_fraction),
+                seq_len=entry["seq_len"],
+                rope_base=float(raw_rope_base),
+                lr_phase=str(entry.get("lr_phase", "stable")),
+                decay_shape=entry.get("decay_shape"),
+                min_lr_ratio=float(entry["min_lr_ratio"]) if entry.get("min_lr_ratio") is not None else None,
+                fim_mode=str(entry.get("fim_mode", "ast")),
+                fim_rate=float(entry.get("fim_rate", 0.50)),
+                ast_node_rate=float(entry.get("ast_node_rate", 0.70)),
+                repo_dag_sorted=bool(entry.get("repo_dag_sorted", False)),
+                batch_size=entry.get("batch_size"),
+            )
+        )
+
+    return WSDCurriculumConfig(stages=tuple(specs))
+
+
+def to_length_curriculum(
+    wsd_cfg: WSDCurriculumConfig | Mapping[str, Any],
+    *,
+    base_seq_len: Optional[int] = None,
+    base_batch_size: int = 1,
+    grad_accum: int = 1,
+    total_tokens: Optional[int] = None,
+    total_steps: Optional[int] = None,
+) -> LengthCurriculum:
+    """Bridge a `WSDCurriculumConfig` to `LengthCurriculum` via cumulative `until_frac`."""
+    parsed = wsd_cfg if isinstance(wsd_cfg, WSDCurriculumConfig) else parse_wsd_curriculum(wsd_cfg)
+    ref_seq_len = base_seq_len if base_seq_len is not None else parsed.stages[0].seq_len
+
+    parts: list[str] = []
+    cum_frac = 0.0
+    n_stages = len(parsed.stages)
+    for i, stage in enumerate(parsed.stages):
+        cum_frac = 1.0 if i == n_stages - 1 else round(cum_frac + float(stage.fraction), 12)
+        if stage.batch_size is not None:
+            parts.append(f"{cum_frac}:{stage.seq_len}:{stage.batch_size}")
+        else:
+            parts.append(f"{cum_frac}:{stage.seq_len}")
+    spec = ",".join(parts)
+    return build_curriculum(
+        spec,
+        base_seq_len=ref_seq_len,
+        base_batch_size=base_batch_size,
+        grad_accum=grad_accum,
+        total_tokens=total_tokens,
+        total_steps=total_steps,
+    )

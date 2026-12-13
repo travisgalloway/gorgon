@@ -27,6 +27,7 @@ n_attn_heads: 16       # attn_head_dim = 1536 / 16 = 96
 n_kv_heads: 4          # 4:1 GQA (4 KV heads -> 4x KV-cache reduction vs MHA)
 attn_qk_norm: true     # per-head RMSNorm on Q and K before RoPE
 attn_output_gate: true # SDPA Output Gating (NeurIPS 2025, arXiv:2505.06708)
+rope_base: 10000.0     # Stage 1 RoPE base; Stage 2/3 long-context transitions to 1_000_000.0 (#490)
 
 # Sparse MoE (attached to every paired layer: 1:1 mixer:FFN)
 n_experts: 32            # 32 routed experts per layer
@@ -67,3 +68,36 @@ qk_clip_threshold: 100.0
 dt_min: 0.001
 dt_max: 0.1
 dt_init_floor: 0.0001
+
+# 3-stage WSD pretraining curriculum (#490, arXiv:2506.00204 / arXiv:2501.00656)
+wsd_curriculum:
+  stages:
+    - name: stable_core
+      fraction: 0.78
+      seq_len: 8192
+      rope_base: 10000.0
+      lr_phase: stable
+      fim_mode: ast
+      fim_rate: 0.50
+      ast_node_rate: 0.70
+      repo_dag_sorted: false
+    - name: mid_train_long_ctx
+      fraction: 0.12
+      seq_len: 32768
+      rope_base: 1000000.0
+      lr_phase: stable
+      fim_mode: ast
+      fim_rate: 0.50
+      ast_node_rate: 0.70
+      repo_dag_sorted: true
+    - name: anneal_decay
+      fraction: 0.10
+      seq_len: 65536
+      rope_base: 1000000.0
+      lr_phase: decay
+      decay_shape: linear
+      min_lr_ratio: 0.0
+      fim_mode: ast
+      fim_rate: 0.50
+      ast_node_rate: 0.70
+      repo_dag_sorted: true
