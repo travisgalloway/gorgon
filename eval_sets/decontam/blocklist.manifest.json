@@ -2,8 +2,8 @@
   "allow_network": false,
   "blocklist": "blocklist.txt",
   "min_words": 13,
-  "n_lines": 485,
-  "sha256": "90dee6b17ae16ceb9f2c5b377dbc02580e0e9424bc8e36cd3022eaac7bad83e0",
+  "n_lines": 489,
+  "sha256": "81991c0d2c5aef8defb8cdd2c9efa4cd06831b298108ad1685f4b19bf7a01cde",
   "sources": {
     "code_needle": {
       "fixture_only": true,
@@ -102,6 +102,20 @@
       "n_records": 10,
       "revision": null,
       "source": "eval_sets/math/math.jsonl"
+    },
+    "mcp_atlas": {
+      "fixture_only": true,
+      "n_lines": 2,
+      "n_records": 2,
+      "revision": null,
+      "source": "eval_sets/decontam/mcp_atlas_canary.jsonl"
+    },
+    "skills_bench_canary": {
+      "fixture_only": true,
+      "n_lines": 2,
+      "n_records": 2,
+      "revision": null,
+      "source": "eval_sets/decontam/skillsbench_canary.jsonl"
     },
     "ts_error_injection": {
       "fixture_only": true,

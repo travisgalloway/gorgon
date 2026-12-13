@@ -28,7 +28,13 @@ SOURCE_LICENSES = {
     "deepscaler": "mit",
     "swe_smith_env": "mit",
     "swe_rebench_env": "apache-2.0",
+    "asearcher": "apache-2.0",
+    "search_r1": "apache-2.0",
+    "webwalker_qa": "apache-2.0",
 }
+
+#: Gorgon's on-policy search and browsing tools declared for web-search RLVR prompts (#494).
+WEB_SEARCH_RLVR_TOOLS = ("web_search", "fetch_web_page", "scrape_url")
 
 #: Trajectory/rollout keys strictly stripped/forbidden from Docker-only SWE task records.
 _FORBIDDEN_TRAJECTORY_KEYS = frozenset({
@@ -260,6 +266,164 @@ def load_swe_rebench_tasks(
             return
 
 
+def _extract_web_search_record(
+    row: Dict[str, Any],
+    *,
+    source: str,
+    idx: int,
+) -> Optional[Dict[str, Any]]:
+    """Extract a normalized verifiable web-search/browse RLVR record (#494)."""
+    raw_prompt = None
+    for key in ("question", "prompt", "query", "problem"):
+        val = row.get(key)
+        if val is not None and val != "" and val != []:
+            raw_prompt = val
+            break
+    if isinstance(raw_prompt, list):
+        user_parts = [
+            str(m.get("content") or m.get("value") or "").strip()
+            for m in raw_prompt
+            if isinstance(m, dict)
+            and str(m.get("role") or m.get("from") or "").strip().lower() in ("user", "human")
+        ]
+        user_parts = [p for p in user_parts if p]
+        if user_parts:
+            prompt = "\n".join(user_parts)
+        else:
+            fallback_parts = [
+                str(m.get("content") or m.get("value") or "").strip()
+                if isinstance(m, dict)
+                else (str(m).strip() if m is not None else "")
+                for m in raw_prompt
+            ]
+            prompt = "\n".join(p for p in fallback_parts if p)
+    elif raw_prompt is not None:
+        prompt = str(raw_prompt).strip()
+    else:
+        prompt = ""
+    if not prompt:
+        return None
+    rm = row.get("reward_model") if isinstance(row.get("reward_model"), dict) else {}
+    raw_answer = None
+    for candidate in (
+        row.get("answer"),
+        row.get("golden_answers"),
+        row.get("answers"),
+        rm.get("ground_truth"),
+        row.get("ground_truth"),
+        row.get("target"),
+    ):
+        if candidate is not None and candidate != "" and candidate != []:
+            raw_answer = candidate
+            break
+    if isinstance(raw_answer, dict):
+        gt_val = None
+        for k in ("target", "answer"):
+            v = raw_answer.get(k)
+            if v is not None and v != "" and v != []:
+                gt_val = v
+                break
+        raw_answer = gt_val
+    if isinstance(raw_answer, list):
+        answers_list = [
+            str(a).strip() for a in raw_answer
+            if a is not None and str(a).strip()
+        ]
+        answer = answers_list[0] if answers_list else ""
+    elif raw_answer is not None:
+        answer = str(raw_answer).strip()
+        answers_list = [answer] if answer else []
+    else:
+        answer = ""
+        answers_list = []
+    if not answer:
+        return None
+    rid = str(row.get("id") or row.get("qid") or row.get("question_id") or f"{source}-{idx}")
+    rec: Dict[str, Any] = {
+        "id": rid,
+        "prompt": prompt,
+        "answer": answer,
+        "answers": answers_list,
+        "domain": "web_search",
+        "tools": list(WEB_SEARCH_RLVR_TOOLS),
+        "source": source,
+        "license": SOURCE_LICENSES[source],
+    }
+    root_url = row.get("root_url") or row.get("url")
+    if root_url:
+        rec["root_url"] = str(root_url)
+    return rec
+
+
+def load_asearcher(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "inclusionAI/ASearcher-train-data",
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Stream `inclusionAI/ASearcher-train-data` (Apache-2.0) web-search RLVR prompts (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        rec = _extract_web_search_record(row, source="asearcher", idx=i)
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_search_r1(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "RLinf/Search-R1-Data",
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Stream `RLinf/Search-R1-Data` (Apache-2.0) web-search RLVR prompts (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        rec = _extract_web_search_record(row, source="search_r1", idx=i)
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_webwalker_qa(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    dataset: str = "callanwu/WebWalkerQA",
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Stream `callanwu/WebWalkerQA` (Apache-2.0) multi-hop web-browsing RLVR prompts (#494)."""
+    assert_dataset_allowed(dataset)
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        rec = _extract_web_search_record(row, source="webwalker_qa", idx=i)
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
 _LOADERS = {
     "deepcoder": lambda n: load_deepcoder_preview(max_examples=n),
     "verifiable_coding": lambda n: load_verifiable_coding_problems(max_examples=n),
@@ -267,6 +431,9 @@ _LOADERS = {
     "deepscaler": lambda n: load_deepscaler_preview(max_examples=n),
     "swe_smith_env": lambda n: load_swe_smith_tasks(max_examples=n),
     "swe_rebench_env": lambda n: load_swe_rebench_tasks(max_examples=n),
+    "asearcher": lambda n: load_asearcher(max_examples=n),
+    "search_r1": lambda n: load_search_r1(max_examples=n),
+    "webwalker_qa": lambda n: load_webwalker_qa(max_examples=n),
 }
 
 

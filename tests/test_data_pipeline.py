@@ -294,3 +294,135 @@ def test_e2e_sample_base_and_anneal_with_real_decontam_blocklist(tmp_path):
         doms = open_shard_domains(sdir, s)
         assert doms is not None and len(doms) == len(toks) == len(bnds)
 
+
+def test_iter_source_records_all_lang_code_and_skillmd_permissive():
+    """Verify iter_source_records ingests arbitrary code langs and enforces permissive license filters (#494)."""
+    from src.data.corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND
+    from src.data.datatrove_pipeline import iter_source_records
+
+    base_by_name = {s.name: s for s in BASE_PRETRAIN_BLEND}
+    anneal_by_name = {s.name: s for s in WSD_ANNEAL_BLEND}
+
+    # Stack v3: all languages preserved, non-permissive/missing dropped.
+    v3_rows = [
+        {"content": "pub fn main() void {}\n", "lang": "Zig", "detected_licenses": ["MIT"]},
+        {"content": "defmodule A do end\n", "lang": "Elixir", "detected_licenses": ["Apache-2.0"]},
+        {"content": "main = putStrLn \"hi\"\n", "lang": "Haskell", "detected_licenses": ["GPL-3.0"]},
+        {"content": "const x: number = 1;\n", "lang": "TypeScript"},
+    ]
+    v3_recs = list(iter_source_records(base_by_name["stack-v3-train"], rows=v3_rows))
+    assert [r.lang for r in v3_recs] == ["zig", "elixir"]
+    assert [r.license for r in v3_recs] == ["mit", "apache-2.0"]
+    assert all(r.meta["is_code"] is True for r in v3_recs)
+
+    # stack-edu & common-pile/stackv2_edu_filtered: arbitrary languages allowed; detected_licenses filtered when present.
+    edu_rows = [
+        {"text": "let x = 1 in x + 1\n", "lang": "OCaml", "detected_licenses": ["BSD-2-Clause"]},
+        {"text": "fn gpl() {}\n", "lang": "Rust", "detected_licenses": ["AGPL-3.0"]},
+        {"text": "def ok(): return 1\n", "lang": "Python"},
+    ]
+    edu_recs = list(iter_source_records(base_by_name["stack-edu"], rows=edu_rows))
+    assert [r.lang for r in edu_recs] == ["ocaml", "python"]
+    assert [r.license for r in edu_recs] == ["bsd-2-clause", "odc-by"]
+
+    cp_recs = list(iter_source_records(base_by_name["common-pile-stackv2-edu"], rows=edu_rows))
+    assert [r.lang for r in cp_recs] == ["ocaml", "python"]
+
+    # SkillMD-138K in Stage B: strictly requires permissive repo_license.
+    skill_rows = [
+        {"content": "# MCP Skill\nUse stdio transport.\n", "repo_license": "MIT"},
+        {"content": "# Agent Skill\nValidate schemas.\n", "repo_license": "Apache-2.0"},
+        {"content": "# Copyleft Skill\n", "repo_license": "GPL-3.0"},
+        {"content": "# Unlicensed Skill\n"},
+    ]
+    skill_recs = list(iter_source_records(anneal_by_name["skillmd-138k"], rows=skill_rows))
+    assert len(skill_recs) == 2
+    assert [r.license for r in skill_recs] == ["mit", "apache-2.0"]
+    assert all(r.source == "skillmd-138k" and r.meta["domain"] == "code_docs" for r in skill_recs)
+
+
+def test_2026_web_search_rlvr_sources(monkeypatch):
+    """Verify ASearcher, Search-R1, and WebWalkerQA RLVR loaders, tool declarations, and exclusions (#494)."""
+    import pytest
+    import types
+    from src.data.rlvr_sources import (
+        SOURCE_LICENSES,
+        WEB_SEARCH_RLVR_TOOLS,
+        _LOADERS,
+        iter_rlvr_sources,
+        load_asearcher,
+        load_search_r1,
+        load_webwalker_qa,
+    )
+
+    for key in ("asearcher", "search_r1", "webwalker_qa"):
+        assert SOURCE_LICENSES[key] == "apache-2.0"
+        assert key in _LOADERS
+
+    a_recs = list(load_asearcher(rows=[
+        {"id": "as-1", "question": "What RFC defines HTTP/3?", "answer": "RFC 9114"},
+        {"id": "as-bad", "question": "Missing answer"},
+    ]))
+    assert len(a_recs) == 1
+    assert a_recs[0]["id"] == "as-1"
+    assert a_recs[0]["answer"] == "RFC 9114"
+    assert a_recs[0]["domain"] == "web_search"
+    assert a_recs[0]["tools"] == list(WEB_SEARCH_RLVR_TOOLS)
+    assert set(a_recs[0]["tools"]) == {"web_search", "fetch_web_page", "scrape_url"}
+    assert a_recs[0]["source"] == "asearcher" and a_recs[0]["license"] == "apache-2.0"
+
+    sr_recs = list(load_search_r1(rows=[
+        {"qid": "sr-1", "prompt": "Who authored the Rust borrow checker RFC?", "golden_answers": ["Niko Matsakis"]},
+        {"qid": "sr-zero", "question": "What is the exit code on POSIX success?", "answer": 0},
+        {
+            "qid": "sr-chat",
+            "prompt": [
+                {"role": "system", "content": "Answer concisely."},
+                {"role": "user", "content": "Who created the Zig programming language?"},
+            ],
+            "golden_answers": [0, "Andrew Kelley"],
+        },
+    ]))
+    assert len(sr_recs) == 3
+    assert sr_recs[0]["id"] == "sr-1" and sr_recs[0]["answer"] == "Niko Matsakis"
+    assert sr_recs[0]["domain"] == "web_search" and sr_recs[0]["source"] == "search_r1"
+    assert sr_recs[1]["id"] == "sr-zero" and sr_recs[1]["answer"] == "0" and sr_recs[1]["answers"] == ["0"]
+    assert sr_recs[2]["id"] == "sr-chat"
+    assert sr_recs[2]["prompt"] == "Who created the Zig programming language?"
+    assert sr_recs[2]["answer"] == "0" and sr_recs[2]["answers"] == ["0", "Andrew Kelley"]
+
+    ww_recs = list(load_webwalker_qa(rows=[
+        {
+            "id": "ww-1",
+            "query": "Find the latest MCP protocol version from the specification.",
+            "ground_truth": "2025-11-25",
+            "root_url": "https://modelcontextprotocol.io",
+        },
+    ]))
+    assert len(ww_recs) == 1
+    assert ww_recs[0]["id"] == "ww-1" and ww_recs[0]["answer"] == "2025-11-25"
+    assert ww_recs[0]["root_url"] == "https://modelcontextprotocol.io"
+    assert ww_recs[0]["domain"] == "web_search" and ww_recs[0]["source"] == "webwalker_qa"
+
+    # Aggregator dispatch via mocked HF datasets
+    fake_rows = {
+        "inclusionAI/ASearcher-train-data": [{"id": "a1", "question": "Q1", "answer": "A1"}],
+        "RLinf/Search-R1-Data": [{"id": "s1", "question": "Q2", "answer": "A2"}],
+        "callanwu/WebWalkerQA": [{"id": "w1", "question": "Q3", "answer": "A3"}],
+    }
+    monkeypatch.setitem(
+        sys.modules,
+        "datasets",
+        types.SimpleNamespace(load_dataset=lambda ds, split="train", streaming=True: fake_rows[ds]),
+    )
+    agg = list(iter_rlvr_sources(["asearcher", "search_r1", "webwalker_qa"], max_per_source=1))
+    assert [r["source"] for r in agg] == ["asearcher", "search_r1", "webwalker_qa"]
+
+    # Hard-exclusion enforcement on loaders & aggregator
+    with pytest.raises(ValueError, match="eval_only"):
+        list(load_asearcher(dataset="ScaleAI/MCP-Atlas", rows=[]))
+    with pytest.raises(ValueError, match="eval_only"):
+        list(iter_rlvr_sources(["benchflow/skillsbench"]))
+    with pytest.raises(ValueError, match="license_restricted"):
+        list(iter_rlvr_sources(["Salesforce/APIGen-MT-5k"]))
+

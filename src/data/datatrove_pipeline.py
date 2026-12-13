@@ -1523,8 +1523,9 @@ def run_tokenization_packing(
     # Skipping blank lines and empty-text rows consistently keeps `.domains` aligned 1:1 with
     # `.bounds` across both Swift `monica-tokenize` and the Python fallback packer (and avoids
     # re-iterating single-pass `docs` generators).
+    from src.data.corpus_registry import domain_id_for
     from src.data.shard import emit_domains_from_bounds, pack_sequences
-    doc_domains: List[str] = []
+    doc_domains: List[int] = []
     docs_list: List[str] = []
     if local_cleaned_file and Path(local_cleaned_file).is_file():
         with open(local_cleaned_file, "r", encoding="utf-8") as rf:
@@ -1541,12 +1542,14 @@ def run_tokenization_packing(
                         or obj.get("lang") or md.get("lang")
                         or "unknown"
                     ) if isinstance(obj, dict) else "unknown"
+                    is_code = bool(obj.get("is_code") or md.get("is_code")) if isinstance(obj, dict) else False
                 except Exception:
                     text_val = line
                     dom = "unknown"
+                    is_code = False
                 if text_val:
                     docs_list.append(text_val)
-                    doc_domains.append(str(dom))
+                    doc_domains.append(domain_id_for(dom, is_code=is_code))
 
     # 3b. Execute monica-tokenize pack
     if tok_bin is not None and tok_bin.exists() and tok_json is not None and tok_json.exists():
@@ -1692,12 +1695,19 @@ def iter_source_records(
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     streaming: bool = True,
 ) -> Iterator[Record]:
-    """Stream normalized `Record`s for one `corpus_registry.SourceSpec` (#469).
+    """Stream normalized `Record`s for one `corpus_registry.SourceSpec` (#469, #494).
 
     Enforces `assert_dataset_allowed(spec.dataset)` before touching remote or local data.
     When `rows` is provided, iterates those fixture dicts offline with zero network access.
+
+    All-language coding datasets (`HuggingFaceCode/stack-v3-train`, `HuggingFaceTB/stack-edu`,
+    `common-pile/stackv2_edu_filtered`) preserve arbitrary language tags without any
+    8-language restriction, and apply permissive license filtering whenever
+    `detected_licenses` / `repo_license` / `repository_license` is present (and always for
+    `HuggingFaceCode/stack-v3-train` and `FayeZC/SkillMD-138K`).
     """
     from .corpus_registry import assert_dataset_allowed
+    from .stack_v2 import _extract_permissive_license
 
     assert_dataset_allowed(spec.dataset)
 
@@ -1710,6 +1720,14 @@ def iter_source_records(
         else:
             rows = load_dataset(spec.dataset, split=spec.split, streaming=streaming)
 
+    require_permissive_skillmd = spec.dataset == "FayeZC/SkillMD-138K"
+    require_permissive_stack_v3 = spec.dataset == "HuggingFaceCode/stack-v3-train"
+    all_lang_code_dataset = spec.dataset in (
+        "HuggingFaceCode/stack-v3-train",
+        "HuggingFaceTB/stack-edu",
+        "common-pile/stackv2_edu_filtered",
+    )
+
     count = 0
     for row in rows:
         if limit >= 0 and count >= limit:
@@ -1717,8 +1735,37 @@ def iter_source_records(
         text = _extract_text_from_row(row)
         if not text or not text.strip():
             continue
-        lang = str(row.get("lang") or row.get("language") or ("typescript" if spec.is_code else "en")).lower()
-        lic = str(row.get("license") or spec.license).lower()
+
+        has_row_license_meta = any(
+            k in row for k in ("detected_licenses", "repo_license", "repository_license")
+        )
+        if require_permissive_skillmd:
+            lic = _extract_permissive_license(
+                row,
+                keys=("repo_license", "repository_license", "license", "detected_licenses"),
+            )
+            if lic is None:
+                continue
+        elif require_permissive_stack_v3 or (all_lang_code_dataset and has_row_license_meta):
+            lic = _extract_permissive_license(
+                row,
+                keys=("detected_licenses", "repo_license", "repository_license", "license"),
+            )
+            if lic is None:
+                continue
+        else:
+            lic = str(row.get("license") or spec.license).lower()
+
+        raw_lang = row.get("lang") or row.get("language") or row.get("programming_language")
+        if raw_lang:
+            lang = str(raw_lang).strip().lower()
+        elif all_lang_code_dataset:
+            lang = "code"
+        elif require_permissive_skillmd:
+            lang = "markdown"
+        else:
+            lang = "code" if spec.is_code else "en"
+
         meta = {
             "domain": spec.domain,
             "slice": spec.slice_name,
@@ -1727,8 +1774,12 @@ def iter_source_records(
         }
         if "repo_name" in row:
             meta["repo"] = row["repo_name"]
+        elif "repo" in row:
+            meta["repo"] = row["repo"]
         if "path" in row:
             meta["path"] = row["path"]
+        elif "file_path" in row:
+            meta["path"] = row["file_path"]
         yield Record(text=text, source=spec.name, lang=lang, license=lic, meta=meta)
         count += 1
 
@@ -1897,8 +1948,16 @@ def build_stage_shards(
             continue
         kept_records.append(filtered)
 
+    from src.data.corpus_registry import domain_id_for
+
     token_docs = [tok.encode(r.text) for r in kept_records]
-    doc_domains = [str((r.meta or {}).get("domain", "unknown")) for r in kept_records]
+    doc_domains = [
+        domain_id_for(
+            (r.meta or {}).get("domain") or r.lang,
+            is_code=bool((r.meta or {}).get("is_code")),
+        )
+        for r in kept_records
+    ]
     tok_name = "m12" if isinstance(tok, M12Tokenizer) else ("byte" if isinstance(tok, ByteTokenizer) else "custom")
 
     manifest = pack_sequences(

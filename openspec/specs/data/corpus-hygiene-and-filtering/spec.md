@@ -14,8 +14,12 @@ The corpus pipeline SHALL reject any dataset identifier belonging to the hard-ex
 - **THEN** the pipeline MUST raise a validation error identifying the dataset as excluded due to Claude-generated trajectory contamination and MUST NOT yield any records
 
 #### Scenario: License-restricted or non-commercial split is requested
-- **WHEN** a caller requests ingestion of `allenai/llama-3.1-tulu-3-8b-preference-mixture`, `allenai/tulu-3-sft-mixture`, `facebook/natural_reasoning`, `LogiQA 2.0`, `nvidia/Nemotron-CC-v2`, or `nvidia/Nemotron-CC-Math-v1`
+- **WHEN** a caller requests ingestion of `allenai/llama-3.1-tulu-3-8b-preference-mixture`, `allenai/tulu-3-sft-mixture`, `facebook/natural_reasoning`, `LogiQA 2.0`, `nvidia/Nemotron-CC-v2`, `nvidia/Nemotron-CC-Math-v1`, `Salesforce/APIGen-MT-5k`, `nvidia/Nemotron-Pretraining-Code-v2`, `nvidia/Nemotron-Pretraining-Code-v3`, or `nvidia/Nemotron-AIQ-Agentic-Safety-Dataset`
 - **THEN** the pipeline MUST raise a validation error identifying the dataset as excluded due to license restrictions and MUST NOT yield any records
+
+#### Scenario: Eval-only benchmark dataset is requested for training
+- **WHEN** a caller requests ingestion of `benchflow/skillsbench`, `benchflow/skillsbench-data`, or `ScaleAI/MCP-Atlas`
+- **THEN** the pipeline MUST raise a validation error identifying the dataset as hard-excluded (eval-only benchmark) and MUST NOT yield any records
 
 #### Scenario: Commercial-model-distilled dataset is requested
 - **WHEN** a caller requests ingestion of `HuggingFaceH4/ultrachat_200k` (or `ultrachat`) or `glaiveai/glaive-function-calling-v2` (or `glaive`) through any loader or aggregator
@@ -26,7 +30,7 @@ The corpus pipeline SHALL reject any dataset identifier belonging to the hard-ex
 - **THEN** the loader MUST invoke the central exclusion check before attempting any dataset download or row iteration and raise a validation error immediately
 
 #### Scenario: Clean-license dataset passes exclusion check
-- **WHEN** a caller requests ingestion of an approved clean-license dataset such as `HuggingFaceTB/stack-edu`, `nvidia/OpenCodeInstruct`, `nvidia/When2Call`, or `nvidia/Nemotron-Post-Training-Dataset-v2`
+- **WHEN** a caller requests ingestion of an approved clean-license dataset such as `HuggingFaceCode/stack-v3-train`, `HuggingFaceTB/stack-edu`, `FayeZC/SkillMD-138K`, `Agent-Ark/Toucan-1.5M`, `nvidia/Nemotron-Agentic-v1`, `nvidia/Nemotron-SWE-v1`, `nvidia/Open-SWE-Traces`, `inclusionAI/ASearcher-train-data`, `RLinf/Search-R1-Data`, or `callanwu/WebWalkerQA`
 - **THEN** the hard-exclusion check succeeds and allows dataset reading to proceed
 
 ### Requirement: AST Syntax-Parse and Code Quality Filtering
@@ -52,12 +56,12 @@ The secret scrubber SHALL redact IPv4 and IPv6 addresses, JSON Web Tokens, and `
 - **THEN** the scrubber MUST leave the document text unmodified and report zero redactions
 
 ### Requirement: Multi-Benchmark Decontamination Blocklist
-The decontamination blocklist builder SHALL populate a deterministic, sorted blocklist and provenance manifest covering HumanEval, MBPP, LiveCodeBench, RepoBench, Multi-SWE-bench, GSM8K, and MATH benchmarks.
+The decontamination blocklist builder SHALL populate a deterministic, sorted blocklist and provenance manifest covering HumanEval, MBPP, LiveCodeBench, RepoBench, Multi-SWE-bench, GSM8K, MATH, `skills-bench-canary`, and `ScaleAI/MCP-Atlas` benchmarks.
 
 #### Scenario: Offline blocklist build is deterministic and complete
 - **WHEN** the decontamination blocklist builder runs in offline mode without network access
-- **THEN** it MUST produce a non-empty sorted blocklist file and a companion manifest containing per-source counts and a reproducible SHA-256 digest covering all required benchmark suites
+- **THEN** it MUST produce a non-empty sorted blocklist file and a companion manifest containing per-source counts and a reproducible SHA-256 digest covering all required benchmark suites including `skills-bench-canary` and `ScaleAI/MCP-Atlas`
 
 #### Scenario: Contaminated training document is dropped during corpus build
-- **WHEN** a training document shares a 13-gram or 7-gram overlap with an entry in the rebuilt decontamination blocklist
+- **WHEN** a training document shares a 13-gram or 7-gram overlap with an entry in the rebuilt decontamination blocklist or matches a `skills-bench-canary` / `ScaleAI/MCP-Atlas` canary marker
 - **THEN** the decontamination filter MUST drop the document and record the drop in pipeline statistics

@@ -50,6 +50,7 @@ def test_source_list_covers_the_builtin_and_external_sets():
     assert "ts_error_injection" in names and "humaneval_ts" in names
     assert "code_recall" in names and "code_needle" in names
     assert "gsm8k" in names and "math" in names
+    assert "skills_bench_canary" in names and "mcp_atlas" in names
     assert "external:safim" in names
     assert "external:multipl-e-humaneval-ts" in names
     assert "external:multipl-e-mbpp-ts" in names
@@ -77,14 +78,18 @@ def test_lines_are_sorted_deduplicated_and_free_of_embedded_newlines(tmp_path):
 
 
 def test_manifest_sha256_matches_the_file_it_describes(tmp_path):
+    import hashlib
+
     out = tmp_path / "bl.txt"
     assert _run(out).returncode == 0
-    from src.eval.code_suite import sha256_file
 
+    expected_sha = hashlib.sha256(out.read_bytes()).hexdigest()
     manifest = json.loads((tmp_path / "bl.manifest.json").read_text())
-    assert manifest["sha256"] == sha256_file(out)
+    assert manifest["sha256"] == expected_sha
     assert manifest["n_lines"] == len(out.read_text().splitlines())
     assert manifest["allow_network"] is False
+    assert manifest["sources"]["skills_bench_canary"]["n_lines"] >= 2
+    assert manifest["sources"]["mcp_atlas"]["n_lines"] >= 2
     # Each external source records its pin status, so the exact revision a build drew on —
     # or the fact that it used the offline fixture instead — is visible in the artifact
     # itself rather than only in the source table (#304 filled every pin).

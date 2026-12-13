@@ -1,0 +1,2 @@
+{"id": "skillsbench-canary-1", "text": "skills-bench-canary benchmark evaluation task instruction for held-out agent skills assessment in benchflow skillsbench suite"}
+{"id": "skillsbench-canary-2", "text": "benchflow/skillsbench-data skills-bench-canary evaluation harness prompt verifying progressive skill disclosure and multi-step tool execution across repositories"}

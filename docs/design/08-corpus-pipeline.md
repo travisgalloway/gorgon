@@ -206,43 +206,51 @@ currently parked — see [`11-post-training.md`](11-post-training.md) and
 
 ## 2026 Clean-License Corpus Refresh (Rounded, Coding-Focused)
 
-Replaces the earlier 2023-era SFT/DPO sources, single-crawl 2013 Essential-Web pin, and
-single-language Stack-v2 defaults with a strictly **non-Claude, clean-license** 4-stage
-curriculum targeting 50B–150B tokens.
+Replaces the earlier 2023–2025 SFT/DPO sources, single-crawl 2013 Essential-Web pin, and
+8-language Stack-v2 defaults with a strictly **non-Claude, clean-license** 4-stage
+curriculum targeting 50B–150B tokens (#469, #494).
 
 ### Stage A — Base Pretraining (~85–88% of tokens)
 
 | Slice | Share | Clean-License Sources |
 |---|---:|---|
-| **Filtered & Repo Code** | **45%** | `HuggingFaceTB/stack-edu` (~125B, ODC-By), `bigcode/the-stack-v2-dedup` (TS anchor + Python, Rust, Go, Java, C++, SQL, Bash; repo-DAG packed + 50% FIM), `common-pile/stackv2_edu_filtered` |
-| **Code Web, Docs & Architecture** | **10%** | `OpenCoder-LLM/opc-fineweb-code-corpus` (~55B, ODC-By), Stack-v2 GitHub issues/PRs, `common-pile/stackexchange_filtered` (CC-BY-SA), `common-pile/python_enhancement_proposals_filtered`, `common-pile/ubuntu_irc`, plus direct upstream official docs (`microsoft/TypeScript-Website`, `mdn/content`, `rust-lang/book`, `kubernetes/website`, `python/cpython/Doc`, `rfc-editor.org`) |
-| **Recent Web & English Prose** | **28%** | `HuggingFaceFW/fineweb` `v1.4.0` (through `CC-MAIN-2025-26`, ODC-By), `HuggingFaceFW/fineweb-edu` (ODC-By), `EssentialAI/essential-web-v1.0` (full 2013–2024 12-category taxonomy, ODC-By), `HuggingFaceFW/finewiki` (2025 Wiki HTML, ODC-By), `allenai/dolma3_mix-6T` (ODC-By), `common-pile/comma_v0.1_training_dataset` (`peS2o`, books, wikis) |
-| **Math, Logic & English Reasoning** | **17%** | `HuggingFaceTB/finemath` (`finemath-3+` / `infiwebmath-3+`, ODC-By), `LLM360/MegaMath` (ODC-By), `HuggingFaceTB/cosmopedia-v2` (Apache-2.0), `yale-nlp/FOLIO` (MIT), `tasksource/proofwriter` (CC-BY), `TAUR-Lab/MuSR` (CC-BY-4.0) |
+| **Filtered & Repo Code** | **45%** | `HuggingFaceTB/stack-edu` (~125B, ODC-By, all languages), `HuggingFaceCode/stack-v3-train` (full-dataset all-language, ODC-By, permissive-filtered via `detected_licenses`; replaces 8-language `bigcode/the-stack-v2-dedup`), `common-pile/stackv2_edu_filtered` (all languages; generalized `domain_id_for(lang, is_code=True)` maps arbitrary languages to `code`) |
+| **Code Web, Docs & Architecture** | **10%** | `OpenCoder-LLM/opc-fineweb-code-corpus` (~55B, ODC-By), `common-pile/stackexchange_filtered` (CC-BY-SA), `common-pile/python_enhancement_proposals_filtered` (CC0-1.0), `common-pile/ubuntu_irc` (CC-BY-SA), plus direct 2026 upstream official docs (`microsoft/TypeScript-Website`, `mdn/content`, `rust-lang/book`, `rust-lang/cargo`, `kubernetes/website`, `python/cpython`, `rfc-editor.org`, `modelcontextprotocol/modelcontextprotocol`, `agentskills/agentskills`, `mendableai/firecrawl-docs`) |
+| **Recent Web & English Prose** | **28%** | `HuggingFaceFW/fineweb` (configurable 2026 snapshot `FINEWEB_DEFAULT_SNAPSHOT = "CC-MAIN-2026-04"`, ODC-By), `HuggingFaceFW/fineweb-edu` (ODC-By), `EssentialAI/essential-web-v1.0` (full 2013–2024 12-category taxonomy, ODC-By), `HuggingFaceFW/finewiki` (ODC-By), `allenai/dolma3_mix-6T-1025` (ODC-By), `common-pile/comma_v0.1_training_dataset` (ODC-By) |
+| **Math, Logic & English Reasoning** | **17%** | `HuggingFaceTB/finemath` (`finemath-3plus`, ODC-By), `LLM360/MegaMath` (ODC-By), `HuggingFaceTB/cosmopedia-v2` (Apache-2.0), `yale-nlp/FOLIO` (MIT), `tasksource/proofwriter` (CC-BY-4.0), `TAUR-Lab/MuSR` (CC-BY-4.0) |
 
 ### Stage B — WSD Mid-Training / Annealing (final 12–15% of tokens, 8k → 32k → 64k)
 
-- **45%** Top-tier repo-DAG packed code (`stack-edu` + official docs + `OpenCoder-LLM/opc-annealing-corpus` after card check)
+- **45%** Top-tier repo-DAG packed code & skills docs (`stack-edu` 22% + official docs 10% + `OpenCoder-LLM/opc-annealing-corpus` 10% + permissive-repo-licensed `FayeZC/SkillMD-138K` 3% via `iter_skillmd_permissive`)
 - **20%** High-purity web & docs forgetting anchor (`FineWeb-Edu`, `FineWiki`, `Essential-Web` reference/STEM slices)
 - **20%** `FineMath-4+` + open non-Claude reasoning traces (`open-r1/OpenR1-Math-220k`, `open-thoughts/OpenThoughts3-1.2M` [QwQ-32B])
-- **15%** Clean QA & code instruction formatting (`nvidia/OpenCodeInstruct` [CC-BY-4.0], `HuggingFaceTB/smoltalk2` [Qwen splits], `allenai/Dolci-Instruct-SFT` [ODC-By])
+- **15%** Clean QA & code instruction formatting (`nvidia/OpenCodeInstruct` [CC-BY-4.0], `HuggingFaceTB/smoltalk2` [subset `"SFT"`, split `"smoltalk-everyday-convs-reasoning-Qwen3-32B"`], `allenai/Dolci-Instruct-SFT` [ODC-By])
 
 ### Stage C & D — Modern Non-Claude SFT, DPO & GSPO RLVR
 
-- **SFT:** `nvidia/OpenCodeInstruct` (CC-BY-4.0), `open-thoughts/OpenThoughts3-1.2M` (Apache-2.0), `open-r1/Mixture-of-Thoughts` (ODC-By), `HuggingFaceTB/smoltalk2` (Qwen splits, Apache-2.0), `nvidia/Nemotron-Post-Training-Dataset` (filtered to `cc-by-4.0`), `allenai/Dolci-Instruct-SFT`, plus `xlam-function-calling-60k` / `ToolACE` / `When2Call`.
+- **SFT (Instruct & Reasoning):** `nvidia/OpenCodeInstruct` (CC-BY-4.0), `open-thoughts/OpenThoughts3-1.2M` (Apache-2.0), `open-r1/Mixture-of-Thoughts` (ODC-By), `HuggingFaceTB/smoltalk2` (Qwen3 splits, Apache-2.0), `nvidia/Nemotron-Post-Training-Dataset-v2` (filtered to `cc-by-4.0`), `allenai/Dolci-Instruct-SFT`.
+- **SFT (Coding Agent, MCP & Tool-Use):** `xlam-function-calling-60k` (CC-BY-4.0), `ToolACE` (Apache-2.0), `When2Call` (CC-BY-4.0), `Agent-Ark/Toucan-1.5M` (Apache-2.0, MCP tools namespaced as `mcp__<server>__<tool>` via `format_mcp_tool_name` / `validate_mcp_tool_name`), `nvidia/Nemotron-Agentic-v1` (CC-BY-4.0), `nvidia/Nemotron-SWE-v1` (CC-BY-4.0), and `nvidia/Open-SWE-Traces` (CC-BY-4.0, row-level open-weight teacher provenance filter `is_open_weight_provenance` rejecting Claude/proprietary/unknown rows).
 - **DPO:** On-policy execution-verified preference pairs (`scripts/gen_onpolicy_prefs.py`) rather than static 2023 chat/Reddit pairs.
-- **RLVR (GSPO):** `agentica-org/DeepCoder-Preview-Dataset` (MIT), `PrimeIntellect/verifiable-coding-problems` (Apache-2.0), `BytedTsinghua-SIA/DAPO-Math-17k` (Apache-2.0), `agentica-org/DeepScaleR-Preview-Dataset` (MIT), plus **Docker task environments only** from `SWE-bench/SWE-smith` and `nebius/SWE-rebench` for on-policy rollouts. Keep `ByteDance-Seed/Multi-SWE-bench` strictly held out in the decontam blocklist and eval suite.
+- **RLVR (GSPO):**
+  - *Coding & Math:* `agentica-org/DeepCoder-Preview-Dataset` (MIT), `PrimeIntellect/verifiable-coding-problems` (Apache-2.0), `BytedTsinghua-SIA/DAPO-Math-17k` (Apache-2.0), `agentica-org/DeepScaleR-Preview-Dataset` (MIT).
+  - *Docker-only SWE:* Task environments only from `SWE-bench/SWE-smith` and `nebius/SWE-rebench` for on-policy rollouts (trajectories stripped/rejected).
+  - *Web Search & Research:* `inclusionAI/ASearcher-train-data` (Apache-2.0), `RLinf/Search-R1-Data` (Apache-2.0), and `callanwu/WebWalkerQA` (Apache-2.0) declaring Gorgon's `web_search`, `fetch_web_page`, and `scrape_url` tools.
+  - Keep `ByteDance-Seed/Multi-SWE-bench`, `benchflow/skillsbench`, and `ScaleAI/MCP-Atlas` strictly held out in the decontam blocklist and eval suite.
 
-### Hard Exclusions (Strict Non-Claude & Commercial-Safe Hygiene)
+### Hard Exclusions & Decontamination (Strict Non-Claude & Commercial-Safe Hygiene)
 
 - **Claude-contaminated trajectories:** Exclude `SWE-bench/SWE-smith-trajectories`, `SWE-Gym` trajectories, and `R2E-Gym` trajectories.
-- **License-restricted / non-commercial:** Exclude `allenai/llama-3.1-tulu-3-8b-preference-mixture` (Llama 3.1 Community License), `allenai/tulu-3-sft-mixture` (NC/unverified sub-splits), `facebook/natural_reasoning` (`cc-by-nc-4.0`), `LogiQA 2.0` (`cc-by-nc-sa-4.0`), and `nvidia/Nemotron-CC-v2` / `Nemotron-CC-Math-v1` (gated training-only terms).
+- **Commercial-model-distilled corpora:** Exclude `HuggingFaceH4/ultrachat_200k` and `glaiveai/glaive-function-calling-v2`.
+- **License-restricted / non-commercial / gated:** Exclude `allenai/llama-3.1-tulu-3-8b-preference-mixture` (Llama 3.1 Community License), `allenai/tulu-3-sft-mixture` (NC/unverified sub-splits), `facebook/natural_reasoning` (`cc-by-nc-4.0`), `LogiQA 2.0` (`cc-by-nc-sa-4.0`), `Salesforce/APIGen-MT-5k` (`cc-by-nc-4.0`), `nvidia/Nemotron-CC-v2`, `nvidia/Nemotron-CC-Math-v1`, `nvidia/Nemotron-Pretraining-Code-v2`, `nvidia/Nemotron-Pretraining-Code-v3`, and `nvidia/Nemotron-AIQ-Agentic-Safety-Dataset`.
+- **Eval-only held-out benchmarks:** Exclude `benchflow/skillsbench`, `benchflow/skillsbench-data`, and `ScaleAI/MCP-Atlas`.
+- **Decontamination canaries & blocklist:** `Decontaminator` (`src/data/dedup.py`) enforces `DEFAULT_CANARY_STRINGS` (`skills-bench-canary`, `scaleai/mcp-atlas`) alongside 13-gram/7-gram overlap against `eval_sets/decontam/blocklist.txt` (built by `scripts/build_decontam_blocklist.py` covering HumanEval, MBPP, LiveCodeBench, RepoBench, Multi-SWE-bench, GSM8K, MATH, `skills_bench_canary`, and `mcp_atlas`).
 
-### Required `src/data/` Pipeline Fixes
+### Completed `src/data/` Pipeline Upgrades (#469, #494)
 
-1. Unpin `ESSENTIAL_WEB_DIR` in `src/data/vocab_sample.py` from `crawl=CC-MAIN-2013-20` to full 2013–2024 taxonomy filtering.
-2. Wire multi-source weighted blending + WSD anneal shards + `.domains` sidecars in `src/data/datatrove_pipeline.py` (including multi-language Stack-v2 with SQL/Bash, `stack-edu`, `fineweb` v1.4.0, `finemath`, `MegaMath`, `common-pile`, and upstream docs).
-3. Wire the M12 49,152-vocab tokenizer into `instruct_sft.py`, `reasoning_sft.py`, and `tool_sft.py`, and default `scripts/build_corpus.py` to `49152`.
-4. Replace isolated-file `tsc_clean` with AST syntax-parse + code quality heuristics; expand `SecretScrubber` (IPs, JWTs, `sk-`/`sk-ant-`); rebuild `eval_sets/decontam/blocklist.txt` with HumanEval/MBPP, LiveCodeBench, RepoBench, Multi-SWE-bench, GSM8K, and MATH.
+1. Unpinned `ESSENTIAL_WEB_DIR` in `src/data/vocab_sample.py` from `crawl=CC-MAIN-2013-20` to full 2013–2024 taxonomy filtering.
+2. Wired multi-source weighted blending + WSD anneal shards + `.domains` sidecars in `src/data/datatrove_pipeline.py` (all-language permissive-filtered Stack v3, `stack-edu`, `fineweb` `CC-MAIN-2026-04`, `finemath`, `MegaMath`, `common-pile`, 2026 upstream official docs, and permissive-filtered `SkillMD-138K`).
+3. Wired the M12 49,152-vocab tokenizer into `instruct_sft.py`, `reasoning_sft.py`, and `tool_sft.py`, and added 2026 coding-agent/MCP/SWE SFT loaders + web-search RLVR loaders.
+4. Replaced isolated-file `tsc_clean` with AST syntax-parse + code quality heuristics; expanded `SecretScrubber` (IPs, JWTs, `sk-`/`sk-ant-`); rebuilt `eval_sets/decontam/blocklist.txt` with HumanEval/MBPP, LiveCodeBench, RepoBench, Multi-SWE-bench, GSM8K, MATH, `skills_bench_canary`, and `mcp_atlas`.
 
 ## Related
 

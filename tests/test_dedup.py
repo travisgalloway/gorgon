@@ -100,6 +100,28 @@ def test_decontaminate_7gram_catches_short_overlap():
     assert not decon.contaminated("alpha beta gamma delta different words entirely here")
 
 
+def test_decontaminate_canary_strings_reject_skillsbench_and_mcp_atlas():
+    from src.data.dedup import DEFAULT_CANARY_STRINGS
+
+    assert "skills-bench-canary" in DEFAULT_CANARY_STRINGS
+    assert "scaleai/mcp-atlas" in DEFAULT_CANARY_STRINGS
+
+    decon = Decontaminator.from_texts([])
+    assert decon.contaminated("some doc embedding skills-bench-canary token")
+    assert decon.contaminated("eval reference to ScaleAI/MCP-Atlas benchmark")
+    assert not decon.contaminated("regular typescript function export const add = (a, b) => a + b;")
+
+    st = DedupStats()
+    docs = _recs([
+        "clean rust code fn main() {}",
+        "contains SKILLS-BENCH-CANARY marker",
+        "mentions scaleai/mcp-atlas suite",
+    ])
+    kept = list(decontaminate(docs, decon, stats=st))
+    assert [r.text for r in kept] == ["clean rust code fn main() {}"]
+    assert st.dropped_decontam == 2
+
+
 # --- build_corpus integration --------------------------------------------------------
 def test_build_corpus_dedup_minhash_and_stats(tmp_path):
     pytest.importorskip("pyarrow")

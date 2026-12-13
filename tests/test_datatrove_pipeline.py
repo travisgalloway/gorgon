@@ -488,3 +488,57 @@ def test_stage_a_and_stage_b_blends_and_domains_sidecars(tmp_path):
         assert len(doms) == len(toks) == len(bnds)
         assert doms.dtype == np.uint8
         assert set(int(x) for x in doms).issubset(set(DOMAIN_IDS.values()))
+
+
+def test_datatrove_pipeline_forwards_is_code_to_domain_id_for(tmp_path):
+    """Verify arbitrary code languages (e.g. 'zig' with is_code=True) map to DOMAIN_IDS['code']."""
+    import numpy as np
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.datatrove_pipeline import build_stage_shards
+    from src.data.shard import open_shard_domains
+
+    zig_fixtures = {
+        "stack-v3-train": [
+            {
+                "content": (
+                    "const std = @import(\"std\");\n"
+                    "pub fn add(a: i32, b: i32) i32 {\n"
+                    "    return a + b;\n"
+                    "}\n"
+                ) * 4,
+                "lang": "zig",
+                "detected_licenses": ["MIT"],
+            },
+        ] * 4,
+    }
+    out_dir = tmp_path / "zig_shards"
+    m = build_stage_shards(
+        "base",
+        out_dir,
+        rows_by_source=zig_fixtures,
+        seq_len=64,
+        code_syntax_filter=False,
+    )
+    assert m["has_domains"] is True
+    assert m["n_tokens"] > 0
+    doms = open_shard_domains(out_dir, m["shards"][0]["name"])
+    assert doms is not None
+    assert set(int(x) for x in doms) == {DOMAIN_IDS["code"]}
+
+    # Also verify doc with no 'domain' and lang='zig' + is_code=True via run_tokenization_packing
+    from src.data.datatrove_pipeline import run_tokenization_packing
+
+    packed_dir = tmp_path / "packed_zig"
+    run_tokenization_packing(
+        docs=[
+            {"text": "pub fn main() void { const x: u32 = 42; _ = x; }\n" * 4, "lang": "zig", "is_code": True}
+            for _ in range(4)
+        ],
+        shards_out_uri=packed_dir,
+        seq_len=64,
+        tokenize_bin=tmp_path / "nonexistent-tok-bin",
+        r2_upload=False,
+    )
+    doms2 = open_shard_domains(packed_dir, "part-00000")
+    assert doms2 is not None
+    assert set(int(x) for x in doms2) == {DOMAIN_IDS["code"]}
