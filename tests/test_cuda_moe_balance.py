@@ -12,8 +12,8 @@ torch = pytest.importorskip("torch")
 
 from src.model.blocks import MambaConfig  # noqa: E402
 from src.model.cuda_backend import CUDAMambaModel, MoEBlock  # noqa: E402
-from src.model.cuda_train_step import make_train_step  # noqa: E402
-from src.train.moe_balance import MoEBalancer, balancer_for_config  # noqa: E402
+from src.model.cuda_train_step import make_sft_train_step, make_train_step  # noqa: E402
+from src.train.moe_balance import MoEBalancer, balancer_for_config, sequence_aux_loss  # noqa: E402
 
 
 def _cfg(**over):
@@ -320,11 +320,11 @@ def test_grad_checkpoint_doubles_the_counts_and_changes_nothing_else():
         MoEBalancer.utilization_variance(checkpointed)
 
 
-@pytest.mark.parametrize("mode", ["quantile", "pid"])
+@pytest.mark.parametrize("mode", ["quantile", "pid", "id"])
 def test_cuda_train_step_global_batch_quantile_and_pid_modes(mode):
-    """End-to-end CUDA train_step (#458): accumulates expert counts across multiple
+    """End-to-end CUDA train_step (#458, #491): accumulates expert counts across multiple
     micro-batches, invokes `load_reduce` once per global step, and updates router biases
-    under `quantile` and `pid` modes."""
+    under `quantile`, `pid`, and `id` modes."""
     cfg = _cfg(moe_balance_rate=0.1, moe_balance_mode=mode)
     torch.manual_seed(0)
     model = CUDAMambaModel(cfg)
@@ -355,3 +355,147 @@ def test_cuda_train_step_global_batch_quantile_and_pid_modes(mode):
     for row in reduced_calls[0]:
         assert sum(row) == pytest.approx(expected_total)
     assert np.allclose(model.moe_biases(), balancer.biases(), atol=1e-6)
+
+
+# --------------------------------------------------------------------------- #
+# Sequence-wise complementary balance loss (#491, DeepSeek-V3 alpha=1e-4)
+# --------------------------------------------------------------------------- #
+def test_cuda_seq_aux_loss_matches_portable_reference():
+    """MoEBlock.forward_with_aux matches portable `sequence_aux_loss` to fp32 precision."""
+    cfg = _cfg(moe_seq_aux_loss_alpha=1e-4)
+    torch.manual_seed(0)
+    block = MoEBlock(cfg, "cpu")
+    x = torch.randn(3, cfg.seq_len, cfg.d_model)
+    xn = block.norm(x)
+    _, aux = block.forward_with_aux(x)
+
+    with torch.no_grad():
+        logits = _np(block.router(xn).float())
+    probs = np.exp(logits - logits.max(-1, keepdims=True))
+    probs /= probs.sum(-1, keepdims=True)
+    keep, _ = _reference_moe(block, xn)
+    ref = sequence_aux_loss(probs.tolist(), keep.astype(np.float32).tolist(), alpha=1e-4)
+    assert float(aux.detach()) == pytest.approx(ref, rel=1e-5, abs=1e-7)
+
+
+@pytest.mark.parametrize("grad_checkpoint", [False, True])
+@pytest.mark.parametrize("block_mode", ["sequential", "paired"])
+def test_cuda_seq_aux_loss_finite_nonzero_router_grads(grad_checkpoint, block_mode):
+    """Sequence-wise aux loss backpropagates finite non-zero gradients into every MoE
+    router weight, including under `grad_checkpoint=True` and paired blocks."""
+    over = dict(
+        moe_seq_aux_loss_alpha=1e-4,
+        grad_checkpoint=grad_checkpoint,
+        block_mode=block_mode,
+    )
+    if block_mode == "paired":
+        over["moe_every"] = None
+    cfg = _cfg(**over)
+    torch.manual_seed(0)
+    model = CUDAMambaModel(cfg)
+    # Bias router logits slightly asymmetrically so f_i is non-uniform and dL/dW != 0
+    with torch.no_grad():
+        for b in model.moe_blocks():
+            b.router.weight.normal_(mean=0.0, std=0.5)
+
+    rng = np.random.default_rng(7)
+    tokens = rng.integers(0, cfg.vocab_size, size=(2, cfg.seq_len))
+    model.zero_grad(set_to_none=True)
+    _ = model.forward(tokens)
+    aux = model.pop_moe_seq_aux_loss()
+    assert aux is not None
+    assert model.pop_moe_seq_aux_loss() is None  # cleared on pop
+    assert float(aux.detach()) >= 1e-4 - 1e-7
+
+    aux.backward()
+    for b in model.moe_blocks():
+        g = b.router.weight.grad
+        assert g is not None
+        assert torch.isfinite(g).all()
+        assert float(g.abs().sum()) > 0.0
+
+
+def test_cuda_seq_aux_loss_alpha_zero_byte_identical_and_train_step_integration():
+    """`alpha=0.0` adds zero aux loss (byte-identical to baseline); `alpha=1e-4` adds
+    `moe_seq_aux_loss` in both `make_train_step` and `make_sft_train_step`."""
+    rng = np.random.default_rng(3)
+    tokens = rng.integers(0, 32, size=(2, 17))
+    mb_pre = [(tokens[:, :-1], tokens[:, 1:])]
+    mask = np.ones((2, 16), dtype=np.float32)
+    mb_sft = [(tokens[:, :-1], tokens[:, 1:], mask)]
+
+    # alpha=0.0 vs default (no aux loss) -> identical loss & params
+    torch.manual_seed(0)
+    m_def = CUDAMambaModel(_cfg())
+    opt_def = torch.optim.AdamW(m_def.parameters(), lr=1e-3)
+    out_def = make_train_step(m_def, opt_def)(m_def, mb_pre, 1e-3)
+
+    torch.manual_seed(0)
+    m_zero = CUDAMambaModel(_cfg(moe_seq_aux_loss_alpha=0.0))
+    opt_zero = torch.optim.AdamW(m_zero.parameters(), lr=1e-3)
+    out_zero = make_train_step(m_zero, opt_zero)(m_zero, mb_pre, 1e-3)
+
+    assert "moe_seq_aux_loss" not in out_zero
+    assert m_zero.pop_moe_seq_aux_loss() is None
+    assert out_zero["loss"] == out_def["loss"]
+
+    # alpha=1e-4 in pretrain + SFT train steps
+    torch.manual_seed(0)
+    m_aux = CUDAMambaModel(_cfg(moe_seq_aux_loss_alpha=1e-4, grad_checkpoint=True))
+    opt_aux = torch.optim.AdamW(m_aux.parameters(), lr=1e-3)
+    out_aux = make_train_step(m_aux, opt_aux)(m_aux, mb_pre, 1e-3)
+    assert "moe_seq_aux_loss" in out_aux
+    assert out_aux["moe_seq_aux_loss"] > 0.0
+
+    torch.manual_seed(0)
+    m_sft = CUDAMambaModel(_cfg(moe_seq_aux_loss_alpha=1e-4, grad_checkpoint=True))
+    opt_sft = torch.optim.AdamW(m_sft.parameters(), lr=1e-3)
+    out_sft = make_sft_train_step(m_sft, opt_sft)(m_sft, mb_sft, 1e-3)
+    assert "moe_seq_aux_loss" in out_sft
+    assert out_sft["moe_seq_aux_loss"] > 0.0
+
+
+@pytest.mark.parametrize("grad_checkpoint", [False, True])
+@pytest.mark.parametrize("block_mode", ["sequential", "paired"])
+def test_cuda_seq_aux_loss_invokes_module_forward_hooks(grad_checkpoint, block_mode):
+    """Sequence-wise aux loss routes through `nn.Module.__call__` so FSDP2 unshard/reshard
+    pre-forward hooks fire on every MoEBlock (and PairedBlock) under both plain and
+    checkpointed execution."""
+    over = dict(
+        moe_seq_aux_loss_alpha=1e-4,
+        grad_checkpoint=grad_checkpoint,
+        block_mode=block_mode,
+    )
+    if block_mode == "paired":
+        over["moe_every"] = None
+    cfg = _cfg(**over)
+    torch.manual_seed(0)
+    model = CUDAMambaModel(cfg)
+
+    moe_hook_calls: list[int] = []
+    handles = [
+        b.register_forward_pre_hook(lambda mod, inp, idx=i: moe_hook_calls.append(idx))
+        for i, b in enumerate(model.moe_blocks())
+    ]
+    try:
+        rng = np.random.default_rng(11)
+        tokens = rng.integers(0, cfg.vocab_size, size=(2, cfg.seq_len))
+        _ = model.forward(tokens)
+        aux = model.pop_moe_seq_aux_loss()
+        assert aux is not None
+        assert moe_hook_calls == list(range(len(model.moe_blocks())))
+    finally:
+        for h in handles:
+            h.remove()
+
+
+def test_cuda_seq_aux_loss_zero_batch_is_finite_zero():
+    """Zero-batch input `(B=0, T>0)` returns finite 0.0 aux loss rather than NaN."""
+    cfg = _cfg(moe_seq_aux_loss_alpha=1e-4)
+    torch.manual_seed(0)
+    block = MoEBlock(cfg, "cpu")
+    x = torch.empty(0, cfg.seq_len, cfg.d_model)
+    with torch.no_grad():
+        _, aux = block.forward_with_aux(x)
+    assert torch.isfinite(aux).all()
+    assert float(aux) == 0.0

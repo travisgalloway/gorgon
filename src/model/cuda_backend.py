@@ -1910,13 +1910,14 @@ class MoEBlock(nn.Module):
         combined = torch.sum(_f32(out_dispatch) * flat_gate.unsqueeze(-1), dim=1)
         return combined.reshape(*lead_shape, D)
 
-    def _moe(self, xn: Array) -> Array:
+    def _moe(self, xn: Array, *, return_aux: bool = False):
         cd = _DTYPES[self.config.precision]
         E, k = self.config.n_experts, self.config.top_k
         # #488 FP32 router projection guard: promote both activations and router weights
         # to fp32 BEFORE the linear matmul regardless of `config.precision` (bf16/fp16).
         logits = F.linear(_f32(xn), _f32(self.router.weight))  # (..., E) — strictly fp32
         probs = F.softmax(logits, dim=-1)                    # UNBIASED — always the gate weight
+        seq_aux: Optional[Array] = None
 
         if self._count_loads:
             # #217 — see mlx_backend.MoEBlock._moe for the full rationale (outside the
@@ -1970,6 +1971,24 @@ class MoEBlock(nn.Module):
                     topk_ids.reshape(-1), minlength=E).to(self._load_counts.dtype)
                 self._load_counts += counts
 
+            if return_aux:
+                alpha = float(getattr(self.config, "moe_seq_aux_loss_alpha", 0.0))
+                if alpha > 0.0:
+                    with torch.no_grad():
+                        aux_mask = torch.zeros(probs.shape, dtype=torch.float32, device=probs.device)
+                        aux_mask.scatter_(-1, topk_ids, 1.0)
+                    p_3d = probs.unsqueeze(0) if probs.ndim == 2 else probs
+                    m_3d = aux_mask.unsqueeze(0) if aux_mask.ndim == 2 else aux_mask
+                    T = p_3d.shape[1]
+                    if p_3d.shape[0] > 0 and T > 0:
+                        f_i = (E / float(k * T)) * m_3d.sum(dim=1)
+                        p_i = p_3d.mean(dim=1)
+                        seq_aux = alpha * (f_i * p_i).sum(dim=-1).mean()
+                    else:
+                        seq_aux = torch.zeros((), dtype=torch.float32, device=probs.device)
+                else:
+                    seq_aux = torch.zeros((), dtype=torch.float32, device=probs.device)
+
             with self._fp8_ctx():                          # expert GEMMs only (#214/#240)
                 if self._use_gather:
                     gate_kept = torch.gather(probs, -1, topk_ids)
@@ -1991,6 +2010,8 @@ class MoEBlock(nn.Module):
                     gate = gate / denom   # renormalize the kept gates
                     y = self._moe_dense(xn, cd, gate)
         else:
+            if return_aux:
+                seq_aux = torch.zeros((), dtype=torch.float32, device=probs.device)
             with self._fp8_ctx():
                 y = self._moe_dense(xn, cd, probs)            # softmax already sums to 1
 
@@ -1999,11 +2020,21 @@ class MoEBlock(nn.Module):
             # form). Guarded so n_shared_experts=0 takes the exact pre-#214 path.
             with self._fp8_ctx():
                 y = y + sum(_f32(se(xn, cd)) for se in self.shared_experts)
-        return _cast(y, cd)
+        out = _cast(y, cd)
+        if return_aux:
+            return out, seq_aux
+        return out
 
     @_dynamo_disable
-    def forward(self, x: Array, seg_ids: Array = None) -> Array:
+    def forward(self, x: Array, seg_ids: Array = None,
+                return_aux: bool = False) -> "Array | Tuple[Array, Array]":
+        if return_aux:
+            y, aux = self._moe(self.norm(x), return_aux=True)
+            return x + y, aux
         return x + self._moe(self.norm(x))                   # pointwise: seg_ids irrelevant
+
+    def forward_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+        return self(x, seg_ids, True)
 
     forward_seq = forward
 
@@ -2030,9 +2061,15 @@ class PairedBlock(nn.Module):
         self.mixer = mixer
         self.moe = moe
 
-    def forward(self, x: Array, seg_ids: Array = None) -> Array:
+    def forward(self, x: Array, seg_ids: Array = None,
+                return_aux: bool = False) -> "Array | Tuple[Array, Array]":
         h = self.mixer(x, seg_ids) if seg_ids is not None else self.mixer(x)
+        if return_aux:
+            return self.moe(h, seg_ids, True)
         return self.moe(h, seg_ids) if seg_ids is not None else self.moe(h)
+
+    def forward_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+        return self(x, seg_ids, True)
 
     forward_seq = forward
 
@@ -2540,6 +2577,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 layer_idx: e_idx for e_idx, layer_idx in enumerate(config.engram_layers)
             }
         self._state = None
+        self._last_seq_aux_loss: Optional[Array] = None
         self.to(self._device)
         if self._device.type == "cuda":
             torch.set_float32_matmul_precision("high")
@@ -2662,6 +2700,25 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return layer(h)
         return layer(h, seg_ids)
 
+    def _layer_forward_with_aux(self, layer: "MoEBlock | PairedBlock", h: Array,
+                                seg_ids: Array = None) -> Tuple[Array, Array]:
+        """Checkpoint-safe forward returning `(h, seq_aux_loss)` for MoE/Paired layers (#491)."""
+        if self.config.grad_checkpoint and torch.is_grad_enabled():
+            if self.config.fp8_experts and fp8_status() and isinstance(layer, PairedBlock):
+                import transformer_engine.pytorch as te
+                if seg_ids is None:
+                    h = _checkpoint(layer.mixer, h, use_reentrant=False)
+                else:
+                    h = _checkpoint(layer.mixer, h, seg_ids, use_reentrant=False)
+                with layer.moe._fp8_ctx():
+                    return te.checkpoint(layer.moe, h, seg_ids, True)
+            if self.config.fp8_experts and fp8_status() and isinstance(layer, MoEBlock):
+                import transformer_engine.pytorch as te
+                with layer._fp8_ctx():
+                    return te.checkpoint(layer, h, seg_ids, True)
+            return _checkpoint(layer, h, seg_ids, True, use_reentrant=False)
+        return layer(h, seg_ids, True)
+
     def _engram_indices_seq(self, ids: Array, seg: Array = None) -> Array:
         """Compute boundary-safe uint64 multi-head hash indices `(n_tables, B, L)` in int64."""
         B_, L = ids.shape
@@ -2720,22 +2777,43 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         return block(h, indices, seg_ids)
 
     def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
-        if not self._use_engram:
-            for layer in self.layers:
+        want_aux = (
+            float(getattr(self.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0
+            and torch.is_grad_enabled()
+        )
+        if not want_aux:
+            self._last_seq_aux_loss = None
+            if not self._use_engram:
+                for layer in self.layers:
+                    h = self._layer_forward(layer, h, seg)
+                return h
+            engram_indices = self._engram_indices_seq(ids, seg)
+            for i, layer in enumerate(self.layers):
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices, seg)
                 h = self._layer_forward(layer, h, seg)
             return h
-        engram_indices = self._engram_indices_seq(ids, seg)
+
+        aux_losses: list[Array] = []
+        engram_indices = self._engram_indices_seq(ids, seg) if self._use_engram else None
         for i, layer in enumerate(self.layers):
-            e_idx = self._engram_layer_map.get(i)
-            if e_idx is not None:
-                h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices, seg)
-            h = self._layer_forward(layer, h, seg)
+            if engram_indices is not None:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices, seg)
+            if isinstance(layer, (MoEBlock, PairedBlock)):
+                h, aux = self._layer_forward_with_aux(layer, h, seg)
+                aux_losses.append(aux)
+            else:
+                h = self._layer_forward(layer, h, seg)
+        self._last_seq_aux_loss = torch.stack(aux_losses).mean() if aux_losses else None
         return h
 
     def _forward_compute(self, h: Array, seg: Array = None, ids: Array = None) -> Array:
         """Pure-tensor forward (layer loop + final norm + head) — the region torch.compile
         wraps (#145). Split out of `forward` so the numpy->tensor boundary stays eager."""
-        if self._use_engram:
+        if self._use_engram or float(getattr(self.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             h = self._run_layers(ids, h, seg)
         else:
             for layer in self.layers:
@@ -3075,6 +3153,13 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         contract. This is the ONLY pop the train step performs; `pop_moe_load()` must
         not also be called for the same step."""
         return [block.pop_routing_stats() for block in self.moe_blocks()]
+
+    def pop_moe_seq_aux_loss(self) -> Optional[Array]:
+        """Return and clear the differentiable sequence-wise MoE balance loss from the
+        most recent forward pass (#491), or `None` when inactive."""
+        aux = self._last_seq_aux_loss
+        self._last_seq_aux_loss = None
+        return aux
 
     def set_moe_routing_record(self, flag: bool) -> None:
         """Enable/disable rollout top_k routing recording on every MoE block (#488 R3)."""

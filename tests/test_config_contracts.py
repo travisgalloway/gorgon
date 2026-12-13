@@ -94,7 +94,7 @@ def valid_mamba_configs(draw) -> MambaConfig:
     top_k = 2
     n_shared_experts = 0
     moe_balance_rate = None
-    moe_balance_mode = draw(st.sampled_from(["sign", "quantile", "pid"]))
+    moe_balance_mode = draw(st.sampled_from(["sign", "quantile", "pid", "id"]))
 
     if block_mode == "paired":
         n_experts = draw(st.sampled_from([1, 2, 4, 8]))

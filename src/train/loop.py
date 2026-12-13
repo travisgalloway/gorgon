@@ -160,6 +160,7 @@ def train(
         stream.seek_step(start_step)
 
     tokens_seen = curriculum.tokens_before(start_step)
+    total_tokens = curriculum.tokens_before(cfg.total_steps)
     t0 = time.perf_counter()
     tokens_since_log = 0
     last_stage = None
@@ -179,9 +180,18 @@ def train(
                  "tokens_per_step": stage.tokens_per_step(cfg.grad_accum)})
         last_stage = stage.index
 
-        if balancer is not None and cfg.freeze_router_bias_at_decay:
-            phase = schedule.phase_at(step) if hasattr(schedule, "phase_at") else None
-            balancer.frozen = (cfg.lr_schedule == "wsd" and phase == "decay")
+        if balancer is not None:
+            if cfg.freeze_router_bias_at_decay:
+                phase = schedule.phase_at(step) if hasattr(schedule, "phase_at") else None
+                balancer.frozen = (cfg.lr_schedule == "wsd" and phase == "decay")
+            set_progress = getattr(balancer, "set_progress", None)
+            if set_progress is not None:
+                progress = (
+                    tokens_seen / total_tokens
+                    if total_tokens > 0
+                    else step / max(cfg.total_steps, 1)
+                )
+                set_progress(progress)
 
         micro = list(islice(stream, cfg.grad_accum))
         if not micro:

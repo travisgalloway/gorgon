@@ -295,6 +295,7 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     non-distributed runs.
     """
     params = list(model.parameters())
+    step_seq_aux: list[torch.Tensor] = []
 
     def _loss(mb) -> torch.Tensor:
         inputs, targets = mb
@@ -310,19 +311,36 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 t_k = targets_t[:, k:].reshape(-1)
                 ce_k = F.cross_entropy(aux_logit.reshape(-1, V).float(), t_k, reduction="mean")
                 mtp_loss = mtp_loss + ce_k
-            return ce_next + float(model.config.mtp_loss_weight) * mtp_loss
+            loss = ce_next + float(model.config.mtp_loss_weight) * mtp_loss
         else:
             logits = model.forward(inputs)                       # (B, L, V)
             V = logits.shape[-1]
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
                                 device=logits.device).reshape(-1)
             # Cross-entropy in fp32 (wide-vocab softmax stability).
-            return F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
+            loss = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
+        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            aux = pop_aux() if pop_aux is not None else None
+            if aux is not None:
+                step_seq_aux.append(aux.detach())
+                loss = loss + aux
+        return loss
 
     def train_step(model, micro_batches, lr: float) -> dict:
-        return _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                    grad_clip, scaler, balancer, load_reduce,
-                                    ep_group=ep_group)
+        step_seq_aux.clear()
+        try:
+            out = _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
+                                       grad_clip, scaler, balancer, load_reduce,
+                                       ep_group=ep_group)
+            if step_seq_aux and not out.get("skipped", False):
+                out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
+            return out
+        finally:
+            step_seq_aux.clear()
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            if pop_aux is not None:
+                pop_aux()
 
     return train_step
 
@@ -345,6 +363,7 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
     `balancer` (#213/#214) and `load_reduce` (#271) as in `make_train_step`.
     """
     params = list(model.parameters())
+    step_seq_aux: list[torch.Tensor] = []
 
     def _loss(mb) -> torch.Tensor:
         inputs, targets, mask = mb
@@ -379,7 +398,7 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 ce_k = F.cross_entropy(aux_logit.reshape(-1, V).float(), t_k, reduction="none")
                 loss_k = (ce_k * m_k).sum() / torch.clamp(m_k.sum(), min=1.0)
                 mtp_loss = mtp_loss + loss_k
-            return loss_next + float(model.config.mtp_loss_weight) * mtp_loss
+            loss = loss_next + float(model.config.mtp_loss_weight) * mtp_loss
         else:
             logits = model.forward(inputs)                       # (B, L, V)
             V = logits.shape[-1]
@@ -387,12 +406,29 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long, device=device).reshape(-1)
             ce = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="none")   # (B*L,)
             m = torch.as_tensor(np.asarray(mask), dtype=torch.float32, device=device).reshape(-1)
-            return (ce * m).sum() / torch.clamp(m.sum(), min=1.0)    # response-token mean
+            loss = (ce * m).sum() / torch.clamp(m.sum(), min=1.0)    # response-token mean
+        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            aux = pop_aux() if pop_aux is not None else None
+            if aux is not None:
+                step_seq_aux.append(aux.detach())
+                loss = loss + aux
+        return loss
 
     def train_step(model, micro_batches, lr: float) -> dict:
-        return _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                    grad_clip, scaler, balancer, load_reduce,
-                                    ep_group=ep_group)
+        step_seq_aux.clear()
+        try:
+            out = _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
+                                       grad_clip, scaler, balancer, load_reduce,
+                                       ep_group=ep_group)
+            if step_seq_aux and not out.get("skipped", False):
+                out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
+            return out
+        finally:
+            step_seq_aux.clear()
+            pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
+            if pop_aux is not None:
+                pop_aux()
 
     return train_step
 

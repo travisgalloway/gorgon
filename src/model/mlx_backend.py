@@ -1494,13 +1494,14 @@ class MoEBlock(nn.Module):
         combined = mx.sum(_f32(out_dispatch) * flat_gate[..., None], axis=1)
         return combined.reshape(*lead_shape, D)
 
-    def _moe(self, xn: Array) -> Array:
+    def _moe(self, xn: Array, *, return_aux: bool = False):
         cd = _DTYPES[self.config.precision]
         E, k = self.config.n_experts, self.config.top_k
         # #488 FP32 router projection guard: promote both activations and router weights
         # to fp32 BEFORE the linear matmul regardless of `config.precision` (bf16/fp16).
         logits = _f32(xn) @ _f32(self.router.weight).T       # (..., E) — strictly fp32
         probs = mx.softmax(logits, axis=-1)                  # UNBIASED — always the gate weight
+        seq_aux: Optional[Array] = None
         if self._count_loads:
             # #217: mean per-token entropy of the UNBIASED gate distribution, the
             # specialization signal. Deliberately OUTSIDE the `k < E` guard below:
@@ -1529,7 +1530,7 @@ class MoEBlock(nn.Module):
                         f"does not match expected {expected_shape}"
                     )
                 topk_ids = mx.stop_gradient(self._replay_topk_ids)
-                if self._count_loads or not self._use_gather:
+                if self._count_loads or not self._use_gather or return_aux:
                     mask = mx.any(
                         topk_ids[..., None] == mx.arange(E, dtype=topk_ids.dtype), axis=-2
                     )
@@ -1561,6 +1562,22 @@ class MoEBlock(nn.Module):
                 axes = tuple(range(mask.ndim - 1))
                 self._load_counts = self._load_counts + mx.stop_gradient(
                     mx.sum(mask.astype(mx.float32), axis=axes))
+            if return_aux:
+                alpha = float(getattr(self.config, "moe_seq_aux_loss_alpha", 0.0))
+                if alpha > 0.0:
+                    p_3d = probs[None, :, :] if probs.ndim == 2 else probs
+                    m_3d = mx.stop_gradient(mask.astype(mx.float32))
+                    if m_3d.ndim == 2:
+                        m_3d = m_3d[None, :, :]
+                    T = p_3d.shape[1]
+                    if p_3d.shape[0] > 0 and T > 0:
+                        f_i = (E / float(k * T)) * mx.sum(m_3d, axis=1)
+                        p_i = mx.mean(p_3d, axis=1)
+                        seq_aux = alpha * mx.mean(mx.sum(f_i * p_i, axis=-1))
+                    else:
+                        seq_aux = mx.zeros((), dtype=mx.float32)
+                else:
+                    seq_aux = mx.zeros((), dtype=mx.float32)
             if self._use_gather:
                 flat_probs = probs.reshape(-1, E)
                 flat_ids = topk_ids.reshape(-1, k)
@@ -1578,6 +1595,8 @@ class MoEBlock(nn.Module):
                 gate = gate / denom   # renormalize the kept gates
                 y = self._moe_dense(xn, cd, gate)
         else:
+            if return_aux:
+                seq_aux = mx.zeros((), dtype=mx.float32)
             y = self._moe_dense(xn, cd, probs)            # softmax already sums to 1
         if self.shared_experts:
             # Additive, OUTSIDE the router softmax/top-k renormalization (DeepSeek-V2/V3
@@ -1585,10 +1604,17 @@ class MoEBlock(nn.Module):
             # `if` (never `sum()` an empty generator) so `n_shared_experts=0` takes the
             # exact same path as before #214 — byte-identical.
             y = y + sum(_f32(se(xn, cd)) for se in self.shared_experts)
-        return _cast(y, cd)
+        out = _cast(y, cd)
+        if return_aux:
+            return out, seq_aux
+        return out
 
     def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
         return x + self._moe(self.norm(x))                   # pointwise: seg_ids irrelevant
+
+    def forward_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+        y, aux = self._moe(self.norm(x), return_aux=True)
+        return x + y, aux
 
     def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
         # Stateless: emit the SAME placeholder pair `init_state` builds for a MoE layer,
@@ -1618,6 +1644,10 @@ class PairedBlock(nn.Module):
     def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
         h = self.mixer.forward_seq(x, seg_ids) if seg_ids is not None else self.mixer.forward_seq(x)
         return self.moe.forward_seq(h, seg_ids) if seg_ids is not None else self.moe.forward_seq(h)
+
+    def forward_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+        h = self.mixer.forward_seq(x, seg_ids) if seg_ids is not None else self.mixer.forward_seq(x)
+        return self.moe.forward_with_aux(h, seg_ids) if seg_ids is not None else self.moe.forward_with_aux(h)
 
     def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
         h, mixer_state = self.mixer.forward_prefill(x, seg_ids)
@@ -2106,15 +2136,37 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 layer_idx: e_idx for e_idx, layer_idx in enumerate(config.engram_layers)
             }
         self._state = None
+        self._last_seq_aux_loss: Optional[Array] = None
+        self._use_seq_aux = float(getattr(config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0
+        self._layer_has_aux = [
+            self._use_seq_aux and isinstance(l, (MoEBlock, PairedBlock))
+            for l in self.layers
+        ]
         # Gradient checkpointing: recompute each layer's forward in the backward pass
         # instead of retaining its activations. Essential at poc scale — without it the
         # 24-layer backward exceeds 32GB and swaps. `step` (inference) is unaffected.
         if config.grad_checkpoint:
             self._layer_fns = [_checkpoint(l, l.forward_seq) for l in self.layers]
+            self._layer_aux_fns = (
+                [
+                    _checkpoint(l, l.forward_with_aux) if has_aux else fn
+                    for l, has_aux, fn in zip(self.layers, self._layer_has_aux, self._layer_fns)
+                ]
+                if self._use_seq_aux
+                else None
+            )
             if self._use_engram:
                 self._engram_fns = [_checkpoint(b, b.forward_seq) for b in self.engram_blocks]
         else:
             self._layer_fns = [l.forward_seq for l in self.layers]
+            self._layer_aux_fns = (
+                [
+                    l.forward_with_aux if has_aux else fn
+                    for l, has_aux, fn in zip(self.layers, self._layer_has_aux, self._layer_fns)
+                ]
+                if self._use_seq_aux
+                else None
+            )
             if self._use_engram:
                 self._engram_fns = [b.forward_seq for b in self.engram_blocks]
 
@@ -2171,21 +2223,39 @@ class MLXMambaModel(ModelInterface, nn.Module):
         return (stacked % self._engram_prime).astype(mx.int32), window[:, 1:]
 
     def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
-        if not self._use_engram:
-            if seg is None:
-                for layer_fn in self._layer_fns:
-                    h = layer_fn(h)
-            else:
-                for layer_fn in self._layer_fns:
-                    h = layer_fn(h, seg)
+        if not self._use_seq_aux:
+            self._last_seq_aux_loss = None
+            if not self._use_engram:
+                if seg is None:
+                    for layer_fn in self._layer_fns:
+                        h = layer_fn(h)
+                else:
+                    for layer_fn in self._layer_fns:
+                        h = layer_fn(h, seg)
+                return h
+            engram_indices = self._engram_indices_seq(ids, seg)
+            for i, layer_fn in enumerate(self._layer_fns):
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    efn = self._engram_fns[e_idx]
+                    h = efn(h, engram_indices) if seg is None else efn(h, engram_indices, seg)
+                h = layer_fn(h) if seg is None else layer_fn(h, seg)
             return h
-        engram_indices = self._engram_indices_seq(ids, seg)
-        for i, layer_fn in enumerate(self._layer_fns):
-            e_idx = self._engram_layer_map.get(i)
-            if e_idx is not None:
-                efn = self._engram_fns[e_idx]
-                h = efn(h, engram_indices) if seg is None else efn(h, engram_indices, seg)
-            h = layer_fn(h) if seg is None else layer_fn(h, seg)
+
+        aux_losses: list[Array] = []
+        engram_indices = self._engram_indices_seq(ids, seg) if self._use_engram else None
+        for i, (layer_fn, has_aux) in enumerate(zip(self._layer_aux_fns, self._layer_has_aux)):
+            if engram_indices is not None:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    efn = self._engram_fns[e_idx]
+                    h = efn(h, engram_indices) if seg is None else efn(h, engram_indices, seg)
+            if has_aux:
+                h, aux = layer_fn(h) if seg is None else layer_fn(h, seg)
+                aux_losses.append(aux)
+            else:
+                h = layer_fn(h) if seg is None else layer_fn(h, seg)
+        self._last_seq_aux_loss = mx.mean(mx.stack(aux_losses)) if aux_losses else None
         return h
 
     @staticmethod
@@ -2581,6 +2651,13 @@ class MLXMambaModel(ModelInterface, nn.Module):
         as well, so `pop_moe_load()` must not also be called for the same step.
         """
         return [block.pop_routing_stats() for block in self.moe_blocks()]
+
+    def pop_moe_seq_aux_loss(self) -> Optional[Array]:
+        """Return and clear the differentiable sequence-wise MoE balance loss from the
+        most recent forward pass (#491), or `None` when inactive."""
+        aux = self._last_seq_aux_loss
+        self._last_seq_aux_loss = None
+        return aux
 
     def set_moe_routing_record(self, flag: bool) -> None:
         """Enable/disable rollout top_k routing recording on every MoE block (#488 R3)."""

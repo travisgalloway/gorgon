@@ -183,12 +183,21 @@ class MambaConfig:
     # weights stay the unbiased softmax. See `src/train/moe_balance.py` (the portable
     # policy) and `MoEBlock._moe` (src/model/mlx_backend.py) for the mechanism.
     moe_balance_rate: Optional[float] = None
-    # Load-balancing update mode (#458): "sign" (default, byte-identical to #213),
-    # "quantile" (exact global-batch quantile margin, arXiv:2609.28053), or
-    # "pid" (proportional-integral-derivative damping, arXiv:2609.29053).
+    # Load-balancing update mode (#458, #491): "sign" (default, byte-identical to #213),
+    # "quantile" (exact global-batch quantile margin, arXiv:2609.28053),
+    # "pid" (proportional-integral-derivative damping), or
+    # "id" (ID Balancing: magnitude-aware integral + conditional derivative without
+    # oscillatory proportional jump, arXiv:2609.39137).
     moe_balance_mode: str = "sign"
     moe_balance_ki: float = 0.1
     moe_balance_kd: float = 0.05
+    # Late-stage gamma -> 0.0 bias-rate annealing fraction (#491): linearly decays the
+    # effective bias update rate to 0.0 over the final `moe_balance_anneal_frac` fraction
+    # of training tokens. 0.0 (default) = OFF; recommended 0.04 (3.5-5% window).
+    moe_balance_anneal_frac: float = 0.0
+    # Optional DeepSeek-V3 sequence-wise complementary balance loss weight (#491,
+    # arXiv:2412.19437). 0.0 (default) = OFF (pure Loss-Free Balancing); recommended 1e-4.
+    moe_seq_aux_loss_alpha: float = 0.0
     # Extra experts run on EVERY token (DeepSeek-V2/V3 form), additive to the routed
     # top_k combination: output = shared(x) + sum_{i in top_k}(gate_i * expert_i(x)),
     # OUTSIDE the router softmax/renormalization so the routed gates still sum to 1.
@@ -806,15 +815,25 @@ class MambaConfig:
                 raise ValueError(
                     f"moe_balance_rate={self.moe_balance_rate} must be > 0, or None (off)."
                 )
-        if self.moe_balance_mode not in ("sign", "quantile", "pid"):
+        if self.moe_balance_mode not in ("sign", "quantile", "pid", "id"):
             raise ValueError(
                 f"unknown moe_balance_mode {self.moe_balance_mode!r} "
-                "(expected one of 'sign', 'quantile', 'pid')"
+                "(expected one of 'sign', 'quantile', 'pid', 'id')"
             )
         if self.moe_balance_ki < 0.0:
             raise ValueError(f"moe_balance_ki={self.moe_balance_ki} must be >= 0.0")
         if self.moe_balance_kd < 0.0:
             raise ValueError(f"moe_balance_kd={self.moe_balance_kd} must be >= 0.0")
+        if not _is_finite_real(self.moe_balance_anneal_frac) or not (0.0 <= self.moe_balance_anneal_frac <= 1.0):
+            raise ValueError(
+                f"moe_balance_anneal_frac={self.moe_balance_anneal_frac!r} "
+                "must be a finite float in [0.0, 1.0]"
+            )
+        if not _is_finite_real(self.moe_seq_aux_loss_alpha) or self.moe_seq_aux_loss_alpha < 0.0:
+            raise ValueError(
+                f"moe_seq_aux_loss_alpha={self.moe_seq_aux_loss_alpha!r} "
+                "must be a finite float >= 0.0"
+            )
         if self.fp8_experts:
             # n_moe_layers==0 also catches moe_every=None (fp8 applies to expert GEMMs
             # only, so it needs an actual MoE model, not just moe_every set).
