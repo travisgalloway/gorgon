@@ -55,7 +55,7 @@ def test_wsd_cosine_decay_curve_and_validation():
 
     with pytest.raises(ValueError, match="decay_shape"):
         WSDSchedule(base_lr=1e-3, warmup_steps=10, total_steps=100, decay_steps=20,
-                    decay_shape="linear")
+                    decay_shape="exponential")
 
 
 def test_router_bias_freeze_during_wsd_decay(tmp_path):
