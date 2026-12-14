@@ -1,6 +1,6 @@
 # Rust Harness Foundation (`harness/`) — Developer & Integrator Workflows
 
-[← Usage Guide](../usage.md) | [Rust Agent & CLI Runbook](rust-agent-cli.md) | [Rust Tokenizer & Packer Runbook](rust-tokenizer-packer.md) | [Stateful Model Server Runbook](stateful-model-server.md) | [Design Spec](../design/20-cross-platform-harness.md) | [Feature Matrix](../feature-matrix.md) | [Test Plan](../test-plan.md)
+[← Usage Guide](../usage.md) | [Rust Agent & CLI Runbook](rust-agent-cli.md) | [Rust Tokenizer & Packer Runbook](rust-tokenizer-packer.md) | [Stateful Model Server Runbook](stateful-model-server.md) | [Formal Verification Runbook](formal-verification.md) | [Design Spec](../design/20-cross-platform-harness.md) | [Feature Matrix](../feature-matrix.md) | [Test Plan](../test-plan.md)
 
 This guide documents developer and integrator workflows for Gorgon's cross-platform Rust workspace (`harness/`), which runs identically on **Linux**, **macOS**, and **Windows** with `#![forbid(unsafe_code)]` enforced workspace-wide (`harness/Cargo.toml`).
 
@@ -72,6 +72,7 @@ cargo test -p monica-client tool_call::tests
 ### Expected outcome
 - Default `cargo test --workspace` compiles **without** `wasmtime` / `wasmtime-wasi` and verifies that `WasiSandboxRunner::new()` returns `Err(ToolError::FeatureDisabled("wasi"))`.
 - `cargo test -p monica-tools --features wasi` compiles `wasmtime` + `wasmtime-wasi`, executes a real WASI Preview 1 module capturing stdout/stderr and fuel usage, and verifies infinite-loop termination via `ToolError::SandboxTimeout`.
+- For running bounded Kani model-checking proofs (`cargo kani -p monica-tools` / `monica-client`) and Quint/Apalache stateful-protocol verification, see the [Formal Verification Runbook](formal-verification.md).
 
 ---
 

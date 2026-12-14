@@ -223,6 +223,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | CONF-6 | A person can prove backward Jacobian causality, cross-doc backward isolation, `grad_checkpoint` `p.grad` exactness, and CUDA↔MLX backward parity | done | done | done | n/a | Shipped | #481 | design/23 |
 | CONF-7 | A person can prove Stage 2 step-0 init health, CUDA `dt_bias` timescales, overfit-one-batch convergence across all active toggles, and μP width-sweep / Wortsman LR-sensitivity telemetry | done | done | done | n/a | Shipped | #483 | design/23 |
 | CONF-8 | A person can benchmark `mamba2` vs Option C `gdn2` on Parity/ModArith/$S_5$ state-tracking with length extrapolation, audit $1\times \to 16\times$ recurrent state norms $\|S_t\|_F$, and verify fp64-referenced scalar stability (`dt_bias`, hardened GDN-2 `_safe_l2_norm`, `RMSNorm`) | done | done | done | n/a | Shipped | #484 | design/22, design/23 |
+| CONF-9 | A person can formally verify the stateful HTTP/SSE serving protocol (`snapshot`/`rewind` non-aliasing across SSM/KV/Engram/GDN-2 slots, LRU eviction, turn-boundary restoration) in Quint/Apalache with ITF trace replay against `src/serve/server.py`, and run bounded Kani proofs (`cargo kani`) on `harness/` path, SSE, `RewindTree`, and `<tool_call>` guards | done | n/a | n/a | n/a | Shipped | #485 | design/20, design/23 |
 
 ## Operations
 

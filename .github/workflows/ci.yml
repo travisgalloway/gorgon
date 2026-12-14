@@ -184,3 +184,95 @@ jobs:
       - name: Test optional WASI sandbox feature
         working-directory: harness
         run: cargo test -p monica-tools --features wasi
+
+  # ── Job 5: Formal verification (Quint/Apalache + ITF replay + Kani) (#485) ─
+  # Runs on ubuntu-latest with zero `if:` guards:
+  #   1. Quint typecheck, deterministic unit tests, randomized simulation
+  #      (`quint run` emitting a fresh live ITF trace), and Apalache bounded
+  #      model checking (`quint verify`) for `harness/specs/stateful_serving.qnt`.
+  #   2. Python Quint ITF trace replay (`tests/test_quint_trace_replay.py`)
+  #      against `src/serve/server.py` (checked-in fixtures + live ITF trace).
+  #   3. Bounded Kani model checking (`cargo kani`) for `monica-tools` (path/prefix
+  #      containment guards) and `monica-client` (SSE, RewindTree, tool_call framing).
+  formal-verification:
+    name: formal-verification (Quint + Kani)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: harness -> target
+      - name: Cache Quint / Apalache
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-apalache-${{ runner.os }}-v1
+      - name: Install Quint & pre-fetch Rust evaluator
+        run: |
+          npm install -g @informalsystems/quint
+          # Quint's Rust evaluator bootstrap calls api.github.com unauthenticated,
+          # which hits shared runner rate limits on cache miss. Pre-fetch the
+          # release tarball directly from github.com into ~/.quint so Quint finds
+          # it locally without touching api.github.com.
+          NPM_ROOT="$(npm root -g)"
+          EVAL_VER="$(node -e "console.log(require(process.argv[1]).QUINT_EVALUATOR_VERSION)" "$NPM_ROOT/@informalsystems/quint/dist/src/rust/binaryManager.js")"
+          EVAL_DIR="$HOME/.quint/rust-evaluator-${EVAL_VER}"
+          if [ ! -x "$EVAL_DIR/quint_evaluator" ]; then
+            mkdir -p "$EVAL_DIR"
+            curl -fsSL "https://github.com/quint-co/quint/releases/download/evaluator/${EVAL_VER}/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz" \
+              | tar -xz -C "$EVAL_DIR"
+            chmod +x "$EVAL_DIR/quint_evaluator"
+          fi
+      - name: Quint typecheck, tests, simulation & live ITF trace
+        run: |
+          quint typecheck harness/specs/stateful_serving.qnt
+          quint test harness/specs/stateful_serving.qnt
+          quint run --max-samples=200 --max-steps=20 --invariant=allInvariants \
+            --out-itf="$RUNNER_TEMP/live_trace.itf.json" \
+            harness/specs/stateful_serving.qnt
+      - name: Apalache bounded model checking (quint verify)
+        run: |
+          quint verify --max-steps=4 --invariant=allInvariants \
+            harness/specs/stateful_serving.qnt
+      - name: Install Python portable test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,data]"
+      - name: Replay Quint ITF traces against src/serve/server.py
+        env:
+          GORGON_QUINT_LIVE_ITF: ${{ runner.temp }}/live_trace.itf.json
+        run: pytest -q -rs tests/test_quint_trace_replay.py
+      - name: Cache Kani verifier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-verifier-${{ runner.os }}-v1
+      - name: Install & setup Kani
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+          fi
+          cargo kani setup
+      - name: Run Kani proofs (monica-tools)
+        working-directory: harness
+        run: cargo kani -p monica-tools
+      - name: Run Kani proofs (monica-client)
+        working-directory: harness
+        run: cargo kani -p monica-client

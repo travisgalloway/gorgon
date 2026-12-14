@@ -122,30 +122,29 @@ impl IncrementalToolCallParser {
                     }
                     break;
                 }
-            } else if let Some(idx) = find_close_tag_outside_json_string(&self.buffer) {
-                if idx > self.max_tool_call_bytes {
-                    self.buffer.drain(..idx + CLOSE_TAG.len());
-                    self.in_tool_call = false;
-                    return Err(ClientError::ToolCallParse(format!(
-                        "<tool_call> payload exceeded maximum size of {} bytes",
-                        self.max_tool_call_bytes
-                    )));
-                }
-                let raw_json = self.buffer[..idx].trim().to_string();
-                self.buffer.drain(..idx + CLOSE_TAG.len());
-                self.in_tool_call = false;
-                let call = parse_tool_call_json(&raw_json)?;
-                events.push(ToolStreamEvent::ToolCall(call));
             } else {
-                if self.buffer.len() > self.max_tool_call_bytes {
-                    self.buffer.clear();
-                    self.in_tool_call = false;
-                    return Err(ClientError::ToolCallParse(format!(
-                        "<tool_call> payload exceeded maximum size of {} bytes",
-                        self.max_tool_call_bytes
-                    )));
+                match step_in_tool_call_bytes(self.buffer.as_bytes(), self.max_tool_call_bytes) {
+                    ToolCallBufferStep::Complete { close_idx } => {
+                        let raw_json = self.buffer[..close_idx].trim().to_string();
+                        self.buffer.drain(..close_idx + CLOSE_TAG.len());
+                        self.in_tool_call = false;
+                        let call = parse_tool_call_json(&raw_json)?;
+                        events.push(ToolStreamEvent::ToolCall(call));
+                    }
+                    ToolCallBufferStep::ExceededCap { close_end } => {
+                        if let Some(end) = close_end {
+                            self.buffer.drain(..end);
+                        } else {
+                            self.buffer.clear();
+                        }
+                        self.in_tool_call = false;
+                        return Err(ClientError::ToolCallParse(format!(
+                            "<tool_call> payload exceeded maximum size of {} bytes",
+                            self.max_tool_call_bytes
+                        )));
+                    }
+                    ToolCallBufferStep::NeedMore => break,
                 }
-                break;
             }
         }
 
@@ -185,36 +184,74 @@ pub fn parse_tool_calls(text: &str) -> Result<(String, Vec<ToolCall>), ClientErr
 }
 
 fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
-    let max_check = buf.len().min(tag.len().saturating_sub(1));
+    partial_tag_suffix_len_bytes(buf.as_bytes(), tag.as_bytes())
+}
+
+fn partial_tag_suffix_len_bytes(bytes: &[u8], tag: &[u8]) -> usize {
+    let max_check = bytes.len().min(tag.len().saturating_sub(1));
     for len in (1..=max_check).rev() {
-        if buf.is_char_boundary(buf.len() - len) && tag.starts_with(&buf[buf.len() - len..]) {
+        let start = bytes.len() - len;
+        if bytes[start..] == tag[..len] {
             return len;
         }
     }
     0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolCallBufferStep {
+    Complete { close_idx: usize },
+    ExceededCap { close_end: Option<usize> },
+    NeedMore,
+}
+
+fn step_in_tool_call_bytes(bytes: &[u8], max_bytes: usize) -> ToolCallBufferStep {
+    if let Some(idx) = find_close_tag_outside_json_string_bytes(bytes) {
+        if idx > max_bytes {
+            ToolCallBufferStep::ExceededCap {
+                close_end: Some(idx + CLOSE_TAG.len()),
+            }
+        } else {
+            ToolCallBufferStep::Complete { close_idx: idx }
+        }
+    } else if bytes.len() > max_bytes {
+        ToolCallBufferStep::ExceededCap { close_end: None }
+    } else {
+        ToolCallBufferStep::NeedMore
+    }
+}
+
 /// Finds the byte index of `</tool_call>` that appears outside any JSON string literal,
 /// respecting backslash escapes (`\"`, `\\`) so tool arguments containing `</tool_call>`
 /// do not prematurely terminate the block.
-fn find_close_tag_outside_json_string(buf: &str) -> Option<usize> {
+fn find_close_tag_outside_json_string_bytes(bytes: &[u8]) -> Option<usize> {
+    // `"`, `\`, and `<` are single-byte ASCII (`< 0x80`), which never appear inside
+    // multi-byte UTF-8 sequences, so scanning bytes is equivalent to `char_indices()`
+    // and guarantees every returned index is a UTF-8 char boundary.
+    let close_bytes = CLOSE_TAG.as_bytes();
     let mut in_string = false;
     let mut escaped = false;
+    let mut idx = 0;
 
-    for (idx, ch) in buf.char_indices() {
+    while idx < bytes.len() {
+        let b = bytes[idx];
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
-        } else if ch == '"' {
+        } else if b == b'"' {
             in_string = true;
-        } else if ch == '<' && buf[idx..].starts_with(CLOSE_TAG) {
+        } else if b == b'<'
+            && idx + close_bytes.len() <= bytes.len()
+            && &bytes[idx..idx + close_bytes.len()] == close_bytes
+        {
             return Some(idx);
         }
+        idx += 1;
     }
     None
 }
@@ -661,5 +698,105 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, ToolStreamEvent::ToolCall(c) if c.name == "read")));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn proof_partial_tag_suffix_len_in_bounds() {
+        // Representative 8-byte ASCII alphabet covering all OPEN_TAG prefix bytes plus mismatch.
+        const ALPHABET: [u8; 8] = [b'<', b't', b'o', b'l', b'_', b'c', b'a', b'x'];
+        let idxs: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= idxs.len());
+        let mut buf = [0u8; 8];
+        for i in 0..8 {
+            buf[i] = ALPHABET[(idxs[i] & 0x07) as usize];
+        }
+        let slice = &buf[..len];
+        let tag = OPEN_TAG.as_bytes();
+        let keep = partial_tag_suffix_len_bytes(slice, tag);
+
+        assert!(keep < tag.len());
+        assert!(keep <= slice.len());
+        assert!(tag.starts_with(&slice[slice.len() - keep..]));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_find_close_tag_outside_json_string_in_bounds() {
+        // 4-byte state-machine alphabet covering JSON quotes, backslash escapes, tag start,
+        // and ordinary payload bytes, followed by an optional full/truncated `</tool_call>`.
+        const ALPHABET: [u8; 4] = [b'"', b'\\', b'<', b'a'];
+        let prefix_idxs: [u8; 4] = kani::any();
+        let prefix_len: usize = kani::any();
+        kani::assume(prefix_len <= prefix_idxs.len());
+
+        let close = CLOSE_TAG.as_bytes();
+        let suffix_len: usize = kani::any();
+        kani::assume(suffix_len <= close.len());
+
+        let mut buf = [0u8; 16];
+        let mut i = 0;
+        while i < prefix_len {
+            buf[i] = ALPHABET[(prefix_idxs[i] & 0x03) as usize];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < suffix_len {
+            buf[prefix_len + j] = close[j];
+            j += 1;
+        }
+
+        let slice = &buf[..prefix_len + suffix_len];
+        if let Some(idx) = find_close_tag_outside_json_string_bytes(slice) {
+            assert!(idx + close.len() <= slice.len());
+            assert!(slice[idx..].starts_with(close));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_incremental_parser_enforces_max_bytes_without_panic() {
+        let max_bytes: usize = kani::any();
+        kani::assume((1..=3).contains(&max_bytes));
+
+        // Unclosed payload exceeding `max_bytes` fails with `ExceededCap { close_end: None }`.
+        let unclosed: [u8; 4] = kani::any();
+        for (i, &b) in unclosed.iter().enumerate() {
+            if i <= max_bytes {
+                kani::assume(b != b'<' && b != b'"');
+            }
+        }
+        assert_eq!(
+            step_in_tool_call_bytes(&unclosed[..=max_bytes], max_bytes),
+            ToolCallBufferStep::ExceededCap { close_end: None }
+        );
+
+        // Closed payload exceeding `max_bytes` fails with `ExceededCap { close_end: Some(...) }`.
+        let close = CLOSE_TAG.as_bytes();
+        let mut closed = [0u8; 16];
+        let payload_len = max_bytes + 1;
+        let mut i = 0;
+        while i < payload_len {
+            closed[i] = unclosed[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < close.len() {
+            closed[payload_len + j] = close[j];
+            j += 1;
+        }
+        let total = payload_len + close.len();
+        assert_eq!(
+            step_in_tool_call_bytes(&closed[..total], max_bytes),
+            ToolCallBufferStep::ExceededCap {
+                close_end: Some(total)
+            }
+        );
     }
 }

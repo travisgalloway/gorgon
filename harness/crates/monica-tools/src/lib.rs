@@ -19,7 +19,7 @@ pub use edit::{edit_file, EditRequest, EditResult, LineEnding};
 pub use error::ToolError;
 pub use glob::{glob_files, GlobRequest, GlobResult};
 pub use grep::{grep_files, GrepMatch, GrepRequest, GrepResult};
-pub use path::{normalize_verbatim_prefix, WorkspaceRoot};
+pub use path::{check_lexical_relative_containment, normalize_verbatim_prefix, WorkspaceRoot};
 pub use read::{read_file, ReadLine, ReadRequest, ReadResult};
 pub use sandbox::docker::{demux_docker_stream, DockerEndpoint, DockerSandboxClient};
 pub use sandbox::wasi::{WasiExecResult, WasiExecSpec, WasiSandboxRunner};
