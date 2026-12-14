@@ -1,5 +1,5 @@
-"""Differential parity test for the pure-Swift Parquet reader (#247,
-swift/Sources/MonicaTokenizer/Parquet/): `monica-tokenize pack` fed a Parquet shard directly
+"""Differential parity test for the pure-Rust Parquet reader (#247, #468,
+harness/crates/monica-tok/src/parquet/): `monica-tokenize pack` fed a Parquet shard directly
 must produce byte-identical shard output to the same corpus fed through the existing
 `cleaned.jsonl` path. `monica-tokenize` has no "dump documents" subcommand (adding one is scope
 creep), so the assertion is strictly stronger than a text comparison: identical tokenizer,
@@ -15,10 +15,11 @@ page-walking loop's multi-page arm is exercised only via PLAIN (no-dictionary) e
 (`test_parity_plain_multiple_data_pages`). That is honest coverage of the loop, not a claim that
 the dictionary+multipage cell was generated.
 
-Skips cleanly if `monica-tokenize` isn't built (`cd swift && swift build`) or pyarrow is absent.
+Skips cleanly if `monica-tokenize` isn't built (`cd harness && cargo build -p monica-tok`) or pyarrow is absent.
 """
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -35,19 +36,20 @@ def _find_monica_tokenize() -> Path | None:
     env = os.environ.get("MONICA_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    swift_dir = REPO_ROOT / "swift"
+    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
     for mode in ("release", "debug"):
-        cand = swift_dir / ".build" / mode / "monica-tokenize"
+        cand = REPO_ROOT / "harness" / "target" / mode / exe
         if cand.exists():
             return cand
-    return None
+    found = shutil.which("monica-tokenize")
+    return Path(found) if found else None
 
 
 @pytest.fixture(scope="module")
 def monica_tokenize() -> Path:
     binary = _find_monica_tokenize()
     if binary is None:
-        pytest.skip("monica-tokenize not built (cd swift && swift build)")
+        pytest.skip("monica-tokenize not built (cd harness && cargo build -p monica-tok)")
     return binary
 
 
@@ -129,7 +131,7 @@ def test_parity_uncompressed_dictionary(monica_tokenize, tmp_path):
 def test_parity_plain_multiple_data_pages(monica_tokenize, tmp_path):
     """use_dictionary=False + a small data_page_size forces several PLAIN DATA_PAGE pages in
     one row group — verified via pyarrow's ParquetFile metadata when this fixture family was
-    probed (see swift/Fixtures/make-parquet-fixtures.py for the same recipe applied to the
+    probed (see harness/crates/monica-tok/fixtures/make-parquet-fixtures.py for the same recipe applied to the
     Swift-side fixture)."""
     import pyarrow.parquet as pq
 

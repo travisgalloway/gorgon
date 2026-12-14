@@ -1,21 +1,16 @@
-"""Differential / determinism test for FIM insertion in the Swift `pack` path (#215).
+"""Differential / determinism test for FIM insertion in the Rust `monica-tokenize pack` path (#215, #468).
 
-`monica-selfcheck` is the Swift package's own test runner and covers the round-trip reassembly
-in-process. This file covers what only a shell-out can: that the **CLI flags** are wired to the
-transform, that two packs with the same `--fim-seed` are byte-identical while a different seed
-is not (anti-vacuity — a no-op transform would pass the identity check trivially), that
-`--fim-rate 0` is byte-identical to omitting the flag entirely (the no-regression proof for the
-existing pipeline and for `tests/test_swift_parquet.py`), and that the **Python trainer** sees
-the sentinels where the PSM frame says they should be.
+`cargo test -p monica-tok` covers round-trip reassembly and golden 3-OS SHA-256 parity in-process.
+This file covers what only a shell-out can: that the **CLI flags** are wired to the transform,
+that two packs with the same `--fim-seed` are byte-identical while a different seed is not
+(anti-vacuity), that `--fim-rate 0` is byte-identical to omitting the flag entirely, and that
+the **Python trainer** sees the sentinels where the PSM/SPM/joint frame says they should be.
 
-Note what this file cannot prove: a single machine cannot catch a platform-divergent RNG. That
-is `swift-parity`'s job in `.github/workflows/ci.yml`, which `cmp`s macOS-packed shards against
-Linux-packed ones.
-
-Skips cleanly if `monica-tokenize` isn't built (`cd swift && swift build`).
+Skips cleanly if `monica-tokenize` isn't built (`cd harness && cargo build -p monica-tok`).
 """
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -24,7 +19,7 @@ import pytest
 from src.data.shard import doc_start_offsets, open_shard, read_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = REPO_ROOT / "swift" / "Fixtures" / "parity-corpus.jsonl"
+FIXTURE = REPO_ROOT / "harness" / "crates" / "monica-tok" / "fixtures" / "parity-corpus.jsonl"
 
 PREFIX_ID, MIDDLE_ID, SUFFIX_ID = 1, 2, 3
 
@@ -33,26 +28,26 @@ def _find_monica_tokenize() -> Path | None:
     env = os.environ.get("MONICA_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    swift_dir = REPO_ROOT / "swift"
+    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
     for mode in ("release", "debug"):
-        cand = swift_dir / ".build" / mode / "monica-tokenize"
+        cand = REPO_ROOT / "harness" / "target" / mode / exe
         if cand.exists():
             return cand
-    return None
+    found = shutil.which("monica-tokenize")
+    return Path(found) if found else None
 
 
 @pytest.fixture(scope="module")
 def monica_tokenize() -> Path:
     binary = _find_monica_tokenize()
     if binary is None:
-        pytest.skip("monica-tokenize not built (cd swift && swift build)")
+        pytest.skip("monica-tokenize not built (cd harness && cargo build -p monica-tok)")
     return binary
 
 
 @pytest.fixture(scope="module")
 def tokenizer(monica_tokenize, tmp_path_factory) -> Path:
-    """One tokenizer for the whole module — training it per test would dominate the runtime and
-    prove nothing extra (training determinism is already `monica-selfcheck`'s job)."""
+    """One tokenizer for the whole module — training determinism is guarded by `monica-tok` tests."""
     if not FIXTURE.exists():
         pytest.skip(f"fixture corpus missing: {FIXTURE}")
     out = tmp_path_factory.mktemp("tok") / "tok.json"

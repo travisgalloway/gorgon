@@ -101,16 +101,14 @@ src/model/                 interface (seam) · blocks (config + hybrid/MoE gatin
 src/data/                  download · tokenize (olmo/qwen3/qwen25) · pack(uint16/uint32) · split · loader
                            corpus · shard (doc-boundary bounds) · storage (R2 layout)
                            sft_*/dpo_*/reasoning_* (post-training corpora)
-swift/                     native code tokenizer (#191/#245): MonicaTokenizer + monica-tokenize CLI
-                           (train · encode · decode · pack) — cross-platform, bit-identical, no MLX
-                           Parquet/ (#247): minimal pure-Swift Parquet reader (UNCOMPRESSED/SNAPPY),
-                           lets `pack` read corpus shards directly
+swift/engine/              Apple-only Swift/MLX inference engine (MonicaEngine, monica-parity,
+                           monica-generate, monica-bench, monica-train; invokes Rust monica-tokenize)
 src/train/                 loop · schedule (warmup+cosine, WSD) · checkpoint · loss_scale
                            sft · dpo · grpo · verifiers
 src/eval/                  val_loss (Tier-1) · olmes_adapter (Tier-2 lm-eval) · long_context · probes
 src/conformance/           forward_step_parity · backend_parity · doc_boundary_parity (fp32 guards)
 src/serve/                 sessions · rewind · sampling · generate · spec_decode · server (HTTP/SSE seam)
-harness/                   cross-platform Rust workspace (`monica-tools`, `monica-client`, `monica-agent`, `monica-cli`) — Linux/macOS/Windows
+harness/                   cross-platform Rust workspace (`monica-tools`, `monica-client`, `monica-agent`, `monica-cli`, `monica-tok` / `monica-tokenize`) — Linux/macOS/Windows
 scripts/train.py           pretrain driver       scripts/generate.py   serve + chat CLI
 scripts/smoke_test.py      milestone-4 gate
 scripts/sft.py dpo.py rlvr.py   post-training    scripts/eval_olmes.py lm-eval harness
@@ -134,7 +132,7 @@ SSM-hybrid win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.
 | 1–9 Core POC, CUDA/MLX & Post-Training | **code-complete & CI-verified** (benchmarks recorded in `docs/benchmarks.md`) |
 | 10 Distillation | **dropped 2026-07-19** (code removed `#189`; reserve record in `docs/reserve/10-distillation.md`) |
 | 12 MHM Code Model & Upgrades | **active** — P0/P1 upgrades ahead of real 50B–70B cloud CUDA runs (`#430`–`#436`) |
-| 13 Cross-Platform Rust Harness | **planned** — stateful server seam + Rust `harness/` (`Linux`/`Windows`/`macOS`), retiring legacy `swift/Sources/MonicaLSP/` and Python `src/agent/` |
+| 13 Cross-Platform Rust Harness | **code-complete & CI-verified** — stateful server seam + 5-crate Rust `harness/` (`monica-tools`, `monica-client`, `monica-agent`, `monica-cli`, `monica-tok`) across `Linux`/`Windows`/`macOS`, retiring `swift/Sources/MonicaLSP/`, `swift/Sources/MonicaTokenizer/`, and Python `src/agent/` |
 
 **Reserve — M10 distillation (dropped 2026-07-19; code removed #189).** The frozen-teacher
 machinery (teacher/student-init/staged-loss modules, manifest parser, sweep table,
@@ -279,7 +277,9 @@ curve, not answer quality. See [`docs/usage.md`](docs/usage.md) for flags, sampl
 embedding the generation core in an app, [`docs/runbooks/stateful-model-server.md`](docs/runbooks/stateful-model-server.md)
 for the stateful HTTP/SSE model server workflows (`python -m src.serve.server`),
 [`docs/runbooks/rust-agent-cli.md`](docs/runbooks/rust-agent-cli.md) for operating the standalone
-cross-platform Rust coding agent and `monica` CLI (`monica run`, `monica repl`, `monica benchmark`), and
+cross-platform Rust coding agent and `monica` CLI (`monica run`, `monica repl`, `monica benchmark`),
+[`docs/runbooks/rust-tokenizer-packer.md`](docs/runbooks/rust-tokenizer-packer.md) for training BPE
+tokenizers and packing `uint16`/FIM/repo-DAG shards with Rust `monica-tokenize`, and
 [`docs/runbooks/rust-harness-foundation.md`](docs/runbooks/rust-harness-foundation.md) for building,
 testing, and integrating the foundation Rust harness crates (`harness/`: `monica-tools` & `monica-client`).
 

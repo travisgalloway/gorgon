@@ -5,6 +5,7 @@ members = [
     "crates/monica-client",
     "crates/monica-agent",
     "crates/monica-cli",
+    "crates/monica-tok",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+rayon = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +38,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+unicode-general-category = "1"
 walkdir = "2"
 wasmtime = { version = "44", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
 wasmtime-wasi = "44"

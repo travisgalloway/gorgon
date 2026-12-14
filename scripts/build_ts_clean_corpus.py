@@ -49,7 +49,7 @@ tiny local JSONL of `{"text": ...}` rows):
         --from-jsonl /tmp/sample.jsonl \\
         --out /tmp/ts-clean-sample
     # then tokenize + pack natively:
-    ( cd swift && swift run monica-tokenize pack \\
+    ( cd harness && cargo run --release -p monica-tok --bin monica-tokenize -- pack \\
         --tokenizer /tmp/tokenizer.json \\
         --in /tmp/ts-clean-sample/cleaned.jsonl --out /tmp/ts-clean-shards )
 
@@ -183,9 +183,9 @@ def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
         "n_cleaned_docs": len(cleaned),
         "cleaned_jsonl": cleaned_path.name,
         "seq_len": seq_len,
-        # Tokenize + pack is now the native Swift step (see the docstring); this pipeline
-        # stops at cleaned text.
-        "pack_note": "tokenize+pack with `monica-tokenize pack` (native Swift, #191/M13)",
+        # Tokenize + pack is the native Rust step (`harness/crates/monica-tok`, #468);
+        # this pipeline stops at cleaned text.
+        "pack_note": "tokenize+pack with `monica-tokenize pack` (native Rust, #468)",
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest

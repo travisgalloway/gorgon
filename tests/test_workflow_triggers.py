@@ -66,8 +66,9 @@ PR_PUSH_JOBS = {
     "rust-harness",
 }
 
-# The 11 dispatch/schedule-only jobs (heavy parity/oracle/probe jobs plus macOS & Swift
-# jobs deferred off the per-PR critical path to keep PR CI fast and ubuntu-latest only).
+# The 8 dispatch/schedule-only jobs (heavy parity/oracle/probe jobs plus Apple-only
+# macOS & swift-engine jobs; swift-macos/swift-linux/swift-parity retired in #468
+# in favor of 3-OS `rust-harness` in ci.yml).
 HEAVY_JOBS = {
     "train-fixture-oracle",
     "train-fixture-oracle-verify",
@@ -76,9 +77,6 @@ HEAVY_JOBS = {
     "mlx-buffer-reuse-probe",
     "full-macos",
     "parity-macos",
-    "swift-macos",
-    "swift-linux",
-    "swift-parity",
     "swift-engine",
 }
 
@@ -304,8 +302,9 @@ def test_needs_edges_resolve_within_their_workflow(name: str) -> None:
 
 def test_every_job_is_accounted_for() -> None:
     """Anti-BLIND: nothing was lost when #302 moved four jobs between files, when #298
-    added a fifth heavy job, or when #466 added the 3-OS rust-harness PR gate."""
-    assert len(ALL_JOBS) == 15
+    added a fifth heavy job, when #466 added the 3-OS rust-harness PR gate, or when
+    #468 retired swift-macos/swift-linux/swift-parity."""
+    assert len(ALL_JOBS) == 12
     ci_jobs = set(_load(CI)["jobs"])
     scheduled_jobs = set(_load(SCHEDULED)["jobs"])
     assert ci_jobs and scheduled_jobs, "one of the workflows parsed with no jobs"

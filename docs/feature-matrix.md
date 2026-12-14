@@ -209,7 +209,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | done | done | done | n/a | Shipped | #465 | design/20 |
 | HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/monica-tools`, `monica-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
 | HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/monica-agent`, `monica-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `MonicaLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
-| HARNESS-4 | A person can run cross-platform Rust BPE tokenization and FIM/SPM packing (`gorgon-tok`) | n/a | n/a | n/a | n/a | Planned | #468 | design/20 |
+| HARNESS-4 | A person can run cross-platform Rust BPE tokenization, pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/monica-tok`, `monica-tokenize`) with 3-OS bit-identity (retires `swift/Sources/MonicaTokenizer/`) | done | n/a | n/a | n/a | Shipped | #468 | design/20 |
 
 ## Conformance
 

@@ -1,6 +1,6 @@
 # Rust Harness Foundation (`harness/`) — Developer & Integrator Workflows
 
-[← Usage Guide](../usage.md) | [Rust Agent & CLI Runbook](rust-agent-cli.md) | [Stateful Model Server Runbook](stateful-model-server.md) | [Design Spec](../design/20-cross-platform-harness.md) | [Feature Matrix](../feature-matrix.md) | [Test Plan](../test-plan.md)
+[← Usage Guide](../usage.md) | [Rust Agent & CLI Runbook](rust-agent-cli.md) | [Rust Tokenizer & Packer Runbook](rust-tokenizer-packer.md) | [Stateful Model Server Runbook](stateful-model-server.md) | [Design Spec](../design/20-cross-platform-harness.md) | [Feature Matrix](../feature-matrix.md) | [Test Plan](../test-plan.md)
 
 This guide documents developer and integrator workflows for Gorgon's cross-platform Rust workspace (`harness/`), which runs identically on **Linux**, **macOS**, and **Windows** with `#![forbid(unsafe_code)]` enforced workspace-wide (`harness/Cargo.toml`).
 
@@ -9,6 +9,7 @@ The workspace provides two foundation crates (covered below) plus the standalone
 - **`monica-tools`** (`harness/crates/monica-tools/`): Pure-Rust workspace-contained file tools (`read`, `edit`, `glob`, `grep`), direct Docker/Podman Engine HTTP/1.1 API sandbox transport (Unix socket / Windows named pipe / `DOCKER_HOST`), and an optional Wasmtime WASI sandbox gated behind `--features wasi`.
 - **`monica-client`** (`harness/crates/monica-client/`): Wire-compatible HTTP/SSE client for `src/serve/server.py`, incremental `<tool_call>` parser and schema/MCP validator, generic LRU `RewindTree<T>`, and a stateless OpenAI-compatible `/v1/chat/completions` fallback client.
 - **`monica-agent`** & **`monica-cli`** (`harness/crates/monica-agent/`, `harness/crates/monica-cli/`): Multi-turn ReAct runtime, SHA-256 read-before-write safety gate, anti-spin circuit breaker, staged compaction, capability-adaptive planning, turn-boundary rewind-on-failure, headless benchmark runner, and `monica` CLI (`run`, `repl`, `benchmark`) — see [Rust Coding Agent & `monica` CLI Runbook](rust-agent-cli.md).
+- **`monica-tok`** (`harness/crates/monica-tok/`): Cross-platform byte-level BPE tokenizer, pure-Rust Snappy/uncompressed Parquet reader, integer-only SplitMix64 FIM transformer, `uint16` shard / repo-DAG packer, and `monica-tokenize` CLI (`train`, `encode`, `decode`, `pack`, `stats`) — see [Rust BPE Tokenizer & Shard Packer Runbook](rust-tokenizer-packer.md).
 
 > **Hard architectural boundary (Zero Live LSP):** `harness/` intentionally exposes **zero** live LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`). `monica_tools::native_tool_descriptors()` registers only `read`, `edit`, `glob`, and `grep`. LSP verification remains strictly in Python/Linux RLVR training (`src/lsp/`).
 
