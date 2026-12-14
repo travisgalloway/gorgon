@@ -47,12 +47,24 @@ from scripts.cloud_pod import (
 
 def test_pod_templates_registry() -> None:
     """Verify all formal pod templates exist and have valid hardware specs."""
-    expected_templates = {"rtx4090", "a40", "a100-pcie", "a100-sxm4", "h100-sxm"}
+    expected_templates = {
+        "rtx4090",
+        "a40",
+        "a100-pcie",
+        "a100-sxm4",
+        "h100-sxm",
+        "4x-a40",
+        "4x-a100-sxm4",
+        "8x-a100-sxm4",
+        "4x-h100-sxm",
+        "8x-h100-sxm",
+    }
     assert set(POD_TEMPLATES.keys()) == expected_templates
 
     for key, tmpl in POD_TEMPLATES.items():
         assert tmpl["name"] == key
         assert tmpl["gpu"]
+        assert isinstance(tmpl["gpu_count"], int) and tmpl["gpu_count"] >= 1
         assert "runpod/pytorch:" in tmpl["image"]
         assert tmpl["cuda_version"] == "12.4.1"
         assert tmpl["disk_gb"] >= 50
@@ -857,3 +869,280 @@ def test_main_launch_ignores_inactive_pod_with_same_name(
 
         mock_create.assert_called_once()
         assert "Pod created! ID: pod-fresh-3" in capsys.readouterr().out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. Multi-GPU Provisioning & Templates (#430)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_graphql_and_rest_create_pod_multi_gpu_and_network_volume() -> None:
+    """#430: gpuCount and networkVolumeId serialize cleanly across GraphQL and REST."""
+    gql_captured: dict = {}
+
+    def gql_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        assert mode == "graphql"
+        assert variables is not None
+        gql_captured.update(variables["input"])
+        return {"data": {"podFindAndDeployOnDemand": {"id": "pod-4x", "costPerHr": 9.96}}}
+
+    client_gql = RunPodClient(api_key="mock_key", api_mode="graphql", transport=gql_transport)
+    res_gql = client_gql.create_pod(
+        name="mvp-4x",
+        image_name="runpod/pytorch:2.4.0",
+        gpu_type_id="NVIDIA A100-SXM4-80GB",
+        gpu_count=4,
+        network_volume_id="vol-abc123",
+    )
+    assert res_gql["id"] == "pod-4x"
+    assert gql_captured["gpuCount"] == 4
+    assert gql_captured["networkVolumeId"] == "vol-abc123"
+
+    rest_captured: dict = {}
+
+    def rest_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        assert mode == "rest"
+        assert method == "POST" and path == "v1/pods"
+        assert body is not None
+        rest_captured.update(body)
+        return {"id": "pod-8x", "costPerHr": 31.12}
+
+    client_rest = RunPodClient(api_key="mock_key", api_mode="rest", transport=rest_transport)
+    res_rest = client_rest.create_pod(
+        name="mvp-8x",
+        image_name="runpod/pytorch:2.4.0",
+        gpu_type_id="NVIDIA H100 80GB HBM3",
+        gpu_count=8,
+        network_volume_id="vol-xyz789",
+    )
+    assert res_rest["id"] == "pod-8x"
+    assert rest_captured["gpuCount"] == 8
+    assert rest_captured["networkVolumeId"] == "vol-xyz789"
+
+
+def test_create_pod_rejects_non_positive_gpu_count() -> None:
+    """#430: create_pod validates gpu_count >= 1."""
+    client = RunPodClient(api_key="mock_key", api_mode="graphql")
+    with pytest.raises(ValueError, match="gpu_count must be >= 1"):
+        client.create_pod(
+            name="bad",
+            image_name="runpod/pytorch:2.4.0",
+            gpu_type_id="NVIDIA A100-SXM4-80GB",
+            gpu_count=0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("template", "expected_gpu", "expected_count", "expected_rate"),
+    [
+        ("4x-a100-sxm4", "NVIDIA A100-SXM4-80GB", 4, 9.96),
+        ("4x-h100-sxm", "NVIDIA H100 80GB HBM3", 4, 15.56),
+        ("4x-a40", "NVIDIA A40", 4, 1.60),
+    ],
+)
+def test_main_launch_multi_gpu_template_tracks_aggregate_cost_and_nccl_env(
+    template: str,
+    expected_gpu: str,
+    expected_count: int,
+    expected_rate: float,
+    tmp_path: Path,
+) -> None:
+    """#430: Multi-GPU templates pass gpu_count, aggregate rate, and NCCL env."""
+    tracker_file = tmp_path / "tracker.json"
+    captured_kwargs: dict = {}
+
+    def fake_create(self, **kwargs):
+        captured_kwargs.update(kwargs)
+        return {"id": f"pod-{template}", "name": kwargs["name"], "desiredStatus": "RUNNING"}
+
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), mock.patch.object(RunPodClient, "get_pods", return_value=[]), mock.patch.object(
+        RunPodClient, "create_pod", new=fake_create
+    ):
+        with mock.patch(
+            "sys.argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                template,
+                "--name",
+                f"mvp-{template}",
+                "--network-volume-id",
+                "vol-mvp-01",
+                "--no-wait",
+            ],
+        ):
+            main()
+
+    assert captured_kwargs["gpu_type_id"] == expected_gpu
+    assert captured_kwargs["gpu_count"] == expected_count
+    assert captured_kwargs["network_volume_id"] == "vol-mvp-01"
+    assert captured_kwargs["env"]["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1"
+
+    tracker = LifecycleTracker(tracker_file)
+    rec = tracker.get_pod(f"pod-{template}")
+    assert rec is not None
+    assert rec["gpu_count"] == expected_count
+    assert rec["cost_per_hr"] == pytest.approx(expected_rate)
+
+
+def test_main_launch_gpu_count_override_and_validation(tmp_path: Path) -> None:
+    """#430: --gpu-count overrides single-GPU template and rejects values < 1."""
+    tracker_file = tmp_path / "tracker.json"
+    captured_kwargs: dict = {}
+
+    def fake_create(self, **kwargs):
+        captured_kwargs.update(kwargs)
+        return {"id": "pod-8x-override", "name": kwargs["name"], "desiredStatus": "RUNNING"}
+
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), mock.patch.object(RunPodClient, "get_pods", return_value=[]), mock.patch.object(
+        RunPodClient, "create_pod", new=fake_create
+    ):
+        with mock.patch(
+            "sys.argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                "h100-sxm",
+                "--gpu-count",
+                "8",
+                "--name",
+                "mvp-8x-h100",
+                "--no-wait",
+            ],
+        ):
+            main()
+
+    assert captured_kwargs["gpu_count"] == 8
+    assert captured_kwargs["env"]["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1"
+    rec = LifecycleTracker(tracker_file).get_pod("pod-8x-override")
+    assert rec is not None
+    assert rec["gpu_count"] == 8
+    assert rec["cost_per_hr"] == pytest.approx(3.89 * 8)
+
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), pytest.raises(SystemExit) as exc_info:
+        with mock.patch(
+            "sys.argv",
+            ["cloud_pod.py", "launch", "--template", "h100-sxm", "--gpu-count", "0", "--no-wait"],
+        ):
+            main()
+    assert exc_info.value.code == 2
+
+    # Negative --gpu-count also rejected
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), pytest.raises(SystemExit) as exc_neg:
+        with mock.patch(
+            "sys.argv",
+            ["cloud_pod.py", "launch", "--template", "h100-sxm", "--gpu-count", "-2", "--no-wait"],
+        ):
+            main()
+    assert exc_neg.value.code == 2
+
+
+def test_sdk_graphql_rest_parity_custom_env_and_nccl_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#430: GraphQL, REST, and SDK modes preserve custom env, inject NCCL for gpu_count>1, and strip volume ID."""
+    import types
+
+    caller_env = {"CUSTOM_FLAG": "yes", "R2_BUCKET": "gorgon-training"}
+    caller_env_snapshot = dict(caller_env)
+
+    # 1. SDK mode parity
+    sdk_captured: dict = {}
+    fake_runpod = types.ModuleType("runpod")
+    fake_runpod.api_key = ""
+
+    def fake_sdk_create(**kwargs):
+        sdk_captured.update(kwargs)
+        return {"id": "pod-sdk-4x", "costPerHr": 9.96}
+
+    fake_runpod.create_pod = fake_sdk_create
+    monkeypatch.setitem(sys.modules, "runpod", fake_runpod)
+
+    client_sdk = RunPodClient(api_key="sdk_key", api_mode="sdk")
+    res_sdk = client_sdk.create_pod(
+        name="mvp-sdk",
+        image_name="runpod/pytorch:2.4.0",
+        gpu_type_id="NVIDIA A100-SXM4-80GB",
+        gpu_count=4,
+        env=caller_env,
+        network_volume_id="  vol-sdk-9  ",
+    )
+    assert res_sdk["id"] == "pod-sdk-4x"
+    assert sdk_captured["gpu_count"] == 4
+    assert sdk_captured["network_volume_id"] == "vol-sdk-9"
+    assert sdk_captured["env"]["CUSTOM_FLAG"] == "yes"
+    assert sdk_captured["env"]["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1"
+    # Caller's dict must not be mutated
+    assert caller_env == caller_env_snapshot
+
+    # 2. REST mode preserves explicit TORCH_NCCL_ASYNC_ERROR_HANDLING and omits whitespace-only volume ID
+    rest_captured: dict = {}
+
+    def rest_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        rest_captured.update(body or {})
+        return {"id": "pod-rest-4x"}
+
+    client_rest = RunPodClient(api_key="rest_key", api_mode="rest", transport=rest_transport)
+    client_rest.create_pod(
+        name="mvp-rest",
+        image_name="runpod/pytorch:2.4.0",
+        gpu_type_id="NVIDIA A100-SXM4-80GB",
+        gpu_count=4,
+        env={"CUSTOM_FLAG": "yes", "TORCH_NCCL_ASYNC_ERROR_HANDLING": "0"},
+        network_volume_id="   ",
+    )
+    assert rest_captured["gpuCount"] == 4
+    assert "networkVolumeId" not in rest_captured
+    assert rest_captured["env"]["CUSTOM_FLAG"] == "yes"
+    assert rest_captured["env"]["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "0"
+
+    # 3. GraphQL mode converts env dict + NCCL injection into [{key, value}] list
+    gql_captured: dict = {}
+
+    def gql_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        gql_captured.update((variables or {}).get("input", {}))
+        return {"data": {"podFindAndDeployOnDemand": {"id": "pod-gql-4x"}}}
+
+    client_gql = RunPodClient(api_key="gql_key", api_mode="graphql", transport=gql_transport)
+    client_gql.create_pod(
+        name="mvp-gql",
+        image_name="runpod/pytorch:2.4.0",
+        gpu_type_id="NVIDIA A100-SXM4-80GB",
+        gpu_count=4,
+        env=caller_env,
+    )
+    env_map = {item["key"]: item["value"] for item in gql_captured["env"]}
+    assert env_map["CUSTOM_FLAG"] == "yes"
+    assert env_map["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1"
+
+    # Boolean gpu_count rejected
+    with pytest.raises(ValueError, match="gpu_count must be >= 1"):
+        client_gql.create_pod(
+            name="bad-bool",
+            image_name="runpod/pytorch:2.4.0",
+            gpu_type_id="NVIDIA A100-SXM4-80GB",
+            gpu_count=False,  # type: ignore[arg-type]
+        )
+
+
+def test_tracker_preserves_multi_gpu_count_on_subsequent_updates(tmp_path: Path) -> None:
+    """#430: Subsequent track_pod/heartbeat/update_status calls must not reset gpu_count to 1."""
+    tracker = LifecycleTracker(tmp_path / "tracker.json")
+    tracker.track_pod(pod_id="pod-8x", name="mvp-8x", gpu="NVIDIA H100 80GB HBM3", gpu_count=8, cost_per_hr=31.12)
+    tracker.track_pod(pod_id="pod-8x", max_budget_usd=500.0)
+    tracker.record_heartbeat("pod-8x", timestamp=12345.0)
+    tracker.update_status("pod-8x", "RUNNING")
+
+    rec = tracker.get_pod("pod-8x")
+    assert rec is not None
+    assert rec["gpu_count"] == 8
+    assert rec["cost_per_hr"] == pytest.approx(31.12)
+    assert rec["max_budget_usd"] == pytest.approx(500.0)

@@ -470,6 +470,92 @@ python scripts/smoke_test.py --backend cuda --config config/toy-moe.yaml --moe-i
 
 ---
 
+## MVP 50B–70B multi-GPU pretraining orchestration (#430)
+
+Production MVP pretraining (`config/code-large-v2.yaml`, 50B–70B tokens) uses three coordinated
+CLIs so provisioning, bounded-cache R2 shard streaming, and stability monitoring are validated
+before spending cloud GPU hours:
+
+1. **Validate topology, token budget, and generate launch commands (`scripts/mvp_pretrain.py plan`)**:
+
+   ```bash
+   python scripts/mvp_pretrain.py plan \
+       --config config/code-large-v2.yaml \
+       --template 4x-a100-sxm4 \
+       --ep-size 4 \
+       --total-tokens 60000000000 \
+       --data-uri s3://gorgon-training/data/shards/ \
+       --network-volume-id <vol-id> \
+       --r2-ckpt-uri s3://gorgon-training/ckpt/mvp \
+       --max-budget-usd 750
+   ```
+
+   This verifies `50B <= total_tokens <= 70B` (overrideable with `--allow-non-mvp-budget`),
+   FSDP2 + Expert Parallelism divisibility (`ep_size` divides both `world_size` and
+   `cfg.n_experts`), hybrid Muon+AdamW + `bf16` configuration, and prints projected wall-clock
+   hours, estimated USD cost, and exact provisioning + `torchrun` commands (`--json` emits
+   machine-readable output; invalid plans exit with code `2`).
+
+2. **Provision a multi-GPU RunPod node (`scripts/cloud_pod.py`)**:
+
+   Inspect available single- and multi-GPU templates (`4x-a40`, `4x-a100-sxm4`, `8x-a100-sxm4`,
+   `4x-h100-sxm`, `8x-h100-sxm`):
+
+   ```bash
+   python scripts/cloud_pod.py templates
+   python scripts/cloud_pod.py launch \
+       --template 4x-a100-sxm4 --gpu-count 4 \
+       --network-volume-id <vol-id> \
+       --name gorgon-mvp-pretrain --max-budget 750
+   ```
+
+   Multi-GPU launches (`gpu_count > 1`) automatically inject `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`
+   (overrideable via environment) alongside R2 credentials, pass `gpuCount` (default from template
+   or `RUNPOD_GPU_COUNT`) and optional `--network-volume-id` (or `RUNPOD_NETWORK_VOLUME_ID`) via
+   structured GraphQL/REST variables, and record `gpu_count` and aggregate hourly cost in
+   `LifecycleTracker`.
+
+3. **Stream packed shards directly from R2 (`scripts/train_dist.py --stream-r2-shards`)**:
+
+   ```bash
+   torchrun --standalone --nproc_per_node=4 scripts/train_dist.py \
+       --config config/code-large-v2.yaml \
+       --data-uri s3://gorgon-training/data/shards/ \
+       --stream-r2-shards --r2-cache-max-shards 2 --verify-manifest \
+       --ep-size 4 --out runs/mvp-pretrain --total-tokens 60000000000 \
+       --batch-size 4 --grad-accum 8 --base-lr 3e-4 \
+       --lr-schedule wsd --decay-frac 0.2 --decay-shape cosine \
+       --freeze-router-bias-at-decay --eval-every 0
+   ```
+
+   Instead of downloading 100–140 GB of shards upfront, `--stream-r2-shards` (requires
+   `--data-uri`) reads `manifest.json` from `--data-uri`, partitions chunks deterministically
+   across DP ranks, prefetches the next shard in a background thread, verifies per-shard SHA-256
+   digests when `--verify-manifest` is passed, and evicts completed shards in LRU order to keep
+   per-rank local disk usage bounded by `--r2-cache-max-shards` (default `2`, minimum `1`; cached
+   under `<out>/shard_cache/rank_<rank>` or `--r2-cache-dir`). When `--data` is omitted, pass
+   `--eval-every 0` (the CLI default); setting `--eval-every > 0` requires `--data` containing
+   `val.bin` and otherwise fails fast at argument parsing.
+
+4. **Monitor sustained throughput, BPB curve, gradient norms, and LFB stability (`scripts/mvp_pretrain.py monitor`)**:
+
+   ```bash
+   python scripts/mvp_pretrain.py monitor runs/mvp-pretrain/metrics.jsonl \
+       --min-tps 250000 --warmup-steps 5 --strict
+   ```
+
+   Evaluates global `dp_size`-scaled `tokens_per_sec` (`--min-tps`, default `250000`), steady
+   decreasing `val_bpb` / `train_bpb` / `loss` trajectory, finite bounded `grad_norm`
+   (`--max-grad-norm`, default `20.0`), and Loss-Free Balancing stability (`moe_max_vio`,
+   `moe_first_layer_max_vio` via `--max-moe-vio`, default `0.50`; `moe_util_var` via
+   `--max-moe-util-var`, default `0.25`). Add `--json` for machine-readable output.
+
+   **Exit codes:** `0` when all checks pass (or when `--strict` is omitted), `1` when `--strict`
+   is set and any acceptance check fails, and `2` when `metrics.jsonl` is missing or contains
+   malformed JSON.
+
+---
+
 ## Resumable-job checklist
 
 A rented pod is interruptible; everything above exists to make an interruption a non-event. Work

@@ -29,8 +29,9 @@ class JsonlLogger:
             # #217 — the routing signal has to be visible live, not only in
             # metrics.jsonl; `moe_kill_triggered` is a bool and formats through the
             # non-float branch below.
-            keys = ("event", "step", "seq_len", "lr", "loss", "grad_norm",
-                    "val_loss", "val_perplexity", "moe_util_var",
+            keys = ("event", "step", "seq_len", "lr", "loss", "train_bpb", "grad_norm",
+                    "tokens_per_sec", "val_loss", "val_bpb", "val_perplexity",
+                    "moe_max_vio", "moe_util_var",
                     "moe_first_layer_max_vio", "moe_first_layer_min_vio",
                     "moe_first_layer_load_span", "moe_router_entropy",
                     "moe_domain_overlap", "moe_domain_overlap_noncode",

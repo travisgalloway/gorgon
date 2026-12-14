@@ -197,6 +197,26 @@ by our own model) can be produced with
 `val_perplexity`; DPO health = a rising chosen-minus-rejected reward margin. See
 [`design/11-post-training.md`](design/11-post-training.md).
 
+### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
+
+For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert
+Parallelism, hybrid Muon+AdamW, bounded-cache R2 shard streaming), use the #430 orchestration
+CLIs:
+
+```bash
+# 1. Validate 50B–70B plan and emit cloud_pod.py + torchrun commands:
+.venv/bin/python scripts/mvp_pretrain.py plan \
+    --config config/code-large-v2.yaml --template 4x-a100-sxm4 --ep-size 4 \
+    --total-tokens 60000000000 --data-uri s3://gorgon-training/data/shards/
+
+# 2. Evaluate metrics.jsonl against throughput, BPB, grad-norm, and LFB criteria:
+.venv/bin/python scripts/mvp_pretrain.py monitor runs/mvp-pretrain/metrics.jsonl --strict
+```
+
+See [`infrastructure.md`](infrastructure.md#mvp-50b70b-multi-gpu-pretraining-orchestration-430)
+for full multi-GPU RunPod provisioning (`scripts/cloud_pod.py`), `--stream-r2-shards`
+(`scripts/train_dist.py`), flag details, and exit codes.
+
 ---
 
 ## 4. Serve & chat

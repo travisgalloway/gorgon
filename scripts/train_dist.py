@@ -23,12 +23,18 @@ def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, default=Path("config/toy-moe-dist.yaml"))
-    ap.add_argument("--data", type=Path, required=True,
+    ap.add_argument("--data", type=Path, default=None,
                     help="dir with train.bin/val.bin or sharded manifest.json/part-*.bin")
     ap.add_argument("--data-uri", type=str, default=None,
-                    help="optional remote fsspec/R2 URI to bootstrap --data on rank 0 if empty")
+                    help="optional remote fsspec/R2 URI to bootstrap --data on rank 0 (or stream with --stream-r2-shards)")
+    ap.add_argument("--stream-r2-shards", action="store_true",
+                    help="stream packed shards on demand from --data-uri via bounded local LRU cache")
+    ap.add_argument("--r2-cache-dir", type=Path, default=None,
+                    help="local cache directory for --stream-r2-shards (default: <out>/shard_cache/rank_<rank>)")
+    ap.add_argument("--r2-cache-max-shards", type=int, default=2,
+                    help="maximum cached shard .bin files per rank when streaming from R2 (default: 2)")
     ap.add_argument("--verify-manifest", action="store_true",
-                    help="verify shard manifest.json SHA-256 checksums on rank 0 before training")
+                    help="verify shard manifest.json SHA-256 checksums (on rank 0 upfront or per-shard when streaming)")
     ap.add_argument("--out", type=Path, default=Path("runs/dist"))
     ap.add_argument("--ep-size", type=int, default=1,
                     help="expert-parallel degree; must divide both --nproc_per_node "
@@ -77,7 +83,17 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--max-runtime-seconds", type=float, default=None,
                     help="optional wall-clock runtime ceiling in seconds")
     ap.add_argument("--seed", type=int, default=0)
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.r2_cache_max_shards < 1:
+        ap.error(f"--r2-cache-max-shards must be >= 1, got {args.r2_cache_max_shards}")
+    if args.stream_r2_shards:
+        if not args.data_uri:
+            ap.error("--stream-r2-shards requires --data-uri")
+        if args.eval_every and args.data is None:
+            ap.error("--eval-every > 0 requires --data containing val.bin")
+    elif args.data is None:
+        ap.error("--data is required unless --stream-r2-shards is set")
+    return args
 
 
 def _resolve_train_data_path(data_dir: Path) -> Path:
@@ -86,6 +102,58 @@ def _resolve_train_data_path(data_dir: Path) -> Path:
     if monolithic.is_file():
         return monolithic
     return data_dir
+
+
+def _build_train_loader_factory(
+    args: argparse.Namespace,
+    out: Path,
+    *,
+    rank: int,
+    dp_rank: int,
+    dp_size: int,
+    created_loaders: list | None = None,
+):
+    """Build the `(seq_len, batch_size) -> loader` factory for local or R2-streamed shards."""
+    if args.stream_r2_shards:
+        from src.data.r2_shard_stream import R2ShardStreamLoader
+
+        cache_base = args.r2_cache_dir if args.r2_cache_dir is not None else (out / "shard_cache")
+        rank_cache = cache_base / f"rank_{rank}"
+
+        def _stream_factory(seq_len: int, batch_size: int) -> R2ShardStreamLoader:
+            loader = R2ShardStreamLoader(
+                data_uri=args.data_uri,
+                seq_len=seq_len,
+                batch_size=batch_size,
+                cache_dir=rank_cache,
+                max_cache_shards=args.r2_cache_max_shards,
+                verify_checksums=args.verify_manifest,
+                shuffle=True,
+                seed=args.seed,
+                dp_rank=dp_rank,
+                dp_size=dp_size,
+            )
+            if created_loaders is not None:
+                created_loaders.append(loader)
+            return loader
+
+        return _stream_factory
+
+    from src.data.loader import PackedLoader
+
+    train_path = _resolve_train_data_path(args.data)
+
+    def _packed_factory(seq_len: int, batch_size: int) -> PackedLoader:
+        loader = PackedLoader(
+            train_path, seq_len, batch_size,
+            shuffle=True, seed=args.seed,
+            dp_rank=dp_rank, dp_size=dp_size,
+        )
+        if created_loaders is not None:
+            created_loaders.append(loader)
+        return loader
+
+    return _packed_factory
 
 
 def main() -> None:
@@ -126,6 +194,7 @@ def main() -> None:
     init_distributed()
     rank, world_size = get_rank(), get_world_size()
     bg_sync: BackgroundCheckpointSync | None = None
+    created_loaders: list = []
     had_error = False
 
     def _dist_flag_any(local_flag: bool) -> bool:
@@ -145,15 +214,22 @@ def main() -> None:
         out = args.out
         if is_primary():
             out.mkdir(parents=True, exist_ok=True)
-            if args.data_uri and (not args.data.exists() or not any(args.data.iterdir())):
-                got = download_dir_if_exists(args.data_uri, args.data)
-                print(f"[data] bootstrapped {len(got)} file(s) from {args.data_uri} -> {args.data}")
-            if args.verify_manifest:
-                summary = verify_shard_manifest(args.data)
+            if not args.stream_r2_shards:
+                if args.data_uri and (not args.data.exists() or not any(args.data.iterdir())):
+                    got = download_dir_if_exists(args.data_uri, args.data)
+                    print(f"[data] bootstrapped {len(got)} file(s) from {args.data_uri} -> {args.data}")
+                if args.verify_manifest:
+                    summary = verify_shard_manifest(args.data)
+                    print(
+                        f"[data] verified {summary['n_shards']} shard(s), "
+                        f"{summary['total_tokens']:,} tokens, "
+                        f"{summary['verified_checksums']} sha256 checksum(s)"
+                    )
+            else:
                 print(
-                    f"[data] verified {summary['n_shards']} shard(s), "
-                    f"{summary['total_tokens']:,} tokens, "
-                    f"{summary['verified_checksums']} sha256 checksum(s)"
+                    f"[data] streaming R2 shards from {args.data_uri} "
+                    f"(max_cache_shards={args.r2_cache_max_shards}, "
+                    f"verify_checksums={args.verify_manifest})"
                 )
         barrier()
 
@@ -237,14 +313,14 @@ def main() -> None:
                                      balancer=balancer, load_reduce=load_reduce,
                                      ep_group=(ep_group(mesh) if pcfg.ep_size > 1 else None))
 
-        train_path = _resolve_train_data_path(args.data)
-
-        def loader_factory(seq_len: int, batch_size: int) -> PackedLoader:
-            return PackedLoader(
-                train_path, seq_len, batch_size,
-                shuffle=True, seed=args.seed,
-                dp_rank=dp_rank, dp_size=pcfg.dp_size,
-            )
+        loader_factory = _build_train_loader_factory(
+            args,
+            out,
+            rank=rank,
+            dp_rank=dp_rank,
+            dp_size=pcfg.dp_size,
+            created_loaders=created_loaders,
+        )
 
         curriculum = None
         if args.curriculum:
@@ -337,6 +413,7 @@ def main() -> None:
             grad_accum=args.grad_accum, grad_clip=args.grad_clip,
             log_every=args.log_every, eval_every=(args.eval_every or total_steps + 1),
             ckpt_every=args.ckpt_every, out_dir=str(out), seed=args.seed,
+            dp_size=pcfg.dp_size,
             lr_schedule=args.lr_schedule, decay_frac=args.decay_frac,
             decay_shape=args.decay_shape,
             freeze_router_bias_at_decay=args.freeze_router_bias_at_decay,
@@ -379,6 +456,11 @@ def main() -> None:
         had_error = True
         raise
     finally:
+        for ldr in created_loaders:
+            try:
+                ldr.close()
+            except Exception:
+                pass
         try:
             close_err: BaseException | None = None
             if bg_sync is not None:

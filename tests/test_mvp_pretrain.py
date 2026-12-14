@@ -1,0 +1,474 @@
+"""Tests for MVP 50B-70B pretraining orchestration and stability monitor (#430)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts.mvp_pretrain import main as cli_main
+from src.train.mvp_pretrain import (
+    MVPPretrainPlan,
+    MonitorThresholds,
+    build_cloud_pod_command,
+    build_torchrun_command,
+    evaluate_metrics_file,
+    evaluate_metrics_log,
+    project_run_metrics,
+    validate_plan,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PROD_CONFIG = str(REPO_ROOT / "config" / "code-large-v2.yaml")
+
+
+def _healthy_records(n: int = 12) -> list[dict]:
+    rows = []
+    for step in range(n):
+        rows.append(
+            {
+                "step": step * 10,
+                "tokens_per_sec": 295_000.0 + step * 500.0,
+                "loss": 2.8 - step * 0.08,
+                "train_bpb": 1.15 - step * 0.03,
+                "val_bpb": 1.18 - step * 0.025,
+                "grad_norm": 1.2 + (step % 3) * 0.1,
+                "moe_max_vio": 0.09,
+                "moe_first_layer_max_vio": 0.11,
+                "moe_util_var": 0.02,
+            }
+        )
+    return rows
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Plan validation, command generation & projections
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_valid_60b_plan_generates_cloud_pod_and_torchrun_commands() -> None:
+    plan = MVPPretrainPlan(
+        config_path=PROD_CONFIG,
+        hardware_template="4x-a100-sxm4",
+        ep_size=4,
+        total_tokens=60_000_000_000,
+        batch_size=4,
+        grad_accum=8,
+        data_uri="s3://gorgon-training/data/shards/",
+        network_volume_id="vol-mvp-1",
+        r2_ckpt_uri="s3://gorgon-training/ckpt/mvp",
+        max_budget_usd=750.0,
+    )
+    validated = validate_plan(plan)
+
+    assert validated.world_size == 4
+    assert validated.ep_size == 4
+    assert validated.dp_size == 1
+    assert validated.optimizer == "muon"
+    assert validated.precision == "bf16"
+    assert validated.n_experts == 32
+    assert validated.global_tokens_per_step == 4 * validated.seq_len * 8 * 1
+    assert validated.total_steps == 60_000_000_000 // validated.global_tokens_per_step
+
+    pod_cmd = build_cloud_pod_command(validated)
+    assert pod_cmd[:6] == ["python", "scripts/cloud_pod.py", "launch", "--template", "4x-a100-sxm4", "--gpu-count"]
+    assert "4" in pod_cmd
+    assert "--network-volume-id" in pod_cmd and "vol-mvp-1" in pod_cmd
+    assert "--max-budget" in pod_cmd and "750.00" in pod_cmd
+
+    train_cmd = build_torchrun_command(validated)
+    assert train_cmd[:4] == ["torchrun", "--standalone", "--nproc_per_node=4", "scripts/train_dist.py"]
+    assert "--stream-r2-shards" in train_cmd
+    assert "--verify-manifest" in train_cmd
+    assert "s3://gorgon-training/data/shards/" in train_cmd
+    assert "--r2-ckpt-uri" in train_cmd and "s3://gorgon-training/ckpt/mvp" in train_cmd
+    assert "--freeze-router-bias-at-decay" in train_cmd
+
+    proj = project_run_metrics(validated)
+    assert proj["estimated_hours"] > 0.0
+    assert proj["estimated_cost_usd"] > 0.0
+    assert proj["hourly_rate_usd"] == pytest.approx(9.96)
+
+
+def test_invalid_token_budget_and_topology_fail_fast(tmp_path: Path) -> None:
+    # Below 50B
+    with pytest.raises(ValueError, match="50B-70B"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=10_000_000_000))
+
+    # Above 70B
+    with pytest.raises(ValueError, match="50B-70B"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=90_000_000_000))
+
+    # ep_size does not divide world_size (4x template with ep_size=3)
+    with pytest.raises(ValueError, match="divisible"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, hardware_template="4x-a100-sxm4", ep_size=3))
+
+    # Non-Muon config rejected
+    cfg_data = yaml.safe_load(Path(PROD_CONFIG).read_text(encoding="utf-8"))
+    cfg_data["optimizer"] = "adamw"
+    bad_opt = tmp_path / "adamw.yaml"
+    bad_opt.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="optimizer='muon'"):
+        validate_plan(MVPPretrainPlan(config_path=str(bad_opt)))
+
+    # Non-bf16 precision rejected
+    cfg_data["optimizer"] = "muon"
+    cfg_data["precision"] = "fp32"
+    bad_prec = tmp_path / "fp32.yaml"
+    bad_prec.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="precision='bf16'"):
+        validate_plan(MVPPretrainPlan(config_path=str(bad_prec)))
+
+    # Unknown hardware template
+    with pytest.raises(ValueError, match="Unknown hardware_template"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, hardware_template="99x-b200"))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. Telemetry & acceptance monitoring
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_monitor_healthy_metrics_passes() -> None:
+    report = evaluate_metrics_log(_healthy_records())
+    assert report.passed is True
+    assert report.failures == []
+    assert report.summary["mean_tokens_per_sec"] > 250_000.0
+    assert report.summary["bpb_metric"] == "val_bpb"
+    assert report.summary["bpb_drop"] > 0.0
+
+
+def test_monitor_fails_on_low_throughput() -> None:
+    rows = _healthy_records()
+    for r in rows:
+        r["tokens_per_sec"] = 180_000.0
+    report = evaluate_metrics_log(rows)
+    assert report.passed is False
+    assert any("throughput" in f for f in report.failures)
+
+
+def test_monitor_fails_on_flat_diverging_or_nan_bpb() -> None:
+    # Flat BPB
+    flat = _healthy_records()
+    for r in flat:
+        r["val_bpb"] = 1.10
+    rep_flat = evaluate_metrics_log(flat)
+    assert rep_flat.passed is False
+    assert any("bpb_trend" in f for f in rep_flat.failures)
+
+    # Diverging BPB (increases)
+    div = _healthy_records()
+    for i, r in enumerate(div):
+        r["val_bpb"] = 1.0 + i * 0.05
+    rep_div = evaluate_metrics_log(div)
+    assert rep_div.passed is False
+    assert any("bpb_trend" in f for f in rep_div.failures)
+
+    # Non-finite BPB
+    nan_rows = _healthy_records()
+    nan_rows[-1]["val_bpb"] = float("nan")
+    rep_nan = evaluate_metrics_log(nan_rows)
+    assert rep_nan.passed is False
+    assert any("non-finite" in f for f in rep_nan.failures)
+
+
+def test_monitor_fails_on_grad_norm_explosion_or_nan() -> None:
+    high_gn = _healthy_records()
+    high_gn[5]["grad_norm"] = 45.0
+    rep = evaluate_metrics_log(high_gn, MonitorThresholds(max_grad_norm=20.0))
+    assert rep.passed is False
+    assert any("grad_norm" in f for f in rep.failures)
+
+    nan_gn = _healthy_records()
+    nan_gn[3]["grad_norm"] = float("inf")
+    rep_nan = evaluate_metrics_log(nan_gn)
+    assert rep_nan.passed is False
+    assert any("grad_norm" in f for f in rep_nan.failures)
+
+
+def test_monitor_fails_on_lfb_collapse() -> None:
+    rows = _healthy_records()
+    rows[-1]["moe_max_vio"] = 0.85
+    rows[-1]["moe_first_layer_max_vio"] = 0.90
+    rows[-1]["moe_util_var"] = 0.40
+    report = evaluate_metrics_log(rows)
+    assert report.passed is False
+    assert any("lfb:moe_max_vio" in f for f in report.failures)
+    assert any("lfb:moe_first_layer_max_vio" in f for f in report.failures)
+    assert any("lfb:moe_util_var" in f for f in report.failures)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. CLI end-to-end tests (`scripts/mvp_pretrain.py`)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_cli_plan_and_monitor_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. plan --json succeeds
+    rc = cli_main(
+        [
+            "plan",
+            "--config",
+            PROD_CONFIG,
+            "--template",
+            "8x-h100-sxm",
+            "--ep-size",
+            "4",
+            "--total-tokens",
+            "65000000000",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["projections"]["world_size"] == 8
+    assert payload["projections"]["dp_size"] == 2
+    assert payload["projections"]["ep_size"] == 4
+    assert "--stream-r2-shards" in payload["torchrun_command"]
+    assert "--gpu-count 8" in payload["cloud_pod_command"]
+
+    # 2. invalid plan returns exit code 2
+    rc_bad = cli_main(["plan", "--config", PROD_CONFIG, "--total-tokens", "1000"])
+    assert rc_bad == 2
+    _ = capsys.readouterr()
+
+    # 3. monitor healthy JSONL returns 0 under --strict
+    healthy_file = tmp_path / "healthy.jsonl"
+    healthy_file.write_text("\n".join(json.dumps(r) for r in _healthy_records()) + "\n", encoding="utf-8")
+    rc_ok = cli_main(["monitor", str(healthy_file), "--strict", "--json"])
+    assert rc_ok == 0
+    mon_ok = json.loads(capsys.readouterr().out)
+    assert mon_ok["passed"] is True
+
+    # 4. monitor unhealthy JSONL returns 1 under --strict
+    bad_rows = _healthy_records()
+    for r in bad_rows:
+        r["tokens_per_sec"] = 100_000.0
+    bad_file = tmp_path / "bad.jsonl"
+    bad_file.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
+    rc_fail = cli_main(["monitor", str(bad_file), "--strict", "--json"])
+    assert rc_fail == 1
+    mon_fail = json.loads(capsys.readouterr().out)
+    assert mon_fail["passed"] is False
+    assert mon_fail["failures"]
+
+    # Direct evaluate_metrics_file check
+    assert evaluate_metrics_file(healthy_file).passed is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Adversarial boundary, CLI flag parity & monitor edge cases (#430)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_budget_exact_boundaries_and_ep_expert_divisibility(tmp_path: Path) -> None:
+    """50B and 70B inclusive boundaries pass; +/-1 token fails; ep_size must divide n_experts."""
+    v50 = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=50_000_000_000))
+    v70 = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=70_000_000_000))
+    assert v50.plan.total_tokens == 50_000_000_000
+    assert v70.plan.total_tokens == 70_000_000_000
+
+    with pytest.raises(ValueError, match="50B-70B"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=49_999_999_999))
+    with pytest.raises(ValueError, match="50B-70B"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=70_000_000_001))
+
+    # Override allows small smoke budget, but still rejects <= 0
+    v_smoke = validate_plan(
+        MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=1_000_000, allow_non_mvp_budget=True)
+    )
+    assert v_smoke.total_steps >= 1
+    with pytest.raises(ValueError, match="total_tokens must be > 0"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=0, allow_non_mvp_budget=True))
+
+    # ep_size divides world_size=4, but does NOT divide n_experts=6
+    cfg_data = yaml.safe_load(Path(PROD_CONFIG).read_text(encoding="utf-8"))
+    cfg_data["n_experts"] = 6
+    cfg_6exp = tmp_path / "six_experts.yaml"
+    cfg_6exp.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="divisible"):
+        validate_plan(MVPPretrainPlan(config_path=str(cfg_6exp), hardware_template="4x-a100-sxm4", ep_size=4))
+
+
+def test_generated_commands_match_real_cli_parsers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Generated cloud_pod.py and torchrun commands parse cleanly through their real CLI parsers."""
+    import sys
+    from unittest import mock
+    from scripts.train_dist import _parse_args as train_dist_parse
+    from scripts import cloud_pod
+
+    plan = MVPPretrainPlan(
+        config_path=PROD_CONFIG,
+        hardware_template="8x-h100-sxm",
+        ep_size=4,
+        total_tokens=60_000_000_000,
+        data_uri="s3://gorgon-training/data/shards/",
+        network_volume_id="vol-cli-check",
+        r2_ckpt_uri="s3://gorgon-training/ckpt/mvp",
+        max_budget_usd=1200.0,
+        max_runtime_hours=24.0,
+    )
+    validated = validate_plan(plan)
+
+    # 1. Verify torchrun command flags against scripts/train_dist.py::_parse_args
+    train_cmd = build_torchrun_command(validated)
+    assert train_cmd[3] == "scripts/train_dist.py"
+    with mock.patch.object(sys, "argv", train_cmd[3:]):
+        dist_args = train_dist_parse()
+    assert dist_args.stream_r2_shards is True
+    assert dist_args.verify_manifest is True
+    assert dist_args.ep_size == 4
+    assert dist_args.total_tokens == 60_000_000_000
+    assert dist_args.data_uri == "s3://gorgon-training/data/shards/"
+    assert dist_args.r2_ckpt_uri == "s3://gorgon-training/ckpt/mvp"
+    assert dist_args.max_budget_usd == pytest.approx(1200.0)
+    assert dist_args.freeze_router_bias_at_decay is True
+
+    # 2. Verify cloud_pod.py command flags against scripts/cloud_pod.py::main
+    pod_cmd = build_cloud_pod_command(validated)
+    assert pod_cmd[:3] == ["python", "scripts/cloud_pod.py", "launch"]
+    captured: dict = {}
+
+    def fake_create(self, **kwargs):
+        captured.update(kwargs)
+        return {"id": "pod-e2e-check", "name": kwargs["name"], "desiredStatus": "RUNNING"}
+
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tmp_path / "tracker.json"), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy"}
+    ), mock.patch.object(cloud_pod.RunPodClient, "get_pods", return_value=[]), mock.patch.object(
+        cloud_pod.RunPodClient, "create_pod", new=fake_create
+    ):
+        with mock.patch.object(sys, "argv", pod_cmd[1:] + ["--no-wait"]):
+            cloud_pod.main()
+    assert captured["gpu_count"] == 8
+    assert captured["network_volume_id"] == "vol-cli-check"
+    assert captured["env"]["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1"
+
+
+def test_monitor_adversarial_edge_cases_and_strict_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover empty/malformed JSONL, single-point BPB/NaN, oscillating BPB, and strict vs non-strict CLI."""
+    # 1. Empty / blank-only JSONL fails record_count
+    empty_file = tmp_path / "empty.jsonl"
+    empty_file.write_text("\n   \n", encoding="utf-8")
+    rep_empty = evaluate_metrics_file(empty_file)
+    assert rep_empty.passed is False
+    assert any("insufficient step records" in f for f in rep_empty.failures)
+
+    # 2. Malformed JSONL raises ValueError with line number; CLI exits with code 2 cleanly
+    malformed = tmp_path / "malformed.jsonl"
+    malformed.write_text('{"step": 0}\n{not valid json\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"malformed\.jsonl:2"):
+        evaluate_metrics_file(malformed)
+    rc_mal = cli_main(["monitor", str(malformed), "--strict"])
+    assert rc_mal == 2
+    assert "Monitor error:" in capsys.readouterr().err
+
+    # 3. Single finite val_bpb falls back to train_bpb; single NaN val_bpb MUST fail even if train_bpb is healthy
+    one_val = _healthy_records(6)
+    for idx, row in enumerate(one_val):
+        if idx > 0:
+            row.pop("val_bpb")
+    rep_fallback = evaluate_metrics_log(one_val)
+    assert rep_fallback.passed is True
+    assert rep_fallback.summary["bpb_metric"] == "train_bpb"
+
+    one_val_nan = _healthy_records(6)
+    for idx, row in enumerate(one_val_nan):
+        if idx > 0:
+            row.pop("val_bpb")
+    one_val_nan[0]["val_bpb"] = float("nan")
+    rep_nan_single = evaluate_metrics_log(one_val_nan)
+    assert rep_nan_single.passed is False
+    assert any("non-finite val_bpb" in f for f in rep_nan_single.failures)
+
+    # 4. Oscillating / terminal-rebound BPB fails bpb_trend
+    osc = _healthy_records(9)
+    bpb_seq = [1.5, 0.8, 1.5, 0.8, 1.5, 0.8, 1.4, 0.9, 1.4]
+    for row, val in zip(osc, bpb_seq):
+        row["val_bpb"] = val
+    rep_osc = evaluate_metrics_log(osc)
+    assert rep_osc.passed is False
+    assert any("bpb_trend" in f for f in rep_osc.failures)
+
+    # 5. Non-strict CLI returns 0 even when report.passed is False; --strict returns 1
+    bad_file = tmp_path / "osc.jsonl"
+    bad_file.write_text("\n".join(json.dumps(r) for r in osc) + "\n", encoding="utf-8")
+    rc_nonstrict = cli_main(["monitor", str(bad_file), "--json"])
+    assert rc_nonstrict == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is False
+
+    rc_strict = cli_main(["monitor", str(bad_file), "--strict", "--json"])
+    assert rc_strict == 1
+    assert json.loads(capsys.readouterr().out)["passed"] is False
+
+
+def test_seq_len_override_emits_curriculum_flag_and_parses_in_train_dist() -> None:
+    """Overriding seq_len emits --curriculum 1.0:<seq_len>:<batch_size>; default omits it."""
+    import sys
+    from unittest import mock
+    from scripts.train_dist import _parse_args as train_dist_parse
+    from src.train.curriculum import build_curriculum
+
+    # Default seq_len matches config -> no --curriculum flag
+    default_validated = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG))
+    default_cmd = build_torchrun_command(default_validated)
+    assert "--curriculum" not in default_cmd
+
+    # Overridden seq_len -> emits --curriculum 1.0:<seq_len>:<batch_size>
+    override_seq = 1024 if default_validated.config_seq_len != 1024 else 2048
+    plan = MVPPretrainPlan(config_path=PROD_CONFIG, batch_size=6, seq_len=override_seq)
+    validated = validate_plan(plan)
+    assert validated.seq_len == override_seq
+    cmd = build_torchrun_command(validated)
+    assert "--curriculum" in cmd
+    spec = cmd[cmd.index("--curriculum") + 1]
+    assert spec == f"1.0:{override_seq}:6"
+
+    with mock.patch.object(sys, "argv", cmd[3:]):
+        dist_args = train_dist_parse()
+    assert dist_args.curriculum == spec
+    cur = build_curriculum(
+        dist_args.curriculum,
+        base_seq_len=validated.config_seq_len,
+        base_batch_size=dist_args.batch_size,
+        grad_accum=dist_args.grad_accum,
+        total_tokens=dist_args.total_tokens,
+    )
+    assert len(cur.stages) == 1
+    assert cur.stages[0].seq_len == override_seq
+    assert cur.stages[0].batch_size == 6
+
+
+def test_project_run_metrics_finiteness_and_cli_plan_error_exits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Non-finite/non-positive target_tps and missing --config exit cleanly with code 2."""
+    from dataclasses import replace
+
+    validated = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG))
+    for bad_tps in (0.0, -100.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and > 0"):
+            project_run_metrics(validated, target_tok_per_sec=bad_tps)
+
+    bad_rate_plan = replace(validated, hourly_rate_usd=float("nan"))
+    with pytest.raises(ValueError, match="hourly_rate_usd"):
+        project_run_metrics(bad_rate_plan)
+
+    # CLI --target-tps nan -> exit 2 + stderr
+    rc_nan = cli_main(["plan", "--config", PROD_CONFIG, "--target-tps", "nan"])
+    assert rc_nan == 2
+    assert "Plan validation error:" in capsys.readouterr().err
+
+    # CLI --target-tps 0 -> exit 2 + stderr
+    rc_zero = cli_main(["plan", "--config", PROD_CONFIG, "--target-tps", "0"])
+    assert rc_zero == 2
+    assert "Plan validation error:" in capsys.readouterr().err
+
+    # CLI missing --config -> exit 2 + stderr
+    rc_missing = cli_main(["plan", "--config", str(tmp_path / "does_not_exist.yaml")])
+    assert rc_missing == 2
+    assert "Plan validation error:" in capsys.readouterr().err
