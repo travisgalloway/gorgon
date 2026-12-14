@@ -18,8 +18,10 @@ from src.data.dual_mode_sft import (
     build_dual_mode_sft,
     compose_dual_mode_sources,
     handauthored_dual_mode_records,
+    mvp_repo_dual_mode_records,
     validate_chatml_text,
     validate_dual_mode_record,
+    validate_tool_calls_in_turn,
 )
 from src.data.sft_corpus import resolve_sft_corpus
 from src.data.sft_loader import load_sft_records
@@ -384,3 +386,253 @@ def test_dual_mode_enforces_assert_dataset_allowed(forbidden_source, tmp_path):
     }
     with pytest.raises(ValueError, match="hard-excluded"):
         build_dual_mode_sft([bad_rec], tmp_path, byte_fallback=True)
+
+
+# --------------------------------------------------------------------------- #
+# 4. Strict Tool-Call Schema Validation & 32k mvp_repo / tool Sources (#433)
+# --------------------------------------------------------------------------- #
+
+_SAMPLE_TOOLS = [
+    {
+        "name": "grep_search",
+        "description": "Search workspace files",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string"},
+            },
+            "required": ["pattern"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read file",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer"},
+            },
+            "required": ["path"],
+        },
+    },
+]
+
+
+def test_validate_tool_calls_in_turn_accepts_valid_and_abstention():
+    valid_call = (
+        '<think>\nLocate symbol.\n</think>\n'
+        '<tool_call>{"name": "grep_search", "arguments": {"pattern": "MAX_RETRIES"}}</tool_call>'
+    )
+    assert validate_tool_calls_in_turn(valid_call, _SAMPLE_TOOLS) == []
+    # Multiple valid <tool_call> blocks in one turn
+    multi_call = (
+        '<think>\nLocate symbol and read file.\n</think>\n'
+        '<tool_call>{"name": "grep_search", "arguments": {"pattern": "MAX_RETRIES"}}</tool_call>\n'
+        '<tool_call>{"name": "read_file", "arguments": {"path": "src/a.py", "start_line": 10}}</tool_call>'
+    )
+    assert validate_tool_calls_in_turn(multi_call, _SAMPLE_TOOLS) == []
+    # Abstention (no <tool_call> tags) is valid
+    abstention = "<think>\nNo tool needed.\n</think>\nDirect answer."
+    assert validate_tool_calls_in_turn(abstention, _SAMPLE_TOOLS) == []
+
+
+@pytest.mark.parametrize(
+    "bad_turn,match",
+    [
+        (
+            '<think>\nFind it.\n</think>\n<tool_call>{"name": "unknown_tool", "arguments": {}}</tool_call>',
+            "undeclared tool",
+        ),
+        (
+            '<think>\nFind it.\n</think>\n<tool_call>{"name": "grep_search", "arguments": {"path": "src"}}</tool_call>',
+            "missing required",
+        ),
+        (
+            "<think>\nFind it.\n</think>\n<tool_call>{not valid json}</tool_call>",
+            "malformed JSON",
+        ),
+        (
+            '<think>\nFind it.\n</think>\n<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}',
+            "unbalanced",
+        ),
+        (
+            '<think>\n<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call>\n</think>\nDone.',
+            "inside <think>",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "tsserver", "arguments": {"file": "a.ts"}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "tsc", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "lsp_diagnostics", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "gorgon-lsp", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "run_tsc", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "mcp__lsp__hover", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "runLsp", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "lspHover", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "runLSPServer", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "startTsserver", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nCheck types.\n</think>\n<tool_call>{"name": "runTscCheck", "arguments": {}}</tool_call>',
+            "forbidden live-LSP tool",
+        ),
+        (
+            '<think>\nNested.\n</think>\n<tool_call>{"name": "read_file", "arguments": {"path": "a"}}<tool_call>{"name": "read_file", "arguments": {"path": "b"}}</tool_call></tool_call>',
+            "nested <tool_call>",
+        ),
+        (
+            "<think>\nStray close.\n</think>\n</tool_call>",
+            "unbalanced",
+        ),
+        (
+            '<think>\nStray before open.\n</think>\n</tool_call><tool_call>{"name": "read_file", "arguments": {"path": "a"}}',
+            "stray </tool_call>",
+        ),
+        (
+            "<think>\nList payload.\n</think>\n<tool_call>[1, 2, 3]</tool_call>",
+            "must be a JSON object",
+        ),
+        (
+            "<think>\nInt payload.\n</think>\n<tool_call>42</tool_call>",
+            "must be a JSON object",
+        ),
+        (
+            '<think>\nMissing name.\n</think>\n<tool_call>{"arguments": {"path": "a.py"}}</tool_call>',
+            "missing non-empty string 'name'",
+        ),
+        (
+            '<think>\nMissing args.\n</think>\n<tool_call>{"name": "read_file"}</tool_call>',
+            "'arguments' must be a JSON object",
+        ),
+        (
+            '<think>\nWrong str type.\n</think>\n<tool_call>{"name": "read_file", "arguments": {"path": 123}}</tool_call>',
+            "expected type 'string'",
+        ),
+        (
+            '<think>\nWrong int type.\n</think>\n<tool_call>{"name": "read_file", "arguments": {"path": "a.py", "start_line": "five"}}</tool_call>',
+            "expected type 'integer'",
+        ),
+        (
+            '<think>\nBool is not int.\n</think>\n<tool_call>{"name": "read_file", "arguments": {"path": "a.py", "start_line": true}}</tool_call>',
+            "expected type 'integer'",
+        ),
+    ],
+)
+def test_validate_tool_calls_in_turn_and_record_reject_violations(bad_turn, match):
+    errs = validate_tool_calls_in_turn(bad_turn, _SAMPLE_TOOLS)
+    assert errs and any(match in e for e in errs), f"expected {match!r} in {errs!r}"
+
+    sys_msg = f"{chat_template.SYSTEM_PROMPT_REASONING}\n<tools>\n{json.dumps(_SAMPLE_TOOLS)}\n</tools>"
+    rec = {
+        "mode": MODE_REASONING_CHAT,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": "Find MAX_RETRIES."},
+            {"role": "assistant", "content": bad_turn},
+        ],
+    }
+    with pytest.raises(ValueError, match=match):
+        validate_dual_mode_record(rec)
+
+
+def test_validate_tool_calls_in_turn_catches_tool_call_in_second_think_block():
+    turn = (
+        '<think>first</think>\n<think><tool_call>{"name": "read_file", '
+        '"arguments": {"path": "a.py"}}</tool_call></think>'
+    )
+    errs = validate_tool_calls_in_turn(turn, _SAMPLE_TOOLS)
+    assert any("inside <think>" in e for e in errs)
+
+
+@pytest.mark.parametrize("forbidden_name", ["tsserver", "tsc", "runLsp", "lspHover", "gorgon-lsp"])
+def test_validate_tool_calls_rejects_forbidden_declared_lsp_tool_even_on_abstention(forbidden_name):
+    forbidden_tools = [
+        *_SAMPLE_TOOLS,
+        {
+            "name": forbidden_name,
+            "description": "Forbidden live LSP tool",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    ]
+    abstention_turn = "<think>\nNo tool needed.\n</think>\nDirect answer."
+    errs = validate_tool_calls_in_turn(abstention_turn, forbidden_tools)
+    assert any("forbidden live-LSP tool" in e for e in errs), f"expected violation for {forbidden_name}: {errs}"
+
+    sys_msg = f"{chat_template.SYSTEM_PROMPT_REASONING}\n<tools>\n{json.dumps(forbidden_tools)}\n</tools>"
+    rec = {
+        "mode": MODE_REASONING_CHAT,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": "Explain the module."},
+            {"role": "assistant", "content": abstention_turn},
+        ],
+    }
+    with pytest.raises(ValueError, match="forbidden live-LSP tool"):
+        validate_dual_mode_record(rec)
+
+
+def test_validate_tool_calls_allows_benign_camelcase_tool_names():
+    benign_tools = [
+        {
+            "name": "displayInfo",
+            "description": "Display workspace info",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    ]
+    turn = '<think>\nShow info.\n</think>\n<tool_call>{"name": "displayInfo", "arguments": {}}</tool_call>'
+    assert validate_tool_calls_in_turn(turn, benign_tools) == []
+
+
+def test_build_dual_mode_sft_mvp_repo_and_tool_32k_corpus(tmp_path):
+    mvp_recs = mvp_repo_dual_mode_records()
+    assert {"python", "typescript", "rust", "go"} <= {r["language"] for r in mvp_recs}
+
+    rows = list(compose_dual_mode_sources(["mvp_repo", "handauthored", "tool"]))
+    assert len(rows) > len(mvp_recs)
+
+    manifest = build_dual_mode_sft(
+        rows,
+        tmp_path,
+        tokenizer="m12",
+        seq_len=32768,
+        max_seq_len=32768,
+        byte_fallback=True,
+    )
+    assert manifest["seq_len"] == 32768
+    assert manifest["max_seq_len"] == 32768
+    assert manifest["chat_eos"] == chat_template.CHAT_EOS
+    assert manifest["n_records"] == len(rows)
+    assert manifest["n_skipped"] == 0
+    assert manifest["sources"].get("mvp_repo", 0) == len(mvp_recs)
+    tok_dir = tmp_path / "sft" / "tokenized" / tokenized_dir_name("m12", 32768)
+    assert (tok_dir / "dual_mode.jsonl").exists()
+    assert (tok_dir / "dual_mode-manifest.json").exists()
