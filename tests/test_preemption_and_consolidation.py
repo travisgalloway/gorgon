@@ -908,3 +908,499 @@ def test_spot_resume_prunes_stale_heartbeat_before_background_sync(tmp_path):
     assert read_json_if_exists(custom_hb_uri) == live_custom_hb
 
 
+def _make_moe_model_checkpoint(tmp_path: Path):
+    """Build a small real SSM+MoE checkpoint (with active moe_route_bias) using the first available backend."""
+    from src.model.backend import get_backend
+    from src.train.consolidate import available_backends
+
+    backends = available_backends()
+    if not backends:
+        pytest.skip("No torch or mlx backend available on this host")
+    backend = get_backend(backends[0])
+    cfg = MambaConfig(
+        vocab_size=64,
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        d_conv=4,
+        expand=2,
+        head_dim=16,
+        chunk_size=8,
+        seq_len=16,
+        precision="fp32",
+        moe_every=2,
+        n_experts=4,
+        top_k=2,
+        moe_balance_rate=0.01,
+    )
+    model = backend.model_cls(cfg)
+    sd = model._portable_state_dict()
+    # Attach an active route bias on MoE layer 1 (layer 0 is SSM, layer 1 is MoE)
+    sd["moe_route_bias.1"] = np.array([0.01, -0.01, 0.02, -0.02], dtype=np.float32)
+    return cfg, sd, backends
+
+
+def test_portable_conformance_layout_dtype_bias_and_param_count_guards(tmp_path):
+    """#432: verify_portable_conformance catches untransposed conv1d, bad dtype, extra lm_head, bad MoE bias, param count, and bad sidecar."""
+    from src.train.consolidate import verify_portable_conformance
+
+    cfg, sd, _ = _make_moe_model_checkpoint(tmp_path)
+    wpath = tmp_path / "valid.safetensors"
+    save_weights(sd, str(wpath), config=cfg)
+    sidecar = Path(str(wpath) + ".config.json")
+
+    res = verify_portable_conformance(sd, cfg, sidecar_path=sidecar)
+    assert res["status"] == "passed"
+    assert res["conv1d_tensors_checked"] >= 1
+    assert res["moe_bias_layers"] == [1]
+    assert res["total_parameters"] == cfg.num_parameters()
+
+    # 1. Untransposed PyTorch conv1d (d_inner, 1, d_conv) rejected
+    bad_conv = dict(sd)
+    conv_key = next(k for k in bad_conv if k.endswith(".conv.weight"))
+    bad_conv[conv_key] = np.transpose(bad_conv[conv_key], (0, 2, 1))
+    with pytest.raises(ValueError, match="conv1d layout mismatch"):
+        verify_portable_conformance(bad_conv, cfg)
+
+    # 2. Non-portable float64 dtype rejected
+    bad_dtype = dict(sd)
+    bad_dtype["embedding.weight"] = bad_dtype["embedding.weight"].astype(np.float64)
+    with pytest.raises(ValueError, match="non-portable floating dtype"):
+        verify_portable_conformance(bad_dtype, cfg)
+
+    # 3. Unexpected lm_head.weight when tie_embeddings=True rejected
+    bad_head = dict(sd)
+    bad_head["lm_head.weight"] = np.zeros((cfg.vocab_size, cfg.d_model), dtype=np.float32)
+    with pytest.raises(ValueError, match="tie_embeddings=True forbids 'lm_head.weight'"):
+        verify_portable_conformance(bad_head, cfg)
+
+    # 4. moe_route_bias targeting non-MoE layer 0 rejected
+    bad_bias_layer = dict(sd)
+    bad_bias_layer["moe_route_bias.0"] = np.zeros((cfg.n_experts,), dtype=np.float32)
+    with pytest.raises(ValueError, match="not an MoE layer"):
+        verify_portable_conformance(bad_bias_layer, cfg)
+
+    # 5. moe_route_bias with wrong shape rejected
+    bad_bias_shape = dict(sd)
+    bad_bias_shape["moe_route_bias.1"] = np.zeros((cfg.n_experts + 1,), dtype=np.float32)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        verify_portable_conformance(bad_bias_shape, cfg)
+
+    # 6. Parameter count mismatch caught even when verify_backends=()
+    bad_count = dict(sd)
+    bad_count["extra_phantom.weight"] = np.ones((4, 4), dtype=np.float32)
+    bad_count_path = tmp_path / "bad_count.safetensors"
+    save_weights(bad_count, str(bad_count_path), config=cfg)
+    with pytest.raises(ValueError, match="parameter count mismatch"):
+        consolidate_checkpoint(bad_count_path, tmp_path / "bad_count_out", verify_backends=())
+    assert not (tmp_path / "bad_count_out" / "weights.safetensors").exists()
+
+    # 7. Incomplete sidecar JSON missing a MambaConfig field rejected
+    bad_sidecar = tmp_path / "incomplete.safetensors.config.json"
+    raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    raw.pop("dt_rank")
+    bad_sidecar.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing MambaConfig field"):
+        verify_portable_conformance(sd, cfg, sidecar_path=bad_sidecar)
+
+
+def test_swift_mlx_contract_and_live_verify_hook(tmp_path):
+    """#432: verify_swift_mlx_contract enforces Config.swift + Checkpoint.swift invariants and supports live hook."""
+    import sys
+    from src.train.consolidate import verify_swift_mlx_contract
+
+    cfg, sd, _ = _make_moe_model_checkpoint(tmp_path)
+    wpath = tmp_path / "swift_ok.safetensors"
+    save_weights(sd, str(wpath), config=cfg)
+    sidecar = Path(str(wpath) + ".config.json")
+
+    # 1. Hermetic check passes and explicitly reports live_verification="not_run" (anti-BLIND)
+    res = verify_swift_mlx_contract(wpath, cfg)
+    assert res["status"] == "passed"
+    assert res["sidecar_keys_checked"] == 25
+    assert res["live_verification"] == "not_run"
+
+    # 2. Mock live Swift MLX verifier passes -> live_verification="passed"
+    res_live = verify_swift_mlx_contract(
+        wpath,
+        cfg,
+        swift_verify_cmd=[sys.executable, "-c", "import sys, pathlib; assert pathlib.Path(sys.argv[1]).is_file()"],
+    )
+    assert res_live["live_verification"] == "passed"
+
+    # 3. Failing live Swift MLX verifier raises RuntimeError
+    with pytest.raises(RuntimeError, match="Live Swift MLX verification command failed"):
+        verify_swift_mlx_contract(
+            wpath,
+            cfg,
+            swift_verify_cmd=[sys.executable, "-c", "import sys; sys.stderr.write('bad swift load'); sys.exit(3)"],
+        )
+
+    # 4. Sidecar violating Config.swift invariants fails with field name
+    orig_sidecar_text = sidecar.read_text(encoding="utf-8")
+    for field_name, bad_val, pattern in (
+        ("dt_rank", "invalid_str", "dt_rank"),
+        ("moe_impl", "unsupported_impl", "moe_impl"),
+        ("long_ctx_factor", 0.5, "long_ctx_factor"),
+        ("precision", "fp8", "precision"),
+    ):
+        mut = json.loads(orig_sidecar_text)
+        mut[field_name] = bad_val
+        sidecar.write_text(json.dumps(mut), encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            verify_swift_mlx_contract(wpath, cfg)
+
+    # Missing required CodingKey fails
+    mut_missing = json.loads(orig_sidecar_text)
+    mut_missing.pop("optimizer_8bit")
+    sidecar.write_text(json.dumps(mut_missing), encoding="utf-8")
+    with pytest.raises(ValueError, match="optimizer_8bit"):
+        verify_swift_mlx_contract(wpath, cfg)
+
+    # moe_route_bias.{i} validation uses parsed sidecar values (not cfg)
+    mut_experts = json.loads(orig_sidecar_text)
+    mut_experts["n_experts"] = 8
+    sidecar.write_text(json.dumps(mut_experts), encoding="utf-8")
+    with pytest.raises(ValueError, match="moe_route_bias.1 shape mismatch"):
+        verify_swift_mlx_contract(wpath, cfg)
+    sidecar.write_text(orig_sidecar_text, encoding="utf-8")
+
+
+def test_consolidate_dcp_meta_completion_gate_cli_and_manifest_last_r2_publish(tmp_path, monkeypatch, capsys):
+    """#432: dcp_meta provenance, completion gate block/pass, manifest-last R2 upload, and CLI flags."""
+    pytest.importorskip("fsspec")
+    import sys
+    import src.data.r2_sync as r2_sync
+    from scripts.consolidate_checkpoint import main as consolidate_cli_main
+    from src.train.consolidate import DEFAULT_R2_BASELINE_URI
+    from src.train.mvp_pretrain import CompletionThresholds
+    from src.train.schedule import WSDSchedule
+
+    assert DEFAULT_R2_BASELINE_URI == "s3://gorgon-training/baselines/mvp/"
+
+    cfg, sd, backends = _make_moe_model_checkpoint(tmp_path)
+    resume_dir = tmp_path / "dist_resume"
+    store = CheckpointStore(str(resume_dir))
+    store.save(
+        step=20,
+        loss_scale_state=None,
+        weights_serializer=lambda p: save_weights(sd, p, config=cfg),
+        optimizer_serializer=lambda p: Path(p).write_text("opt"),
+    )
+    # Write distributed dcp_meta.json alongside checkpoint store
+    (resume_dir / "dcp_meta.json").write_text(
+        json.dumps({"world_size": 4, "ep_size": 4, "step": 20}),
+        encoding="utf-8",
+    )
+
+    # Build a passing 60B WSD cosine metrics.jsonl and a failing incomplete metrics.jsonl
+    sched = WSDSchedule(
+        base_lr=3e-4, warmup_steps=10, total_steps=100, decay_steps=20,
+        min_lr_ratio=0.1, decay_shape="cosine",
+    )
+    ok_rows = [
+        {
+            "step": s,
+            "tokens": int(60_000_000_000 * (s / 100)),
+            "lr": sched.lr_at(s),
+            "val_perplexity": 10.0 - 4.0 * (s / 100),
+            "val_bpb": 1.10 - 0.25 * (s / 100),
+            "grad_norm": 1.0,
+        }
+        for s in range(0, 101, 5)
+    ]
+    ok_metrics = tmp_path / "metrics_ok.jsonl"
+    ok_metrics.write_text("\n".join(json.dumps(r) for r in ok_rows) + "\n", encoding="utf-8")
+
+    bad_rows = [dict(r, tokens=int(20_000_000_000 * (r["step"] / 100))) for r in ok_rows]
+    bad_metrics = tmp_path / "metrics_incomplete.jsonl"
+    bad_metrics.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
+
+    # 1. Failing completion gate aborts consolidation, writes NO outputs, and does NOT publish
+    blocked_out = tmp_path / "blocked_baseline"
+    blocked_uri = f"file://{tmp_path / 'r2_blocked'}"
+    with pytest.raises(ValueError, match="Completion verification gate failed"):
+        consolidate_checkpoint(
+            resume_dir,
+            blocked_out,
+            metrics_path=bad_metrics,
+            require_completion=True,
+            publish_uri=blocked_uri,
+        )
+    assert not blocked_out.exists()
+    assert download_dir_if_exists(blocked_uri, tmp_path / "dl_blocked") == []
+
+    # 2. Passing completion gate records provenance + distributed metadata + Swift MLX contract
+    #    and uploads consolidation_manifest.json strictly LAST to R2
+    upload_order: list[str] = []
+    orig_upload_dir = r2_sync.upload_dir
+
+    def spy_upload_dir(local_dir, dst_uri):
+        written = orig_upload_dir(local_dir, dst_uri)
+        upload_order.extend(Path(p).name for p in written)
+        return written
+
+    monkeypatch.setattr("src.train.consolidate.upload_dir", spy_upload_dir)
+
+    out_dir = tmp_path / "verified_baseline"
+    publish_uri = f"file://{tmp_path / 'r2_verified'}"
+    manifest = consolidate_checkpoint(
+        resume_dir,
+        out_dir,
+        verify_backends=("auto",),
+        publish_uri=publish_uri,
+        metrics_path=ok_metrics,
+        completion_thresholds=CompletionThresholds(max_val_perplexity=7.0, max_val_bpb=0.90),
+        require_completion=True,
+        swift_verify_cmd=[sys.executable, "-c", "import sys; assert sys.argv[1].endswith('weights.safetensors')"],
+    )
+
+    assert manifest["distributed"] == {"world_size": 4, "ep_size": 4, "step": 20}
+    assert manifest["portable_conformance"]["status"] == "passed"
+    assert manifest["swift_mlx_contract"]["status"] == "passed"
+    assert manifest["swift_mlx_contract"]["live_verification"] == "passed"
+    assert any(b["backend"] == "swift-mlx" and b["status"] == "passed" for b in manifest["verified_backends"])
+    assert any(b["backend"] == backends[0] and b["status"] == "passed" for b in manifest["verified_backends"])
+    assert manifest["completion"]["passed"] is True
+    assert manifest["completion"]["tokens_completed"] == 60_000_000_000
+    assert manifest["completion"]["wsd_decay_verified"] is True
+    assert manifest["completion"]["final_val_perplexity"] == pytest.approx(6.0)
+    assert manifest["completion"]["final_val_bpb"] == pytest.approx(0.85)
+    # Manifest MUST be uploaded strictly last (after weights.safetensors and .config.json)
+    assert upload_order[-1] == "consolidation_manifest.json"
+    assert set(upload_order[:-1]) == {"weights.safetensors", "weights.safetensors.config.json"}
+
+    # 3. CLI end-to-end invocation with --metrics, --require-completion, --max-val-ppl, --max-val-bpb
+    cli_out = tmp_path / "cli_baseline"
+    rc = consolidate_cli_main(
+        [
+            "--source", str(resume_dir),
+            "--out", str(cli_out),
+            "--verify-backends", "auto",
+            "--metrics", str(ok_metrics),
+            "--require-completion",
+            "--min-tokens", "50000000000",
+            "--max-val-ppl", "7.0",
+            "--max-val-bpb", "0.90",
+        ]
+    )
+    assert rc == 0
+    cli_manifest = json.loads(capsys.readouterr().out)
+    assert cli_manifest["completion"]["passed"] is True
+    assert cli_manifest["swift_mlx_contract"]["live_verification"] == "not_run"
+    assert cli_manifest["distributed"]["ep_size"] == 4
+
+
+def test_portable_conformance_adversarial_untied_fp16_gdn2_int32_bf16_and_nan(tmp_path):
+    """#432: Untied embeddings, float16, GDN2 conv1d layout, int32/BF16/NaN/Inf rejection, and missing sidecar."""
+    import struct
+    from src.model.backend import get_backend
+    from src.train.consolidate import available_backends, verify_portable_conformance, verify_swift_mlx_contract
+
+    backends = available_backends()
+    if not backends:
+        pytest.skip("No torch or mlx backend available on this host")
+    backend = get_backend(backends[0])
+
+    # 1. Untied embeddings (tie_embeddings=False) passes when lm_head.weight present, fails when missing
+    cfg_untied = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=2, d_state=8, d_conv=4,
+        expand=2, head_dim=16, chunk_size=8, seq_len=16, precision="fp32",
+        tie_embeddings=False,
+    )
+    sd_untied = backend.model_cls(cfg_untied)._portable_state_dict()
+    assert "lm_head.weight" in sd_untied
+    w_untied = tmp_path / "untied.safetensors"
+    save_weights(sd_untied, str(w_untied), config=cfg_untied)
+    assert verify_portable_conformance(sd_untied, cfg_untied, sidecar_path=f"{w_untied}.config.json")["status"] == "passed"
+    assert verify_swift_mlx_contract(w_untied, cfg_untied)["status"] == "passed"
+
+    sd_missing_head = dict(sd_untied)
+    sd_missing_head.pop("lm_head.weight")
+    with pytest.raises(ValueError, match="requires 'lm_head.weight'"):
+        verify_portable_conformance(sd_missing_head, cfg_untied)
+    w_missing_head = tmp_path / "missing_head.safetensors"
+    save_weights(sd_missing_head, str(w_missing_head), config=cfg_untied)
+    with pytest.raises(ValueError, match="requires 'lm_head.weight'"):
+        verify_swift_mlx_contract(w_missing_head, cfg_untied)
+
+    # 2. float16 portable weights pass; int32, NaN, and Inf rejected
+    sd_fp16 = {k: v.astype(np.float16) for k, v in sd_untied.items()}
+    res_fp16 = verify_portable_conformance(sd_fp16, cfg_untied)
+    assert res_fp16["status"] == "passed"
+    assert res_fp16["dtypes"] == ["float16"]
+
+    sd_int32 = dict(sd_untied)
+    sd_int32["embedding.weight"] = np.zeros((cfg_untied.vocab_size, cfg_untied.d_model), dtype=np.int32)
+    with pytest.raises(ValueError, match="non-portable"):
+        verify_portable_conformance(sd_int32, cfg_untied)
+
+    for bad_scalar in (float("nan"), float("inf")):
+        sd_nf = dict(sd_untied)
+        arr = sd_nf["embedding.weight"].copy()
+        arr[0, 0] = bad_scalar
+        sd_nf["embedding.weight"] = arr
+        with pytest.raises(ValueError, match="Non-finite"):
+            verify_portable_conformance(sd_nf, cfg_untied)
+
+    # 3. GDN2 recurrent mixer conv1d layout validated (and untransposed layout rejected)
+    cfg_gdn = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=2, d_state=8, d_conv=4,
+        expand=2, head_dim=16, chunk_size=8, seq_len=16, precision="fp32",
+        recurrent_mixer="gdn2", gdn_conv_width=4,
+    )
+    sd_gdn = backend.model_cls(cfg_gdn)._portable_state_dict()
+    res_gdn = verify_portable_conformance(sd_gdn, cfg_gdn)
+    assert res_gdn["status"] == "passed"
+    assert res_gdn["conv1d_tensors_checked"] >= 1
+    gdn_conv_key = next(k for k in sd_gdn if k.endswith(".conv.weight"))
+    bad_gdn = dict(sd_gdn)
+    bad_gdn[gdn_conv_key] = np.transpose(bad_gdn[gdn_conv_key], (0, 2, 1))
+    with pytest.raises(ValueError, match="conv1d layout mismatch"):
+        verify_portable_conformance(bad_gdn, cfg_gdn)
+
+    # 4. Raw BF16 safetensors file rejected cleanly by both verify_swift_mlx_contract and consolidate_checkpoint
+    bf16_path = tmp_path / "bf16.safetensors"
+    bf16_header = json.dumps({"embedding.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}).encode("utf-8")
+    bf16_path.write_bytes(struct.pack("<Q", len(bf16_header)) + bf16_header + b"\x00" * 8)
+    Path(f"{bf16_path}.config.json").write_text(Path(f"{w_untied}.config.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="bfloat16 tensor 'embedding.weight'"):
+        verify_swift_mlx_contract(bf16_path, cfg_untied)
+
+    bf16_out = tmp_path / "bf16_out"
+    with pytest.raises(ValueError, match="bfloat16 tensor 'embedding.weight'"):
+        consolidate_checkpoint(bf16_path, bf16_out, verify_backends=())
+    assert not bf16_out.exists()
+
+    # 5. Missing .config.json sidecar rejected
+    w_no_sidecar = tmp_path / "no_sidecar.safetensors"
+    save_weights(sd_untied, str(w_no_sidecar))
+    with pytest.raises(ValueError, match="config sidecar not found"):
+        verify_portable_conformance(sd_untied, cfg_untied, sidecar_path=f"{w_no_sidecar}.config.json")
+    with pytest.raises(ValueError, match="missing config sidecar"):
+        verify_swift_mlx_contract(w_no_sidecar, cfg_untied)
+
+
+def test_consolidate_dcp_meta_malformed_and_swift_verify_cmd_edge_cases(tmp_path, monkeypatch, capsys):
+    """#432: Malformed dcp_meta.json, missing dcp_meta.json, empty/missing swift_verify_cmd, CLI error exits, and single serialization."""
+    pytest.importorskip("fsspec")
+    import sys
+    import src.train.consolidate as consolidate_mod
+    from scripts.consolidate_checkpoint import main as consolidate_cli_main
+    from src.train.consolidate import verify_swift_mlx_contract
+
+    cfg, sd, _ = _make_moe_model_checkpoint(tmp_path)
+    resume_dir = tmp_path / "resume_dcp"
+    store = CheckpointStore(str(resume_dir))
+    store.save(
+        step=12,
+        loss_scale_state=None,
+        weights_serializer=lambda p: save_weights(sd, p, config=cfg),
+        optimizer_serializer=lambda p: Path(p).write_text("opt"),
+    )
+
+    # 1. Missing dcp_meta.json succeeds cleanly with no 'distributed' key and serializes weights only once
+    save_calls = [0]
+    orig_save_weights = consolidate_mod.save_weights
+
+    def counting_save_weights(*args, **kwargs):
+        save_calls[0] += 1
+        return orig_save_weights(*args, **kwargs)
+
+    monkeypatch.setattr(consolidate_mod, "save_weights", counting_save_weights)
+    no_dcp_out = tmp_path / "no_dcp_out"
+    m_no_dcp = consolidate_checkpoint(resume_dir, no_dcp_out, verify_backends=())
+    assert "distributed" not in m_no_dcp
+    assert save_calls[0] == 1
+    assert (no_dcp_out / "weights.safetensors").is_file()
+    assert (no_dcp_out / "weights.safetensors.config.json").is_file()
+    monkeypatch.undo()
+
+    # 2. Malformed dcp_meta.json variants raise ValueError and leave out_dir untouched
+    dcp_meta_path = resume_dir / "dcp_meta.json"
+    for bad_text in (
+        "{not valid json",
+        "[]",
+        json.dumps({"world_size": True, "ep_size": 4}),
+        json.dumps({"world_size": 4, "ep_size": None}),
+        json.dumps({"world_size": 0, "ep_size": 4}),
+    ):
+        dcp_meta_path.write_text(bad_text, encoding="utf-8")
+        bad_out = tmp_path / "bad_dcp_out"
+        with pytest.raises(ValueError, match="Malformed dcp_meta.json"):
+            consolidate_checkpoint(resume_dir, bad_out, verify_backends=())
+        assert not bad_out.exists()
+    dcp_meta_path.unlink()
+
+    # 3. swift_verify_cmd edge cases: empty list -> ValueError, missing binary -> RuntimeError, staging atomicity
+    w_ok = no_dcp_out / "weights.safetensors"
+    with pytest.raises(ValueError, match="non-empty command sequence"):
+        verify_swift_mlx_contract(w_ok, cfg, swift_verify_cmd=[])
+
+    with pytest.raises(RuntimeError, match="Failed to execute swift_verify_cmd"):
+        verify_swift_mlx_contract(w_ok, cfg, swift_verify_cmd=["/nonexistent/gorgon-swift-verifier"])
+
+    atomic_out = tmp_path / "atomic_out"
+    atomic_uri = f"file://{tmp_path / 'r2_atomic_blocked'}"
+    with pytest.raises(RuntimeError, match="Failed to execute swift_verify_cmd"):
+        consolidate_checkpoint(
+            resume_dir,
+            atomic_out,
+            verify_backends=(),
+            publish_uri=atomic_uri,
+            swift_verify_cmd=["/nonexistent/gorgon-swift-verifier"],
+        )
+    assert not atomic_out.exists()
+    assert download_dir_if_exists(atomic_uri, tmp_path / "dl_atomic") == []
+
+    # 4. CLI whitespace-only --swift-verify-cmd treated as unset (live_verification="not_run")
+    ws_out = tmp_path / "ws_cli_out"
+    rc = consolidate_cli_main(
+        [
+            "--source", str(resume_dir),
+            "--out", str(ws_out),
+            "--verify-backends", "none",
+            "--swift-verify-cmd", "   ",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    ws_manifest = json.loads((ws_out / "consolidation_manifest.json").read_text(encoding="utf-8"))
+    assert ws_manifest["swift_mlx_contract"]["live_verification"] == "not_run"
+
+    # 5. CLI handles shlex ValueError, missing source FileNotFoundError (exit 2), and RuntimeError (exit 1)
+    rc_quote = consolidate_cli_main(
+        [
+            "--source", str(resume_dir),
+            "--out", str(tmp_path / "cli_quote_err"),
+            "--verify-backends", "none",
+            "--swift-verify-cmd", "'unterminated",
+        ]
+    )
+    assert rc_quote == 2
+    assert "Consolidation error:" in capsys.readouterr().err
+
+    rc_missing = consolidate_cli_main(
+        [
+            "--source", str(tmp_path / "does_not_exist"),
+            "--out", str(tmp_path / "cli_missing_err"),
+            "--verify-backends", "none",
+        ]
+    )
+    assert rc_missing == 2
+    assert "Consolidation error:" in capsys.readouterr().err
+
+    rc_runtime = consolidate_cli_main(
+        [
+            "--source", str(resume_dir),
+            "--out", str(tmp_path / "cli_runtime_err"),
+            "--verify-backends", "none",
+            "--swift-verify-cmd", f"{sys.executable} -c 'import sys; sys.exit(4)'",
+        ]
+    )
+    assert rc_runtime == 1
+    assert "Consolidation verification error:" in capsys.readouterr().err
+
+
+

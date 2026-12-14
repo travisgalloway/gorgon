@@ -1,14 +1,19 @@
-"""MVP 50B–70B multi-GPU pretraining orchestrator and stability monitor (#430).
+"""MVP 50B–70B multi-GPU pretraining orchestrator, stability monitor, and completion gate (#430, #432).
 
-Provides two portable, above-the-seam components:
-  1. Launch plan validation and command generation (`MVPPretrainPlan`, `validate_plan`,
-     `build_cloud_pod_command`, `build_torchrun_command`, `project_run_metrics`) for
-     50B–70B token pretraining with FSDP2 + Expert Parallelism, hybrid Muon+AdamW, and
-     bounded-cache direct R2 shard streaming (`s3://gorgon-training/data/shards/`).
+Provides three portable, above-the-seam components:
+  1. Launch & WSD decay-phase command generation (`MVPPretrainPlan`, `validate_plan`,
+     `validate_decay_plan`, `build_cloud_pod_command`, `build_torchrun_command`,
+     `build_decay_torchrun_command`, `build_consolidate_command`, `project_run_metrics`)
+     for 50B–70B token pretraining with FSDP2 + Expert Parallelism, hybrid Muon+AdamW,
+     and bounded-cache direct R2 shard streaming (`s3://gorgon-training/data/shards/`).
   2. Live/post-hoc telemetry and acceptance monitoring (`MonitorThresholds`,
      `MonitorReport`, `evaluate_metrics_log`, `evaluate_metrics_file`) verifying
      sustained throughput (>250k tok/s), steady decreasing BPB, finite bounded gradient
      norms, and Loss-Free Balancing stability.
+  3. Run completion & WSD cosine decay verification (`CompletionThresholds`,
+     `CompletionReport`, `evaluate_completion_log`, `evaluate_completion_file`) gating
+     canonical weight consolidation on full 50B–70B token completion, trailing 20%
+     cosine WSD LR decay to floor, and target validation perplexity / BPB.
 
 ABOVE THE SEAM — no `mlx`, `torch`, or `bitsandbytes` imports.
 """
@@ -313,6 +318,117 @@ def build_torchrun_command(validated: ValidatedPlan) -> list[str]:
     return cmd
 
 
+def validate_decay_plan(
+    validated: ValidatedPlan,
+    *,
+    require_freeze_router_bias: bool = True,
+) -> None:
+    """Enforce #432 final 20% cosine WSD decay invariants on a `ValidatedPlan`."""
+    p = validated.plan
+    if p.lr_schedule != "wsd":
+        raise ValueError(
+            f"WSD cosine decay phase requires lr_schedule='wsd', got {p.lr_schedule!r}"
+        )
+    if p.decay_shape != "cosine":
+        raise ValueError(
+            f"WSD cosine decay phase requires decay_shape='cosine', got {p.decay_shape!r}"
+        )
+    if not math.isfinite(p.decay_frac) or not (0.0 < p.decay_frac <= 0.5):
+        raise ValueError(
+            f"WSD cosine decay phase requires decay_frac in (0.0, 0.5], got {p.decay_frac}"
+        )
+    if require_freeze_router_bias and not p.freeze_router_bias_at_decay:
+        raise ValueError(
+            "WSD cosine decay phase requires freeze_router_bias_at_decay=True "
+            "(pass require_freeze_router_bias=False to override)"
+        )
+
+
+def build_decay_torchrun_command(
+    validated: ValidatedPlan,
+    *,
+    resume_dir: Optional[str] = None,
+    init_weights: Optional[str] = None,
+    require_freeze_router_bias: bool = True,
+) -> list[str]:
+    """Build the resume-to-decay `torchrun ... scripts/train_dist.py` command (#432).
+
+    Validates WSD cosine decay invariants and wires either `--resume <resume_dir>`
+    (continuing from a DCP/CheckpointStore directory) or `--init <init_weights>`
+    (branching from a portable stable-phase checkpoint). Specifying both raises `ValueError`.
+    """
+    validate_decay_plan(validated, require_freeze_router_bias=require_freeze_router_bias)
+    has_resume = bool(resume_dir and str(resume_dir).strip())
+    has_init = bool(init_weights and str(init_weights).strip())
+    if has_resume and has_init:
+        raise ValueError("Cannot specify both resume_dir and init_weights for decay-phase launch")
+
+    cmd = build_torchrun_command(validated)
+    if has_resume:
+        cmd.extend(["--resume", str(resume_dir).strip()])
+    elif has_init:
+        cmd.extend(["--init", str(init_weights).strip()])
+    return cmd
+
+
+def build_consolidate_command(
+    validated: ValidatedPlan,
+    *,
+    baseline_out: str,
+    source_dir: Optional[str] = None,
+    metrics_path: Optional[str] = None,
+    publish_uri: Optional[str] = None,
+    verify_backends: str = "auto",
+    require_completion: bool = True,
+    max_val_perplexity: Optional[float] = None,
+    max_val_bpb: Optional[float] = None,
+) -> list[str]:
+    """Build the post-decay `scripts/consolidate_checkpoint.py` command (#432)."""
+    validate_decay_plan(validated)
+    if not baseline_out or not str(baseline_out).strip():
+        raise ValueError("baseline_out must be a non-empty output directory path")
+    if max_val_perplexity is not None and (
+        not _is_finite_number(max_val_perplexity) or float(max_val_perplexity) <= 0.0
+    ):
+        raise ValueError(f"max_val_perplexity must be finite and > 0, got {max_val_perplexity}")
+    if max_val_bpb is not None and (
+        not _is_finite_number(max_val_bpb) or float(max_val_bpb) <= 0.0
+    ):
+        raise ValueError(f"max_val_bpb must be finite and > 0, got {max_val_bpb}")
+
+    out_prefix = validated.plan.out_dir.rstrip("/")
+    src = str(source_dir).strip() if (source_dir and str(source_dir).strip()) else f"{out_prefix}/resume"
+    mpath = str(metrics_path).strip() if (metrics_path and str(metrics_path).strip()) else f"{out_prefix}/metrics.jsonl"
+
+    cmd = [
+        "python",
+        "scripts/consolidate_checkpoint.py",
+        "--source",
+        src,
+        "--out",
+        str(baseline_out).strip(),
+        "--verify-backends",
+        verify_backends,
+        "--metrics",
+        mpath,
+        "--min-tokens",
+        str(validated.plan.total_tokens),
+    ]
+    if validated.plan.allow_non_mvp_budget and validated.plan.total_tokens > MAX_MVP_TOKENS:
+        cmd.extend(["--max-tokens", str(validated.plan.total_tokens)])
+    if not math.isclose(validated.plan.decay_frac, 0.2, rel_tol=0.0, abs_tol=1e-12):
+        cmd.extend(["--decay-frac", str(validated.plan.decay_frac)])
+    if require_completion:
+        cmd.append("--require-completion")
+    if max_val_perplexity is not None:
+        cmd.extend(["--max-val-ppl", str(max_val_perplexity)])
+    if max_val_bpb is not None:
+        cmd.extend(["--max-val-bpb", str(max_val_bpb)])
+    if publish_uri and str(publish_uri).strip():
+        cmd.extend(["--publish-uri", str(publish_uri).strip()])
+    return cmd
+
+
 def format_command(cmd: Sequence[str]) -> str:
     """Render an argv list as a safely quoted shell command string."""
     return shlex.join(cmd)
@@ -484,7 +600,26 @@ def evaluate_metrics_log(
         if not ok:
             failures.append(f"bpb_trend: {detail}")
 
-    # 3. Gradient norm health
+    # 3. Gradient norm & 4. Loss-Free Balancing (LFB) stability
+    _check_stability_health(step_rows, thr, checks, failures, summary)
+
+    return MonitorReport(
+        passed=(len(failures) == 0),
+        n_records=len(step_rows),
+        checks=checks,
+        failures=failures,
+        summary=summary,
+    )
+
+
+def _check_stability_health(
+    step_rows: Sequence[dict[str, Any]],
+    thr: MonitorThresholds,
+    checks: list[CheckResult],
+    failures: list[str],
+    summary: dict[str, Any],
+) -> None:
+    """Append gradient norm and LFB stability checks to `checks`/`failures`/`summary`."""
     raw_gn = [r["grad_norm"] for r in step_rows if "grad_norm" in r]
     if raw_gn:
         if not all(_is_finite_number(v) for v in raw_gn):
@@ -500,7 +635,6 @@ def evaluate_metrics_log(
             if not ok:
                 failures.append(f"grad_norm: {detail}")
 
-    # 4. Loss-Free Balancing (LFB) stability
     lfb_specs = (
         ("moe_max_vio", thr.max_moe_max_vio),
         ("moe_first_layer_max_vio", thr.max_moe_first_layer_max_vio),
@@ -525,20 +659,8 @@ def evaluate_metrics_log(
         if not ok:
             failures.append(f"lfb:{key}: {detail}")
 
-    return MonitorReport(
-        passed=(len(failures) == 0),
-        n_records=len(step_rows),
-        checks=checks,
-        failures=failures,
-        summary=summary,
-    )
 
-
-def evaluate_metrics_file(
-    path: Path | str,
-    thresholds: Optional[MonitorThresholds] = None,
-) -> MonitorReport:
-    """Load a `metrics.jsonl` file and evaluate it with `evaluate_metrics_log`."""
+def _load_jsonl_records(path: Path | str) -> list[dict[str, Any]]:
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Metrics file not found: {p}")
@@ -551,4 +673,387 @@ def evaluate_metrics_file(
             records.append(json.loads(text))
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid JSON in {p}:{line_no}: {exc}") from exc
-    return evaluate_metrics_log(records, thresholds=thresholds)
+    return records
+
+
+def evaluate_metrics_file(
+    path: Path | str,
+    thresholds: Optional[MonitorThresholds] = None,
+) -> MonitorReport:
+    """Load a `metrics.jsonl` file and evaluate it with `evaluate_metrics_log`."""
+    return evaluate_metrics_log(_load_jsonl_records(path), thresholds=thresholds)
+
+
+@dataclass(frozen=True)
+class CompletionThresholds:
+    """Acceptance thresholds for 50B–70B WSD cosine decay completion verification (#432)."""
+
+    min_tokens: int = MIN_MVP_TOKENS
+    max_tokens: Optional[int] = MAX_MVP_TOKENS
+    expected_total_steps: Optional[int] = None
+    decay_frac: float = 0.2
+    min_lr_ratio: float = 0.1
+    lr_floor_rel_tol: float = 0.10
+    lr_monotonic_tol: float = 1e-12
+    max_val_perplexity: Optional[float] = None
+    max_val_bpb: Optional[float] = None
+    require_val_improvement: bool = True
+    require_stability_checks: bool = True
+    monitor_thresholds: Optional[MonitorThresholds] = None
+
+
+@dataclass(frozen=True)
+class CompletionReport:
+    """Result of evaluating a completed `metrics.jsonl` trace against #432 criteria."""
+
+    passed: bool
+    n_records: int
+    tokens_completed: Optional[int] = None
+    final_step: Optional[int] = None
+    final_lr: Optional[float] = None
+    peak_lr: Optional[float] = None
+    wsd_decay_verified: bool = False
+    final_val_perplexity: Optional[float] = None
+    final_val_bpb: Optional[float] = None
+    checks: list[CheckResult] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "n_records": self.n_records,
+            "tokens_completed": self.tokens_completed,
+            "final_step": self.final_step,
+            "final_lr": self.final_lr,
+            "peak_lr": self.peak_lr,
+            "wsd_decay_verified": self.wsd_decay_verified,
+            "final_val_perplexity": self.final_val_perplexity,
+            "final_val_bpb": self.final_val_bpb,
+            "checks": [asdict(c) for c in self.checks],
+            "failures": list(self.failures),
+            "summary": dict(self.summary),
+        }
+
+
+def _validate_completion_thresholds(thr: CompletionThresholds) -> None:
+    if isinstance(thr.min_tokens, bool) or not isinstance(thr.min_tokens, int) or thr.min_tokens < 0:
+        raise ValueError(f"min_tokens must be an int >= 0, got {thr.min_tokens!r}")
+    if thr.max_tokens is not None:
+        if isinstance(thr.max_tokens, bool) or not isinstance(thr.max_tokens, int) or thr.max_tokens < thr.min_tokens:
+            raise ValueError(
+                f"max_tokens must be None or an int >= min_tokens ({thr.min_tokens}), got {thr.max_tokens!r}"
+            )
+    if thr.expected_total_steps is not None:
+        if (
+            isinstance(thr.expected_total_steps, bool)
+            or not isinstance(thr.expected_total_steps, int)
+            or thr.expected_total_steps < 1
+        ):
+            raise ValueError(
+                f"expected_total_steps must be None or an int >= 1, got {thr.expected_total_steps!r}"
+            )
+    if not _is_finite_number(thr.decay_frac) or not (0.0 < float(thr.decay_frac) <= 1.0):
+        raise ValueError(f"decay_frac must be finite and in (0.0, 1.0], got {thr.decay_frac!r}")
+    if not _is_finite_number(thr.min_lr_ratio) or not (0.0 <= float(thr.min_lr_ratio) < 1.0):
+        raise ValueError(f"min_lr_ratio must be finite and in [0.0, 1.0), got {thr.min_lr_ratio!r}")
+    if not _is_finite_number(thr.lr_floor_rel_tol) or float(thr.lr_floor_rel_tol) < 0.0:
+        raise ValueError(f"lr_floor_rel_tol must be finite and >= 0, got {thr.lr_floor_rel_tol!r}")
+    if not _is_finite_number(thr.lr_monotonic_tol) or float(thr.lr_monotonic_tol) < 0.0:
+        raise ValueError(f"lr_monotonic_tol must be finite and >= 0, got {thr.lr_monotonic_tol!r}")
+    if thr.max_val_perplexity is not None and (
+        not _is_finite_number(thr.max_val_perplexity) or float(thr.max_val_perplexity) <= 0.0
+    ):
+        raise ValueError(
+            f"max_val_perplexity must be None or finite and > 0, got {thr.max_val_perplexity!r}"
+        )
+    if thr.max_val_bpb is not None and (
+        not _is_finite_number(thr.max_val_bpb) or float(thr.max_val_bpb) <= 0.0
+    ):
+        raise ValueError(f"max_val_bpb must be None or finite and > 0, got {thr.max_val_bpb!r}")
+
+
+def evaluate_completion_log(
+    records: Sequence[dict[str, Any]],
+    thresholds: Optional[CompletionThresholds] = None,
+) -> CompletionReport:
+    """Evaluate a completed `metrics.jsonl` trace against #432 token budget, WSD decay, and eval criteria."""
+    thr = thresholds or CompletionThresholds()
+    _validate_completion_thresholds(thr)
+    step_rows = [r for r in records if isinstance(r, dict) and r.get("event") is None and "step" in r]
+    checks: list[CheckResult] = []
+    failures: list[str] = []
+    summary: dict[str, Any] = {"step_records": len(step_rows)}
+
+    if len(step_rows) < 2:
+        msg = f"insufficient step records for completion verification: got {len(step_rows)}, need >= 2"
+        checks.append(CheckResult("record_count", False, msg, float(len(step_rows)), 2.0))
+        failures.append(msg)
+        return CompletionReport(
+            passed=False,
+            n_records=len(step_rows),
+            checks=checks,
+            failures=failures,
+            summary=summary,
+        )
+
+    if not all(_is_finite_number(r["step"]) for r in step_rows):
+        msg = "step index check failed: non-finite step value detected"
+        checks.append(CheckResult("step_index", False, msg, None, None))
+        failures.append(msg)
+        return CompletionReport(
+            passed=False,
+            n_records=len(step_rows),
+            checks=checks,
+            failures=failures,
+            summary=summary,
+        )
+
+    ordered_rows = sorted(step_rows, key=lambda r: float(r["step"]))
+    final_step = int(ordered_rows[-1]["step"])
+    summary["final_step"] = final_step
+
+    # 1. Token budget completion check (50B-70B default)
+    raw_tokens: list[Any] = []
+    for r in ordered_rows:
+        if "tokens" in r:
+            raw_tokens.append(r["tokens"])
+        elif "tokens_seen" in r:
+            raw_tokens.append(r["tokens_seen"])
+
+    tokens_completed: Optional[int] = None
+    if not raw_tokens:
+        msg = "token_budget check failed: no tokens/tokens_seen entries found"
+        checks.append(CheckResult("token_budget", False, msg, None, float(thr.min_tokens)))
+        failures.append(msg)
+    elif not all(_is_finite_number(v) and float(v) >= 0.0 for v in raw_tokens):
+        msg = "token_budget check failed: non-finite or negative token count detected"
+        checks.append(CheckResult("token_budget", False, msg, None, float(thr.min_tokens)))
+        failures.append(msg)
+    else:
+        tokens_completed = int(max(float(v) for v in raw_tokens))
+        summary["tokens_completed"] = tokens_completed
+        meets_min = tokens_completed >= thr.min_tokens
+        meets_max = (thr.max_tokens is None) or (tokens_completed <= thr.max_tokens)
+        meets_steps = (thr.expected_total_steps is None) or (final_step >= thr.expected_total_steps)
+        ok = meets_min and meets_max and meets_steps
+        bounds = f">={thr.min_tokens:,}" + (f", <={thr.max_tokens:,}" if thr.max_tokens is not None else "")
+        step_note = (
+            f"; final_step={final_step} (need >={thr.expected_total_steps})"
+            if thr.expected_total_steps is not None
+            else ""
+        )
+        detail = f"tokens_completed={tokens_completed:,} (required {bounds}{step_note})"
+        checks.append(CheckResult("token_budget", ok, detail, float(tokens_completed), float(thr.min_tokens)))
+        if not ok:
+            failures.append(f"token_budget: {detail}")
+
+    # 2. Trailing WSD cosine learning-rate decay check
+    raw_lr_pairs = [(r["step"], r["lr"]) for r in ordered_rows if "lr" in r]
+    peak_lr: Optional[float] = None
+    final_lr: Optional[float] = None
+    wsd_decay_verified = False
+    if not raw_lr_pairs:
+        msg = "wsd_decay check failed: no lr entries found"
+        checks.append(CheckResult("wsd_decay", False, msg, None, thr.min_lr_ratio))
+        failures.append(msg)
+    elif (
+        not all(_is_finite_number(lr) and float(lr) >= 0.0 for _, lr in raw_lr_pairs)
+        if thr.min_lr_ratio == 0.0
+        else not all(_is_finite_number(lr) and float(lr) > 0.0 for _, lr in raw_lr_pairs)
+    ):
+        msg = (
+            "wsd_decay check failed: non-finite or negative lr detected"
+            if thr.min_lr_ratio == 0.0
+            else "wsd_decay check failed: non-finite or non-positive lr detected"
+        )
+        checks.append(CheckResult("wsd_decay", False, msg, None, thr.min_lr_ratio))
+        failures.append(msg)
+    else:
+        lr_points = [(int(s), float(lr)) for s, lr in raw_lr_pairs]
+        peak_lr = max(lr for _, lr in lr_points)
+        final_lr = lr_points[-1][1]
+        if peak_lr <= 0.0:
+            msg = f"wsd_decay check failed: peak_lr={peak_lr:.6g} must be > 0"
+            checks.append(CheckResult("wsd_decay", False, msg, final_lr, 0.0))
+            failures.append(msg)
+        else:
+            total_steps = max(thr.expected_total_steps or 0, max(s for s, _ in lr_points))
+            decay_start = round(total_steps * (1.0 - thr.decay_frac))
+            decay_points = [(s, lr) for s, lr in lr_points if s >= decay_start]
+            expected_floor = peak_lr * thr.min_lr_ratio
+            floor_tol = thr.lr_floor_rel_tol * peak_lr
+
+            summary["peak_lr"] = peak_lr
+            summary["final_lr"] = final_lr
+            summary["expected_lr_floor"] = expected_floor
+            summary["decay_window_points"] = len(decay_points)
+
+            decay_reasons: list[str] = []
+            if not decay_points:
+                decay_reasons.append(f"no lr points logged in trailing decay window (step >= {decay_start})")
+            else:
+                for idx in range(len(decay_points) - 1):
+                    s_prev, lr_prev = decay_points[idx]
+                    s_next, lr_next = decay_points[idx + 1]
+                    if lr_next > lr_prev + thr.lr_monotonic_tol:
+                        decay_reasons.append(
+                            f"non-monotonic lr increase in decay window: step {s_prev} ({lr_prev:.6g}) -> "
+                            f"step {s_next} ({lr_next:.6g})"
+                        )
+                        break
+            if final_lr >= peak_lr:
+                decay_reasons.append(f"final_lr={final_lr:.6g} did not decay below peak_lr={peak_lr:.6g}")
+            elif abs(final_lr - expected_floor) > floor_tol:
+                decay_reasons.append(
+                    f"final_lr={final_lr:.6g} outside floor target {expected_floor:.6g} "
+                    f"(+/- {floor_tol:.6g})"
+                )
+
+            wsd_decay_verified = len(decay_reasons) == 0
+            detail = (
+                f"peak_lr={peak_lr:.6g} -> final_lr={final_lr:.6g} "
+                f"(target floor={expected_floor:.6g}, decay_points={len(decay_points)})"
+                if wsd_decay_verified
+                else "; ".join(decay_reasons)
+            )
+            checks.append(CheckResult("wsd_decay", wsd_decay_verified, detail, final_lr, expected_floor))
+            if not wsd_decay_verified:
+                failures.append(f"wsd_decay: {detail}")
+
+    # 3. Validation perplexity / BPB ceilings and decay-phase improvement
+    total_steps_for_decay = max(thr.expected_total_steps or 0, final_step)
+    val_decay_start = round(total_steps_for_decay * (1.0 - thr.decay_frac))
+
+    val_ppl_points: list[tuple[int, float]] = []
+    val_ppl_non_finite = False
+    for r in ordered_rows:
+        step_i = int(r["step"])
+        if "val_perplexity" in r:
+            v = r["val_perplexity"]
+            if not _is_finite_number(v) or float(v) <= 0.0:
+                val_ppl_non_finite = True
+                break
+            val_ppl_points.append((step_i, float(v)))
+        elif "val_loss" in r:
+            v = r["val_loss"]
+            if not _is_finite_number(v):
+                val_ppl_non_finite = True
+                break
+            try:
+                ppl = math.exp(float(v))
+            except OverflowError:
+                val_ppl_non_finite = True
+                break
+            if not math.isfinite(ppl):
+                val_ppl_non_finite = True
+                break
+            val_ppl_points.append((step_i, ppl))
+
+    val_bpb_points: list[tuple[int, float]] = []
+    val_bpb_non_finite = False
+    for r in ordered_rows:
+        step_i = int(r["step"])
+        if "val_bpb" in r:
+            v = r["val_bpb"]
+            if not _is_finite_number(v):
+                val_bpb_non_finite = True
+                break
+            val_bpb_points.append((step_i, float(v)))
+
+    val_ppl_series = [v for _, v in val_ppl_points]
+    val_bpb_series = [v for _, v in val_bpb_points]
+
+    final_val_perplexity: Optional[float] = val_ppl_series[-1] if (val_ppl_series and not val_ppl_non_finite) else None
+    final_val_bpb: Optional[float] = val_bpb_series[-1] if (val_bpb_series and not val_bpb_non_finite) else None
+    if final_val_perplexity is not None:
+        summary["final_val_perplexity"] = round(final_val_perplexity, 6)
+    if final_val_bpb is not None:
+        summary["final_val_bpb"] = round(final_val_bpb, 6)
+
+    if val_ppl_non_finite:
+        msg = "val_perplexity check failed: non-finite or non-positive val_perplexity/val_loss detected"
+        checks.append(CheckResult("val_perplexity", False, msg, None, thr.max_val_perplexity))
+        failures.append(msg)
+    elif thr.max_val_perplexity is not None:
+        if final_val_perplexity is None:
+            msg = "val_perplexity check failed: no val_perplexity or val_loss entries found"
+            checks.append(CheckResult("val_perplexity", False, msg, None, thr.max_val_perplexity))
+            failures.append(msg)
+        else:
+            ok = final_val_perplexity <= thr.max_val_perplexity
+            detail = (
+                f"final_val_perplexity={final_val_perplexity:.4f} "
+                f"({'<=' if ok else '>'} ceiling {thr.max_val_perplexity:.4f})"
+            )
+            checks.append(CheckResult("val_perplexity", ok, detail, final_val_perplexity, thr.max_val_perplexity))
+            if not ok:
+                failures.append(f"val_perplexity: {detail}")
+
+    if val_bpb_non_finite:
+        msg = "val_bpb check failed: non-finite val_bpb detected"
+        checks.append(CheckResult("val_bpb", False, msg, None, thr.max_val_bpb))
+        failures.append(msg)
+    elif thr.max_val_bpb is not None:
+        if final_val_bpb is None:
+            msg = "val_bpb check failed: no val_bpb entries found"
+            checks.append(CheckResult("val_bpb", False, msg, None, thr.max_val_bpb))
+            failures.append(msg)
+        else:
+            ok = final_val_bpb <= thr.max_val_bpb
+            detail = f"final_val_bpb={final_val_bpb:.4f} ({'<=' if ok else '>'} ceiling {thr.max_val_bpb:.4f})"
+            checks.append(CheckResult("val_bpb", ok, detail, final_val_bpb, thr.max_val_bpb))
+            if not ok:
+                failures.append(f"val_bpb: {detail}")
+
+    if thr.require_val_improvement:
+        if not val_ppl_non_finite and len(val_ppl_series) >= 2:
+            overall_ok = val_ppl_series[-1] <= val_ppl_series[0]
+            decay_ppl = [v for s, v in val_ppl_points if s >= val_decay_start]
+            decay_ok = (len(decay_ppl) < 2) or (decay_ppl[-1] <= decay_ppl[0])
+            ok = overall_ok and decay_ok
+            detail = f"val_perplexity {val_ppl_series[0]:.4f} -> {val_ppl_series[-1]:.4f}"
+            if len(decay_ppl) >= 2:
+                detail += f" (decay window {decay_ppl[0]:.4f} -> {decay_ppl[-1]:.4f})"
+            checks.append(CheckResult("val_perplexity_trend", ok, detail, val_ppl_series[-1], val_ppl_series[0]))
+            if not ok:
+                failures.append(f"val_perplexity_trend: regressed ({detail})")
+        if not val_bpb_non_finite and len(val_bpb_series) >= 2:
+            overall_ok = val_bpb_series[-1] <= val_bpb_series[0]
+            decay_bpb = [v for s, v in val_bpb_points if s >= val_decay_start]
+            decay_ok = (len(decay_bpb) < 2) or (decay_bpb[-1] <= decay_bpb[0])
+            ok = overall_ok and decay_ok
+            detail = f"val_bpb {val_bpb_series[0]:.4f} -> {val_bpb_series[-1]:.4f}"
+            if len(decay_bpb) >= 2:
+                detail += f" (decay window {decay_bpb[0]:.4f} -> {decay_bpb[-1]:.4f})"
+            checks.append(CheckResult("val_bpb_trend", ok, detail, val_bpb_series[-1], val_bpb_series[0]))
+            if not ok:
+                failures.append(f"val_bpb_trend: regressed ({detail})")
+
+    # 4. Stability health (grad norm & LFB)
+    if thr.require_stability_checks:
+        mon_thr = thr.monitor_thresholds or MonitorThresholds()
+        _check_stability_health(ordered_rows, mon_thr, checks, failures, summary)
+
+    return CompletionReport(
+        passed=(len(failures) == 0),
+        n_records=len(ordered_rows),
+        tokens_completed=tokens_completed,
+        final_step=final_step,
+        final_lr=final_lr,
+        peak_lr=peak_lr,
+        wsd_decay_verified=wsd_decay_verified,
+        final_val_perplexity=final_val_perplexity,
+        final_val_bpb=final_val_bpb,
+        checks=checks,
+        failures=failures,
+        summary=summary,
+    )
+
+
+def evaluate_completion_file(
+    path: Path | str,
+    thresholds: Optional[CompletionThresholds] = None,
+) -> CompletionReport:
+    """Load a `metrics.jsonl` file and evaluate it with `evaluate_completion_log`."""
+    return evaluate_completion_log(_load_jsonl_records(path), thresholds=thresholds)

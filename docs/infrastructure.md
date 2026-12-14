@@ -647,6 +647,116 @@ non-finite (`NaN`/`Inf`) weights.
 
 ---
 
+## MVP WSD cosine decay completion and weight consolidation (#432)
+
+Once stable-phase pretraining approaches the final 20% of the 50B–70B token budget, three
+coordinated CLIs close out the run: plan the cosine WSD decay phase, gate on completion metrics,
+and consolidate/publish canonical baseline weights.
+
+### 1. Plan the final 20% cosine WSD decay phase (`scripts/mvp_pretrain.py decay-plan`)
+
+`decay-plan` validates WSD cosine decay invariants (`--lr-schedule wsd`, `--decay-shape cosine`,
+`0.0 < --decay-frac <= 0.5`, and `--freeze-router-bias-at-decay` active — passing
+`--no-freeze-router-bias` fails fast with exit code `2`) and emits both the `torchrun` decay
+command and the paired `scripts/consolidate_checkpoint.py` command:
+
+```bash
+# Continue from a CheckpointStore / DCP directory (--resume-dir -> --resume):
+python scripts/mvp_pretrain.py decay-plan \
+    --config config/code-large-v2.yaml --template 4x-a100-sxm4 --ep-size 4 \
+    --total-tokens 60000000000 --decay-frac 0.2 --decay-shape cosine \
+    --resume-dir runs/mvp-pretrain/resume \
+    --baseline-out runs/mvp-baseline \
+    --publish-uri s3://gorgon-training/baselines/mvp/ \
+    --verify-backends auto --max-val-ppl 12.0 --max-val-bpb 0.85
+
+# Or branch a decay run from a portable stable-phase checkpoint (--init-weights -> --init):
+python scripts/mvp_pretrain.py decay-plan \
+    --config config/code-large-v2.yaml --template 4x-a100-sxm4 --ep-size 4 \
+    --total-tokens 60000000000 --init-weights runs/mvp-stable/weights.safetensors \
+    --baseline-out runs/mvp-baseline --json
+```
+
+`--resume-dir` and `--init-weights` are mutually exclusive (specifying both exits `2`). The
+generated `torchrun` command always wires `--freeze-router-bias-at-decay` so MoE router bias
+updates freeze cleanly during the decay phase, and the paired consolidation command pre-wires
+`--metrics`, `--min-tokens`, `--require-completion`, and any `--max-val-ppl` / `--max-val-bpb` /
+`--publish-uri` gates.
+
+### 2. Verify 50B–70B completion, WSD decay, and validation targets (`scripts/mvp_pretrain.py verify-completion`)
+
+Before consolidating or publishing a baseline, gate the completed `metrics.jsonl` trace:
+
+```bash
+python scripts/mvp_pretrain.py verify-completion runs/mvp-pretrain/metrics.jsonl \
+    --min-tokens 50000000000 --max-tokens 70000000000 \
+    --decay-frac 0.2 --min-lr-ratio 0.1 \
+    --max-val-ppl 12.0 --max-val-bpb 0.85 --strict --json
+```
+
+- **Checks enforced:**
+  - Completed `tokens` / `tokens_seen` within `[--min-tokens, --max-tokens]` (defaults `50B`–`70B`;
+    pass `--max-tokens 0` to disable the upper bound) and optional `--expected-total-steps`.
+  - Monotonic non-increasing learning rate inside the trailing `--decay-frac` window decaying to
+    `peak_lr * --min-lr-ratio` (default `0.1`, within relative tolerance).
+  - Final `val_perplexity` (or `exp(val_loss)`) `<= --max-val-ppl` and `val_bpb <= --max-val-bpb`,
+    plus non-regressing overall and decay-window validation trends (disable trend check with
+    `--no-require-val-improvement`).
+  - Finite bounded `grad_norm` and LFB stability (`moe_max_vio`, `moe_first_layer_max_vio`,
+    `moe_util_var`; skip with `--no-stability-checks`).
+- **Exit codes:** `0` when all checks pass (or when `--strict` is omitted), `1` when `--strict` is
+  set and any completion check fails, and `2` when `metrics.jsonl` is missing, contains malformed
+  JSON, or receives invalid threshold arguments.
+
+### 3. Consolidate, verify conformance, and publish to R2 (`scripts/consolidate_checkpoint.py`)
+
+`scripts/consolidate_checkpoint.py` resolves a committed `CheckpointStore` root (`LATEST` ->
+`slot-a` / `slot-b`), direct `.safetensors` file, or remote fsspec/R2 URI, stages weights in a
+temporary directory, runs all conformance and backend checks **before** writing to `--out`, and
+optionally publishes the verified directory to Cloudflare R2:
+
+```bash
+set -a; . ./.env; set +a
+
+python scripts/consolidate_checkpoint.py \
+    --source runs/mvp-pretrain/resume \
+    --out runs/mvp-baseline \
+    --metrics runs/mvp-pretrain/metrics.jsonl --require-completion \
+    --min-tokens 50000000000 --max-tokens 70000000000 \
+    --max-val-ppl 12.0 --max-val-bpb 0.85 \
+    --verify-backends cuda,mlx \
+    --swift-verify-cmd "swift/engine/.build/release/gorgon-parity --weights" \
+    --publish-uri s3://gorgon-training/baselines/mvp/
+```
+
+- **Completion gate (`--metrics`, `--require-completion`):** evaluates `metrics.jsonl` before
+  staging weights; with `--require-completion`, a failed gate aborts before writing `--out` or
+  uploading to R2 (`--require-completion` requires `--metrics`).
+- **Portable & Swift MLX conformance (above the seam):**
+  - `verify_portable_conformance` rejects non-finite tensors, `BF16` safetensors headers,
+    non-portable floating/integer dtypes (`float64`/`int32` in unquantized weights), tied-embedding
+    / `lm_head.weight` mismatches, untransposed PyTorch `(out, 1, k)` depthwise `conv1d` tensors
+    (requires MLX-canonical `(out, k, 1)` across Mamba-2, GDN-2, and Engram), invalid
+    `moe_route_bias.{i}` layer/shape/dtype, `MambaConfig.num_parameters()` mismatches, and
+    incomplete `.config.json` sidecars.
+  - `verify_swift_mlx_contract` validates all 25 `GorgonEngine/Config.swift` `CodingKeys`,
+    `DtRank`, `Config.swift::validate()`, and `Checkpoint.swift` layout/header rules. Without
+    `--swift-verify-cmd`, the manifest explicitly records `"live_verification": "not_run"`
+    (anti-BLIND); when `--swift-verify-cmd` is provided, the command is invoked with the staged
+    `weights.safetensors` path appended and records `"live_verification": "passed"`.
+- **Backend loadability (`--verify-backends`):** accepts `auto` (default — all locally importable
+  backends), `none`, `cuda`, `mlx`, or `cuda,mlx`. Each selected backend runs strict
+  `check_weight_keys`, `_load_portable`, and a finite forward-pass logits smoke check.
+- **Provenance & manifest-last atomic R2 upload (`--publish-uri`):** writes canonical
+  `weights.safetensors`, `weights.safetensors.config.json`, and `consolidation_manifest.json`
+  (containing SHA-256 digests, `portable_conformance`, `swift_mlx_contract`, `verified_backends`,
+  validated `dcp_meta.json` `distributed` provenance `{world_size, ep_size, step}` when present,
+  and the `completion` report). `upload_dir` (`src/data/r2_sync.py`) uploads payload files first
+  and `consolidation_manifest.json` last (among `_POINTER_FILENAMES`), so downstream consumers
+  never see a manifest pointing at incomplete weights.
+
+---
+
 ## Resumable-job checklist
 
 A rented pod is interruptible; everything above exists to make an interruption a non-event. Work
