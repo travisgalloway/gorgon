@@ -118,7 +118,9 @@ def test_python_pytest_runner_disables_host_plugin_autoload():
 
 def test_ts_node_test_runner_execution():
     """Verify TypeScript execution and pass fraction computation via node:test."""
-    verifier = SandboxedCodeVerifier(timeout_s=2.0)
+    # Allow headroom for cold `node --experimental-strip-types --test` startup on shared CI
+    # runners; timeout enforcement is tested separately in test_sandboxed_verifier_terminates_infinite_loop.
+    verifier = SandboxedCodeVerifier(timeout_s=15.0)
     code = """
 export function multiply(a: number, b: number): number {
     return a * b;
