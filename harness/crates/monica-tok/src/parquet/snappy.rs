@@ -154,11 +154,9 @@ fn copy_backref(
             "copy of {length} bytes exceeds declared preamble length {max_len}"
         )));
     }
-    let mut src = out.len() - offset;
-    for _ in 0..length {
+    for src in (out.len() - offset..).take(length) {
         let byte = out[src];
         out.push(byte);
-        src += 1;
     }
     Ok(())
 }
