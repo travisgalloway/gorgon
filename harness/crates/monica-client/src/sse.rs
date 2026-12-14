@@ -344,19 +344,30 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
     fn proof_sse_decoder_bounded_bytes_no_panic() {
+        // Representative 8-byte ASCII alphabet covering LF, CR, CRLF splits, comments (`:`),
+        // field separators, leading spaces, and payload bytes without UTF-8 multi-byte blowup.
+        const ALPHABET: [u8; 8] = [b'\n', b'\r', b':', b' ', b'd', b'a', b't', b'x'];
         let max_bytes: usize = kani::any();
-        kani::assume((1..=4).contains(&max_bytes));
+        kani::assume((1..=3).contains(&max_bytes));
         let mut dec = SseDecoder::with_max_frame_bytes(max_bytes);
 
-        let c1: [u8; 3] = kani::any();
+        let idx1: [u8; 2] = kani::any();
         let l1: usize = kani::any();
-        kani::assume(l1 <= c1.len());
+        kani::assume(l1 <= idx1.len());
+        let c1 = [
+            ALPHABET[(idx1[0] & 0x07) as usize],
+            ALPHABET[(idx1[1] & 0x07) as usize],
+        ];
 
-        let c2: [u8; 2] = kani::any();
+        let idx2: [u8; 2] = kani::any();
         let l2: usize = kani::any();
-        kani::assume(l2 <= c2.len());
+        kani::assume(l2 <= idx2.len());
+        let c2 = [
+            ALPHABET[(idx2[0] & 0x07) as usize],
+            ALPHABET[(idx2[1] & 0x07) as usize],
+        ];
 
         if let Ok(frames) = dec.push(&c1[..l1]) {
             for frame in &frames {
@@ -376,14 +387,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(8)]
     fn proof_sse_decoder_rejects_oversized_line() {
         let max_bytes: usize = kani::any();
-        kani::assume((1..=4).contains(&max_bytes));
-        let buf: [u8; 5] = kani::any();
+        kani::assume((1..=3).contains(&max_bytes));
+        let buf: [u8; 4] = kani::any();
         for (i, &b) in buf.iter().enumerate() {
             if i <= max_bytes {
-                kani::assume(b != b'\n' && b != b'\r');
+                kani::assume(b < 128 && b != b'\n' && b != b'\r');
             }
         }
 

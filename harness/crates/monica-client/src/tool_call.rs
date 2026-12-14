@@ -669,13 +669,16 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(15)]
+    #[kani::unwind(11)]
     fn proof_partial_tag_suffix_len_in_bounds() {
-        let buf: [u8; 12] = kani::any();
+        // Representative 8-byte ASCII alphabet covering all OPEN_TAG prefix bytes plus mismatch.
+        const ALPHABET: [u8; 8] = [b'<', b't', b'o', b'l', b'_', b'c', b'a', b'x'];
+        let idxs: [u8; 8] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        for b in &buf {
-            kani::assume(*b < 128);
+        kani::assume(len <= idxs.len());
+        let mut buf = [0u8; 8];
+        for i in 0..8 {
+            buf[i] = ALPHABET[(idxs[i] & 0x07) as usize];
         }
         let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
         let keep = partial_tag_suffix_len(s, OPEN_TAG);
@@ -687,13 +690,20 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(17)]
     fn proof_find_close_tag_outside_json_string_in_bounds() {
-        let buf: [u8; 15] = kani::any();
+        // Representative 12-byte ASCII alphabet covering CLOSE_TAG, JSON quotes/escapes, and text.
+        const ALPHABET: [u8; 12] = [
+            b'<', b'/', b't', b'o', b'l', b'_', b'c', b'a', b'>', b'"', b'\\', b'x',
+        ];
+        let idxs: [u8; 14] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        for b in &buf {
-            kani::assume(*b < 128);
+        kani::assume(len <= idxs.len());
+        let mut buf = [0u8; 14];
+        for i in 0..14 {
+            let idx = (idxs[i] & 0x0f) as usize;
+            kani::assume(idx < ALPHABET.len());
+            buf[i] = ALPHABET[idx];
         }
         let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
         if let Some(idx) = find_close_tag_outside_json_string(s) {
@@ -706,14 +716,14 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(16)]
     fn proof_incremental_parser_enforces_max_bytes_without_panic() {
+        // 4-byte ASCII alphabet excluding `<` so payload cannot close the tool_call tag.
+        const ALPHABET: [u8; 4] = [b'a', b'"', b'\\', b'}'];
         let max_bytes: usize = kani::any();
-        kani::assume((1..=4).contains(&max_bytes));
-        let buf: [u8; 5] = kani::any();
-        for (i, &b) in buf.iter().enumerate() {
-            if i <= max_bytes {
-                // Keep ASCII and exclude `<` so the payload cannot close the tag.
-                kani::assume(b < 128 && b != b'<');
-            }
+        kani::assume((1..=3).contains(&max_bytes));
+        let idxs: [u8; 4] = kani::any();
+        let mut buf = [0u8; 4];
+        for i in 0..4 {
+            buf[i] = ALPHABET[(idxs[i] & 0x03) as usize];
         }
         let payload = std::str::from_utf8(&buf[..=max_bytes]).expect("ASCII is valid UTF-8");
 

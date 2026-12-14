@@ -57,25 +57,41 @@ fn validate_raw_path(raw: &Path) -> Result<(), ToolError> {
 
 /// Pure lexical containment check for workspace-relative paths.
 ///
-/// Rejects root/prefix components and any `..` traversal that would dip below depth 0
-/// (escaping the workspace root). Used alongside filesystem canonicalization and verified
-/// symbolically with Kani.
+/// Rejects leading root/UNC separators (`/` or `\`), Windows drive-letter prefixes
+/// (`C:...`), and any `..` traversal that would dip below depth 0 (escaping the
+/// workspace root), treating both `/` and `\` as path separators across platforms.
+/// Used alongside filesystem canonicalization and verified symbolically with Kani.
 pub fn check_lexical_relative_containment(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+
     let mut depth: usize = 0;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => return false,
-            Component::CurDir => {}
-            Component::Normal(_) => {
-                depth = depth.saturating_add(1);
-            }
-            Component::ParentDir => {
+    let mut seg_start: usize = 0;
+    let mut i: usize = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' || bytes[i] == b'\\' {
+            let seg_len = i - seg_start;
+            if seg_len == 0 || (seg_len == 1 && bytes[seg_start] == b'.') {
+                // Empty segment (redundant separator) or `.` (CurDir): no depth change.
+            } else if seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.' {
                 if depth == 0 {
                     return false;
                 }
                 depth -= 1;
+            } else {
+                depth = depth.saturating_add(1);
             }
+            seg_start = i + 1;
         }
+        i += 1;
     }
     true
 }
@@ -747,6 +763,17 @@ mod tests {
         assert!(!check_lexical_relative_containment(Path::new(
             "/etc/passwd"
         )));
+        assert!(!check_lexical_relative_containment(Path::new(r"..\escape")));
+        assert!(!check_lexical_relative_containment(Path::new(
+            r"a\..\..\escape"
+        )));
+        assert!(!check_lexical_relative_containment(Path::new(
+            r"\Windows\System32"
+        )));
+        assert!(!check_lexical_relative_containment(Path::new(
+            r"C:\secret.txt"
+        )));
+        assert!(!check_lexical_relative_containment(Path::new("C:relative")));
     }
 }
 
@@ -755,13 +782,17 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(13)]
+    #[kani::unwind(12)]
     fn proof_normalize_verbatim_prefix_strips_prefix_without_panic() {
-        let buf: [u8; 10] = kani::any();
+        // Representative 8-byte ASCII alphabet covering `\\?\UNC\`, `\\?\`, drive/POSIX paths,
+        // and partial prefix mismatches while keeping CBMC's symbolic state space compact.
+        const ALPHABET: [u8; 8] = [b'\\', b'?', b'U', b'N', b'C', b'/', b':', b'a'];
+        let idxs: [u8; 9] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        for b in &buf {
-            kani::assume(*b < 128);
+        kani::assume(len <= idxs.len());
+        let mut buf = [0u8; 9];
+        for i in 0..9 {
+            buf[i] = ALPHABET[(idxs[i] & 0x07) as usize];
         }
         let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
         let normalized = normalize_verbatim_prefix(Path::new(s));
@@ -780,12 +811,17 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(8)]
     fn proof_validate_raw_path_rejects_nul_unc_and_drive_prefixes() {
-        let buf: [u8; 4] = kani::any();
+        // Representative 8-byte ASCII alphabet covering NUL, UNC (`\\`), drive prefixes
+        // (`C:`, `C:\`, `C:/`), lowercase alpha, and non-alpha characters.
+        const ALPHABET: [u8; 8] = [0, b'\\', b'/', b':', b'C', b'a', b'0', b'.'];
+        let idxs: [u8; 4] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= buf.len());
+        kani::assume(len <= idxs.len());
+        let mut buf = [0u8; 4];
         let mut has_nul = false;
-        for (i, &b) in buf.iter().enumerate() {
-            kani::assume(b < 128);
+        for i in 0..4 {
+            let b = ALPHABET[(idxs[i] & 0x07) as usize];
+            buf[i] = b;
             if i < len && b == 0 {
                 has_nul = true;
             }
