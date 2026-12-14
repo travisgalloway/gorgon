@@ -33,11 +33,138 @@ impl RewindRejection {
     }
 }
 
+#[cfg(not(kani))]
+type IdList = Vec<u64>;
+
+#[cfg(not(kani))]
+type NodeList<T> = Vec<(u64, Node<T>)>;
+
+/// Bounded stack-allocated `u64` list used only under `#[cfg(kani)]` so CBMC verifies
+/// the exact production `RewindTree` logic without `Vec`/`RawVec` heap-aliasing blowup.
+#[cfg(kani)]
+const KANI_MAX_NODES: usize = 4;
+
+#[cfg(kani)]
+#[derive(Debug, Clone)]
+struct IdList {
+    data: [u64; KANI_MAX_NODES],
+    len: usize,
+}
+
+#[cfg(kani)]
+impl IdList {
+    fn with_capacity(_cap: usize) -> Self {
+        Self {
+            data: [0; KANI_MAX_NODES],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, value: u64) {
+        assert!(self.len < KANI_MAX_NODES);
+        self.data[self.len] = value;
+        self.len += 1;
+    }
+
+    fn remove(&mut self, idx: usize) -> u64 {
+        assert!(idx < self.len);
+        let removed = self.data[idx];
+        let mut i = idx;
+        while i + 1 < self.len {
+            self.data[i] = self.data[i + 1];
+            i += 1;
+        }
+        self.len -= 1;
+        removed
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        &self.data[..self.len]
+    }
+}
+
+#[cfg(kani)]
+impl std::ops::Index<usize> for IdList {
+    type Output = u64;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        assert!(idx < self.len);
+        &self.data[idx]
+    }
+}
+
+/// Bounded stack-allocated node list used only under `#[cfg(kani)]` so CBMC avoids
+/// nested `Vec<(u64, Node<T>)>` `ptr::copy` and `drop_glue` symbolic-pointer explosion.
+#[cfg(kani)]
+#[derive(Debug, Clone)]
+struct NodeList<T> {
+    data: [Option<(u64, Node<T>)>; KANI_MAX_NODES],
+    len: usize,
+}
+
+#[cfg(kani)]
+impl<T> NodeList<T> {
+    fn with_capacity(_cap: usize) -> Self {
+        Self {
+            data: [None, None, None, None],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, value: (u64, Node<T>)) {
+        assert!(self.len < KANI_MAX_NODES);
+        self.data[self.len] = Some(value);
+        self.len += 1;
+    }
+
+    fn remove(&mut self, idx: usize) -> (u64, Node<T>) {
+        assert!(idx < self.len);
+        let removed = self.data[idx].take().unwrap();
+        let mut i = idx;
+        while i + 1 < self.len {
+            self.data[i] = self.data[i + 1].take();
+            i += 1;
+        }
+        self.len -= 1;
+        removed
+    }
+}
+
+#[cfg(kani)]
+impl<T> std::ops::Index<usize> for NodeList<T> {
+    type Output = (u64, Node<T>);
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        assert!(idx < self.len);
+        self.data[idx].as_ref().unwrap()
+    }
+}
+
+#[cfg(kani)]
+impl<T> std::ops::IndexMut<usize> for NodeList<T> {
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        assert!(idx < self.len);
+        self.data[idx].as_mut().unwrap()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Node<T> {
     parent_id: Option<u64>,
     payload: T,
-    children: Vec<u64>,
+    children: IdList,
 }
 
 /// LRU-capped tree of turn-boundary snapshots for a single conversation session.
@@ -45,9 +172,9 @@ struct Node<T> {
 pub struct RewindTree<T> {
     max_depth: usize,
     /// Retained nodes kept strictly sorted by monotonically increasing snapshot ID.
-    nodes: Vec<(u64, Node<T>)>,
+    nodes: NodeList<T>,
     /// Retained snapshot IDs ordered from least-recently used (front) to most-recently used (back).
-    lru: Vec<u64>,
+    lru: IdList,
     next_id: u64,
     current_id: Option<u64>,
 }
@@ -65,8 +192,8 @@ impl<T> RewindTree<T> {
         let initial_cap = max_depth.min(64) + 1;
         Ok(Self {
             max_depth,
-            nodes: Vec::with_capacity(initial_cap),
-            lru: Vec::with_capacity(initial_cap),
+            nodes: NodeList::with_capacity(initial_cap),
+            lru: IdList::with_capacity(initial_cap),
             next_id: 0,
             current_id: None,
         })
@@ -103,7 +230,7 @@ impl<T> RewindTree<T> {
             Node {
                 parent_id,
                 payload,
-                children: Vec::with_capacity(if cfg!(kani) { 4 } else { 0 }),
+                children: IdList::with_capacity(0),
             },
         ));
         if let Some(pid) = parent_id {
@@ -205,7 +332,7 @@ impl<T> RewindTree<T> {
 
     /// Returns all currently retained snapshot IDs in LRU order (oldest first).
     pub fn retained_ids(&self) -> Vec<u64> {
-        self.lru.clone()
+        self.lru.as_slice().to_vec()
     }
 
     /// Returns the maximum capacity (`max_depth`) of this tree.
@@ -535,7 +662,10 @@ mod kani_proofs {
             let node = &tree.nodes[ni].1;
             if let Some(pid) = node.parent_id {
                 let p_idx = tree.find_idx(pid).unwrap();
-                assert!(slice_contains_u64(&tree.nodes[p_idx].1.children, id));
+                assert!(slice_contains_u64(
+                    tree.nodes[p_idx].1.children.as_slice(),
+                    id
+                ));
             }
             let mut ci = 0;
             while ci < node.children.len() {
