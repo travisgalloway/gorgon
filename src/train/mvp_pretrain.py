@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from ..data.r2_shard_stream import DEFAULT_R2_SHARDS_URI
+from ..data.r2_sync import DEFAULT_R2_CKPT_URI
 from ..model.blocks import load_config
 from .parallel import ParallelConfig
 
@@ -85,8 +86,8 @@ class MVPPretrainPlan:
     r2_cache_max_shards: int = 2
     verify_manifest: bool = True
     network_volume_id: Optional[str] = None
-    # Optional #431 preemption/checkpoint-sync hooks
-    r2_ckpt_uri: Optional[str] = None
+    # #431 preemption/checkpoint-sync hooks (defaults: R2 sync every 1,000 steps)
+    r2_ckpt_uri: Optional[str] = DEFAULT_R2_CKPT_URI
     max_budget_usd: Optional[float] = None
     hourly_rate_usd: Optional[float] = None
     max_runtime_hours: Optional[float] = None
@@ -95,7 +96,7 @@ class MVPPretrainPlan:
     decay_frac: float = 0.2
     decay_shape: str = "cosine"
     freeze_router_bias_at_decay: bool = True
-    ckpt_every: int = 500
+    ckpt_every: int = 1000
     eval_every: int = 500
     log_every: int = 10
     seed: int = 42
@@ -302,11 +303,13 @@ def build_torchrun_command(validated: ValidatedPlan) -> list[str]:
         cmd.append("--verify-manifest")
     if p.freeze_router_bias_at_decay:
         cmd.append("--freeze-router-bias-at-decay")
-    if p.r2_ckpt_uri:
-        cmd.extend(["--r2-ckpt-uri", p.r2_ckpt_uri])
+    if p.r2_ckpt_uri and p.r2_ckpt_uri.strip():
+        cmd.extend(["--r2-ckpt-uri", p.r2_ckpt_uri.strip()])
     if p.max_budget_usd is not None:
         cmd.extend(["--max-budget-usd", f"{p.max_budget_usd:.2f}"])
         cmd.extend(["--hourly-rate-usd", f"{validated.hourly_rate_usd:.2f}"])
+    if p.max_runtime_hours is not None:
+        cmd.extend(["--max-runtime-seconds", str(max(1, int(round(p.max_runtime_hours * 3600.0))))])
     return cmd
 
 

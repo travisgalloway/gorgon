@@ -16,6 +16,7 @@ of `scripts/train.py`, for production multi-GPU distributed pretraining.
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 
@@ -74,6 +75,14 @@ def _parse_args() -> argparse.Namespace:
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
     ap.add_argument("--r2-ckpt-uri", type=str, default=None,
                     help="remote fsspec/R2 URI for startup checkpoint restore and async background sync")
+    ap.add_argument("--r2-heartbeat-uri", type=str, default=None,
+                    help="remote fsspec/R2 URI for lifecycle heartbeat mirroring (default: <r2-ckpt-uri>/heartbeat.json)")
+    ap.add_argument("--no-r2-heartbeat", action="store_true",
+                    help="disable remote R2 heartbeat mirroring even when --r2-ckpt-uri is set")
+    ap.add_argument("--r2-sync-retries", type=int, default=3,
+                    help="max transient retry attempts for background R2 checkpoint sync (default: 3)")
+    ap.add_argument("--r2-sync-backoff", type=float, default=1.0,
+                    help="base exponential backoff seconds between background R2 sync retries (default: 1.0)")
     ap.add_argument("--heartbeat-file", type=Path, default=None,
                     help="lifecycle heartbeat JSON path (default: <out>/heartbeat.json)")
     ap.add_argument("--max-budget-usd", type=float, default=None,
@@ -82,10 +91,32 @@ def _parse_args() -> argparse.Namespace:
                     help="instance hourly USD rate used to estimate spend against --max-budget-usd")
     ap.add_argument("--max-runtime-seconds", type=float, default=None,
                     help="optional wall-clock runtime ceiling in seconds")
+    ap.add_argument("--max-runtime-hours", type=float, default=None,
+                    help="optional wall-clock runtime ceiling in hours (mutually exclusive with --max-runtime-seconds)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     if args.r2_cache_max_shards < 1:
         ap.error(f"--r2-cache-max-shards must be >= 1, got {args.r2_cache_max_shards}")
+    if args.r2_sync_retries < 0:
+        ap.error(f"--r2-sync-retries must be >= 0, got {args.r2_sync_retries}")
+    if not math.isfinite(args.r2_sync_backoff) or args.r2_sync_backoff < 0.0:
+        ap.error(f"--r2-sync-backoff must be finite and >= 0, got {args.r2_sync_backoff}")
+    if args.max_runtime_hours is not None and args.max_runtime_seconds is not None:
+        ap.error("--max-runtime-hours and --max-runtime-seconds are mutually exclusive")
+    if args.max_runtime_hours is not None:
+        if not math.isfinite(args.max_runtime_hours) or args.max_runtime_hours <= 0.0:
+            ap.error(f"--max-runtime-hours must be finite and > 0, got {args.max_runtime_hours}")
+        args.max_runtime_seconds = float(args.max_runtime_hours) * 3600.0
+    elif args.max_runtime_seconds is not None:
+        if not math.isfinite(args.max_runtime_seconds) or args.max_runtime_seconds <= 0.0:
+            ap.error(f"--max-runtime-seconds must be finite and > 0, got {args.max_runtime_seconds}")
+    if not math.isfinite(args.hourly_rate_usd) or args.hourly_rate_usd < 0.0:
+        ap.error(f"--hourly-rate-usd must be finite and >= 0, got {args.hourly_rate_usd}")
+    if args.max_budget_usd is not None:
+        if not math.isfinite(args.max_budget_usd) or args.max_budget_usd <= 0.0:
+            ap.error(f"--max-budget-usd must be finite and > 0, got {args.max_budget_usd}")
+        if args.hourly_rate_usd <= 0.0:
+            ap.error("--max-budget-usd requires --hourly-rate-usd > 0")
     if args.stream_r2_shards:
         if not args.data_uri:
             ap.error("--stream-r2-shards requires --data-uri")
@@ -94,6 +125,45 @@ def _parse_args() -> argparse.Namespace:
     elif args.data is None:
         ap.error("--data is required unless --stream-r2-shards is set")
     return args
+
+
+def _resolve_heartbeat_uri(
+    r2_ckpt_uri: str | None,
+    r2_heartbeat_uri: str | None,
+    no_r2_heartbeat: bool,
+) -> str | None:
+    """Resolve the remote R2 heartbeat URI from CLI flags."""
+    if no_r2_heartbeat:
+        return None
+    if r2_heartbeat_uri:
+        return r2_heartbeat_uri
+    if r2_ckpt_uri:
+        return f"{r2_ckpt_uri.rstrip('/')}/heartbeat.json"
+    return None
+
+
+def _prune_restored_heartbeat(
+    resume_root: Path | str,
+    r2_ckpt_uri: str,
+    resolved_hb_uri: str | None,
+) -> None:
+    """Remove any restored heartbeat file from `resume_root` so later syncs cannot clobber live heartbeats."""
+    root_path = Path(resume_root).resolve()
+    candidates: list[Path] = [root_path / "heartbeat.json"]
+    prefix = r2_ckpt_uri.rstrip("/") + "/"
+    if resolved_hb_uri and resolved_hb_uri.startswith(prefix):
+        rel = resolved_hb_uri[len(prefix):].lstrip("/")
+        if rel:
+            custom = (root_path / rel).resolve()
+            try:
+                custom.relative_to(root_path)
+            except ValueError:
+                custom = None
+            if custom is not None and custom != root_path:
+                candidates.append(custom)
+    for path in candidates:
+        if path.is_file() or path.is_symlink():
+            path.unlink(missing_ok=True)
 
 
 def _resolve_train_data_path(data_dir: Path) -> Path:
@@ -194,6 +264,10 @@ def main() -> None:
     init_distributed()
     rank, world_size = get_rank(), get_world_size()
     bg_sync: BackgroundCheckpointSync | None = None
+    stop_guard: PreemptionGuard | None = None
+    final_step: int | None = None
+    final_tokens_seen: int = 0
+    stopped_early: bool = False
     created_loaders: list = []
     had_error = False
 
@@ -233,10 +307,15 @@ def main() -> None:
                 )
         barrier()
 
+        resolved_hb_uri = (
+            _resolve_heartbeat_uri(args.r2_ckpt_uri, args.r2_heartbeat_uri, args.no_r2_heartbeat)
+            if is_primary() else None
+        )
         resume_root = str(args.resume) if args.resume is not None else str(out / "resume")
         if is_primary() and args.r2_ckpt_uri and not has_resume_dcp(resume_root):
             restored = download_dir_if_exists(args.r2_ckpt_uri, resume_root)
             if restored:
+                _prune_restored_heartbeat(resume_root, args.r2_ckpt_uri, resolved_hb_uri)
                 print(f"[resume] pulled {len(restored)} file(s) from {args.r2_ckpt_uri} -> {resume_root}")
         barrier()
 
@@ -373,7 +452,11 @@ def main() -> None:
         attach_balancer(balancer, model)
 
         if is_primary() and args.r2_ckpt_uri:
-            bg_sync = BackgroundCheckpointSync(args.r2_ckpt_uri)
+            bg_sync = BackgroundCheckpointSync(
+                args.r2_ckpt_uri,
+                max_retries=args.r2_sync_retries,
+                retry_backoff_seconds=args.r2_sync_backoff,
+            )
 
         logger = JsonlLogger(str(out / "metrics.jsonl"), append=(start_step > 0)) \
             if is_primary() else (lambda payload: None)
@@ -428,11 +511,14 @@ def main() -> None:
 
         with PreemptionGuard(
             heartbeat_path=hb_path,
+            heartbeat_uri=resolved_hb_uri,
+            sync_status_fn=(bg_sync.status if bg_sync is not None else None),
             max_budget_usd=args.max_budget_usd,
             hourly_rate_usd=args.hourly_rate_usd,
             max_runtime_seconds=args.max_runtime_seconds,
             distributed_reduce=_dist_flag_any,
-        ) as stop_guard:
+        ) as guard:
+            stop_guard = guard
             result = train(
                 model, train_loader, tcfg, train_step, val_eval=val_eval,
                 logger=logger, on_checkpoint=on_checkpoint, start_step=start_step,
@@ -442,15 +528,17 @@ def main() -> None:
                 start_data_state=start_data_state,
                 ignore_data_state=args.ignore_data_state,
                 balancer=balancer,
-                stop_guard=stop_guard,
+                stop_guard=guard,
             )
 
         final_step = int(result["step"])
-        if not result.get("stopped_early") and final_step % tcfg.ckpt_every != 0:
+        final_tokens_seen = int(result["tokens_seen"])
+        stopped_early = bool(result.get("stopped_early"))
+        if not stopped_early and final_step % tcfg.ckpt_every != 0:
             on_checkpoint(final_step, result.get("data_state"))
         if is_primary():
-            status = f"preempted({result.get('stop_reason')})" if result.get("stopped_early") else "done"
-            print(f"[{status}] step={final_step} tokens={result['tokens_seen']} "
+            status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"
+            print(f"[{status}] step={final_step} tokens={final_tokens_seen} "
                   f"metrics={out / 'metrics.jsonl'}")
     except BaseException:
         had_error = True
@@ -473,6 +561,12 @@ def main() -> None:
                     if close_err is not None:
                         raise close_err
                     raise RuntimeError("Rank 0 final background checkpoint sync failed")
+                if is_primary() and stop_guard is not None and final_step is not None:
+                    stop_guard.heartbeat(
+                        step=final_step,
+                        tokens_seen=final_tokens_seen,
+                        status="preempted" if stopped_early else "completed",
+                    )
                 barrier()
         finally:
             shutdown()

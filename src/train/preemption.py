@@ -14,6 +14,7 @@ Used by `src/train/loop.py` and `scripts/train_dist.py` to:
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import tempfile
@@ -51,6 +52,9 @@ class PreemptionGuard:
         self,
         *,
         heartbeat_path: Optional[Path | str] = None,
+        heartbeat_uri: Optional[str] = None,
+        heartbeat_upload_fn: Optional[Callable[[dict, str], Any]] = None,
+        sync_status_fn: Optional[Callable[[], dict]] = None,
         max_budget_usd: Optional[float] = None,
         hourly_rate_usd: float = 0.0,
         max_runtime_seconds: Optional[float] = None,
@@ -59,14 +63,34 @@ class PreemptionGuard:
         wall_clock: Callable[[], float] = time.time,
         distributed_reduce: Optional[Callable[[bool], bool]] = None,
     ) -> None:
-        if max_budget_usd is not None and max_budget_usd <= 0:
-            raise ValueError(f"max_budget_usd must be > 0, got {max_budget_usd}")
-        if hourly_rate_usd < 0:
-            raise ValueError(f"hourly_rate_usd must be >= 0, got {hourly_rate_usd}")
-        if max_runtime_seconds is not None and max_runtime_seconds <= 0:
-            raise ValueError(f"max_runtime_seconds must be > 0, got {max_runtime_seconds}")
+        if max_budget_usd is not None and (
+            isinstance(max_budget_usd, bool)
+            or not math.isfinite(float(max_budget_usd))
+            or float(max_budget_usd) <= 0.0
+        ):
+            raise ValueError(f"max_budget_usd must be finite and > 0, got {max_budget_usd}")
+        if (
+            isinstance(hourly_rate_usd, bool)
+            or not math.isfinite(float(hourly_rate_usd))
+            or float(hourly_rate_usd) < 0.0
+        ):
+            raise ValueError(f"hourly_rate_usd must be finite and >= 0, got {hourly_rate_usd}")
+        if max_budget_usd is not None and float(hourly_rate_usd) <= 0.0:
+            raise ValueError("max_budget_usd requires hourly_rate_usd > 0")
+        if max_runtime_seconds is not None and (
+            isinstance(max_runtime_seconds, bool)
+            or not math.isfinite(float(max_runtime_seconds))
+            or float(max_runtime_seconds) <= 0.0
+        ):
+            raise ValueError(
+                f"max_runtime_seconds must be finite and > 0, got {max_runtime_seconds}"
+            )
 
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path is not None else None
+        self.heartbeat_uri = str(heartbeat_uri) if heartbeat_uri else None
+        self._heartbeat_upload_fn = heartbeat_upload_fn
+        self._sync_status_fn = sync_status_fn
+        self.last_remote_heartbeat_error: Optional[str] = None
         self.max_budget_usd = float(max_budget_usd) if max_budget_usd is not None else None
         self.hourly_rate_usd = float(hourly_rate_usd)
         self.max_runtime_seconds = (
@@ -177,20 +201,37 @@ class PreemptionGuard:
         status: str = "running",
         extra: Optional[dict] = None,
     ) -> dict:
-        """Build and (if `heartbeat_path` is set) atomically write a lifecycle heartbeat."""
+        """Build and atomically write a lifecycle heartbeat locally and (optionally) to R2."""
+        elapsed = self.elapsed_seconds()
+        cost = self.estimated_cost_usd()
         payload: dict[str, Any] = {
             "status": status,
             "step": int(step),
             "tokens_seen": int(tokens_seen),
-            "elapsed_seconds": round(self.elapsed_seconds(), 3),
-            "estimated_cost_usd": round(self.estimated_cost_usd(), 6),
+            "elapsed_seconds": round(elapsed, 3),
+            "elapsed_hours": round(elapsed / 3600.0, 6),
+            "estimated_cost_usd": round(cost, 6),
             "timestamp": self._wall_clock(),
             "stop_reason": self.stop_reason,
         }
+        if self.max_budget_usd is not None:
+            payload["budget_remaining_usd"] = round(max(0.0, self.max_budget_usd - cost), 6)
+        if self._sync_status_fn is not None:
+            payload["r2_sync"] = self._sync_status_fn()
         if extra:
             payload.update(extra)
         if self.heartbeat_path is not None:
             _atomic_write_json(self.heartbeat_path, payload)
+        if self.heartbeat_uri is not None:
+            try:
+                upload_fn = self._heartbeat_upload_fn
+                if upload_fn is None:
+                    from ..data.r2_sync import upload_json_atomic
+                    upload_fn = upload_json_atomic
+                upload_fn(payload, self.heartbeat_uri)
+                self.last_remote_heartbeat_error = None
+            except Exception as exc:  # noqa: BLE001
+                self.last_remote_heartbeat_error = f"{type(exc).__name__}: {exc}"
         return payload
 
     def __enter__(self) -> "PreemptionGuard":

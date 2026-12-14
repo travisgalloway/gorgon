@@ -472,3 +472,59 @@ def test_project_run_metrics_finiteness_and_cli_plan_error_exits(
     rc_missing = cli_main(["plan", "--config", str(tmp_path / "does_not_exist.yaml")])
     assert rc_missing == 2
     assert "Plan validation error:" in capsys.readouterr().err
+
+
+def test_default_mvp_plan_r2_ckpt_sync_cadence_and_runtime_limit_wiring(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#431: Default MVP plan emits ckpt_every=1000, DEFAULT_R2_CKPT_URI, and forwards --max-runtime-seconds."""
+    import sys
+    from unittest import mock
+    from scripts.train_dist import _parse_args as train_dist_parse
+    from src.data.r2_sync import DEFAULT_R2_CKPT_URI
+
+    plan = MVPPretrainPlan(config_path=PROD_CONFIG, max_runtime_hours=12.0)
+    assert plan.r2_ckpt_uri == DEFAULT_R2_CKPT_URI == "s3://gorgon-training/ckpt/mvp/"
+    assert plan.ckpt_every == 1000
+
+    validated = validate_plan(plan)
+    train_cmd = build_torchrun_command(validated)
+    assert train_cmd[train_cmd.index("--ckpt-every") + 1] == "1000"
+    assert train_cmd[train_cmd.index("--r2-ckpt-uri") + 1] == "s3://gorgon-training/ckpt/mvp/"
+    assert train_cmd[train_cmd.index("--max-runtime-seconds") + 1] == "43200"
+
+    # Full CLI parity with scripts/train_dist.py::_parse_args
+    with mock.patch.object(sys, "argv", train_cmd[3:]):
+        dist_args = train_dist_parse()
+    assert dist_args.ckpt_every == 1000
+    assert dist_args.r2_ckpt_uri == "s3://gorgon-training/ckpt/mvp/"
+    assert dist_args.max_runtime_seconds == pytest.approx(43200.0)
+
+    # CLI plan --no-r2-ckpt-sync and --ckpt-every override
+    rc = cli_main(
+        [
+            "plan",
+            "--config",
+            PROD_CONFIG,
+            "--no-r2-ckpt-sync",
+            "--ckpt-every",
+            "250",
+            "--max-runtime-hours",
+            "12.0",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    argv = payload["torchrun_argv"]
+    assert "--r2-ckpt-uri" not in argv
+    assert argv[argv.index("--ckpt-every") + 1] == "250"
+    assert argv[argv.index("--max-runtime-seconds") + 1] == "43200"
+
+    # Tiny positive max_runtime_hours clamps --max-runtime-seconds to >= 1 and parses cleanly
+    tiny_validated = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, max_runtime_hours=0.0001))
+    tiny_cmd = build_torchrun_command(tiny_validated)
+    assert tiny_cmd[tiny_cmd.index("--max-runtime-seconds") + 1] == "1"
+    with mock.patch.object(sys, "argv", tiny_cmd[3:]):
+        tiny_args = train_dist_parse()
+    assert tiny_args.max_runtime_seconds == pytest.approx(1.0)

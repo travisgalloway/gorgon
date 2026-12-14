@@ -28,10 +28,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
+import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
+
+#: Default Cloudflare R2 prefix for MVP pretraining checkpoints (#431).
+DEFAULT_R2_CKPT_URI = "s3://gorgon-training/ckpt/mvp/"
 
 #: Environment variables that hold the R2 S3 endpoint, in precedence order. (`s3fs` reads the
 #: key/secret itself from the standard `AWS_*` vars; only the non-AWS endpoint must be injected.)
@@ -96,7 +102,11 @@ def upload_dir(local_dir, dst_uri) -> List[str]:
     root = root.rstrip("/")
 
     all_files = sorted(
-        (p for p in local_dir.rglob("*") if p.is_file()),
+        (
+            p for p in local_dir.rglob("*")
+            if p.is_file()
+            and not any(part.startswith(".tmp-") for part in p.relative_to(local_dir).parts)
+        ),
         key=lambda p: p.relative_to(local_dir).as_posix(),
     )
     pointer_rank = {name: idx for idx, name in enumerate(_POINTER_FILENAMES)}
@@ -169,6 +179,248 @@ def sha256_file(path: Path | str, chunk_size: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def upload_json_atomic(payload: dict[str, Any], dst_uri: str) -> str:
+    """Serialize `payload` to a local temporary JSON file and upload to `dst_uri`."""
+    fs, remote = _fs_for(dst_uri)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-r2json-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+        if "/" in remote:
+            parent = remote.rsplit("/", 1)[0]
+            if parent:
+                fs.makedirs(parent, exist_ok=True)
+        fs.put_file(tmp_path, remote)
+        return remote
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def read_json_if_exists(src_uri: str) -> Optional[dict[str, Any]]:
+    """Read and parse a JSON object from `src_uri`, returning `None` if absent."""
+    fs, remote = _fs_for(src_uri)
+    if not fs.exists(remote):
+        return None
+    try:
+        with fs.open(remote, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object at {src_uri}, got {type(data).__name__}")
+    return data
+
+
+def _atomic_write_text_local(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".swap")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def inspect_remote_checkpoint(ckpt_uri: str) -> dict[str, Any]:
+    """Inspect a remote CheckpointStore prefix (`LATEST` -> active slot + artifact availability)."""
+    fs, root = _fs_for(ckpt_uri)
+    root = root.rstrip("/")
+    latest_remote = f"{root}/LATEST"
+    if not fs.exists(latest_remote):
+        raise FileNotFoundError(f"Remote LATEST pointer not found: {latest_remote}")
+    with fs.open(latest_remote, "r", encoding="utf-8") as f:
+        slot = f.read().strip()
+    if slot not in ("slot-a", "slot-b"):
+        raise ValueError(
+            f"Invalid remote LATEST slot {slot!r} at {latest_remote}; expected 'slot-a' or 'slot-b'"
+        )
+
+    weights_remote = f"{root}/{slot}/weights.safetensors"
+    config_remote = f"{root}/{slot}/weights.safetensors.config.json"
+    meta_remote = f"{root}/{slot}/resume_meta.json"
+    has_weights = bool(fs.exists(weights_remote))
+    has_config = bool(fs.exists(config_remote))
+    has_meta = bool(fs.exists(meta_remote))
+
+    step: Optional[int] = None
+    if has_meta:
+        try:
+            with fs.open(meta_remote, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Corrupted remote resume_meta.json at {meta_remote}: {exc}") from exc
+        if isinstance(meta, dict) and meta.get("step") is not None:
+            raw_step = meta["step"]
+            if (
+                isinstance(raw_step, bool)
+                or not isinstance(raw_step, (int, float))
+                or not math.isfinite(raw_step)
+            ):
+                raise ValueError(
+                    f"Invalid step value {raw_step!r} in remote resume_meta.json at {meta_remote}"
+                )
+            step = int(raw_step)
+
+    return {
+        "ckpt_uri": str(ckpt_uri),
+        "slot": slot,
+        "step": step,
+        "weights_remote": weights_remote,
+        "config_remote": config_remote,
+        "meta_remote": meta_remote,
+        "has_weights": has_weights,
+        "has_config": has_config,
+        "has_meta": has_meta,
+    }
+
+
+def fetch_latest_weights(ckpt_uri: str, local_dir: Path | str) -> dict[str, Any]:
+    """Stream ONLY the live slot's portable weights, config sidecar, and resume_meta.json.
+
+    Skips the inactive slot and any DCP optimizer shard files so downstream evaluation
+    suites can pull portable weights cheaply without downloading multi-GB optimizer state.
+    """
+    info = inspect_remote_checkpoint(ckpt_uri)
+    if not info["has_weights"]:
+        raise FileNotFoundError(
+            f"Remote live slot {info['slot']!r} is missing weights.safetensors: {info['weights_remote']}"
+        )
+
+    fs, _ = _fs_for(ckpt_uri)
+    local_root = Path(local_dir)
+    slot_dir = local_root / info["slot"]
+    slot_dir.mkdir(parents=True, exist_ok=True)
+
+    weights_path = slot_dir / "weights.safetensors"
+    fs.get_file(info["weights_remote"], str(weights_path))
+    downloaded_files: List[str] = [str(weights_path)]
+
+    config_file = slot_dir / "weights.safetensors.config.json"
+    config_path: Optional[Path] = None
+    if info["has_config"]:
+        config_path = config_file
+        fs.get_file(info["config_remote"], str(config_path))
+        downloaded_files.append(str(config_path))
+    else:
+        config_file.unlink(missing_ok=True)
+
+    meta_file = slot_dir / "resume_meta.json"
+    meta_path: Optional[Path] = None
+    if info["has_meta"]:
+        meta_path = meta_file
+        fs.get_file(info["meta_remote"], str(meta_path))
+        downloaded_files.append(str(meta_path))
+    else:
+        meta_file.unlink(missing_ok=True)
+
+    _atomic_write_text_local(local_root / "LATEST", f"{info['slot']}\n")
+
+    return {
+        "slot": info["slot"],
+        "step": info["step"],
+        "weights_path": str(weights_path),
+        "config_path": str(config_path) if config_path is not None else None,
+        "meta_path": str(meta_path) if meta_path is not None else None,
+        "downloaded_files": downloaded_files,
+    }
+
+
+def verify_remote_checkpoint(
+    ckpt_uri: str,
+    local_dir: Optional[Path | str] = None,
+    *,
+    expected_keys: Optional[dict[str, Any]] = None,
+    require_config: bool = True,
+) -> dict[str, Any]:
+    """Fetch and verify the live slot's portable weights from a remote checkpoint prefix.
+
+    Validates `LATEST` -> active slot, `MambaConfig` sidecar (when `require_config=True`),
+    non-empty tensor set, 100% finite floating-point tensors, optional `check_weight_keys`,
+    and returns SHA-256 digests and tensor/parameter counts.
+    """
+    import numpy as np
+    from ..train.checkpoint import check_weight_keys, load_config_sidecar, load_weights_dict
+
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="gorgon-verify-ckpt-") if local_dir is None else None
+    try:
+        work_dir = Path(tmp_ctx.name) if tmp_ctx is not None else Path(local_dir)
+        fetched = fetch_latest_weights(ckpt_uri, work_dir)
+        weights_path = fetched["weights_path"]
+        config_path = fetched["config_path"]
+
+        if require_config:
+            if config_path is None:
+                raise FileNotFoundError(
+                    f"Missing config sidecar for remote checkpoint {ckpt_uri} (slot={fetched['slot']})"
+                )
+            try:
+                cfg = load_config_sidecar(weights_path)
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ValueError(
+                    f"Invalid config sidecar for remote checkpoint {ckpt_uri} "
+                    f"(slot={fetched['slot']}): {exc}"
+                ) from exc
+            if cfg is None:
+                raise FileNotFoundError(
+                    f"Missing config sidecar for remote checkpoint {ckpt_uri} (slot={fetched['slot']})"
+                )
+
+        try:
+            weights = load_weights_dict(weights_path)
+        except (FileNotFoundError, ValueError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Corrupted weights.safetensors for remote checkpoint {ckpt_uri} "
+                f"(slot={fetched['slot']}): {exc}"
+            ) from exc
+        if not weights:
+            raise ValueError(
+                f"Remote checkpoint {ckpt_uri} (slot={fetched['slot']}) contains no tensors"
+            )
+
+        total_params = 0
+        for key, arr in weights.items():
+            np_arr = np.asarray(arr)
+            total_params += int(np_arr.size)
+            if np.issubdtype(np_arr.dtype, np.floating) and not np.all(np.isfinite(np_arr)):
+                raise ValueError(
+                    f"Non-finite values (NaN/Inf) detected in remote checkpoint tensor {key!r} "
+                    f"at {ckpt_uri} (slot={fetched['slot']})"
+                )
+
+        if expected_keys is not None:
+            check_weight_keys(weights, expected_keys, where=f"remote:{ckpt_uri}")
+
+        weights_sha256 = sha256_file(weights_path)
+        config_sha256 = sha256_file(config_path) if config_path is not None else None
+
+        return {
+            "slot": fetched["slot"],
+            "step": fetched["step"],
+            "n_tensors": len(weights),
+            "total_params": total_params,
+            "weights_sha256": weights_sha256,
+            "config_sha256": config_sha256,
+            "weights_path": weights_path if local_dir is not None else None,
+            "config_path": config_path if local_dir is not None else None,
+        }
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
 def verify_shard_manifest(shard_dir: Path | str) -> dict:
     """Verify every shard listed in `<shard_dir>/manifest.json` before GPU launch (#430).
 
@@ -235,13 +487,14 @@ def verify_shard_manifest(shard_dir: Path | str) -> dict:
 
 
 class BackgroundCheckpointSync:
-    """Non-blocking background checkpoint uploader with coalescing and error propagation (#431).
+    """Non-blocking background checkpoint uploader with coalescing, retry/backoff, and telemetry (#431).
 
     Submits local checkpoint directories to `upload_dir` (two-phase atomic `LATEST`-last
     ordering) on a single daemon worker thread. If multiple sync requests arrive while an
     upload is already in flight, intermediate requests coalesce so only the newest snapshot
-    runs next. Any upload exception is captured and re-raised on `check_error()`, the next
-    `submit()`, or `close(drain=True)`.
+    runs next. Transient upload failures are retried with bounded exponential backoff; any
+    unrecoverable exception is captured and re-raised on `check_error()`, `wait_idle()`,
+    the next `submit()`, or `close(drain=True)`.
     """
 
     def __init__(
@@ -249,15 +502,40 @@ class BackgroundCheckpointSync:
         dst_uri: str,
         *,
         upload_fn: Callable[[Path | str, str], List[str]] = upload_dir,
+        max_retries: int = 3,
+        retry_backoff_seconds: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError(f"max_retries must be an int >= 0, got {max_retries!r}")
+        if (
+            isinstance(retry_backoff_seconds, bool)
+            or not isinstance(retry_backoff_seconds, (int, float))
+            or not math.isfinite(float(retry_backoff_seconds))
+            or float(retry_backoff_seconds) < 0.0
+        ):
+            raise ValueError(
+                f"retry_backoff_seconds must be finite and >= 0, got {retry_backoff_seconds!r}"
+            )
+
         self.dst_uri = str(dst_uri)
         self._upload_fn = upload_fn
+        self.max_retries = max_retries
+        self.retry_backoff_seconds = float(retry_backoff_seconds)
+        self._sleep_fn = sleep_fn
+        self._wall_clock = wall_clock
         self._cond = threading.Condition()
         self._pending: Optional[Path] = None
         self._in_flight: bool = False
         self._closed: bool = False
+        self._drain: bool = True
         self._error: Optional[BaseException] = None
         self.completed_uploads: int = 0
+        self.failed_uploads: int = 0
+        self.retry_count: int = 0
+        self.last_sync_timestamp: Optional[float] = None
+        self.last_error: Optional[str] = None
         self._thread = threading.Thread(
             target=self._worker,
             name="r2-checkpoint-sync",
@@ -277,17 +555,71 @@ class BackgroundCheckpointSync:
                 self._in_flight = True
             try:
                 assert target is not None
-                self._upload_fn(target, self.dst_uri)
-                with self._cond:
-                    self.completed_uploads += 1
-            except BaseException as exc:  # noqa: BLE001
-                with self._cond:
-                    if self._error is None:
-                        self._error = exc
+                for attempt in range(self.max_retries + 1):
+                    try:
+                        self._upload_fn(target, self.dst_uri)
+                        with self._cond:
+                            self.completed_uploads += 1
+                            self.last_sync_timestamp = self._wall_clock()
+                            if self._error is None:
+                                self.last_error = None
+                        break
+                    except BaseException as exc:  # noqa: BLE001
+                        with self._cond:
+                            abort_now = self._closed and not self._drain
+                            if attempt < self.max_retries and not abort_now:
+                                self.retry_count += 1
+                                self.last_error = f"{type(exc).__name__}: {exc}"
+                                do_retry = True
+                            else:
+                                self.failed_uploads += 1
+                                if self._error is None:
+                                    self._error = exc
+                                self.last_error = f"{type(exc).__name__}: {exc}"
+                                do_retry = False
+                        if do_retry:
+                            delay = self.retry_backoff_seconds * (2 ** attempt)
+                            if self._sleep_fn is time.sleep:
+                                deadline = time.monotonic() + delay
+                                with self._cond:
+                                    while not (self._closed and not self._drain):
+                                        remaining = deadline - time.monotonic()
+                                        if remaining <= 0.0:
+                                            break
+                                        self._cond.wait(timeout=remaining)
+                                    if self._closed and not self._drain:
+                                        self.failed_uploads += 1
+                                        if self._error is None:
+                                            self._error = exc
+                                        break
+                            else:
+                                self._sleep_fn(delay)
+                                with self._cond:
+                                    if self._closed and not self._drain:
+                                        self.failed_uploads += 1
+                                        if self._error is None:
+                                            self._error = exc
+                                        break
+                            continue
+                        break
             finally:
                 with self._cond:
                     self._in_flight = False
                     self._cond.notify_all()
+
+    def status(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of background sync telemetry."""
+        with self._cond:
+            return {
+                "dst_uri": self.dst_uri,
+                "completed_uploads": self.completed_uploads,
+                "failed_uploads": self.failed_uploads,
+                "retry_count": self.retry_count,
+                "in_flight": self._in_flight,
+                "has_pending": self._pending is not None,
+                "last_sync_timestamp": self.last_sync_timestamp,
+                "last_error": self.last_error,
+            }
 
     def check_error(self) -> None:
         """Re-raise the first background upload error, if any."""
@@ -320,6 +652,7 @@ class BackgroundCheckpointSync:
         with self._cond:
             if not drain:
                 self._pending = None
+                self._drain = False
             self._closed = True
             self._cond.notify_all()
         self._thread.join()
@@ -333,7 +666,7 @@ class BackgroundCheckpointSync:
         self.close(drain=(exc_type is None), raise_on_error=(exc_type is None))
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -345,7 +678,21 @@ def main() -> None:
     dn.add_argument("local")
     vf = sub.add_parser("verify", help="verify shard manifest SHA-256 checksums in a local dir")
     vf.add_argument("local")
-    args = ap.parse_args()
+    vc = sub.add_parser(
+        "verify-ckpt",
+        help="stream and verify the live slot of a remote checkpoint prefix",
+    )
+    vc.add_argument("uri")
+    vc.add_argument("--cache-dir", type=Path, default=None, help="optional local cache directory")
+    vc.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    fw = sub.add_parser(
+        "fetch-weights",
+        help="stream only the live slot's portable weights and config sidecar to a local dir",
+    )
+    fw.add_argument("uri")
+    fw.add_argument("local_dir")
+    fw.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    args = ap.parse_args(argv)
 
     if args.cmd == "up":
         written = upload_dir(args.local, args.dst)
@@ -353,12 +700,31 @@ def main() -> None:
     elif args.cmd == "down":
         got = download_dir(args.src, args.local)
         print(f"downloaded {len(got)} file(s): {args.src} -> {args.local}")
-    else:
+    elif args.cmd == "verify":
         summary = verify_shard_manifest(args.local)
         print(
             f"verified {summary['n_shards']} shard(s), {summary['total_tokens']:,} tokens, "
             f"{summary['verified_checksums']} sha256 checksum(s) in {args.local}"
         )
+    elif args.cmd == "verify-ckpt":
+        summary = verify_remote_checkpoint(args.uri, local_dir=args.cache_dir)
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"verified remote checkpoint {args.uri}: slot={summary['slot']} "
+                f"step={summary['step']} tensors={summary['n_tensors']} "
+                f"params={summary['total_params']:,} sha256={summary['weights_sha256'][:12]}"
+            )
+    elif args.cmd == "fetch-weights":
+        fetched = fetch_latest_weights(args.uri, args.local_dir)
+        if args.json:
+            print(json.dumps(fetched, indent=2))
+        else:
+            print(
+                f"fetched {len(fetched['downloaded_files'])} file(s) from {args.uri} "
+                f"(slot={fetched['slot']}, step={fetched['step']}) -> {args.local_dir}"
+            )
 
 
 if __name__ == "__main__":

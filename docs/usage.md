@@ -204,18 +204,26 @@ Parallelism, hybrid Muon+AdamW, bounded-cache R2 shard streaming), use the #430 
 CLIs:
 
 ```bash
-# 1. Validate 50B–70B plan and emit cloud_pod.py + torchrun commands:
+# 1. Validate 50B–70B plan and emit cloud_pod.py + torchrun commands
+#    (defaults to 1,000-step R2 checkpoint sync at s3://gorgon-training/ckpt/mvp/):
 .venv/bin/python scripts/mvp_pretrain.py plan \
     --config config/code-large-v2.yaml --template 4x-a100-sxm4 --ep-size 4 \
     --total-tokens 60000000000 --data-uri s3://gorgon-training/data/shards/
 
 # 2. Evaluate metrics.jsonl against throughput, BPB, grad-norm, and LFB criteria:
 .venv/bin/python scripts/mvp_pretrain.py monitor runs/mvp-pretrain/metrics.jsonl --strict
+
+# 3. Verify or stream only the live slot's portable weights from R2 for downstream eval:
+.venv/bin/python -m src.data.r2_sync verify-ckpt s3://gorgon-training/ckpt/mvp/
+.venv/bin/python -m src.data.r2_sync fetch-weights s3://gorgon-training/ckpt/mvp/ runs/eval-ckpt
 ```
 
 See [`infrastructure.md`](infrastructure.md#mvp-50b70b-multi-gpu-pretraining-orchestration-430)
 for full multi-GPU RunPod provisioning (`scripts/cloud_pod.py`), `--stream-r2-shards`
-(`scripts/train_dist.py`), flag details, and exit codes.
+(`scripts/train_dist.py`), flag details, and exit codes, and
+[`infrastructure.md`](infrastructure.md#durable-r2-checkpoint-sync-and-preemption-recovery-431)
+for durable Slot-A/Slot-B R2 checkpoint sync, spot preemption / budget / runtime guards, remote R2
+heartbeat watching (`scripts/cloud_pod.py watch --heartbeat-uri`), and eval weight streaming.
 
 ---
 

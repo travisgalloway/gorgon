@@ -25,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.data.r2_shard_stream import DEFAULT_R2_SHARDS_URI
+from src.data.r2_sync import DEFAULT_R2_CKPT_URI
 from src.train.mvp_pretrain import (
     DEFAULT_MIN_TOKENS_PER_SEC,
     MVP_HARDWARE_TEMPLATES,
@@ -69,7 +70,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--r2-cache-max-shards", type=int, default=2, help="Max locally cached shard .bin files per rank")
     p_plan.add_argument("--no-verify-manifest", action="store_true", help="Disable per-shard SHA-256 verification")
     p_plan.add_argument("--network-volume-id", default=None, help="Optional RunPod network volume ID")
-    p_plan.add_argument("--r2-ckpt-uri", default=None, help="Optional #431 R2 checkpoint sync URI")
+    p_plan.add_argument(
+        "--r2-ckpt-uri",
+        default=DEFAULT_R2_CKPT_URI,
+        help="R2 checkpoint sync URI (default: s3://gorgon-training/ckpt/mvp/)",
+    )
+    p_plan.add_argument(
+        "--no-r2-ckpt-sync",
+        action="store_true",
+        help="Disable R2 checkpoint synchronization in the generated torchrun command",
+    )
+    p_plan.add_argument("--ckpt-every", type=int, default=1000, help="Checkpoint cadence in steps (default: 1000)")
     p_plan.add_argument("--max-budget-usd", type=float, default=None, help="Optional hard USD budget cap")
     p_plan.add_argument("--hourly-rate-usd", type=float, default=None, help="Optional hourly rate override")
     p_plan.add_argument("--max-runtime-hours", type=float, default=None, help="Optional max runtime hours")
@@ -117,7 +128,8 @@ def main(argv: list[str] | None = None) -> int:
             r2_cache_max_shards=args.r2_cache_max_shards,
             verify_manifest=not args.no_verify_manifest,
             network_volume_id=args.network_volume_id,
-            r2_ckpt_uri=args.r2_ckpt_uri,
+            r2_ckpt_uri=None if args.no_r2_ckpt_sync else args.r2_ckpt_uri,
+            ckpt_every=args.ckpt_every,
             max_budget_usd=args.max_budget_usd,
             hourly_rate_usd=args.hourly_rate_usd,
             max_runtime_hours=args.max_runtime_hours,
