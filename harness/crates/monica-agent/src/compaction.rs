@@ -716,7 +716,7 @@ mod tests {
                 2 => 500,  // medium
                 _ => 4096, // generous
             };
-            let protect_k = ((next_u64() as usize) % 4).max(0); // exercises clamping to >= 2
+            let protect_k = (next_u64() as usize) % 4; // exercises clamping to >= 2
             let compactor = ContextCompactor::new(CompactionConfig {
                 max_context_tokens: budget,
                 soft_threshold: 0.60,
