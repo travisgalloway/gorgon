@@ -109,7 +109,7 @@ real hardware checkpoints and eval artifacts are recorded.
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | POST-1 | A person can run supervised fine-tuning | done | done | done | done | Shipped | #195, #101 | design/11 |
 | POST-2 | A person can run DPO | done | done | done | n/a | Shipped | — | design/11 |
-| POST-3 | A person can run GRPO/RLVR against a verifier reward | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439, #497 | design/11 |
+| POST-3 | A person can run GRPO/RLVR against a verifier reward (including `--reward blast-radius`, `tests/test_rlvr_blast_radius.py`) | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439, #497 | design/11 |
 | POST-4 | A person can generate on-policy preference pairs | done | done | n/a | n/a | Shipped | — | design/11 |
 | POST-5 | A person can train RLVR with GSPO (`3e-4 / 4e-4`), SAPO soft gating, Rollout Routing Replay (R3) + FP32 router guard, train-vs-rollout KL telemetry, and DAPO dynamic sampling | done | done | done | n/a | Shipped | #460, #488 | design/21, design/24 |
 | POST-6 | A person can run POC Small MoE dual-mode Instruction & Code SFT (`dual_mode` form via `scripts/sft.py`) with `AdaptiveReasoningGate` `<think>`/`</think>` FIM suppression and automated 100% format-compliance + sub-second FIM latency battery verification (`scripts/poc_sft.py`) ‡ | done | done | done | n/a | Shipped | #424, #362 | design/11, design/16 |
