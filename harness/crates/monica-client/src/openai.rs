@@ -132,6 +132,11 @@ impl OpenAiCompatClient {
         });
     }
 
+    /// Replaces the local conversation history with `history`.
+    pub fn replace_history(&mut self, history: Vec<ChatMessage>) {
+        self.history = history;
+    }
+
     /// Returns a slice of the current local conversation history.
     pub fn history(&self) -> &[ChatMessage] {
         &self.history

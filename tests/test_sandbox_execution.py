@@ -10,13 +10,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.agent.runtime import AgentRuntime, WorkspaceToolExecutor
 from src.runtime.sandbox import (
     ContainerSandbox,
     ExecutionResult,
     LocalSandboxProvider,
     SandboxConfig,
-    SandboxProvider,
     create_sandbox,
 )
 from src.train.verifiers import CodeVerifier
@@ -426,61 +424,6 @@ def test_code_verifier_local_requires_opt_in():
     # LocalSandboxProvider, enabled=True -> executes
     cv_local = CodeVerifier(sandbox=local_sb, enabled=True)
     assert cv_local.reward("x = 1", ["assert x == 1"]) == 1.0
-
-
-# --------------------------------------------------------------------------- #
-# WorkspaceToolExecutor & AgentRuntime Integration Tests
-# --------------------------------------------------------------------------- #
-
-
-def test_workspace_tool_executor_with_sandbox(tmp_path: Path):
-    """Verify execute_bash routes through sandbox when configured."""
-    mock_sandbox = MagicMock(spec=SandboxProvider)
-    mock_sandbox.run_bash.return_value = ExecutionResult(
-        exit_code=0, stdout="sandboxed output", stderr=""
-    )
-
-    executor = WorkspaceToolExecutor(workspace_dir=tmp_path, sandbox=mock_sandbox)
-    res = executor.execute_bash("ls -la")
-
-    assert res["exit_code"] == 0
-    assert res["stdout"] == "sandboxed output"
-    assert not res["is_error"]
-    mock_sandbox.run_bash.assert_called_once_with(
-        "ls -la", cwd=tmp_path.resolve(), timeout=30.0
-    )
-
-
-def test_workspace_tool_executor_sandbox_toggle(tmp_path: Path):
-    """Verify toggling between local subprocess and container sandbox."""
-    # 1. Local execution (sandbox=None)
-    local_exec = WorkspaceToolExecutor(workspace_dir=tmp_path, sandbox=None)
-    local_res = local_exec.execute_bash("echo 'local mode'")
-    assert local_res["exit_code"] == 0
-    assert "local mode" in local_res["stdout"]
-
-    # 2. Sandboxed execution (string identifier 'docker')
-    with patch("src.runtime.sandbox.ContainerSandbox.run_command") as mock_cmd:
-        mock_cmd.return_value = ExecutionResult(
-            exit_code=0, stdout="docker mode", stderr=""
-        )
-        sb_exec = WorkspaceToolExecutor(workspace_dir=tmp_path, sandbox="docker")
-        assert isinstance(sb_exec.sandbox, ContainerSandbox)
-        sb_res = sb_exec.execute_bash("echo 'docker mode'")
-        assert sb_res["exit_code"] == 0
-        assert sb_res["stdout"] == "docker mode"
-
-
-def test_agent_runtime_sandbox_propagation(tmp_path: Path):
-    """Verify sandbox parameter propagates from AgentRuntime to WorkspaceToolExecutor."""
-    mock_sandbox = MagicMock(spec=ContainerSandbox)
-    runtime = AgentRuntime(
-        lm=MagicMock(),
-        workspace_dir=tmp_path,
-        sandbox=mock_sandbox,
-    )
-    assert isinstance(runtime.tool_executor, WorkspaceToolExecutor)
-    assert runtime.tool_executor.sandbox is mock_sandbox
 
 
 # --------------------------------------------------------------------------- #

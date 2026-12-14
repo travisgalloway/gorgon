@@ -103,11 +103,6 @@ tasks:
       - task: eval-code
         vars: { BACKEND: 'cuda' }
 
-  bench-lsp:
-    desc: 'Benchmark native Swift LSP service completions and diagnostics throughput'
-    cmds:
-      - 'swift/.build/release/monica-lsp --bench --eval-set-dir eval_sets/ts_error_injection'
-
   eval:
     desc: 'Run the complete evaluation suite (diagnostic, cross-path, AR ablation, and code suite)'
     cmds:

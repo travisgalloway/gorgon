@@ -342,9 +342,10 @@ For programmatic clients and the cross-platform Rust harness (`gorgon-client`), 
 
 For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1/model/info` discovery, `POST`/`DELETE /v1/sessions`, multi-turn SSE `stream`, `snapshot`/`rewind` branching, and structured JSON error recovery — see [`runbooks/stateful-model-server.md`](runbooks/stateful-model-server.md).
 
-### Cross-Platform Rust Harness Foundation (`harness/`)
+### Cross-Platform Rust Harness & `monica` CLI (`harness/`)
 
-For building, linting, and testing the native Rust workspace (`harness/`: `monica-tools` and `monica-client`) across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
+- **Coding Agent & `monica` CLI (`monica-agent`, `monica-cli`):** For running one-shot coding tasks (`monica run`), interactive sessions (`monica repl`), and headless POC/MVP benchmarks (`monica benchmark --stage poc|mvp|all`) against `src/serve/server.py` or `--openai-url`, plus SHA-256 read-before-write, anti-spin, compaction, planning, rewind-on-failure, and the legacy `src/agent/` + `MonicaLSP` retirement note, see [`runbooks/rust-agent-cli.md`](runbooks/rust-agent-cli.md).
+- **Foundation Crates (`monica-tools`, `monica-client`):** For building, linting, and testing the native Rust workspace across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
 
 ### Embedding it in an app
 

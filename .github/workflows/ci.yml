@@ -148,10 +148,11 @@ jobs:
       - name: pytest (CUDA backend + backend_parity + backward_causality + init_health + state_tracking tests)
         run: pytest -q -rs tests/test_cuda_*.py tests/test_backend_parity.py tests/test_backward_causality.py tests/test_init_health.py tests/test_state_tracking.py
 
-  # ── Job 4: Cross-platform Rust harness (Linux, macOS, Windows) (#466) ────
-  # Verifies `harness/` (`monica-tools` + `monica-client`) across all 3 OSes
-  # with zero `if:` guards, covering formatting, clippy `-D warnings`, default
-  # workspace tests, and optional `--features wasi` Wasmtime sandbox tests.
+  # ── Job 4: Cross-platform Rust harness (Linux, macOS, Windows) (#466/#467) ─
+  # Verifies `harness/` (`monica-tools`, `monica-client`, `monica-agent`, `monica-cli`)
+  # across all 3 OSes with zero `if:` guards, covering formatting, clippy `-D warnings`,
+  # default workspace tests, stateful-server parity, CLI integration, and optional
+  # `--features wasi` Wasmtime sandbox tests.
   rust-harness:
     name: rust-harness (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
