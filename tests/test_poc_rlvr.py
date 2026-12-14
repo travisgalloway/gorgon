@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -287,6 +288,9 @@ def test_poc_rlvr_cli_plan_build_and_verify(tmp_path):
 # --------------------------------------------------------------------------- #
 
 def test_scripts_rlvr_e2e_toy_moe_ts_lsp_hybrid_with_kl(tmp_path, monkeypatch, capsys):
+    if importlib.util.find_spec("mlx") is None and importlib.util.find_spec("torch") is None:
+        pytest.skip("test requires mlx or torch backend")
+
     from src.model.backend import get_backend
     from src.model.blocks import load_config
     import src.lsp.oracle as oracle_mod
