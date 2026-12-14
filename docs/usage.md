@@ -307,6 +307,63 @@ held-out diagnostic reduction + KL stability via `scripts/poc_rlvr.py`:
   `<= --max-kl-threshold` (`0.5`), and escape-hatch / degenerate rates stay within
   `--max-hack-rate` / `--max-degenerate-rate` (`0.05`).
 
+#### MVP 32k scaled multi-turn instruction & repository reasoning SFT (#433)
+
+Following Phase 2 MVP 50B–70B pretraining & consolidation (`#430`–`#432`), scale dual-mode SFT to
+the MVP backbone (`config/code-large-v2.yaml`) at 32k context (`--seq-len 32768 --rope-base
+1000000.0`) through the single `scripts/sft.py` driver and verify 1,000-dialogue ChatML/tool-schema
+adherence plus 32k multi-file repository context retention via `scripts/mvp_sft.py`:
+
+```bash
+# 1. Build the clean-license 32k dual-mode & repository-reasoning corpus
+#    (sources include mvp_repo, handauthored, tool, code, architecture, mot, openthoughts3;
+#    writes data/shared/sft/{cleaned/dual_mode/records.jsonl,tokenized/m12-32k/dual_mode.jsonl} + manifest):
+.venv/bin/python scripts/mvp_sft.py build-data \
+    --sources mvp_repo handauthored tool --tokenizer m12 --seq-len 32768 --max-seq-len 32768 \
+    --out-root data/shared
+
+# 2. Validate the MVP 32k SFT plan and emit the exact scripts/sft.py launch command
+#    (defaults: seq-len=32768, rope-base=1000000.0, corpus-form=dual_mode, epochs=2,
+#    batch-size=2, grad-accum=16, base-lr=1.5e-5, grad-clip=1.0, val-frac=0.05, seed=42):
+.venv/bin/python scripts/mvp_sft.py plan --config config/code-large-v2.yaml
+
+# 3. Launch MVP 32k SFT via the single driver (overrides base 2k / RoPE 10k in-place):
+.venv/bin/python scripts/sft.py --config config/code-large-v2.yaml \
+    --seq-len 32768 --rope-base 1000000.0 \
+    --data data/shared/sft/tokenized/m12-32k --corpus-form dual_mode \
+    --init runs/mvp-pretrain/weights.safetensors --out runs/mvp_sft_scaled_reasoning \
+    --backend auto --epochs 2 --batch-size 2 --grad-accum 16 --base-lr 1.5e-5
+
+# 4. Run the 1,000-dialogue ChatML/tool-schema & 32k multi-file context retention gate
+#    (defaults: n-dialogues=1000, context-lengths=4096 8192 16384 32768, min-retention-rate=1.0,
+#    max-new-tokens=256, max-reasoning-tokens=1024, max-fim-latency-ms=1000.0, temperature=0.0):
+.venv/bin/python scripts/mvp_sft.py verify --config config/code-large-v2.yaml \
+    --weights runs/mvp_sft_scaled_reasoning/weights.safetensors --strict
+# Offline/portable smoke check using the deterministic stub model:
+.venv/bin/python scripts/mvp_sft.py verify --stub-model --byte-fallback --strict
+```
+
+**MVP 32k SFT & verification gate invariants:**
+
+- **Strict JSON Schema arg-type validation**: `validate_tool_calls_in_turn()`
+  (`src/data/dual_mode_sft.py`) enforces balanced `<tool_call>...</tool_call>` spans, valid JSON
+  object payloads (`name` + `arguments`), declared `<tools>` conformance and required parameters,
+  and strict JSON Schema primitive argument-type checking (`string`, `integer`, `number`,
+  `boolean`, `array`, `object`, `null`, including union lists; rejects `bool` for
+  `integer`/`number` and non-finite numbers).
+- **Live-LSP tool prohibition**: tool calls targeting live-LSP tools (`tsserver`, `tsc`, `lsp_*`,
+  `run_lsp`) are rejected in both corpus building and verification — `src/lsp/` remains strictly
+  confined to Python/Linux RLVR.
+- **`<tool_call>` forbidden inside `<think>`**: any `<tool_call>` or `</tool_call>` inside
+  `<think>...</think>` (or after an unclosed `<think>`) fails validation.
+- **1,000-dialogue ChatML/tool/dual-mode & 32k context retention gate**: `scripts/mvp_sft.py
+  verify --strict` exits `1` unless all 1,000 held-out dialogues pass under `AdaptiveReasoningGate`
+  (`chatml_adherence_rate == 1.0`, `tool_schema_adherence_rate == 1.0`,
+  `reasoning_activation_rate == 1.0`, `direct_think_leakage_count == 0`) AND multi-file repository
+  probes across `4096`/`8192`/`16384`/`32768` tokens recall all beginning (~10%), middle (~50%),
+  and end (~90%) cross-file needles (`ALPHA_TOKEN_KEY`, `MIDDLE_ROUTE_KEY`, `OMEGA_SINK_KEY`) with
+  `max_verified_context_tokens >= 32768` and `overall_retention_rate >= --min-retention-rate`.
+
 ### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
 
 For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert

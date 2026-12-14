@@ -86,6 +86,24 @@ Following Phase 1 dual-mode SFT (`#424`), Phase 2 closes the POC post-training l
 .venv/bin/python scripts/poc_rlvr.py verify --stub-model --byte-fallback --strict
 ```
 
+### MVP 32k Scaled Multi-Turn Instruction & Repository Reasoning SFT (#433)
+
+Following Phase 2 MVP 50B–70B multi-GPU pretraining & weight consolidation (`#430`–`#432`), Phase 3 scales Gorgon's dual-mode SFT pipeline to the MVP production backbone (`config/code-large-v2.yaml`, ~4.84B total / ~1.14B active paired `[Mixer + MoE]` with Engram memory) in the Stage 2 32k long-context regime (`seq_len=32768`, `rope_base=1_000_000.0`) without introducing duplicate SFT trainers or duplicate YAML config files:
+
+- **Single SFT Driver Long-Context Overrides (`scripts/sft.py`)**: `--seq-len` and `--rope-base` optional CLI arguments (validated via `apply_sft_config_overrides()` using `dataclasses.replace()`) scale `config/code-large-v2.yaml` from base `2048 / 10000.0` to `32768 / 1000000.0`, defaulting `--max-len` to the overridden `cfg.seq_len` and failing fast on non-positive or non-finite values before backend or corpus initialization.
+- **Strict Tool-Calling Schema Validation & Clean-License `mvp_repo` Sources (`src/data/dual_mode_sft.py`)**: `validate_tool_calls_in_turn()` enforces balanced `<tool_call>...</tool_call>` spans, valid JSON object payloads (`name` + `arguments`), schema conformance against declared `<tools>` via `tool_sources.validate_call_against_tools()` plus strict JSON Schema primitive argument-type checking (`string`, `integer`, `number`, `boolean`, `array`, `object`, `null`, rejecting `bool` for numeric types and non-finite floats), prohibition of `<tool_call>` inside `<think>...</think>`, and prohibition of live-LSP tool names (`tsserver`, `tsc`, `lsp_*`, `run_lsp` — live LSP remains strictly confined to Python RLVR). Adds clean-license CC0 `mvp_repo` multi-file refactoring, test synthesis, architecture Q&A, and tool-calling/abstention fixtures plus a `tool` source bridge into `DUAL_MODE_SOURCES`.
+- **Portable MVP SFT Orchestrator & Acceptance Gate (`src/train/mvp_sft.py`, `scripts/mvp_sft.py`)**:
+  - `MVPSFTPlan` validates 32k MVP SFT plans targeting `config/code-large-v2.yaml` and emits exact `scripts/sft.py --seq-len 32768 --rope-base 1000000.0 --corpus-form dual_mode` launch commands.
+  - `evaluate_chatml_and_tool_battery()` drives `src/serve/generate.py::generate()` with `AdaptiveReasoningGate` (`#362`) across 1,000 deterministic held-out dialogues (refactoring, test synthesis, multi-file architecture Q&A, tool-calling/abstention, and direct/FIM), enforcing `chatml_adherence_rate == 1.0`, `tool_schema_adherence_rate == 1.0`, `reasoning_activation_rate == 1.0`, and `direct_think_leakage_count == 0`.
+  - `evaluate_multifile_context_retention()` evaluates cross-file symbol/fact recall across multi-file repository windows scaling through `4096`, `8192`, `16384`, and `32768` tokens (facts placed across beginning, middle, and end files), enforcing `max_verified_context_tokens >= 32768`, `overall_retention_rate >= min_retention_rate`, and `chatml_adherence_rate == 1.0`.
+
+```bash
+.venv/bin/python scripts/mvp_sft.py build-data --sources mvp_repo handauthored --seq-len 32768 --max-seq-len 32768 --out-root data/shared
+.venv/bin/python scripts/mvp_sft.py plan --config config/code-large-v2.yaml
+.venv/bin/python scripts/mvp_sft.py verify --config config/code-large-v2.yaml \
+    --weights runs/mvp_sft_scaled_reasoning/weights.safetensors --strict
+```
+
 ## Thinking (#96 SFT, #103 GRPO)
 
 **What.** Reason through a long trace before committing to an answer — the headline skill.

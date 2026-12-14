@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -50,6 +52,15 @@ from .chat_template import (
 )
 from .corpus_registry import assert_dataset_allowed
 from .instruct_sft import _effective_vocab_size, _load_tokenizer
+from .tool_sources import (
+    TOOL_CALL_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_RESPONSE_CLOSE,
+    TOOL_RESPONSE_OPEN,
+    TOOLS_CLOSE,
+    TOOLS_OPEN,
+    validate_call_against_tools,
+)
 
 MODE_DIRECT_FIM = "direct_fim"
 MODE_DIRECT_CHAT = "direct_chat"
@@ -60,12 +71,19 @@ _VALID_ROLES = ("system", "user", "assistant")
 
 DUAL_MODE_SOURCES = (
     "handauthored",
+    "mvp_repo",
     "code",
     "architecture",
     "opencodeinstruct",
     "mot",
     "openthoughts3",
+    "tool",
 )
+
+_FORBIDDEN_LIVE_LSP_TOKENS = frozenset({"tsserver", "tsc", "lsp"})
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
+_LSP_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 
 # --------------------------------------------------------------------------- #
@@ -165,6 +183,197 @@ def validate_reasoning_trace(content: str) -> List[str]:
     return violations
 
 
+def _is_forbidden_live_lsp_tool(name: str) -> bool:
+    """Return True if `name` refers to a live-LSP tool (strictly confined to Python RLVR)."""
+    split_camel = _CAMEL_ACRONYM_RE.sub(r"\1_\2", name.strip())
+    split_camel = _CAMEL_LOWER_UPPER_RE.sub(r"\1_\2", split_camel)
+    low = split_camel.lower()
+    if low in _FORBIDDEN_LIVE_LSP_TOKENS:
+        return True
+    tokens = [tok for tok in _LSP_TOKEN_SPLIT_RE.split(low) if tok]
+    return any(tok in _FORBIDDEN_LIVE_LSP_TOKENS for tok in tokens)
+
+
+def _matches_json_schema_type(value, expected_type) -> bool:
+    """Return True if `value` matches JSON Schema primitive `expected_type` (str or list[str])."""
+    if isinstance(expected_type, list):
+        return any(_matches_json_schema_type(value, t) for t in expected_type)
+    if not isinstance(expected_type, str):
+        return True
+    t = expected_type.strip().lower()
+    if t == "string":
+        return isinstance(value, str)
+    if t == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if t == "number":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
+    if t == "boolean":
+        return isinstance(value, bool)
+    if t == "array":
+        return isinstance(value, list)
+    if t == "object":
+        return isinstance(value, dict)
+    if t == "null":
+        return value is None
+    return True
+
+
+def _extract_declared_tools(messages: Sequence[dict]) -> List[dict]:
+    """Extract declared tool schemas from the system turn's `<tools>[...]</tools>` block."""
+    for m in messages:
+        if m.get("role") == "system":
+            content = m.get("content") or ""
+            start = content.find(TOOLS_OPEN)
+            end = content.find(TOOLS_CLOSE)
+            if start != -1 and end != -1 and end > start:
+                body = content[start + len(TOOLS_OPEN) : end].strip()
+                try:
+                    parsed = json.loads(body)
+                except (json.JSONDecodeError, ValueError):
+                    return []
+                if isinstance(parsed, list):
+                    return [t for t in parsed if isinstance(t, dict)]
+                return []
+            break
+    return []
+
+
+def validate_tool_calls_in_turn(content: str, tools: Sequence[dict]) -> List[str]:
+    """Validate `<tool_call>...</tool_call>` blocks in one assistant turn against `tools`.
+
+    Enforces:
+      - Balanced `<tool_call>` / `</tool_call>` tags and non-nested spans.
+      - Prohibition of `<tool_call>` inside `<think>...</think>`.
+      - Valid JSON object payload with non-empty string `"name"` and dict `"arguments"`.
+      - Prohibition of live-LSP tool names (`tsserver`, `tsc`, `lsp_*`, `run_lsp`).
+      - Schema conformance against declared `<tools>` via `tool_sources.validate_call_against_tools()`.
+
+    Returns a list of violation descriptions (empty list means 100% compliant).
+    """
+    violations: List[str] = []
+    if not isinstance(content, str):
+        return ["assistant turn content must be a string"]
+
+    declared_list = [t for t in tools if isinstance(t, dict)]
+    for t in declared_list:
+        decl_name = t.get("name")
+        if isinstance(decl_name, str) and _is_forbidden_live_lsp_tool(decl_name):
+            violations.append(
+                f"declared tool {decl_name!r} is a forbidden live-LSP tool "
+                "(live LSP is strictly RLVR-only)"
+            )
+
+    n_open = content.count(TOOL_CALL_OPEN)
+    n_close = content.count(TOOL_CALL_CLOSE)
+    if n_open == 0 and n_close == 0:
+        return violations
+    if n_open != n_close:
+        violations.append(
+            f"unbalanced {TOOL_CALL_OPEN}/{TOOL_CALL_CLOSE} tags (open={n_open}, close={n_close})"
+        )
+
+    # Reject any <tool_call> inside any <think>...</think> (or after an unclosed <think>)
+    think_pos = 0
+    while True:
+        t_open = content.find(THINK_START, think_pos)
+        if t_open == -1:
+            break
+        t_close = content.find(THINK_END, t_open + len(THINK_START))
+        think_span = (
+            content[t_open + len(THINK_START) : t_close]
+            if t_close != -1
+            else content[t_open + len(THINK_START) :]
+        )
+        if TOOL_CALL_OPEN in think_span or TOOL_CALL_CLOSE in think_span:
+            violations.append("<tool_call> must not appear inside <think>...</think>")
+            break
+        if t_close == -1:
+            break
+        think_pos = t_close + len(THINK_END)
+
+    by_name = {t.get("name"): t for t in declared_list if t.get("name")}
+
+    pos = 0
+    call_idx = 0
+    while True:
+        s = content.find(TOOL_CALL_OPEN, pos)
+        if s == -1:
+            if TOOL_CALL_CLOSE in content[pos:] and n_open == n_close:
+                violations.append(f"stray {TOOL_CALL_CLOSE} without matching {TOOL_CALL_OPEN}")
+            break
+        # Check for a stray closing tag before this opening tag
+        if TOOL_CALL_CLOSE in content[pos:s] and n_open == n_close:
+            violations.append(f"stray {TOOL_CALL_CLOSE} before {TOOL_CALL_OPEN} at offset {s}")
+        e = content.find(TOOL_CALL_CLOSE, s + len(TOOL_CALL_OPEN))
+        if e == -1:
+            violations.append(f"unclosed {TOOL_CALL_OPEN} block at index {call_idx}")
+            break
+        body = content[s + len(TOOL_CALL_OPEN) : e]
+        if TOOL_CALL_OPEN in body:
+            violations.append(f"nested {TOOL_CALL_OPEN} inside tool_call[{call_idx}]")
+            pos = e + len(TOOL_CALL_CLOSE)
+            call_idx += 1
+            continue
+
+        try:
+            call = json.loads(body.strip())
+        except (json.JSONDecodeError, ValueError) as exc:
+            violations.append(f"tool_call[{call_idx}] malformed JSON: {exc}")
+            pos = e + len(TOOL_CALL_CLOSE)
+            call_idx += 1
+            continue
+
+        if not isinstance(call, dict):
+            violations.append(f"tool_call[{call_idx}] payload must be a JSON object")
+        else:
+            name = call.get("name")
+            arguments = call.get("arguments")
+            if not isinstance(name, str) or not name.strip():
+                violations.append(f"tool_call[{call_idx}] missing non-empty string 'name'")
+            elif _is_forbidden_live_lsp_tool(name):
+                violations.append(
+                    f"tool_call[{call_idx}] invokes forbidden live-LSP tool {name!r} "
+                    "(live LSP is strictly RLVR-only)"
+                )
+            elif not isinstance(arguments, dict):
+                violations.append(f"tool_call[{call_idx}] 'arguments' must be a JSON object")
+            elif not declared_list:
+                violations.append(
+                    f"tool_call[{call_idx}] invokes {name!r} but no <tools> schema was declared"
+                )
+            elif not validate_call_against_tools(call, declared_list):
+                if name not in by_name:
+                    violations.append(f"tool_call[{call_idx}] invokes undeclared tool {name!r}")
+                else:
+                    req = (by_name[name].get("parameters") or {}).get("required") or []
+                    missing = [r for r in req if r not in arguments]
+                    violations.append(
+                        f"tool_call[{call_idx}] for {name!r} failed schema validation "
+                        f"(missing required argument(s): {missing})"
+                    )
+            else:
+                props = (by_name[name].get("parameters") or {}).get("properties")
+                if isinstance(props, dict):
+                    for arg_name, arg_val in arguments.items():
+                        prop_schema = props.get(arg_name)
+                        if isinstance(prop_schema, dict) and "type" in prop_schema:
+                            expected_type = prop_schema["type"]
+                            if not _matches_json_schema_type(arg_val, expected_type):
+                                violations.append(
+                                    f"tool_call[{call_idx}] for {name!r} argument {arg_name!r} "
+                                    f"expected type {expected_type!r}, got {type(arg_val).__name__}"
+                                )
+
+        pos = e + len(TOOL_CALL_CLOSE)
+        call_idx += 1
+
+    return violations
+
+
 def _fim_parts_of(record: dict) -> Tuple[str, str]:
     """Extract `(prompt, completion)` for a `direct_fim` record."""
     if "prefix" in record or "suffix" in record or "middle" in record:
@@ -260,6 +469,16 @@ def validate_dual_mode_record(record: dict) -> None:
             if trace_violations:
                 raise ValueError(
                     f"reasoning assistant turn {i} malformed: {'; '.join(trace_violations)}"
+                )
+
+    declared_tools = _extract_declared_tools(msgs)
+    for i, content in enumerate(assistant_turns):
+        if declared_tools or TOOL_CALL_OPEN in content or TOOL_CALL_CLOSE in content:
+            tool_violations = validate_tool_calls_in_turn(content, declared_tools)
+            if tool_violations:
+                raise ValueError(
+                    f"{mode} assistant turn {i} failed tool_call validation: "
+                    f"{'; '.join(tool_violations)}"
                 )
 
 
@@ -661,6 +880,383 @@ def handauthored_dual_mode_records() -> List[dict]:
     return records
 
 
+def mvp_repo_dual_mode_records() -> List[dict]:
+    """Deterministic checked-in CC0 multi-file repository reasoning & tool-use records (#433).
+
+    Covers Python, TypeScript, Rust, and Go across:
+      - Multi-file code refactoring (`reasoning`, multi-turn)
+      - Unit test synthesis (`reasoning`)
+      - Multi-file architecture Q&A (`reasoning`)
+      - Tool-calling + `<tool_response>` follow-up and tool-abstention (`reasoning`)
+      - Direct repository helper generation (`direct_chat`) and inline FIM (`direct_fim`)
+    """
+    repo_tools = [
+        {
+            "name": "read_file",
+            "description": "Read a workspace source file by relative path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path"},
+                    "start_line": {"type": "integer", "description": "Optional 1-based start line"},
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "grep_search",
+            "description": "Search workspace files for a symbol or literal pattern.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Search pattern"},
+                    "path": {"type": "string", "description": "Optional subdirectory"},
+                },
+                "required": ["pattern"],
+            },
+        },
+        {
+            "name": "run_tests",
+            "description": "Run a targeted unit test command in the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Test file or filter target"},
+                },
+                "required": ["target"],
+            },
+        },
+    ]
+    tools_block = f"{TOOLS_OPEN}\n{json.dumps(repo_tools)}\n{TOOLS_CLOSE}"
+    sys_with_tools = f"{chat_template.SYSTEM_PROMPT_REASONING}\n{tools_block}"
+
+    return [
+        # 1. Multi-file Python refactoring (multi-turn)
+        {
+            "mode": MODE_REASONING_CHAT,
+            "language": "python",
+            "messages": [
+                {"role": "system", "content": chat_template.SYSTEM_PROMPT_REASONING},
+                {
+                    "role": "user",
+                    "content": (
+                        "Refactor the retry policy across these two repository files so backoff "
+                        "is capped by `MAX_BACKOFF_S` from `config.py`:\n\n"
+                        "# --- file: pkg/config.py ---\n"
+                        "BASE_BACKOFF_S = 0.25\n"
+                        "MAX_BACKOFF_S = 8.0\n\n"
+                        "# --- file: pkg/client.py ---\n"
+                        "from .config import BASE_BACKOFF_S\n"
+                        "def compute_delay(attempt: int) -> float:\n"
+                        "    return BASE_BACKOFF_S * (2 ** attempt)\n"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "`pkg/config.py` defines `MAX_BACKOFF_S = 8.0`, while `pkg/client.py` "
+                        "only imports `BASE_BACKOFF_S` and lets exponential backoff grow unbounded.\n"
+                        "Import `MAX_BACKOFF_S`, guard `attempt < 0`, and clamp with `min(...)`.\n"
+                        "</think>\n"
+                        "```python\n"
+                        "# pkg/client.py\n"
+                        "from .config import BASE_BACKOFF_S, MAX_BACKOFF_S\n\n"
+                        "def compute_delay(attempt: int) -> float:\n"
+                        "    if attempt < 0:\n"
+                        "        raise ValueError('attempt must be >= 0')\n"
+                        "    return min(MAX_BACKOFF_S, BASE_BACKOFF_S * (2 ** attempt))\n"
+                        "```"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": "Add an optional `max_backoff_s` override parameter that defaults to `MAX_BACKOFF_S`.",
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "Add `max_backoff_s: float = MAX_BACKOFF_S`, validate `max_backoff_s > 0`, "
+                        "and clamp against it.\n"
+                        "</think>\n"
+                        "```python\n"
+                        "# pkg/client.py\n"
+                        "from .config import BASE_BACKOFF_S, MAX_BACKOFF_S\n\n"
+                        "def compute_delay(attempt: int, max_backoff_s: float = MAX_BACKOFF_S) -> float:\n"
+                        "    if attempt < 0:\n"
+                        "        raise ValueError('attempt must be >= 0')\n"
+                        "    if max_backoff_s <= 0:\n"
+                        "        raise ValueError('max_backoff_s must be > 0')\n"
+                        "    return min(max_backoff_s, BASE_BACKOFF_S * (2 ** attempt))\n"
+                        "```"
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 2. Multi-file TypeScript test synthesis
+        {
+            "mode": MODE_REASONING_CHAT,
+            "language": "typescript",
+            "messages": [
+                {"role": "system", "content": chat_template.SYSTEM_PROMPT_REASONING},
+                {
+                    "role": "user",
+                    "content": (
+                        "Synthesize unit tests covering normal and boundary inputs for:\n\n"
+                        "# --- file: src/limits.ts ---\n"
+                        "export const MAX_PAGE_SIZE = 100;\n\n"
+                        "# --- file: src/paginate.ts ---\n"
+                        "import { MAX_PAGE_SIZE } from './limits';\n"
+                        "export function clampPageSize(raw: number): number {\n"
+                        "  if (!Number.isInteger(raw) || raw < 1) return 1;\n"
+                        "  return Math.min(raw, MAX_PAGE_SIZE);\n"
+                        "}\n"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "Cover: valid in-range integer, value above `MAX_PAGE_SIZE` (clamped to 100), "
+                        "zero/negative integers (clamped to 1), and non-integer values like `NaN` or `2.5`.\n"
+                        "</think>\n"
+                        "```typescript\n"
+                        "import { describe, expect, it } from 'vitest';\n"
+                        "import { MAX_PAGE_SIZE } from '../src/limits';\n"
+                        "import { clampPageSize } from '../src/paginate';\n\n"
+                        "describe('clampPageSize', () => {\n"
+                        "  it('keeps valid sizes unchanged', () => {\n"
+                        "    expect(clampPageSize(25)).toBe(25);\n"
+                        "  });\n"
+                        "  it('clamps values above MAX_PAGE_SIZE', () => {\n"
+                        "    expect(clampPageSize(MAX_PAGE_SIZE + 50)).toBe(MAX_PAGE_SIZE);\n"
+                        "  });\n"
+                        "  it('clamps non-positive or non-integer inputs to 1', () => {\n"
+                        "    expect(clampPageSize(0)).toBe(1);\n"
+                        "    expect(clampPageSize(-4)).toBe(1);\n"
+                        "    expect(clampPageSize(2.5)).toBe(1);\n"
+                        "  });\n"
+                        "});\n"
+                        "```"
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 3. Multi-file Rust architecture Q&A
+        {
+            "mode": MODE_REASONING_CHAT,
+            "language": "rust",
+            "messages": [
+                {"role": "system", "content": chat_template.SYSTEM_PROMPT_REASONING},
+                {
+                    "role": "user",
+                    "content": (
+                        "Explain how `SessionRegistry` avoids holding a global mutex during I/O:\n\n"
+                        "# --- file: src/session.rs ---\n"
+                        "pub struct Session { pub id: String, pub seq: u64 }\n\n"
+                        "# --- file: src/registry.rs ---\n"
+                        "use std::collections::HashMap;\n"
+                        "use std::sync::{Arc, Mutex};\n"
+                        "use crate::session::Session;\n"
+                        "pub struct SessionRegistry { inner: Mutex<HashMap<String, Arc<Session>>> }\n"
+                        "impl SessionRegistry {\n"
+                        "    pub fn get(&self, id: &str) -> Option<Arc<Session>> {\n"
+                        "        self.inner.lock().unwrap().get(id).cloned()\n"
+                        "    }\n"
+                        "}\n"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "`SessionRegistry::get` locks `self.inner`, clones only the `Arc<Session>` "
+                        "reference-counted pointer, and immediately drops the `MutexGuard` at the "
+                        "end of `get`. Callers then perform I/O using their owned `Arc<Session>` "
+                        "without blocking other threads from accessing the registry map.\n"
+                        "</think>\n"
+                        "`SessionRegistry::get` acquires the `Mutex` only long enough to look up `id` "
+                        "and clone the cheap `Arc<Session>` handle. The `MutexGuard` is dropped before "
+                        "`get` returns, so downstream I/O operates on the cloned `Arc<Session>` with "
+                        "zero contention on the map lock."
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 4. Multi-file Go refactoring + table-driven tests
+        {
+            "mode": MODE_REASONING_CHAT,
+            "language": "go",
+            "messages": [
+                {"role": "system", "content": chat_template.SYSTEM_PROMPT_REASONING},
+                {
+                    "role": "user",
+                    "content": (
+                        "Refactor `RouteKey` to normalize trailing slashes and write a Go table-driven test:\n\n"
+                        "# --- file: internal/router/key.go ---\n"
+                        "package router\n"
+                        "func RouteKey(method, path string) string { return method + \" \" + path }\n"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "Trim trailing `/` unless `path == \"/\"`, uppercase `method`, and test root, "
+                        "trailing-slash, and lowercase method cases in a table-driven `TestRouteKey`.\n"
+                        "</think>\n"
+                        "```go\n"
+                        "package router\n\n"
+                        "import \"strings\"\n\n"
+                        "func RouteKey(method, path string) string {\n"
+                        "\tif len(path) > 1 {\n"
+                        "\t\tpath = strings.TrimRight(path, \"/\")\n"
+                        "\t\tif path == \"\" {\n"
+                        "\t\t\tpath = \"/\"\n"
+                        "\t\t}\n"
+                        "\t}\n"
+                        "\treturn strings.ToUpper(method) + \" \" + path\n"
+                        "}\n"
+                        "```\n"
+                        "```go\n"
+                        "package router\n\n"
+                        "import \"testing\"\n\n"
+                        "func TestRouteKey(t *testing.T) {\n"
+                        "\tcases := []struct{ m, p, want string }{\n"
+                        "\t\t{\"get\", \"/users/\", \"GET /users\"},\n"
+                        "\t\t{\"GET\", \"/\", \"GET /\"},\n"
+                        "\t}\n"
+                        "\tfor _, tc := range cases {\n"
+                        "\t\tif got := RouteKey(tc.m, tc.p); got != tc.want {\n"
+                        "\t\t\tt.Fatalf(\"got %q want %q\", got, tc.want)\n"
+                        "\t\t}\n"
+                        "\t}\n"
+                        "}\n"
+                        "```"
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 5. Multi-turn tool-calling dialogue with <tool_response> follow-up
+        {
+            "mode": MODE_REASONING_CHAT,
+            "language": "python",
+            "messages": [
+                {"role": "system", "content": sys_with_tools},
+                {
+                    "role": "user",
+                    "content": "Find where `DEFAULT_TIMEOUT_S` is defined in `src/` and check its value.",
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "Use `grep_search` to locate `DEFAULT_TIMEOUT_S` under `src/`.\n"
+                        "</think>\n"
+                        f"{TOOL_CALL_OPEN}"
+                        '{"name": "grep_search", "arguments": {"pattern": "DEFAULT_TIMEOUT_S", "path": "src"}}'
+                        f"{TOOL_CALL_CLOSE}"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"{TOOL_RESPONSE_OPEN}"
+                        '{"matches": ["src/net/timeouts.py:12: DEFAULT_TIMEOUT_S = 30.0"]}'
+                        f"{TOOL_RESPONSE_CLOSE}"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "The search result directly gives the file, line, and constant value.\n"
+                        "</think>\n"
+                        "`DEFAULT_TIMEOUT_S` is defined at `src/net/timeouts.py:12` with value `30.0`."
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 6. Tool-calling abstention dialogue (tools declared, no call needed)
+        {
+            "mode": MODE_REASONING_CHAT,
+            "language": "python",
+            "messages": [
+                {"role": "system", "content": sys_with_tools},
+                {
+                    "role": "user",
+                    "content": "Why should SFT drop over-length records instead of truncating them mid-turn?",
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\n"
+                        "This is a conceptual SFT design question; no workspace file search is needed.\n"
+                        "Truncating mid-turn strips closing chat-EOS, reasoning, or tool-call "
+                        "delimiters and teaches the model to emit incomplete frames.\n"
+                        "</think>\n"
+                        "Dropping over-length records instead of truncating preserves complete ChatML "
+                        "turn, reasoning-block, and tool-call boundaries so the model never "
+                        "trains on malformed or unclosed assistant turns."
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 7. Direct repository helper codegen
+        {
+            "mode": MODE_DIRECT_CHAT,
+            "language": "python",
+            "messages": [
+                {"role": "system", "content": chat_template.SYSTEM_PROMPT_DIRECT},
+                {
+                    "role": "user",
+                    "content": "Write a Python helper `normalize_relpath(p: str) -> str` stripping leading `./`.",
+                },
+                {
+                    "role": "assistant",
+                    "content": (
+                        "```python\n"
+                        "def normalize_relpath(p: str) -> str:\n"
+                        "    return p[2:] if p.startswith('./') else p\n"
+                        "```"
+                    ),
+                },
+            ],
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+        # 8. Direct inline FIM in a multi-file context
+        {
+            "mode": MODE_DIRECT_FIM,
+            "language": "python",
+            "prefix": (
+                "# --- file: pkg/constants.py ---\n"
+                "MAX_RETRIES = 3\n\n"
+                "# --- file: pkg/runner.py ---\n"
+                "from .constants import MAX_RETRIES\n"
+                "def should_retry(attempt: int) -> bool:\n    "
+            ),
+            "suffix": "\n",
+            "middle": "return 0 <= attempt < MAX_RETRIES",
+            "source": "mvp_repo",
+            "license": "cc0",
+        },
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # Clean-License Source Composition
 # --------------------------------------------------------------------------- #
@@ -693,6 +1289,35 @@ def compose_dual_mode_sources(
                 if max_per_source is not None and emitted >= max_per_source:
                     break
                 yield rec
+                emitted += 1
+        elif src == "mvp_repo":
+            for rec in mvp_repo_dual_mode_records():
+                if max_per_source is not None and emitted >= max_per_source:
+                    break
+                yield rec
+                emitted += 1
+        elif src == "tool":
+            from .tool_sources import iter_tool_sft
+
+            for row in iter_tool_sft(["handauthored", "coding_agent"], max_per_source=None):
+                if max_per_source is not None and emitted >= max_per_source:
+                    break
+                msgs = row.get("messages") or []
+                has_think = any(
+                    m.get("role") == "assistant" and THINK_START in (m.get("content") or "")
+                    for m in msgs
+                )
+                candidate = {
+                    "mode": MODE_REASONING_CHAT if has_think else MODE_DIRECT_CHAT,
+                    "messages": msgs,
+                    "source": row.get("source", "tool"),
+                    "license": row.get("license", "cc0"),
+                }
+                try:
+                    validate_dual_mode_record(candidate)
+                except ValueError:
+                    continue
+                yield candidate
                 emitted += 1
         elif src in ("code", "architecture", "opencodeinstruct"):
             from .sft_sources import iter_clean_sft

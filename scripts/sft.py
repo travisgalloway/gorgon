@@ -59,6 +59,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from src.train.mvp_sft import apply_sft_config_overrides
+
 
 def _parse_args() -> argparse.Namespace:
     # Local, like main()'s imports: sft_corpus is portable (no backend), but keeping it here
@@ -69,6 +71,10 @@ def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, default=Path("config/poc.yaml"))
+    ap.add_argument("--seq-len", type=int, default=None,
+                    help="override model config seq_len (e.g. 32768 for Stage 2 long-context SFT)")
+    ap.add_argument("--rope-base", type=float, default=None,
+                    help="override model config rope_base (e.g. 1000000.0 for 32k long-context SFT)")
     ap.add_argument("--data", type=Path, required=True,
                     help="dir with train.jsonl / val.jsonl (from src.data.sft_data), OR a "
                          "shared/sft/tokenized/<tok>-<k> dir (from src.data.{instruct,reasoning,"
@@ -130,8 +136,14 @@ def main() -> None:
     from src.train.checkpoint import CheckpointStore, check_weight_keys, load_weights_dict
     from src.eval.val_loss import evaluate_masked
 
-    backend = get_backend(args.backend)
     cfg = load_config(str(args.config))                 # validates (vocab < 2**32, head_dim | d_inner, ...)
+    cfg = apply_sft_config_overrides(
+        cfg,
+        seq_len=args.seq_len,
+        rope_base=args.rope_base,
+        max_len=args.max_len,
+    )
+    backend = get_backend(args.backend)
 
     # --- data (response-masked instruction records) ----------------------------
     # #306: resolve --data to either the generic train.jsonl/val.jsonl pair (returned as paths,
