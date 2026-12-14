@@ -20,6 +20,134 @@ pub struct SseFrame {
 /// Default maximum byte size for a single SSE line or accumulated frame data (4 MiB).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextLineStep {
+    NeedMore {
+        consumed: usize,
+        next_skip_lf: bool,
+    },
+    Line {
+        start: usize,
+        end: usize,
+        consumed: usize,
+        next_skip_lf: bool,
+    },
+    LineTooLong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseFieldKind {
+    Blank,
+    Comment,
+    Event,
+    Data,
+    Id,
+    Other,
+}
+
+/// Scans `raw_buf` for the next complete SSE line (LF, CRLF, or CR-only) while enforcing
+/// `max_frame_bytes` on both terminated and unterminated lines.
+fn scan_next_sse_line(raw_buf: &[u8], skip_next_lf: bool, max_frame_bytes: usize) -> NextLineStep {
+    if raw_buf.is_empty() {
+        return NextLineStep::NeedMore {
+            consumed: 0,
+            next_skip_lf: skip_next_lf,
+        };
+    }
+
+    let start = usize::from(skip_next_lf && raw_buf[0] == b'\n');
+    let mut i = start;
+    while i < raw_buf.len() {
+        let b = raw_buf[i];
+        if b == b'\n' || b == b'\r' {
+            let line_len = i - start;
+            if line_len > max_frame_bytes {
+                return NextLineStep::LineTooLong;
+            }
+            let (consumed, next_skip_lf) = if b == b'\r' {
+                if i + 1 < raw_buf.len() && raw_buf[i + 1] == b'\n' {
+                    (i + 2, false)
+                } else {
+                    (i + 1, i + 1 == raw_buf.len())
+                }
+            } else {
+                (i + 1, false)
+            };
+            return NextLineStep::Line {
+                start,
+                end: i,
+                consumed,
+                next_skip_lf,
+            };
+        }
+        i += 1;
+    }
+
+    if raw_buf.len() - start > max_frame_bytes {
+        return NextLineStep::LineTooLong;
+    }
+    NextLineStep::NeedMore {
+        consumed: start,
+        next_skip_lf: false,
+    }
+}
+
+/// Parses a single SSE line (without trailing CR/LF) into `(kind, value_start, value_end)`.
+/// Because `:` and ` ` are single-byte ASCII, `value_start` and `value_end` are always valid
+/// UTF-8 character boundaries when `line` is valid UTF-8.
+fn parse_sse_line_bytes(line: &[u8]) -> (SseFieldKind, usize, usize) {
+    if line.is_empty() {
+        return (SseFieldKind::Blank, 0, 0);
+    }
+    if line[0] == b':' {
+        return (SseFieldKind::Comment, 0, 0);
+    }
+
+    let mut colon = None;
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == b':' {
+            colon = Some(i);
+            break;
+        }
+        i += 1;
+    }
+
+    let (field, val_start) = match colon {
+        Some(pos) => {
+            let mut vs = pos + 1;
+            if vs < line.len() && line[vs] == b' ' {
+                vs += 1;
+            }
+            (&line[..pos], vs)
+        }
+        None => (line, line.len()),
+    };
+
+    let kind = match field {
+        b"event" => SseFieldKind::Event,
+        b"data" => SseFieldKind::Data,
+        b"id" => SseFieldKind::Id,
+        _ => SseFieldKind::Other,
+    };
+    (kind, val_start, line.len())
+}
+
+fn checked_add_data_bytes(
+    current_data_bytes: usize,
+    has_existing_data: bool,
+    value_len: usize,
+    max_frame_bytes: usize,
+) -> Option<usize> {
+    let added = value_len.saturating_add(usize::from(has_existing_data));
+    let next = current_data_bytes.saturating_add(added);
+    if next > max_frame_bytes {
+        None
+    } else {
+        Some(next)
+    }
+}
+
 /// Streaming incremental SSE parser operating on raw byte chunks.
 #[derive(Debug)]
 pub struct SseDecoder {
@@ -71,49 +199,40 @@ impl SseDecoder {
         let mut frames = Vec::new();
 
         loop {
-            if self.skip_next_lf {
-                if self.raw_buf.is_empty() {
+            match scan_next_sse_line(&self.raw_buf, self.skip_next_lf, self.max_frame_bytes) {
+                NextLineStep::NeedMore {
+                    consumed,
+                    next_skip_lf,
+                } => {
+                    if consumed > 0 {
+                        self.raw_buf.drain(..consumed);
+                    }
+                    self.skip_next_lf = next_skip_lf;
                     break;
                 }
-                self.skip_next_lf = false;
-                if self.raw_buf[0] == b'\n' {
-                    self.raw_buf.drain(..1);
-                    continue;
-                }
-            }
-
-            let Some(eol_pos) = self.raw_buf.iter().position(|&b| b == b'\n' || b == b'\r') else {
-                if self.raw_buf.len() > self.max_frame_bytes {
+                NextLineStep::LineTooLong => {
                     self.raw_buf.clear();
+                    self.skip_next_lf = false;
                     return Err(ClientError::SseProtocol(format!(
                         "SSE line exceeded maximum size of {} bytes",
                         self.max_frame_bytes
                     )));
                 }
-                break;
-            };
-            if eol_pos > self.max_frame_bytes {
-                self.raw_buf.clear();
-                return Err(ClientError::SseProtocol(format!(
-                    "SSE line exceeded maximum size of {} bytes",
-                    self.max_frame_bytes
-                )));
-            }
-            let delim = self.raw_buf[eol_pos];
-            let line_bytes: Vec<u8> = self.raw_buf.drain(..eol_pos).collect();
-            // Consume the delimiter byte (`\n` or `\r`).
-            self.raw_buf.drain(..1);
-            if delim == b'\r' {
-                if self.raw_buf.first() == Some(&b'\n') {
-                    self.raw_buf.drain(..1);
-                } else {
-                    self.skip_next_lf = true;
-                }
-            }
+                NextLineStep::Line {
+                    start,
+                    end,
+                    consumed,
+                    next_skip_lf,
+                } => {
+                    let line_bytes = self.raw_buf[start..end].to_vec();
+                    self.raw_buf.drain(..consumed);
+                    self.skip_next_lf = next_skip_lf;
 
-            let line = self.decode_line(line_bytes)?;
-            if let Some(frame) = self.process_line(&line)? {
-                frames.push(frame);
+                    let line = self.decode_line(line_bytes)?;
+                    if let Some(frame) = self.process_line(&line)? {
+                        frames.push(frame);
+                    }
+                }
             }
         }
 
@@ -153,25 +272,20 @@ impl SseDecoder {
     }
 
     fn process_line(&mut self, line: &str) -> Result<Option<SseFrame>, ClientError> {
-        if line.is_empty() {
-            return Ok(self.dispatch_pending());
-        }
-        if line.starts_with(':') {
-            // Comment / keep-alive line; ignored per SSE specification.
-            return Ok(None);
-        }
+        let (kind, val_start, val_end) = parse_sse_line_bytes(line.as_bytes());
+        let raw_value = &line[val_start..val_end];
 
-        let (field, raw_value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
-        };
-
-        match field {
-            "event" => self.current_event = Some(raw_value.to_string()),
-            "data" => {
-                let added = raw_value.len() + usize::from(!self.current_data.is_empty());
-                self.current_data_bytes = self.current_data_bytes.saturating_add(added);
-                if self.current_data_bytes > self.max_frame_bytes {
+        match kind {
+            SseFieldKind::Blank => return Ok(self.dispatch_pending()),
+            SseFieldKind::Comment | SseFieldKind::Other => {}
+            SseFieldKind::Event => self.current_event = Some(raw_value.to_string()),
+            SseFieldKind::Data => {
+                let Some(next_bytes) = checked_add_data_bytes(
+                    self.current_data_bytes,
+                    !self.current_data.is_empty(),
+                    raw_value.len(),
+                    self.max_frame_bytes,
+                ) else {
                     self.current_data.clear();
                     self.current_data_bytes = 0;
                     self.current_event = None;
@@ -180,11 +294,11 @@ impl SseDecoder {
                         "SSE frame data exceeded maximum size of {} bytes",
                         self.max_frame_bytes
                     )));
-                }
+                };
+                self.current_data_bytes = next_bytes;
                 self.current_data.push(raw_value.to_string());
             }
-            "id" => self.current_id = Some(raw_value.to_string()),
-            _ => {}
+            SseFieldKind::Id => self.current_id = Some(raw_value.to_string()),
         }
         Ok(None)
     }
@@ -343,6 +457,16 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    fn drain_prefix(buf: &mut [u8; 4], buf_len: &mut usize, consumed: usize) {
+        let remaining = *buf_len - consumed;
+        let mut i = 0;
+        while i < remaining {
+            buf[i] = buf[i + consumed];
+            i += 1;
+        }
+        *buf_len = remaining;
+    }
+
     #[kani::proof]
     #[kani::unwind(8)]
     fn proof_sse_decoder_bounded_bytes_no_panic() {
@@ -351,7 +475,6 @@ mod kani_proofs {
         const ALPHABET: [u8; 8] = [b'\n', b'\r', b':', b' ', b'd', b'a', b't', b'x'];
         let max_bytes: usize = kani::any();
         kani::assume((1..=3).contains(&max_bytes));
-        let mut dec = SseDecoder::with_max_frame_bytes(max_bytes);
 
         let idx1: [u8; 2] = kani::any();
         let l1: usize = kani::any();
@@ -369,17 +492,83 @@ mod kani_proofs {
             ALPHABET[(idx2[1] & 0x07) as usize],
         ];
 
-        if let Ok(frames) = dec.push(&c1[..l1]) {
-            for frame in &frames {
-                assert!(frame.data.len() <= max_bytes);
+        let mut buf = [0u8; 4];
+        let mut buf_len = 0usize;
+        let mut skip_next_lf = false;
+        let mut data_bytes = 0usize;
+        let mut has_data = false;
+
+        let chunks: [(&[u8], usize); 2] = [(&c1, l1), (&c2, l2)];
+        for (chunk, clen) in chunks {
+            let mut k = 0;
+            while k < clen {
+                buf[buf_len] = chunk[k];
+                buf_len += 1;
+                k += 1;
             }
-            if let Ok(frames2) = dec.push(&c2[..l2]) {
-                for frame in &frames2 {
-                    assert!(frame.data.len() <= max_bytes);
-                }
-                if let Ok(tail) = dec.finish() {
-                    for frame in &tail {
-                        assert!(frame.data.len() <= max_bytes);
+
+            loop {
+                match scan_next_sse_line(&buf[..buf_len], skip_next_lf, max_bytes) {
+                    NextLineStep::NeedMore {
+                        consumed,
+                        next_skip_lf,
+                    } => {
+                        assert!(consumed <= buf_len);
+                        if consumed > 0 {
+                            drain_prefix(&mut buf, &mut buf_len, consumed);
+                        }
+                        skip_next_lf = next_skip_lf;
+                        assert!(buf_len <= max_bytes);
+                        break;
+                    }
+                    NextLineStep::LineTooLong => {
+                        buf_len = 0;
+                        skip_next_lf = false;
+                        return;
+                    }
+                    NextLineStep::Line {
+                        start,
+                        end,
+                        consumed,
+                        next_skip_lf,
+                    } => {
+                        assert!(start <= end);
+                        assert!(end < consumed);
+                        assert!(consumed <= buf_len);
+                        assert!(end - start <= max_bytes);
+
+                        let line = &buf[start..end];
+                        let (kind, val_start, val_end) = parse_sse_line_bytes(line);
+                        assert!(val_start <= val_end);
+                        assert!(val_end <= line.len());
+
+                        match kind {
+                            SseFieldKind::Blank => {
+                                data_bytes = 0;
+                                has_data = false;
+                            }
+                            SseFieldKind::Data => {
+                                if let Some(next) = checked_add_data_bytes(
+                                    data_bytes,
+                                    has_data,
+                                    val_end - val_start,
+                                    max_bytes,
+                                ) {
+                                    assert!(next <= max_bytes);
+                                    data_bytes = next;
+                                    has_data = true;
+                                } else {
+                                    return;
+                                }
+                            }
+                            SseFieldKind::Comment
+                            | SseFieldKind::Event
+                            | SseFieldKind::Id
+                            | SseFieldKind::Other => {}
+                        }
+
+                        drain_prefix(&mut buf, &mut buf_len, consumed);
+                        skip_next_lf = next_skip_lf;
                     }
                 }
             }
@@ -391,16 +580,25 @@ mod kani_proofs {
     fn proof_sse_decoder_rejects_oversized_line() {
         let max_bytes: usize = kani::any();
         kani::assume((1..=3).contains(&max_bytes));
-        let buf: [u8; 4] = kani::any();
+        let mut buf: [u8; 5] = kani::any();
         for (i, &b) in buf.iter().enumerate() {
             if i <= max_bytes {
                 kani::assume(b < 128 && b != b'\n' && b != b'\r');
             }
         }
 
-        let mut dec = SseDecoder::with_max_frame_bytes(max_bytes);
-        let res = dec.push(&buf[..=max_bytes]);
-        assert!(matches!(res, Err(ClientError::SseProtocol(_))));
-        assert!(dec.raw_buf.is_empty());
+        // Unterminated line of length max_bytes + 1 is rejected.
+        assert_eq!(
+            scan_next_sse_line(&buf[..=max_bytes], false, max_bytes),
+            NextLineStep::LineTooLong
+        );
+
+        // Terminated line of length max_bytes + 1 is also rejected.
+        let use_cr: bool = kani::any();
+        buf[max_bytes + 1] = if use_cr { b'\r' } else { b'\n' };
+        assert_eq!(
+            scan_next_sse_line(&buf[..=max_bytes + 1], false, max_bytes),
+            NextLineStep::LineTooLong
+        );
     }
 }

@@ -3,9 +3,35 @@
 //! Supports $O(1)$ turn-boundary branching, LRU eviction with child reparenting so deeper
 //! branches survive the cap, non-eviction of the current node, and relative `rewind_turns(k)`.
 
-use std::collections::{BTreeMap, VecDeque};
-
 use crate::error::ClientError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewindRejection {
+    ZeroMaxDepth,
+    ZeroTurns,
+    EmptyTree,
+    InsufficientAncestors { requested: usize, available: usize },
+    SnapshotNotFound(u64),
+}
+
+impl RewindRejection {
+    fn into_client_error(self) -> ClientError {
+        match self {
+            Self::ZeroMaxDepth => ClientError::InvalidRewind("max_depth must be >= 1".to_string()),
+            Self::ZeroTurns => ClientError::InvalidRewind("turns must be >= 1".to_string()),
+            Self::EmptyTree => {
+                ClientError::InvalidRewind("cannot rewind an empty tree".to_string())
+            }
+            Self::InsufficientAncestors {
+                requested,
+                available,
+            } => ClientError::InvalidRewind(format!(
+                "cannot rewind {requested} turns (only {available} ancestor(s) retained)"
+            )),
+            Self::SnapshotNotFound(id) => ClientError::SnapshotNotFound(id),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Node<T> {
@@ -18,8 +44,10 @@ struct Node<T> {
 #[derive(Debug, Clone)]
 pub struct RewindTree<T> {
     max_depth: usize,
-    nodes: BTreeMap<u64, Node<T>>,
-    lru: VecDeque<u64>,
+    /// Retained nodes kept strictly sorted by monotonically increasing snapshot ID.
+    nodes: Vec<(u64, Node<T>)>,
+    /// Retained snapshot IDs ordered from least-recently used (front) to most-recently used (back).
+    lru: Vec<u64>,
     next_id: u64,
     current_id: Option<u64>,
 }
@@ -27,18 +55,34 @@ pub struct RewindTree<T> {
 impl<T> RewindTree<T> {
     /// Creates a new `RewindTree` retaining at most `max_depth` snapshots (`>= 1`).
     pub fn new(max_depth: usize) -> Result<Self, ClientError> {
+        Self::try_new(max_depth).map_err(RewindRejection::into_client_error)
+    }
+
+    fn try_new(max_depth: usize) -> Result<Self, RewindRejection> {
         if max_depth < 1 {
-            return Err(ClientError::InvalidRewind(
-                "max_depth must be >= 1".to_string(),
-            ));
+            return Err(RewindRejection::ZeroMaxDepth);
         }
         Ok(Self {
             max_depth,
-            nodes: BTreeMap::new(),
-            lru: VecDeque::new(),
+            nodes: Vec::new(),
+            lru: Vec::new(),
             next_id: 0,
             current_id: None,
         })
+    }
+
+    fn find_idx(&self, node_id: u64) -> Option<usize> {
+        self.nodes
+            .binary_search_by_key(&node_id, |(id, _)| *id)
+            .ok()
+    }
+
+    fn get_node(&self, node_id: u64) -> Option<&Node<T>> {
+        self.find_idx(node_id).map(|idx| &self.nodes[idx].1)
+    }
+
+    fn get_node_mut(&mut self, node_id: u64) -> Option<&mut Node<T>> {
+        self.find_idx(node_id).map(|idx| &mut self.nodes[idx].1)
     }
 
     /// Commits a turn-boundary snapshot as a child of the current node and returns its ID.
@@ -47,16 +91,17 @@ impl<T> RewindTree<T> {
         self.next_id += 1;
         let parent_id = self.current_id;
 
-        self.nodes.insert(
+        // `next_id` is strictly increasing, so appending preserves sorted order in O(1).
+        self.nodes.push((
             node_id,
             Node {
                 parent_id,
                 payload,
                 children: Vec::new(),
             },
-        );
+        ));
         if let Some(pid) = parent_id {
-            if let Some(parent) = self.nodes.get_mut(&pid) {
+            if let Some(parent) = self.get_node_mut(pid) {
                 parent.children.push(node_id);
             }
         }
@@ -68,12 +113,17 @@ impl<T> RewindTree<T> {
 
     /// Rewinds to `node_id`, touching it for LRU recency, and returns a reference to its payload.
     pub fn rewind(&mut self, node_id: u64) -> Result<&T, ClientError> {
-        if !self.nodes.contains_key(&node_id) {
-            return Err(ClientError::SnapshotNotFound(node_id));
-        }
+        self.try_rewind(node_id)
+            .map_err(RewindRejection::into_client_error)
+    }
+
+    fn try_rewind(&mut self, node_id: u64) -> Result<&T, RewindRejection> {
+        let Some(idx) = self.find_idx(node_id) else {
+            return Err(RewindRejection::SnapshotNotFound(node_id));
+        };
         self.current_id = Some(node_id);
         self.touch(node_id);
-        Ok(&self.nodes[&node_id].payload)
+        Ok(&self.nodes[idx].1.payload)
     }
 
     /// Rewinds `turns` ancestors back from `current()`.
@@ -81,27 +131,34 @@ impl<T> RewindTree<T> {
     /// Returns [`ClientError::InvalidRewind`] without mutating `current()` when `turns == 0`,
     /// when the tree is empty, or when `turns` exceeds the current node's ancestor depth.
     pub fn rewind_turns(&mut self, turns: usize) -> Result<(u64, &T), ClientError> {
+        self.try_rewind_turns(turns)
+            .map_err(RewindRejection::into_client_error)
+    }
+
+    fn try_rewind_turns(&mut self, turns: usize) -> Result<(u64, &T), RewindRejection> {
         if turns == 0 {
-            return Err(ClientError::InvalidRewind("turns must be >= 1".to_string()));
+            return Err(RewindRejection::ZeroTurns);
         }
         let Some(mut cursor) = self.current_id else {
-            return Err(ClientError::InvalidRewind(
-                "cannot rewind an empty tree".to_string(),
-            ));
+            return Err(RewindRejection::EmptyTree);
         };
 
         for hop in 0..turns {
-            let Some(parent_id) = self.nodes.get(&cursor).and_then(|n| n.parent_id) else {
-                return Err(ClientError::InvalidRewind(format!(
-                    "cannot rewind {turns} turns (only {hop} ancestor(s) retained)"
-                )));
+            let Some(parent_id) = self.get_node(cursor).and_then(|n| n.parent_id) else {
+                return Err(RewindRejection::InsufficientAncestors {
+                    requested: turns,
+                    available: hop,
+                });
             };
             cursor = parent_id;
         }
 
         self.current_id = Some(cursor);
         self.touch(cursor);
-        Ok((cursor, &self.nodes[&cursor].payload))
+        let idx = self
+            .find_idx(cursor)
+            .ok_or(RewindRejection::SnapshotNotFound(cursor))?;
+        Ok((cursor, &self.nodes[idx].1.payload))
     }
 
     /// Returns the ID of the current active snapshot, if any.
@@ -112,22 +169,22 @@ impl<T> RewindTree<T> {
     /// Returns the payload of the current active snapshot, if any.
     pub fn current_payload(&self) -> Option<&T> {
         self.current_id
-            .and_then(|id| self.nodes.get(&id).map(|n| &n.payload))
+            .and_then(|id| self.get_node(id).map(|n| &n.payload))
     }
 
     /// Returns the parent ID of `node_id` (or `None` if root or unknown).
     pub fn parent(&self, node_id: u64) -> Option<u64> {
-        self.nodes.get(&node_id).and_then(|n| n.parent_id)
+        self.get_node(node_id).and_then(|n| n.parent_id)
     }
 
     /// Returns the children IDs of `node_id`, if retained.
     pub fn children(&self, node_id: u64) -> Option<&[u64]> {
-        self.nodes.get(&node_id).map(|n| n.children.as_slice())
+        self.get_node(node_id).map(|n| n.children.as_slice())
     }
 
     /// Returns `true` if `node_id` is currently retained in the tree.
     pub fn contains(&self, node_id: u64) -> bool {
-        self.nodes.contains_key(&node_id)
+        self.find_idx(node_id).is_some()
     }
 
     /// Returns the number of retained snapshots.
@@ -142,7 +199,7 @@ impl<T> RewindTree<T> {
 
     /// Returns all currently retained snapshot IDs in LRU order (oldest first).
     pub fn retained_ids(&self) -> Vec<u64> {
-        self.lru.iter().copied().collect()
+        self.lru.clone()
     }
 
     /// Returns the maximum capacity (`max_depth`) of this tree.
@@ -154,7 +211,7 @@ impl<T> RewindTree<T> {
         if let Some(pos) = self.lru.iter().position(|&id| id == node_id) {
             self.lru.remove(pos);
         }
-        self.lru.push_back(node_id);
+        self.lru.push(node_id);
     }
 
     fn evict(&mut self) {
@@ -175,18 +232,19 @@ impl<T> RewindTree<T> {
         if let Some(pos) = self.lru.iter().position(|&id| id == victim_id) {
             self.lru.remove(pos);
         }
-        let Some(victim) = self.nodes.remove(&victim_id) else {
+        let Some(idx) = self.find_idx(victim_id) else {
             return;
         };
+        let (_, victim) = self.nodes.remove(idx);
         let parent_id = victim.parent_id;
         if let Some(pid) = parent_id {
-            if let Some(parent) = self.nodes.get_mut(&pid) {
+            if let Some(parent) = self.get_node_mut(pid) {
                 parent.children.retain(|&c| c != victim_id);
                 parent.children.extend(victim.children.iter().copied());
             }
         }
         for child_id in victim.children {
-            if let Some(child) = self.nodes.get_mut(&child_id) {
+            if let Some(child) = self.get_node_mut(child_id) {
                 child.parent_id = parent_id;
             }
         }
@@ -430,20 +488,20 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(4)]
     fn proof_rewind_tree_rejects_zero_max_depth() {
-        assert!(matches!(
-            RewindTree::<u8>::new(0),
-            Err(ClientError::InvalidRewind(_))
-        ));
+        assert_eq!(
+            RewindTree::<u8>::try_new(0).unwrap_err(),
+            RewindRejection::ZeroMaxDepth
+        );
     }
 
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(8)]
     fn proof_rewind_tree_bounded_transitions_preserve_invariants() {
         let max_depth: usize = kani::any();
         kani::assume((1..=2).contains(&max_depth));
-        let mut tree = RewindTree::<u8>::new(max_depth).unwrap();
+        let mut tree = RewindTree::<u8>::try_new(max_depth).unwrap();
 
         for _ in 0..3 {
             let op: u8 = kani::any();
@@ -459,7 +517,7 @@ mod kani_proofs {
                 1 => {
                     let target: u64 = kani::any();
                     kani::assume(target <= 3);
-                    match tree.rewind(target) {
+                    match tree.try_rewind(target) {
                         Ok(_) => assert_eq!(tree.current(), Some(target)),
                         Err(_) => assert_eq!(tree.current(), prev_cur),
                     }
@@ -467,7 +525,7 @@ mod kani_proofs {
                 _ => {
                     let turns: usize = kani::any();
                     kani::assume(turns <= 2);
-                    match tree.rewind_turns(turns) {
+                    match tree.try_rewind_turns(turns) {
                         Ok((landed, _)) => {
                             assert!(turns >= 1);
                             assert_eq!(tree.current(), Some(landed));
@@ -483,27 +541,27 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(8)]
     fn proof_rewind_tree_eviction_reparents_child_preserving_invariants() {
         let p0: u8 = kani::any();
         let p1: u8 = kani::any();
         let p2: u8 = kani::any();
         let p3: u8 = kani::any();
 
-        let mut tree = RewindTree::<u8>::new(3).unwrap();
+        let mut tree = RewindTree::<u8>::try_new(3).unwrap();
         let n0 = tree.commit(p0);
         let n1 = tree.commit(p1);
         let n2 = tree.commit(p2);
         // Touch n0 so n1 is evicted when n3 is committed, reparenting n2 -> n0.
-        assert_eq!(*tree.rewind(n0).unwrap(), p0);
+        assert_eq!(*tree.try_rewind(n0).unwrap(), p0);
         let n3 = tree.commit(p3);
 
         assert_eq!(tree.len(), 3);
         assert!(!tree.contains(n1));
         assert_eq!(tree.parent(n2), Some(n0));
         assert_eq!(tree.parent(n3), Some(n0));
-        assert_eq!(*tree.rewind(n2).unwrap(), p2);
-        let (landed, payload) = tree.rewind_turns(1).unwrap();
+        assert_eq!(*tree.try_rewind(n2).unwrap(), p2);
+        let (landed, payload) = tree.try_rewind_turns(1).unwrap();
         assert_eq!(landed, n0);
         assert_eq!(*payload, p0);
         assert_kani_tree_invariants(&tree);
