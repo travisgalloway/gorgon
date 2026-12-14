@@ -153,6 +153,19 @@ from src.train.verifiers.cloud_infra import (
 )
 
 # --------------------------------------------------------------------------- #
+# #345 -- Repository-Scale Symbol Grounding & Compiler Blast Radius Verifier
+# --------------------------------------------------------------------------- #
+from src.train.verifiers.repository_context import (
+    BlastRadiusVerifier,
+    CallSiteLocation,
+    inprocess_blast_radius_diagnostics,
+    parse_predicted_locations,
+    resolve_blast_radius_toolchain,
+    run_compiler_diagnostics,
+    score_blast_radius_prediction,
+)
+
+# --------------------------------------------------------------------------- #
 # #346 -- RLVR: Clean Architecture Boundary Linters & Dependency DAG Verifiers
 # --------------------------------------------------------------------------- #
 from src.train.verifiers.architecture import (

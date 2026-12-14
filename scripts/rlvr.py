@@ -117,7 +117,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="hardware backend (default auto: mlx if available else cuda/torch)")
     ap.add_argument("--init", type=Path, required=True, help="checkpoint weights (SFT base)")
     ap.add_argument("--problems", type=Path, required=True, help="JSONL {prompt, answer}")
-    ap.add_argument("--reward", choices=("math", "exact", "lsp", "tool-schema", "when2call", "sympy", "z3", "rust-static", "cpp-static", "c-static", "swift-static", "kotlin-static", "sql", "data-pipeline", "pipeline", "openapi", "graphql", "protobuf", "clean-architecture", "architecture", "data-contracts", "ts-web", "typescript-web", "react", "python-web", "fastapi", "django", "go-web", "java-web", "spring", "csharp-web", "dotnet", "php-web", "laravel", "ruby-web", "rails", "web-backend", "web", "cloud-infra", "terraform", "docker", "kubernetes", "k8s", "shell", "bash", "html-tailwind", "tailwind", "migration-replay", "migration", "contract-diff", "contract_diff", "execution"), default="math")
+    ap.add_argument("--reward", choices=("math", "exact", "lsp", "tool-schema", "when2call", "sympy", "z3", "rust-static", "cpp-static", "c-static", "swift-static", "kotlin-static", "sql", "data-pipeline", "pipeline", "openapi", "graphql", "protobuf", "clean-architecture", "architecture", "data-contracts", "ts-web", "typescript-web", "react", "python-web", "fastapi", "django", "go-web", "java-web", "spring", "csharp-web", "dotnet", "php-web", "laravel", "ruby-web", "rails", "web-backend", "web", "cloud-infra", "terraform", "docker", "kubernetes", "k8s", "shell", "bash", "html-tailwind", "tailwind", "migration-replay", "migration", "contract-diff", "contract_diff", "execution", "blast-radius"), default="math")
+    ap.add_argument("--blast-radius-toolchain", choices=("auto", "tsc", "pyright"), default="auto",
+                    help="--reward blast-radius only: compiler toolchain for preflight & diagnostics (default auto)")
+    ap.add_argument("--blast-radius-timeout-s", type=float, default=5.0,
+                    help="--reward blast-radius only: per-call compiler diagnostic timeout in seconds (default 5.0)")
     ap.add_argument("--oracle", choices=("ts", "opengrep", "both"), default="ts",
                     help="--reward lsp only: diagnostic oracle (persistent TS-LSP by "
                          "default; #278's ~350ms didChange debounce makes 'both' costly "
@@ -275,6 +279,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         from src.train.verifiers.execution import resolve_execution_toolchain
         if not resolve_execution_toolchain():
             raise SystemExit("no toolchain for --reward execution (python or node required on PATH)")
+    elif args.reward == "blast-radius":
+        if not math.isfinite(args.blast_radius_timeout_s) or args.blast_radius_timeout_s <= 0:
+            raise SystemExit(
+                f"invalid --blast-radius-timeout-s {args.blast_radius_timeout_s!r} "
+                "(must be a finite positive number)"
+            )
+        from src.train.verifiers.repository_context import resolve_blast_radius_toolchain
+        if not resolve_blast_radius_toolchain(args.blast_radius_toolchain):
+            tool_hint = (
+                "tsc or pyright"
+                if args.blast_radius_toolchain == "auto"
+                else args.blast_radius_toolchain
+            )
+            raise SystemExit(
+                f"no toolchain for --reward blast-radius ({tool_hint} required on PATH; "
+                "run `npm install` in eval_sets/ts_error_injection for tsc or install pyright)"
+            )
 
     from src.model.backend import get_backend
     from src.model.blocks import load_config
@@ -540,6 +561,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raw_verifier = SandboxedCodeVerifier(fail_fast=args.fail_fast)
             stack.enter_context(raw_verifier)
             reward_fn = None
+        elif args.reward == "blast-radius":
+            from src.train.verifiers.repository_context import BlastRadiusVerifier
+            raw_verifier = BlastRadiusVerifier(
+                toolchain=args.blast_radius_toolchain,
+                fail_fast=args.fail_fast,
+                timeout_s=args.blast_radius_timeout_s,
+            )
+            stack.enter_context(raw_verifier)
+            reward_fn = None
         else:
             raise ValueError(f"unknown reward {args.reward}")
 
@@ -654,6 +684,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 extra_kwargs["language"] = prob["language"]
             if "runner" in prob:
                 extra_kwargs["runner"] = prob["runner"]
+            if "repo" in prob:
+                extra_kwargs["repo"] = prob["repo"]
+            if "mutated_file" in prob:
+                extra_kwargs["mutated_file"] = prob["mutated_file"]
+            if "mutated_content" in prob:
+                extra_kwargs["mutated_content"] = prob["mutated_content"]
+            if "ground_truth" in prob:
+                extra_kwargs["ground_truth"] = prob["ground_truth"]
             step_reward_fn = (partial(verifier.reward, prompt=prompt_text, **extra_kwargs)
                               if verifier is not None else reward_fn)
             # Batched rollout generation: parallel prefill + concurrent decode across group_size

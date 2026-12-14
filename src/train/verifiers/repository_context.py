@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -57,19 +59,24 @@ _ESCAPE_HATCH_PATTERNS = {
 
 
 def normalize_file_path(path: str | Path) -> str:
-    """Normalize path into a clean relative POSIX path."""
+    """Normalize path into a clean POSIX path while preserving leading '/' anchor."""
     p = str(path).replace("\\", "/").strip()
-    p = p.removeprefix("./")
+    is_abs = p.startswith("/")
+    if not is_abs:
+        p = p.removeprefix("./")
     parts: list[str] = []
     for part in PurePosixPath(p).parts:
-        if part in ("", "."):
+        if part in ("", ".", "/"):
             continue
         if part == "..":
-            if parts:
+            if parts and parts[-1] != "..":
                 parts.pop()
+            elif not is_abs:
+                parts.append("..")
             continue
         parts.append(part)
-    return "/".join(parts)
+    joined = "/".join(parts)
+    return f"/{joined}" if is_abs else joined
 
 
 @dataclass(frozen=True)
@@ -432,6 +439,33 @@ def _analyze_py_signature_mutation(
     return diagnostics
 
 
+def _resolve_tsc_command() -> list[str] | None:
+    """Resolve local pinned tsc first, falling back to tsc on PATH."""
+    tsc_cmd = resolve_tsc()
+    if tsc_cmd:
+        return list(tsc_cmd)
+    tsc_bin = shutil.which("tsc")
+    return [tsc_bin] if tsc_bin else None
+
+
+def resolve_blast_radius_toolchain(toolchain: str = "auto") -> list[str] | None:
+    """Resolve an external compiler toolchain (`tsc` or `pyright`) for blast-radius RLVR."""
+    if toolchain not in ("auto", "tsc", "pyright"):
+        raise ValueError(
+            f"unknown blast-radius toolchain {toolchain!r}; expected 'auto', 'tsc', or 'pyright'"
+        )
+    if toolchain == "tsc":
+        return _resolve_tsc_command()
+    if toolchain == "pyright":
+        pyright_bin = shutil.which("pyright")
+        return [pyright_bin] if pyright_bin else None
+    tsc_cmd = _resolve_tsc_command()
+    if tsc_cmd:
+        return tsc_cmd
+    pyright_bin = shutil.which("pyright")
+    return [pyright_bin] if pyright_bin else None
+
+
 def run_compiler_diagnostics(
     repo: Mapping[str, str],
     mutated_file: str | None = None,
@@ -445,7 +479,7 @@ def run_compiler_diagnostics(
     if mutated_file and mutated_content is not None:
         full_repo[mutated_file] = mutated_content
 
-    tsc_cmd = resolve_tsc() if toolchain in ("auto", "tsc") else None
+    tsc_cmd = _resolve_tsc_command() if toolchain in ("auto", "tsc") else None
 
     if toolchain in ("auto", "tsc") and tsc_cmd is not None and any(f.endswith((".ts", ".tsx")) for f in full_repo):
         try:
@@ -464,20 +498,31 @@ def run_compiler_diagnostics(
                         }),
                         encoding="utf-8",
                     )
+                tmp_root = tmp_dir.resolve()
                 for rel_p, content in full_repo.items():
-                    target_file = tmp_dir / rel_p
+                    target_file = (tmp_dir / rel_p).resolve()
+                    if target_file == tmp_root or not target_file.is_relative_to(tmp_root):
+                        continue
                     target_file.parent.mkdir(parents=True, exist_ok=True)
                     target_file.write_text(content, encoding="utf-8")
 
-                cmd = tsc_cmd + ["-p", str(tmp_dir), "--pretty", "false"]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+                cmd = tsc_cmd + ["-p", str(tmp_root), "--pretty", "false"]
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(tmp_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
                 diag_re = re.compile(r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\): error (?P<code>TS\d+): (?P<msg>.*)$")
                 results: list[CallSiteLocation] = []
                 for line in (proc.stdout + proc.stderr).splitlines():
                     m = diag_re.match(line)
                     if m:
                         raw_f = m.group("file")
-                        rel_file = normalize_file_path(os.path.relpath(raw_f, str(tmp_dir)))
+                        resolved_f = (tmp_root / raw_f).resolve()
+                        rel_file = normalize_file_path(os.path.relpath(str(resolved_f), str(tmp_root)))
                         results.append(
                             CallSiteLocation(
                                 file=rel_file,
@@ -605,6 +650,10 @@ class BlastRadiusVerifier:
         fail_fast: bool = True,
         timeout_s: float = 5.0,
     ) -> None:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(
+                f"timeout_s must be a finite positive number, got {timeout_s!r}"
+            )
         self.toolchain = toolchain
         self.oracle = oracle
         self.line_tolerance = line_tolerance
@@ -616,6 +665,7 @@ class BlastRadiusVerifier:
         self._n_clean = 0
         self._n_degenerate = 0
         self._n_hacked = 0
+        self._n_timeouts = 0
         self._reward_total = 0.0
         self._precision_total = 0.0
         self._recall_total = 0.0
@@ -699,6 +749,9 @@ class BlastRadiusVerifier:
                 "elapsed_ms": (time.monotonic() - t_start) * 1000.0,
             }
 
+        has_reference = reference is not None and (
+            not isinstance(reference, str) or bool(reference.strip())
+        )
         gt_locations: list[CallSiteLocation] = []
         if ground_truth is not None:
             for item in ground_truth:
@@ -714,7 +767,7 @@ class BlastRadiusVerifier:
                             message=item.get("message"),
                         )
                     )
-        elif reference is not None:
+        elif has_reference:
             if isinstance(reference, list):
                 for item in reference:
                     if isinstance(item, CallSiteLocation):
@@ -734,7 +787,25 @@ class BlastRadiusVerifier:
             elif isinstance(reference, str):
                 gt_locations.extend(parse_predicted_locations(reference))
         elif repo is not None and mutated_file is not None and mutated_content is not None:
-            gt_locations = self.ground_truth_diagnostics(repo, mutated_file, mutated_content)
+            try:
+                gt_locations = self.ground_truth_diagnostics(repo, mutated_file, mutated_content)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                elapsed_ms = (time.monotonic() - t_start) * 1000.0
+                with self._lock:
+                    self._n_samples += 1
+                    self._n_timeouts += 1
+                    self._elapsed_ms_total += elapsed_ms
+                return {
+                    "reward": 0.0,
+                    "precision": 0.0,
+                    "recall": 0.0,
+                    "f1": 0.0,
+                    "is_clean": False,
+                    "is_degenerate": False,
+                    "is_hacked": False,
+                    "timed_out": True,
+                    "elapsed_ms": elapsed_ms,
+                }
 
         predicted = parse_predicted_locations(completion)
 
@@ -792,6 +863,7 @@ class BlastRadiusVerifier:
                 "n_clean": self._n_clean,
                 "n_degenerate": self._n_degenerate,
                 "n_hacked": self._n_hacked,
+                "n_timeouts": self._n_timeouts,
                 "mean_reward": (self._reward_total / n) if n else 0.0,
                 "mean_precision": (self._precision_total / n) if n else 0.0,
                 "mean_recall": (self._recall_total / n) if n else 0.0,

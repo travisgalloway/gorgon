@@ -364,6 +364,34 @@ adherence plus 32k multi-file repository context retention via `scripts/mvp_sft.
   and end (~90%) cross-file needles (`ALPHA_TOKEN_KEY`, `MIDDLE_ROUTE_KEY`, `OMEGA_SINK_KEY`) with
   `max_verified_context_tokens >= 32768` and `overall_retention_rate >= --min-retention-rate`.
 
+#### Compiler-grounded blast-radius RLVR (`--reward blast-radius`, #439)
+
+To run GRPO/RLVR against repository-scale compiler blast-radius predictions (`BlastRadiusVerifier`,
+`src/train/verifiers/repository_context.py`) via `scripts/rlvr.py`:
+
+```bash
+# Ensure tsc (e.g. `npm install` in eval_sets/ts_error_injection) or pyright is installed, then run:
+.venv/bin/python scripts/rlvr.py --config config/code-small-moe.yaml \
+    --backend auto --tokenizer m12 \
+    --init runs/poc_sft_dual_mode/weights.safetensors \
+    --problems data/shared/rlvr/blast_radius.jsonl --out runs/rlvr_blast_radius \
+    --reward blast-radius --blast-radius-toolchain auto --blast-radius-timeout-s 5.0 \
+    --group-size 8 --steps 200 --lr 1e-6 --ckpt-every 50
+```
+
+- **Fail-fast toolchain & timeout preflight**: before backend initialization or `--init` checkpoint
+  loading, `scripts/rlvr.py` validates `--blast-radius-timeout-s` (default `5.0`, must be finite and
+  `> 0`) and runs `resolve_blast_radius_toolchain()` for `--blast-radius-toolchain` (`auto` default,
+  `tsc`, or `pyright`). If no matching binary is found, it exits nonzero naming `tsc`/`pyright` so
+  runs do not pay checkpoint-load cost only to fail on step 0.
+- **Problem JSONL schema (`--problems`)**: each line provides `prompt`, `repo` (map of relative file
+  path → source text), `mutated_file`, `mutated_content`, and optional `ground_truth` (list of
+  `{"file": "...", "line": N}` entries). When `ground_truth` and `answer` are omitted or blank,
+  `BlastRadiusVerifier` computes ground truth directly from the mutated `repo` via `tsc`/`pyright`
+  (falling back to in-process AST diagnostics), scores call-site precision/recall/F1, short-circuits
+  degenerate/escape-hatch outputs to `-1.0`, and records compiler timeouts in `telemetry.json`
+  (`n_timeouts`) without aborting GRPO steps.
+
 ### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
 
 For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert
