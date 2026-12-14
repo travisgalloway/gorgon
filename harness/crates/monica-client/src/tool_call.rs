@@ -198,23 +198,34 @@ fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
 /// respecting backslash escapes (`\"`, `\\`) so tool arguments containing `</tool_call>`
 /// do not prematurely terminate the block.
 fn find_close_tag_outside_json_string(buf: &str) -> Option<usize> {
+    // `"`, `\`, and `<` are single-byte ASCII (`< 0x80`), which never appear inside
+    // multi-byte UTF-8 sequences, so scanning bytes is equivalent to `char_indices()`
+    // and guarantees every returned index is a UTF-8 char boundary.
+    let bytes = buf.as_bytes();
+    let close_bytes = CLOSE_TAG.as_bytes();
     let mut in_string = false;
     let mut escaped = false;
+    let mut idx = 0;
 
-    for (idx, ch) in buf.char_indices() {
+    while idx < bytes.len() {
+        let b = bytes[idx];
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
-        } else if ch == '"' {
+        } else if b == b'"' {
             in_string = true;
-        } else if ch == '<' && buf[idx..].starts_with(CLOSE_TAG) {
+        } else if b == b'<'
+            && idx + close_bytes.len() <= bytes.len()
+            && &bytes[idx..idx + close_bytes.len()] == close_bytes
+        {
             return Some(idx);
         }
+        idx += 1;
     }
     None
 }
@@ -668,6 +679,13 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    /// Converts an ASCII-only byte slice built from a compile-time-verified alphabet into `&str`
+    /// without invoking `core::str::validations::run_utf8_validation` during CBMC symbolic execution.
+    fn ascii_str(bytes: &[u8]) -> &str {
+        // SAFETY: callers only pass bytes drawn from compile-time-checked ASCII alphabets (`< 0x80`).
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    }
+
     #[kani::proof]
     #[kani::unwind(11)]
     fn proof_partial_tag_suffix_len_in_bounds() {
@@ -680,7 +698,7 @@ mod kani_proofs {
         for i in 0..8 {
             buf[i] = ALPHABET[(idxs[i] & 0x07) as usize];
         }
-        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+        let s = ascii_str(&buf[..len]);
         let keep = partial_tag_suffix_len(s, OPEN_TAG);
 
         assert!(keep < OPEN_TAG.len());
@@ -705,7 +723,7 @@ mod kani_proofs {
             kani::assume(idx < ALPHABET.len());
             buf[i] = ALPHABET[idx];
         }
-        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+        let s = ascii_str(&buf[..len]);
         if let Some(idx) = find_close_tag_outside_json_string(s) {
             assert!(idx + CLOSE_TAG.len() <= s.len());
             assert!(s.is_char_boundary(idx));
@@ -725,7 +743,7 @@ mod kani_proofs {
         for i in 0..4 {
             buf[i] = ALPHABET[(idxs[i] & 0x03) as usize];
         }
-        let payload = std::str::from_utf8(&buf[..=max_bytes]).expect("ASCII is valid UTF-8");
+        let payload = ascii_str(&buf[..=max_bytes]);
 
         let mut parser = IncrementalToolCallParser::with_max_tool_call_bytes(max_bytes);
         let open_res = parser.push(OPEN_TAG);

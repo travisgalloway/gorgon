@@ -5,64 +5,120 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::ToolError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerbatimPrefix<'a> {
+    Unc(&'a [u8]),
+    Verbatim(&'a [u8]),
+    None(&'a [u8]),
+}
+
+fn has_byte_prefix(bytes: &[u8], prefix: &[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn strip_verbatim_prefix_bytes(bytes: &[u8]) -> VerbatimPrefix<'_> {
+    const UNC_PREFIX: &[u8] = br"\\?\UNC\";
+    const VERBATIM_PREFIX: &[u8] = br"\\?\";
+    if has_byte_prefix(bytes, UNC_PREFIX) {
+        VerbatimPrefix::Unc(&bytes[UNC_PREFIX.len()..])
+    } else if has_byte_prefix(bytes, VERBATIM_PREFIX) {
+        VerbatimPrefix::Verbatim(&bytes[VERBATIM_PREFIX.len()..])
+    } else {
+        VerbatimPrefix::None(bytes)
+    }
+}
+
 /// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) so canonicalized
 /// paths compare consistently across platforms and user inputs.
 pub fn normalize_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-        let mut out = String::with_capacity(2 + unc_rest.len());
-        out.push_str(r"\\");
-        out.push_str(unc_rest);
-        return PathBuf::from(out);
+    match strip_verbatim_prefix_bytes(raw.as_bytes()) {
+        VerbatimPrefix::Unc(unc_rest) => {
+            let rest =
+                std::str::from_utf8(unc_rest).expect("ASCII prefix splits on UTF-8 boundary");
+            let mut out = String::with_capacity(2 + rest.len());
+            out.push_str(r"\\");
+            out.push_str(rest);
+            PathBuf::from(out)
+        }
+        VerbatimPrefix::Verbatim(rest) => {
+            let rest = std::str::from_utf8(rest).expect("ASCII prefix splits on UTF-8 boundary");
+            PathBuf::from(rest)
+        }
+        VerbatimPrefix::None(_) => path.to_path_buf(),
     }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
 }
 
-/// Validates that a raw path string contains no NUL bytes and no Windows UNC/verbatim
-/// escape prefix on non-Windows hosts.
-fn validate_raw_path(raw: &Path) -> Result<(), ToolError> {
-    let text = raw.to_string_lossy();
-    if text.contains('\0') {
-        return Err(ToolError::InvalidPath {
-            path: text.into_owned(),
-            reason: "path contains NUL byte".to_string(),
-        });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawPathRejection {
+    NulByte,
+    #[cfg(not(windows))]
+    UncPrefix,
+    #[cfg(not(windows))]
+    WindowsDrivePrefix,
+}
+
+fn classify_raw_path_bytes(bytes: &[u8]) -> Option<RawPathRejection> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return Some(RawPathRejection::NulByte);
+        }
+        i += 1;
     }
     #[cfg(not(windows))]
     {
-        if text.starts_with(r"\\") {
-            return Err(ToolError::PathContainment {
-                path: text.into_owned(),
-                reason: "UNC or verbatim Windows path prefix is not allowed".to_string(),
-            });
+        if bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\' {
+            return Some(RawPathRejection::UncPrefix);
         }
         // Reject Windows drive-letter prefixes like `C:\...` or `C:/...` on POSIX hosts too.
-        let bytes = text.as_bytes();
         if bytes.len() >= 2
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
         {
-            return Err(ToolError::PathContainment {
-                path: text.into_owned(),
-                reason: "Windows drive-letter prefix is not allowed outside workspace".to_string(),
-            });
+            return Some(RawPathRejection::WindowsDrivePrefix);
         }
     }
-    Ok(())
+    None
 }
 
-/// Pure lexical containment check for workspace-relative paths.
-///
-/// Rejects leading root/UNC separators (`/` or `\`), Windows drive-letter prefixes
-/// (`C:...`), and any `..` traversal that would dip below depth 0 (escaping the
-/// workspace root), treating both `/` and `\` as path separators across platforms.
-/// Used alongside filesystem canonicalization and verified symbolically with Kani.
-pub fn check_lexical_relative_containment(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
+/// Validates that a raw path string contains no NUL bytes and no Windows UNC/verbatim
+/// escape prefix on non-Windows hosts.
+fn validate_raw_path(raw: &Path) -> Result<(), ToolError> {
+    let Some(rejection) = classify_raw_path_bytes(raw.as_os_str().as_encoded_bytes()) else {
+        return Ok(());
+    };
+    let path = raw.to_string_lossy().into_owned();
+    match rejection {
+        RawPathRejection::NulByte => Err(ToolError::InvalidPath {
+            path,
+            reason: "path contains NUL byte".to_string(),
+        }),
+        #[cfg(not(windows))]
+        RawPathRejection::UncPrefix => Err(ToolError::PathContainment {
+            path,
+            reason: "UNC or verbatim Windows path prefix is not allowed".to_string(),
+        }),
+        #[cfg(not(windows))]
+        RawPathRejection::WindowsDrivePrefix => Err(ToolError::PathContainment {
+            path,
+            reason: "Windows drive-letter prefix is not allowed outside workspace".to_string(),
+        }),
+    }
+}
+
+fn check_lexical_relative_containment_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
@@ -94,6 +150,16 @@ pub fn check_lexical_relative_containment(path: &Path) -> bool {
         i += 1;
     }
     true
+}
+
+/// Pure lexical containment check for workspace-relative paths.
+///
+/// Rejects leading root/UNC separators (`/` or `\`), Windows drive-letter prefixes
+/// (`C:...`), and any `..` traversal that would dip below depth 0 (escaping the
+/// workspace root), treating both `/` and `\` as path separators across platforms.
+/// Used alongside filesystem canonicalization and verified symbolically with Kani.
+pub fn check_lexical_relative_containment(path: &Path) -> bool {
+    check_lexical_relative_containment_bytes(path.as_os_str().as_encoded_bytes())
 }
 
 /// Canonicalized workspace root enforcing strict path containment for all file operations.
@@ -794,17 +860,30 @@ mod kani_proofs {
         for i in 0..9 {
             buf[i] = ALPHABET[(idxs[i] & 0x07) as usize];
         }
-        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
-        let normalized = normalize_verbatim_prefix(Path::new(s));
-        let norm_str = normalized.to_string_lossy();
+        let slice = &buf[..len];
+        let kind = strip_verbatim_prefix_bytes(slice);
 
-        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
-            assert!(norm_str.starts_with(r"\\"));
-            assert_eq!(norm_str.len(), 2 + unc_rest.len());
-        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-            assert_eq!(norm_str.as_ref(), rest);
+        let is_unc = len >= 8
+            && slice[0] == b'\\'
+            && slice[1] == b'\\'
+            && slice[2] == b'?'
+            && slice[3] == b'\\'
+            && slice[4] == b'U'
+            && slice[5] == b'N'
+            && slice[6] == b'C'
+            && slice[7] == b'\\';
+        let is_verbatim = len >= 4
+            && slice[0] == b'\\'
+            && slice[1] == b'\\'
+            && slice[2] == b'?'
+            && slice[3] == b'\\';
+
+        if is_unc {
+            assert_eq!(kind, VerbatimPrefix::Unc(&slice[8..]));
+        } else if is_verbatim {
+            assert_eq!(kind, VerbatimPrefix::Verbatim(&slice[4..]));
         } else {
-            assert_eq!(norm_str.as_ref(), s);
+            assert_eq!(kind, VerbatimPrefix::None(slice));
         }
     }
 
@@ -826,11 +905,10 @@ mod kani_proofs {
                 has_nul = true;
             }
         }
-        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
-        let res = validate_raw_path(Path::new(s));
+        let res = classify_raw_path_bytes(&buf[..len]);
 
         if has_nul {
-            assert!(matches!(res, Err(ToolError::InvalidPath { .. })));
+            assert_eq!(res, Some(RawPathRejection::NulByte));
             return;
         }
 
@@ -841,10 +919,12 @@ mod kani_proofs {
                 && buf[0].is_ascii_alphabetic()
                 && buf[1] == b':'
                 && (len == 2 || buf[2] == b'\\' || buf[2] == b'/');
-            if is_unc || is_drive {
-                assert!(matches!(res, Err(ToolError::PathContainment { .. })));
+            if is_unc {
+                assert_eq!(res, Some(RawPathRejection::UncPrefix));
+            } else if is_drive {
+                assert_eq!(res, Some(RawPathRejection::WindowsDrivePrefix));
             } else {
-                assert!(res.is_ok());
+                assert_eq!(res, None);
             }
         }
     }
@@ -906,8 +986,7 @@ mod kani_proofs {
             }
         }
 
-        let path_str = std::str::from_utf8(&buf[..pos]).expect("ASCII is valid UTF-8");
-        let got = check_lexical_relative_containment(Path::new(path_str));
+        let got = check_lexical_relative_containment_bytes(&buf[..pos]);
         assert_eq!(got, expected_ok);
     }
 }
