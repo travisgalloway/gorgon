@@ -197,6 +197,55 @@ by our own model) can be produced with
 `val_perplexity`; DPO health = a rising chosen-minus-rejected reward margin. See
 [`design/11-post-training.md`](design/11-post-training.md).
 
+#### POC Small MoE dual-mode SFT & verification gate (#424)
+
+To fine-tune the Small MoE checkpoint (`config/code-small-moe.yaml`) on inline FIM completions
+(`direct_fim`), direct codegen (`direct_chat`), and multi-turn reasoning refactors/bugfixes
+(`reasoning`) through the single `scripts/sft.py` driver:
+
+```bash
+# 1. Build the clean-license dual-mode SFT corpus (either entrypoint; writes
+#    data/shared/sft/{cleaned/dual_mode/records.jsonl,tokenized/m12-2k/dual_mode.jsonl} + manifest):
+.venv/bin/python scripts/poc_sft.py build-data \
+    --sources handauthored code mot --tokenizer m12 --seq-len 2048 --out-root data/shared
+# Equivalent module CLI (use --sources handauthored --byte-fallback for offline tests):
+.venv/bin/python -m src.data.dual_mode_sft \
+    --sources handauthored --byte-fallback --out-root /tmp/shared
+
+# 2. Validate the Small MoE SFT plan and emit the exact scripts/sft.py command
+#    (defaults: epochs=2, batch-size=4, grad-accum=8, base-lr=2e-5, corpus-form=dual_mode):
+.venv/bin/python scripts/poc_sft.py plan --config config/code-small-moe.yaml
+
+# 3. Launch SFT via the single driver (no duplicate trainer):
+.venv/bin/python scripts/sft.py --config config/code-small-moe.yaml \
+    --data data/shared/sft/tokenized/m12-2k --corpus-form dual_mode \
+    --init runs/small_moe_poc/weights.safetensors --out runs/poc_sft_dual_mode \
+    --epochs 2 --batch-size 4 --grad-accum 8 --base-lr 2e-5
+
+# 4. Run the dual-mode prompt battery verification under AdaptiveReasoningGate (#362)
+#    (defaults: max-new-tokens=512, max-reasoning-tokens=256, max-fim-latency-ms=1000.0, temperature=0.0):
+.venv/bin/python scripts/poc_sft.py verify --config config/code-small-moe.yaml \
+    --weights runs/poc_sft_dual_mode/weights.safetensors --strict
+# Offline/portable smoke check using the deterministic stub model:
+.venv/bin/python scripts/poc_sft.py verify --stub-model --byte-fallback --strict
+```
+
+**Clean-license & dual-mode gate invariants:**
+
+- **Clean-license & decontamination**: `compose_dual_mode_sources()` and `build_dual_mode_sft()`
+  enforce `assert_dataset_allowed()` (rejecting Claude-generated or restricted sources) and apply
+  default-on canary decontamination; over-length records (`> --max-seq-len`, default `2048`) are
+  dropped, never truncated.
+- **Strict ChatML & `<|im_end|>` termination**: all modes terminate on `CHAT_EOS` (`<|im_end|>`).
+  `scripts/sft.py --corpus-form dual_mode` verifies `chat_eos == "<|im_end|>"`,
+  `template == "qwen-chatml"`, `dual_mode == True`, and positive `direct_fim` and `reasoning`
+  counts before training.
+- **FIM suppression & latency gate**: `AdaptiveReasoningGate` (`src/serve/generate.py`) masks both
+  `<think>` and `</think>` to `-inf` in FIM and `direct` modes (`fim_think_leakage_count == 0`),
+  requires 100% strict ChatML/dual-mode compliance and balanced `<think>...</think>` traces
+  (`<= --max-reasoning-tokens`, default `256`) on complex prompts, and fails `--strict` (exit `1`)
+  if FIM p95 latency is `>= --max-fim-latency-ms` (default `1000.0 ms`).
+
 ### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
 
 For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert
