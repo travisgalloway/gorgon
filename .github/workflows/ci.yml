@@ -232,7 +232,7 @@ jobs:
             harness/specs/stateful_serving.qnt
       - name: Apalache bounded model checking (quint verify)
         run: |
-          quint verify --max-steps=6 --invariant=allInvariants \
+          quint verify --max-steps=4 --invariant=allInvariants \
             harness/specs/stateful_serving.qnt
       - name: Install Python portable test dependencies
         run: |

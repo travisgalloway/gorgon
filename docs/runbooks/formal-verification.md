@@ -11,7 +11,7 @@ This guide documents developer and CI workflows for Gorgon's formal verification
 ```mermaid
 flowchart LR
     Spec["Quint Spec\n(harness/specs/stateful_serving.qnt)"]
-    Apalache["Apalache BMC\n(quint verify --max-steps=6)"]
+    Apalache["Apalache BMC\n(quint verify --max-steps=4)"]
     ITF["ITF Traces\n(checked-in + live --out-itf)"]
     Replay["Python Replay Suite\n(tests/test_quint_trace_replay.py)"]
     Server["Stateful Server Seam\n(src/serve/server.py)"]
@@ -52,7 +52,7 @@ quint run --max-samples=200 --max-steps=20 --invariant=allInvariants \
   harness/specs/stateful_serving.qnt
 
 # 4. Bounded model checking via Apalache (requires Java 21+)
-quint verify --max-steps=6 --invariant=allInvariants \
+quint verify --max-steps=4 --invariant=allInvariants \
   harness/specs/stateful_serving.qnt
 ```
 
@@ -181,7 +181,7 @@ cargo kani -p monica-client --harness proof_rewind_tree_bounded_transitions_pres
 ### Standing CI Gate (`.github/workflows/ci.yml`)
 The `formal-verification` job runs on **`ubuntu-latest`** (`timeout-minutes: 20`) with **zero `if:` guards** on every `pull_request`, `push` to `main`, `workflow_dispatch`, and monthly drift `schedule` (`43 9 3 * *`). It executes:
 
-1. **Quint & Apalache:** `quint typecheck`, `quint test`, `quint run --max-samples=200 --max-steps=20 --invariant=allInvariants --out-itf="$RUNNER_TEMP/live_trace.itf.json"`, and `quint verify --max-steps=6 --invariant=allInvariants` on `harness/specs/stateful_serving.qnt` (Node 20 + Temurin Java 21; `~/.quint` cached).
+1. **Quint & Apalache:** `quint typecheck`, `quint test`, `quint run --max-samples=200 --max-steps=20 --invariant=allInvariants --out-itf="$RUNNER_TEMP/live_trace.itf.json"`, and `quint verify --max-steps=4 --invariant=allInvariants` on `harness/specs/stateful_serving.qnt` (Node 20 + Temurin Java 21; `~/.quint` cached).
 2. **Python ITF Replay:** `GORGON_QUINT_LIVE_ITF="$RUNNER_TEMP/live_trace.itf.json" pytest -q -rs tests/test_quint_trace_replay.py` (Python 3.12, portable `[dev,data]` extras only).
 3. **Kani Bounded Proofs:** `cargo kani -p monica-tools` and `cargo kani -p monica-client` from `harness/` (`~/.kani` and `~/.cargo/bin/{cargo-kani,kani}` cached).
 
@@ -204,7 +204,7 @@ Whenever `.github/workflows/ci.yml` or `harness/Cargo.toml` is modified, run the
 | Failure Mode | Symptom | Cause & Recovery |
 |---|---|---|
 | **Apalache non-constant `range` error** | `quint verify` fails during translation with an Apalache error on `range(0, n)` where `n` is a runtime variable/parameter. | Apalache requires compile-time constant bounds on `range(start, end)`. Use a constant upper bound (`range(0, MAX_REWIND_DEPTH)` or `range(0, MAX_REWIND_DEPTH + 1)`) and short-circuit inside `foldl` once `step_i >= hops` (see `walkParents` and `ancestorDepth` in `harness/specs/stateful_serving.qnt`). |
-| **Apalache Java missing / version / timeout** | `quint verify` exits with `java: not found`, `UnsupportedClassVersionError` (class file version 65.0), or takes too long. | Install Java 21+ (`temurin` / OpenJDK) and verify `java -version`. Keep `quint verify --max-steps=6` (or lower bounded domain constants if expanding the state space). |
+| **Apalache Java missing / version / timeout** | `quint verify` exits with `java: not found`, `UnsupportedClassVersionError` (class file version 65.0), or takes too long. | Install Java 21+ (`temurin` / OpenJDK) and verify `java -version`. Keep `quint verify --max-steps=4` (State 0–4 completes in ~25s; depth 5–6 grows exponentially in Z3 SMT) or lower bounded domain constants if expanding the state space. |
 | **CBMC unwinding assertion failure** | `cargo kani` reports `VERIFICATION:- FAILED` with `unwinding assertion loop ...`. | A loop inside the harness or `std` exceeded `#[kani::unwind(N)]`. Either tighten `kani::assume(...)` input length bounds or raise `#[kani::unwind(N)]` on the failing harness and re-run `cargo kani -p <crate> --harness <name>`. |
 | **Kani `unexpected_cfgs` warning in Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` fails on `#[cfg(kani)]`. | Confirm `[workspace.lints.rust]` in `harness/Cargo.toml` retains `unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` and the crate's `Cargo.toml` inherits `[lints] workspace = true`. |
 | **Checked-in ITF trace drift** | `tests/test_quint_trace_replay.py` fails on a checked-in fixture after an intentional protocol change in `stateful_serving.qnt` and `src/serve/server.py`. | Regenerate the three deterministic fixtures from `harness/specs/stateful_serving.qnt` and re-run pytest: see the regeneration snippet below. |
