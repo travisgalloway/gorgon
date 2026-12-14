@@ -227,10 +227,493 @@ def test_background_checkpoint_sync_coalesces_and_propagates_errors(tmp_path):
     def failing_upload(local_dir, dst_uri):
         raise OSError("R2 503 transient failure")
 
-    sync_err = BackgroundCheckpointSync("memory://bg-err", upload_fn=failing_upload)
+    sync_err = BackgroundCheckpointSync(
+        "memory://bg-err", upload_fn=failing_upload, max_retries=0, retry_backoff_seconds=0.0
+    )
     sync_err.submit(d1)
     with pytest.raises(OSError, match="R2 503 transient failure"):
         sync_err.close(drain=True)
+
+
+def test_upload_dir_skips_tmp_swap_files(tmp_path):
+    """#431: Interrupted local .tmp-* swap artifacts are never uploaded to R2."""
+    from src.data.r2_sync import DEFAULT_R2_CKPT_URI
+
+    assert DEFAULT_R2_CKPT_URI == "s3://gorgon-training/ckpt/mvp/"
+
+    src = tmp_path / "ckpt-tmp"
+    (src / "slot-a").mkdir(parents=True)
+    (src / ".tmp-staging").mkdir(parents=True)
+    (src / ".tmp-root.swap").write_bytes(b"torn-root")
+    (src / "slot-a" / ".tmp-weights.safetensors").write_bytes(b"torn-weights")
+    (src / ".tmp-staging" / "weights.safetensors").write_bytes(b"torn-dir-weights")
+    (src / "slot-a" / "weights.safetensors").write_bytes(b"good-weights")
+    (src / "LATEST").write_text("slot-a\n")
+
+    written = upload_dir(src, "memory://ckpt-skip-tmp-431")
+    rel_order = [p.split("ckpt-skip-tmp-431/", 1)[1] for p in written]
+    assert rel_order == ["slot-a/weights.safetensors", "LATEST"]
+
+
+def test_background_checkpoint_sync_retry_backoff_and_telemetry(tmp_path):
+    """#431: BackgroundCheckpointSync retries transient failures with exponential backoff and exposes status()."""
+    from src.data.r2_sync import BackgroundCheckpointSync
+
+    d = tmp_path / "snap"
+    d.mkdir()
+    (d / "LATEST").write_text("slot-a\n")
+
+    attempts = [0]
+    sleeps: list[float] = []
+
+    def flaky_then_ok(local_dir, dst_uri):
+        attempts[0] += 1
+        if attempts[0] <= 2:
+            raise OSError(f"transient 503 #{attempts[0]}")
+        return [dst_uri]
+
+    with BackgroundCheckpointSync(
+        "memory://bg-retry-ok",
+        upload_fn=flaky_then_ok,
+        max_retries=3,
+        retry_backoff_seconds=0.25,
+        sleep_fn=sleeps.append,
+        wall_clock=lambda: 1700000123.5,
+    ) as sync:
+        sync.submit(d)
+        sync.wait_idle()
+        st = sync.status()
+        assert st["dst_uri"] == "memory://bg-retry-ok"
+        assert st["completed_uploads"] == 1
+        assert st["failed_uploads"] == 0
+        assert st["retry_count"] == 2
+        assert st["in_flight"] is False
+        assert st["has_pending"] is False
+        assert st["last_sync_timestamp"] == pytest.approx(1700000123.5)
+        assert st["last_error"] is None
+
+    assert sleeps == [pytest.approx(0.25), pytest.approx(0.5)]
+
+    # Exhausted retries record failed_uploads + last_error and propagate on close
+    exhaust_sleeps: list[float] = []
+
+    def always_fail(local_dir, dst_uri):
+        raise RuntimeError("R2 unreachable")
+
+    sync_fail = BackgroundCheckpointSync(
+        "memory://bg-retry-fail",
+        upload_fn=always_fail,
+        max_retries=2,
+        retry_backoff_seconds=0.1,
+        sleep_fn=exhaust_sleeps.append,
+    )
+    sync_fail.submit(d)
+    with pytest.raises(RuntimeError, match="R2 unreachable"):
+        sync_fail.close(drain=True)
+    st_fail = sync_fail.status()
+    assert st_fail["completed_uploads"] == 0
+    assert st_fail["failed_uploads"] == 1
+    assert st_fail["retry_count"] == 2
+    assert "RuntimeError: R2 unreachable" in (st_fail["last_error"] or "")
+    assert exhaust_sleeps == [pytest.approx(0.1), pytest.approx(0.2)]
+
+    # Validation
+    with pytest.raises(ValueError, match="max_retries"):
+        BackgroundCheckpointSync("memory://bad", max_retries=-1)
+    with pytest.raises(ValueError, match="retry_backoff_seconds"):
+        BackgroundCheckpointSync("memory://bad", retry_backoff_seconds=-0.1)
+
+
+def test_remote_json_heartbeat_helpers():
+    """#431: upload_json_atomic and read_json_if_exists round-trip heartbeat JSON cleanly."""
+    from src.data.r2_sync import read_json_if_exists, upload_json_atomic
+
+    missing_uri = "memory://hb-431-test/missing.json"
+    assert read_json_if_exists(missing_uri) is None
+
+    hb_uri = "memory://hb-431-test/run1/heartbeat.json"
+    payload = {"status": "running", "step": 42, "timestamp": 1700000500.0}
+    upload_json_atomic(payload, hb_uri)
+    loaded = read_json_if_exists(hb_uri)
+    assert loaded == payload
+
+
+def test_remote_checkpoint_inspect_fetch_verify_and_cli(tmp_path, capsys):
+    """#431: Stream only live slot portable weights, verify config/finiteness/keys, and expose CLI."""
+    import json
+    import numpy as np
+    from src.data.r2_sync import (
+        fetch_latest_weights,
+        inspect_remote_checkpoint,
+        main as r2_main,
+        sha256_file,
+        verify_remote_checkpoint,
+    )
+    from src.model.blocks import MambaConfig
+    from src.train.checkpoint import CheckpointStore, save_weights
+
+    cfg = MambaConfig(
+        vocab_size=64, d_model=16, n_layers=1, d_state=4, d_conv=4,
+        expand=2, head_dim=8, chunk_size=8, seq_len=16, precision="fp32",
+    )
+    sd_a = {"embed.weight": np.ones((64, 16), dtype=np.float32)}
+    sd_b = {"embed.weight": np.full((64, 16), 2.5, dtype=np.float32)}
+
+    local_ckpt = tmp_path / "local_ckpt"
+    store = CheckpointStore(str(local_ckpt))
+    store.save(
+        step=10, loss_scale_state=None,
+        weights_serializer=lambda p: save_weights(sd_a, p, config=cfg),
+        optimizer_serializer=lambda p: (tmp_path / "unused").write_text("") if False else open(p, "w").write("opt-a"),
+    )
+    store.save(
+        step=20, loss_scale_state=None,
+        weights_serializer=lambda p: save_weights(sd_b, p, config=cfg),
+        optimizer_serializer=lambda p: open(p, "w").write("opt-b"),
+    )
+    # Add simulated multi-GB DCP optimizer shard artifacts at root
+    (local_ckpt / "__0_0.distcp").write_bytes(b"huge-dcp-shard-0")
+    (local_ckpt / "dcp_meta.json").write_text('{"step": 20}')
+
+    remote_uri = f"file://{tmp_path / 'remote_r2' / 'ckpt_mvp'}"
+    upload_dir(local_ckpt, remote_uri)
+
+    # 1. inspect_remote_checkpoint resolves LATEST -> slot-b
+    info = inspect_remote_checkpoint(remote_uri)
+    assert info["slot"] == "slot-b"
+    assert info["step"] == 20
+    assert info["has_weights"] is True
+    assert info["has_config"] is True
+    assert info["has_meta"] is True
+
+    # 2. fetch_latest_weights downloads ONLY slot-b portable artifacts (never slot-a or DCP shards)
+    dl_dir = tmp_path / "eval_cache"
+    fetched = fetch_latest_weights(remote_uri, dl_dir)
+    assert fetched["slot"] == "slot-b"
+    assert fetched["step"] == 20
+    assert (dl_dir / "slot-b" / "weights.safetensors").is_file()
+    assert (dl_dir / "slot-b" / "weights.safetensors.config.json").is_file()
+    assert (dl_dir / "slot-b" / "resume_meta.json").is_file()
+    assert (dl_dir / "LATEST").read_text(encoding="utf-8").strip() == "slot-b"
+    assert not (dl_dir / "slot-a").exists()
+    assert not (dl_dir / "__0_0.distcp").exists()
+    assert not (dl_dir / "slot-b" / "optimizer.bin").exists()
+
+    # 3. verify_remote_checkpoint validates config, finiteness, expected_keys, and digests
+    verified = verify_remote_checkpoint(
+        remote_uri,
+        local_dir=tmp_path / "verify_cache",
+        expected_keys={"embed.weight": (64, 16)},
+    )
+    assert verified["slot"] == "slot-b"
+    assert verified["step"] == 20
+    assert verified["n_tensors"] == 1
+    assert verified["total_params"] == 64 * 16
+    assert verified["weights_sha256"] == sha256_file(dl_dir / "slot-b" / "weights.safetensors")
+    assert verified["config_sha256"] == sha256_file(dl_dir / "slot-b" / "weights.safetensors.config.json")
+
+    # Mismatched expected_keys fails
+    with pytest.raises(ValueError, match="weight-key check failed"):
+        verify_remote_checkpoint(remote_uri, expected_keys={"other.weight": (64, 16)})
+
+    # 4. CLI verify-ckpt and fetch-weights
+    r2_main(["verify-ckpt", remote_uri, "--json"])
+    cli_ver = json.loads(capsys.readouterr().out)
+    assert cli_ver["slot"] == "slot-b"
+    assert cli_ver["weights_sha256"] == verified["weights_sha256"]
+
+    cli_dl = tmp_path / "cli_dl"
+    r2_main(["fetch-weights", remote_uri, str(cli_dl), "--json"])
+    cli_fetched = json.loads(capsys.readouterr().out)
+    assert cli_fetched["slot"] == "slot-b"
+    assert (cli_dl / "slot-b" / "weights.safetensors").is_file()
+    assert not (cli_dl / "__0_0.distcp").exists()
+
+    # 5. Failure modes: missing LATEST, invalid LATEST, missing sidecar, NaN tensor
+    with pytest.raises(FileNotFoundError, match="LATEST"):
+        inspect_remote_checkpoint(f"file://{tmp_path / 'does_not_exist'}")
+
+    bad_latest = tmp_path / "bad_latest"
+    bad_latest.mkdir()
+    (bad_latest / "LATEST").write_text("slot-z\n")
+    with pytest.raises(ValueError, match="Invalid remote LATEST slot"):
+        inspect_remote_checkpoint(f"file://{bad_latest}")
+
+    no_cfg = tmp_path / "no_cfg"
+    (no_cfg / "slot-a").mkdir(parents=True)
+    save_weights(sd_a, str(no_cfg / "slot-a" / "weights.safetensors"), config=None)
+    (no_cfg / "LATEST").write_text("slot-a\n")
+    with pytest.raises(FileNotFoundError, match="Missing config sidecar"):
+        verify_remote_checkpoint(f"file://{no_cfg}", require_config=True)
+
+    nan_ckpt = tmp_path / "nan_ckpt"
+    (nan_ckpt / "slot-a").mkdir(parents=True)
+    bad_arr = np.ones((64, 16), dtype=np.float32)
+    bad_arr[0, 0] = np.nan
+    save_weights({"embed.weight": bad_arr}, str(nan_ckpt / "slot-a" / "weights.safetensors"), config=cfg)
+    (nan_ckpt / "LATEST").write_text("slot-a\n")
+    with pytest.raises(ValueError, match="Non-finite"):
+        verify_remote_checkpoint(f"file://{nan_ckpt}")
+
+
+def test_background_sync_close_nodrain_aborts_retries_and_burst_coalesce(tmp_path):
+    """#431 adversarial: close(drain=False) aborts pending backoff retries promptly; transient last_error clears on recovery."""
+    import threading
+    import time
+    from src.data.r2_sync import BackgroundCheckpointSync
+
+    d = tmp_path / "snap"
+    d.mkdir()
+    (d / "LATEST").write_text("slot-a\n")
+
+    # 1. close(drain=False) while sleeping on a long retry backoff must return immediately without extra retries
+    first_failed = threading.Event()
+    calls = [0]
+
+    def always_transient(_local, _dst):
+        calls[0] += 1
+        first_failed.set()
+        raise OSError("transient R2 503")
+
+    sync = BackgroundCheckpointSync(
+        "memory://bg-abort-retry",
+        upload_fn=always_transient,
+        max_retries=5,
+        retry_backoff_seconds=30.0,
+    )
+    sync.submit(d)
+    assert first_failed.wait(timeout=5.0)
+    # Wait briefly until worker enters backoff sleep with retry_count == 1
+    deadline = time.monotonic() + 2.0
+    while sync.status()["retry_count"] < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "transient R2 503" in (sync.status()["last_error"] or "")
+
+    t0 = time.monotonic()
+    sync.close(drain=False, raise_on_error=False)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"close(drain=False) blocked for {elapsed:.2f}s waiting on retry backoff"
+    assert calls[0] == 1
+    assert sync.status()["failed_uploads"] == 1
+
+    # 2. Transient failure sets last_error during retry, then subsequent success clears last_error
+    observed_mid_retry_error: list[str | None] = []
+    retry_gate = threading.Event()
+    entered_sleep = threading.Event()
+    attempts = [0]
+
+    def fail_once_then_ok(_local, dst):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise OSError("ephemeral 502")
+        return [dst]
+
+    def gated_sleep(_delay: float) -> None:
+        entered_sleep.set()
+        retry_gate.wait(timeout=5.0)
+
+    with BackgroundCheckpointSync(
+        "memory://bg-clear-err",
+        upload_fn=fail_once_then_ok,
+        max_retries=2,
+        retry_backoff_seconds=0.1,
+        sleep_fn=gated_sleep,
+    ) as sync_rec:
+        sync_rec.submit(d)
+        assert entered_sleep.wait(timeout=5.0)
+        observed_mid_retry_error.append(sync_rec.status()["last_error"])
+        retry_gate.set()
+        sync_rec.wait_idle()
+        st = sync_rec.status()
+        assert st["completed_uploads"] == 1
+        assert st["retry_count"] == 1
+        assert st["last_error"] is None
+    assert observed_mid_retry_error[0] is not None
+    assert "ephemeral 502" in observed_mid_retry_error[0]
+
+    # 3. Bursty coalescing: 50 rapid submits while first upload is blocked -> exactly 2 uploads (first + newest)
+    burst_started = threading.Event()
+    burst_release = threading.Event()
+    uploaded: list[str] = []
+
+    def slow_first(local_dir, dst_uri):
+        uploaded.append(str(local_dir))
+        if len(uploaded) == 1:
+            burst_started.set()
+            burst_release.wait(timeout=5.0)
+        return [dst_uri]
+
+    dirs = [tmp_path / f"b{i}" for i in range(51)]
+    for bd in dirs:
+        bd.mkdir()
+
+    with BackgroundCheckpointSync("memory://bg-burst", upload_fn=slow_first) as sync_b:
+        sync_b.submit(dirs[0])
+        assert burst_started.wait(timeout=5.0)
+        for bd in dirs[1:]:
+            sync_b.submit(bd)
+        burst_release.set()
+        sync_b.wait_idle()
+        assert sync_b.completed_uploads == 2
+    assert uploaded == [str(dirs[0]), str(dirs[-1])]
+
+    # 4. Permanent _error latches last_error even if a subsequent coalesced upload succeeds
+    latch_started = threading.Event()
+    latch_release = threading.Event()
+    latch_calls = [0]
+
+    def fail_first_succeed_second(_local, dst):
+        latch_calls[0] += 1
+        if latch_calls[0] == 1:
+            latch_started.set()
+            latch_release.wait(timeout=5.0)
+            raise RuntimeError("permanent upload failure")
+        return [dst]
+
+    sync_latch = BackgroundCheckpointSync(
+        "memory://bg-latch-err",
+        upload_fn=fail_first_succeed_second,
+        max_retries=0,
+        retry_backoff_seconds=0.0,
+    )
+    sync_latch.submit(dirs[0])
+    assert latch_started.wait(timeout=5.0)
+    sync_latch.submit(dirs[1])
+    latch_release.set()
+    deadline = time.monotonic() + 5.0
+    while (
+        sync_latch.status()["completed_uploads"] < 1 or sync_latch.status()["in_flight"]
+    ) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    st_latch = sync_latch.status()
+    assert st_latch["failed_uploads"] == 1
+    assert st_latch["completed_uploads"] == 1
+    assert "RuntimeError: permanent upload failure" in (st_latch["last_error"] or "")
+    with pytest.raises(RuntimeError, match="permanent upload failure"):
+        sync_latch.close(drain=True)
+
+
+def test_remote_checkpoint_adversarial_traversal_corruption_and_cli_exits(tmp_path):
+    """#431 adversarial: path traversal in LATEST, corrupt safetensors/config/meta, Inf tensors, and CLI exit codes."""
+    import subprocess
+    import sys
+    import numpy as np
+    from src.data.r2_sync import (
+        fetch_latest_weights,
+        inspect_remote_checkpoint,
+        verify_remote_checkpoint,
+    )
+    from src.model.blocks import MambaConfig
+    from src.train.checkpoint import save_weights
+
+    cfg = MambaConfig(
+        vocab_size=32, d_model=8, n_layers=1, d_state=4, d_conv=4,
+        expand=2, head_dim=4, chunk_size=4, seq_len=8, precision="fp32",
+    )
+
+    # 1. Path traversal / unsafe slot names in LATEST are strictly rejected
+    for bad_slot in ("../outside", "slot-a/../slot-b", "/etc/passwd", "", "slot-a/sub"):
+        trav = tmp_path / f"trav_{abs(hash(bad_slot))}"
+        trav.mkdir(parents=True, exist_ok=True)
+        (trav / "LATEST").write_text(f"{bad_slot}\n")
+        with pytest.raises(ValueError, match="Invalid remote LATEST slot"):
+            inspect_remote_checkpoint(f"file://{trav}")
+        with pytest.raises(ValueError, match="Invalid remote LATEST slot"):
+            fetch_latest_weights(f"file://{trav}", tmp_path / "should_not_populate")
+
+    # 2. Corrupted/truncated weights.safetensors raises descriptive ValueError
+    corrupt_w = tmp_path / "corrupt_w"
+    (corrupt_w / "slot-a").mkdir(parents=True)
+    save_weights({"embed.weight": np.ones((32, 8), dtype=np.float32)}, str(corrupt_w / "slot-a" / "weights.safetensors"), config=cfg)
+    (corrupt_w / "slot-a" / "weights.safetensors").write_bytes(b"not-a-valid-safetensors-header")
+    (corrupt_w / "LATEST").write_text("slot-a\n")
+    with pytest.raises(ValueError, match="Corrupted weights.safetensors"):
+        verify_remote_checkpoint(f"file://{corrupt_w}")
+
+    # 3. Inf tensor value fails verification with descriptive ValueError
+    inf_ckpt = tmp_path / "inf_ckpt"
+    (inf_ckpt / "slot-b").mkdir(parents=True)
+    inf_arr = np.ones((32, 8), dtype=np.float32)
+    inf_arr[1, 2] = -np.inf
+    save_weights({"embed.weight": inf_arr}, str(inf_ckpt / "slot-b" / "weights.safetensors"), config=cfg)
+    (inf_ckpt / "LATEST").write_text("slot-b\n")
+    with pytest.raises(ValueError, match="Non-finite"):
+        verify_remote_checkpoint(f"file://{inf_ckpt}")
+
+    # 4. Malformed .config.json (JSON list instead of object) raises ValueError
+    bad_cfg = tmp_path / "bad_cfg"
+    (bad_cfg / "slot-a").mkdir(parents=True)
+    save_weights({"embed.weight": np.ones((32, 8), dtype=np.float32)}, str(bad_cfg / "slot-a" / "weights.safetensors"), config=cfg)
+    (bad_cfg / "slot-a" / "weights.safetensors.config.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (bad_cfg / "LATEST").write_text("slot-a\n")
+    with pytest.raises(ValueError, match="Invalid config sidecar"):
+        verify_remote_checkpoint(f"file://{bad_cfg}")
+
+    # 5. Corrupted resume_meta.json, boolean step, or non-finite float step raises ValueError
+    bad_meta = tmp_path / "bad_meta"
+    (bad_meta / "slot-a").mkdir(parents=True)
+    (bad_meta / "LATEST").write_text("slot-a\n")
+    for bad_meta_json in ('{"step": true}', '{"step": Infinity}', '{"step": -Infinity}', '{"step": NaN}'):
+        (bad_meta / "slot-a" / "resume_meta.json").write_text(bad_meta_json, encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid step value"):
+            inspect_remote_checkpoint(f"file://{bad_meta}")
+    (bad_meta / "slot-a" / "resume_meta.json").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupted remote resume_meta.json"):
+        inspect_remote_checkpoint(f"file://{bad_meta}")
+
+    # 5b. Reusing local_dir across a checkpoint with config/meta followed by one missing them must not leak stale files
+    with_cfg = tmp_path / "with_cfg_reuse"
+    (with_cfg / "slot-a").mkdir(parents=True)
+    save_weights({"embed.weight": np.ones((32, 8), dtype=np.float32)}, str(with_cfg / "slot-a" / "weights.safetensors"), config=cfg)
+    (with_cfg / "slot-a" / "resume_meta.json").write_text('{"step": 5}', encoding="utf-8")
+    (with_cfg / "LATEST").write_text("slot-a\n")
+
+    without_cfg = tmp_path / "without_cfg_reuse"
+    (without_cfg / "slot-a").mkdir(parents=True)
+    save_weights({"embed.weight": np.full((32, 8), 2.0, dtype=np.float32)}, str(without_cfg / "slot-a" / "weights.safetensors"), config=None)
+    (without_cfg / "LATEST").write_text("slot-a\n")
+
+    shared_cache = tmp_path / "reused_verify_cache"
+    v_ok = verify_remote_checkpoint(f"file://{with_cfg}", local_dir=shared_cache, require_config=True)
+    assert v_ok["step"] == 5
+    assert (shared_cache / "slot-a" / "weights.safetensors.config.json").is_file()
+    assert (shared_cache / "slot-a" / "resume_meta.json").is_file()
+
+    with pytest.raises(FileNotFoundError, match="Missing config sidecar"):
+        verify_remote_checkpoint(f"file://{without_cfg}", local_dir=shared_cache, require_config=True)
+    assert not (shared_cache / "slot-a" / "weights.safetensors.config.json").exists()
+    assert not (shared_cache / "slot-a" / "resume_meta.json").exists()
+
+    # 6. CLI subprocess exit codes: 0 on valid checkpoint, non-zero on corrupt/missing
+    valid_ckpt = tmp_path / "valid_cli_ckpt"
+    (valid_ckpt / "slot-a").mkdir(parents=True)
+    save_weights({"embed.weight": np.ones((32, 8), dtype=np.float32)}, str(valid_ckpt / "slot-a" / "weights.safetensors"), config=cfg)
+    (valid_ckpt / "LATEST").write_text("slot-a\n")
+
+    ok_verify = subprocess.run(
+        [sys.executable, "-m", "src.data.r2_sync", "verify-ckpt", f"file://{valid_ckpt}", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok_verify.returncode == 0, ok_verify.stderr
+
+    ok_fetch = subprocess.run(
+        [sys.executable, "-m", "src.data.r2_sync", "fetch-weights", f"file://{valid_ckpt}", str(tmp_path / "cli_out")],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok_fetch.returncode == 0, ok_fetch.stderr
+
+    bad_verify = subprocess.run(
+        [sys.executable, "-m", "src.data.r2_sync", "verify-ckpt", f"file://{corrupt_w}"],
+        capture_output=True, text=True, check=False,
+    )
+    assert bad_verify.returncode != 0
+
+    bad_fetch = subprocess.run(
+        [sys.executable, "-m", "src.data.r2_sync", "fetch-weights", f"file://{tmp_path / 'missing_ckpt'}", str(tmp_path / "cli_bad")],
+        capture_output=True, text=True, check=False,
+    )
+    assert bad_fetch.returncode != 0
+
 
 
 

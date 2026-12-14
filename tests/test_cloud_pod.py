@@ -1146,3 +1146,253 @@ def test_tracker_preserves_multi_gpu_count_on_subsequent_updates(tmp_path: Path)
     assert rec["gpu_count"] == 8
     assert rec["cost_per_hr"] == pytest.approx(31.12)
     assert rec["max_budget_usd"] == pytest.approx(500.0)
+
+
+def test_watch_pod_ingests_fresh_remote_r2_heartbeat(tmp_path: Path) -> None:
+    """#431: Fresh remote R2 heartbeat refreshes tracker last_heartbeat and prevents false idle timeout."""
+    pytest.importorskip("fsspec")
+    from src.data.r2_sync import upload_json_atomic
+
+    tracker_file = tmp_path / "tracker.json"
+    tracker = LifecycleTracker(tracker_file)
+    stale_time = time.time() - 3600.0
+    tracker.track_pod(
+        pod_id="pod-r2-hb-ok",
+        cost_per_hr=2.0,
+        max_budget_usd=50.0,
+        idle_timeout_seconds=600.0,
+        auto_action="terminate",
+    )
+    tracker.records["pod-r2-hb-ok"]["last_heartbeat"] = stale_time
+    tracker.save()
+
+    fresh_ts = time.time()
+    hb_uri = f"file://{tmp_path / 'remote_hb' / 'heartbeat.json'}"
+    upload_json_atomic({"status": "running", "step": 100, "timestamp": fresh_ts}, hb_uri)
+
+    terminated = False
+
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        nonlocal terminated
+        if "pod(" in query:
+            return {
+                "data": {
+                    "pod": {
+                        "id": "pod-r2-hb-ok",
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": 2.0,
+                        "runtime": {"uptimeInSeconds": 1800},
+                    }
+                }
+            }
+        if "podTerminate" in query:
+            terminated = True
+            return {"data": {"podTerminate": None}}
+        return {}
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=mock_transport)
+    code = watch_pod(
+        client=client,
+        tracker=tracker,
+        pod_id="pod-r2-hb-ok",
+        idle_timeout_minutes=10.0,
+        once=True,
+        heartbeat_uri=hb_uri,
+    )
+    assert code == 0
+    assert not terminated
+    rec = tracker.get_pod("pod-r2-hb-ok")
+    assert rec is not None
+    assert rec["last_heartbeat"] == pytest.approx(fresh_ts)
+
+
+def test_watch_pod_remote_heartbeat_missing_stale_and_budget_limits(tmp_path: Path) -> None:
+    """#431: Missing/stale remote heartbeat does not crash watcher and still enforces idle/budget/runtime limits."""
+    pytest.importorskip("fsspec")
+    from src.data.r2_sync import upload_json_atomic
+
+    tracker_file = tmp_path / "tracker.json"
+    tracker = LifecycleTracker(tracker_file)
+    stale_time = time.time() - 3600.0
+    tracker.track_pod(
+        pod_id="pod-r2-hb-missing",
+        cost_per_hr=2.0,
+        max_budget_usd=50.0,
+        idle_timeout_seconds=600.0,
+        auto_action="stop",
+    )
+    tracker.records["pod-r2-hb-missing"]["last_heartbeat"] = stale_time
+    tracker.save()
+
+    stopped = False
+
+    def mock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        nonlocal stopped
+        if "pod(" in query:
+            return {
+                "data": {
+                    "pod": {
+                        "id": "pod-r2-hb-missing",
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": 2.0,
+                        "runtime": {"uptimeInSeconds": 1800},
+                    }
+                }
+            }
+        if "podStop" in query:
+            stopped = True
+            return {"data": {"podStop": {"id": "pod-r2-hb-missing", "desiredStatus": "STOPPED"}}}
+        return {}
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=mock_transport)
+    missing_uri = f"file://{tmp_path / 'does_not_exist' / 'heartbeat.json'}"
+    code = watch_pod(
+        client=client,
+        tracker=tracker,
+        pod_id="pod-r2-hb-missing",
+        once=True,
+        heartbeat_uri=missing_uri,
+    )
+    assert code == 2
+    assert stopped
+    assert tracker.get_pod("pod-r2-hb-missing")["status"] == "IDLE_TIMEOUT"
+
+    # Even with a fresh remote heartbeat, BUDGET_EXCEEDED still triggers termination
+    fresh_hb_uri = f"file://{tmp_path / 'remote_hb_budget' / 'heartbeat.json'}"
+    upload_json_atomic({"status": "running", "step": 500, "timestamp": time.time()}, fresh_hb_uri)
+    tracker.track_pod(
+        pod_id="pod-r2-budget",
+        cost_per_hr=10.0,
+        max_budget_usd=5.0,
+        idle_timeout_seconds=600.0,
+        auto_action="terminate",
+    )
+    terminated = False
+
+    def budget_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        nonlocal terminated
+        if "pod(" in query:
+            return {
+                "data": {
+                    "pod": {
+                        "id": "pod-r2-budget",
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": 10.0,
+                        "runtime": {"uptimeInSeconds": 3600},  # $10 > $5 cap
+                    }
+                }
+            }
+        if "podTerminate" in query:
+            terminated = True
+            return {"data": {"podTerminate": None}}
+        return {}
+
+    client2 = RunPodClient(api_key="mock_key", api_mode="graphql", transport=budget_transport)
+    code2 = watch_pod(
+        client=client2,
+        tracker=tracker,
+        pod_id="pod-r2-budget",
+        once=True,
+        heartbeat_uri=fresh_hb_uri,
+    )
+    assert code2 == 2
+    assert terminated
+    assert tracker.get_pod("pod-r2-budget")["status"] == "BUDGET_EXCEEDED"
+
+    # CLI watch --heartbeat-uri passes flag through
+    with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
+        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+    ), mock.patch("scripts.cloud_pod.watch_pod", return_value=0) as mock_watch:
+        with pytest.raises(SystemExit) as exc_info:
+            with mock.patch(
+                "sys.argv",
+                ["cloud_pod.py", "watch", "pod-r2-hb-ok", "--once", "--heartbeat-uri", fresh_hb_uri],
+            ):
+                main()
+        assert exc_info.value.code == 0
+        assert mock_watch.call_args.kwargs["heartbeat_uri"] == fresh_hb_uri
+
+
+def test_watch_pod_remote_heartbeat_ignores_stale_corrupt_and_does_not_regress(tmp_path: Path) -> None:
+    """#431 adversarial: stale/older/corrupt remote heartbeats never regress LifecycleTracker or crash watch_pod."""
+    pytest.importorskip("fsspec")
+    from src.data.r2_sync import upload_json_atomic
+
+    tracker_file = tmp_path / "tracker.json"
+    tracker = LifecycleTracker(tracker_file)
+    now = time.time()
+
+    def healthy_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        if "pod(" in query:
+            return {
+                "data": {
+                    "pod": {
+                        "id": (variables or {}).get("podId", "pod-adv"),
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": 2.0,
+                        "runtime": {"uptimeInSeconds": 120},
+                    }
+                }
+            }
+        return {}
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=healthy_transport)
+
+    # 1. Newly started pod with last_heartbeat=None must NOT regress to an older remote heartbeat from a previous run
+    tracker.track_pod(
+        pod_id="pod-fresh-start",
+        cost_per_hr=2.0,
+        max_budget_usd=50.0,
+        idle_timeout_seconds=600.0,
+        auto_action="terminate",
+    )
+    tracker.records["pod-fresh-start"]["started_at"] = now - 30.0
+    tracker.records["pod-fresh-start"]["last_heartbeat"] = None
+    tracker.save()
+
+    old_run_hb = f"file://{tmp_path / 'old_run' / 'heartbeat.json'}"
+    upload_json_atomic({"status": "completed", "step": 999, "timestamp": now - 7200.0}, old_run_hb)
+
+    code = watch_pod(
+        client=client,
+        tracker=tracker,
+        pod_id="pod-fresh-start",
+        once=True,
+        heartbeat_uri=old_run_hb,
+    )
+    assert code == 0, "Stale remote heartbeat from a previous run must not trigger false IDLE_TIMEOUT"
+    assert tracker.get_pod("pod-fresh-start")["last_heartbeat"] is None
+
+    # 2. Pod with recent last_heartbeat must NOT regress to older remote heartbeat, corrupt JSON, or non-numeric timestamp
+    tracker.track_pod(
+        pod_id="pod-adv",
+        cost_per_hr=2.0,
+        max_budget_usd=50.0,
+        idle_timeout_seconds=600.0,
+        auto_action="terminate",
+    )
+    recent_hb = now - 10.0
+    tracker.records["pod-adv"]["last_heartbeat"] = recent_hb
+    tracker.save()
+
+    corrupt_path = tmp_path / "corrupt_hb.json"
+    for raw_content in (
+        "{not valid json",
+        "[1, 2, 3]",
+        '{"timestamp": true}',
+        '{"timestamp": "9999999999"}',
+        '{"timestamp": null}',
+        '{"timestamp": NaN}',
+        f'{{"timestamp": {now - 5000.0}}}',
+    ):
+        corrupt_path.write_text(raw_content, encoding="utf-8")
+        rc = watch_pod(
+            client=client,
+            tracker=tracker,
+            pod_id="pod-adv",
+            once=True,
+            heartbeat_uri=f"file://{corrupt_path}",
+        )
+        assert rc == 0
+        assert tracker.get_pod("pod-adv")["last_heartbeat"] == pytest.approx(recent_hb)
+

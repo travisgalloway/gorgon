@@ -117,11 +117,11 @@ train-time pulls. Concretely:
 - **Secrets:** R2 key/secret + HF token live in the pod's secrets/env, never in the repo.
 - **Sizing:** target ~1–2 TB working set, growing with the reserve corpus. Few large shards
   (R2 Class A ops cost per million).
-- **Checkpoints:** the durable copy belongs at `s3://<bucket>/ckpt/<run>/` — but nothing syncs it
-  there automatically. `scripts/train.py` only writes checkpoints to local/volume disk
-  (`store.save(...)`); pushing that tree to R2 is an **operator-driven** step via
-  `src/data/r2_sync.py up` (see [Checkpoint cadence on interruptible
-  pods](#checkpoint-cadence-on-interruptible-pods) below), not a cadence the trainer runs itself.
+- **Checkpoints:** the durable copy belongs at `s3://<bucket>/ckpt/<run>/`. Single-GPU
+  `scripts/train.py` writes checkpoints to local/volume disk (`store.save(...)`) and relies on an
+  operator `src/data/r2_sync.py up` step; distributed `scripts/train_dist.py` automates async
+  Slot-A/Slot-B R2 checkpoint sync and preemption recovery directly (see [Durable R2 checkpoint
+  sync and preemption recovery (#431)](#durable-r2-checkpoint-sync-and-preemption-recovery-431)).
 - **Install:** the data extras pull `fsspec`/`pyarrow` — `pip install -e ".[data]"` — but the
   S3 filesystem backend is separate: also `pip install "s3fs==<fsspec-pin>"` so `s3://` URLs
   resolve (pin `s3fs` to the same release as `fsspec`, since `datasets` caps `fsspec<=2026.2.0`;
@@ -553,6 +553,97 @@ before spending cloud GPU hours:
    **Exit codes:** `0` when all checks pass (or when `--strict` is omitted), `1` when `--strict`
    is set and any acceptance check fails, and `2` when `metrics.jsonl` is missing or contains
    malformed JSON.
+
+---
+
+## Durable R2 checkpoint sync and preemption recovery (#431)
+
+Distributed MVP runs (`scripts/train_dist.py`) pair double-buffered local checkpoints
+(`slot-a` / `slot-b` + `LATEST`) with asynchronous Cloudflare R2 mirroring, cooperative
+preemption/budget guards, and live-slot weight streaming for downstream evaluation.
+
+### 1. Default Slot-A/Slot-B R2 checkpoint sync (every 1,000 steps)
+
+`scripts/mvp_pretrain.py plan` defaults to `--r2-ckpt-uri s3://gorgon-training/ckpt/mvp/`
+(`DEFAULT_R2_CKPT_URI`) and `--ckpt-every 1000` (pass `--no-r2-ckpt-sync` to omit R2 sync from
+the generated `torchrun` command).
+
+```bash
+# Plan with default 1,000-step R2 sync + budget/runtime ceilings:
+python scripts/mvp_pretrain.py plan \
+    --config config/code-large-v2.yaml --template 4x-a100-sxm4 --ep-size 4 \
+    --total-tokens 60000000000 \
+    --ckpt-every 1000 --r2-ckpt-uri s3://gorgon-training/ckpt/mvp/ \
+    --max-budget-usd 750 --hourly-rate-usd 9.96 --max-runtime-hours 72
+```
+
+When `scripts/train_dist.py` runs with `--r2-ckpt-uri`:
+
+- **Startup auto-restore:** if `<out>/resume` (or `--resume`) has no local DCP bundle, rank 0 pulls
+  `--r2-ckpt-uri` before model init and resumes from the committed slot.
+- **Two-phase atomic upload (`src/data/r2_sync.py`):** `BackgroundCheckpointSync` runs on a single
+  daemon thread on rank 0, skips `.tmp-*` swap files, uploads all payload files first, and writes
+  commit markers (`manifest.json`, `dcp_meta.json`, `LATEST`) last — with `LATEST` very last so a
+  mid-sync failure never corrupts the previously committed slot.
+- **Retry, backoff, and coalescing:** transient upload errors retry with exponential backoff
+  (`--r2-sync-retries`, default `3`; `--r2-sync-backoff`, default `1.0` s), superseded requests
+  coalesce to the newest snapshot, and rank-0 sync failures propagate across all ranks before the
+  next collective checkpoint barrier.
+
+### 2. Spot preemption, budget/runtime guards, and remote heartbeats
+
+`PreemptionGuard` (`src/train/preemption.py`) traps `SIGTERM`/`SIGINT` (lock-free signal capture)
+and checks wall-clock/spend ceilings across all ranks via a distributed `MAX` all-reduce so every
+rank stops on the exact same step, saves an emergency checkpoint, drains R2 sync, and writes a
+terminal `preempted` (or `completed`) heartbeat:
+
+```bash
+torchrun --standalone --nproc_per_node=4 scripts/train_dist.py \
+    --config config/code-large-v2.yaml \
+    --data-uri s3://gorgon-training/data/shards/ --stream-r2-shards --verify-manifest \
+    --ep-size 4 --out runs/mvp-pretrain --total-tokens 60000000000 \
+    --ckpt-every 1000 --r2-ckpt-uri s3://gorgon-training/ckpt/mvp/ \
+    --r2-sync-retries 3 --r2-sync-backoff 1.0 \
+    --max-budget-usd 750 --hourly-rate-usd 9.96 --max-runtime-hours 72
+```
+
+- **Guard flags (`scripts/train_dist.py`):**
+  - `--max-budget-usd <USD>` + `--hourly-rate-usd <USD/hr>` (positive rate required when budget cap is set).
+  - `--max-runtime-hours <H>` or `--max-runtime-seconds <S>` (mutually exclusive).
+  - `--r2-heartbeat-uri <uri>` mirrors `<out>/heartbeat.json` (including `r2_sync` upload/retry
+    telemetry and spend) to R2 — defaults to `<r2-ckpt-uri>/heartbeat.json`; disable with
+    `--no-r2-heartbeat`.
+- **External RunPod lifecycle watch (`scripts/cloud_pod.py watch`):**
+
+```bash
+python scripts/cloud_pod.py watch <pod_id> \
+    --heartbeat-uri s3://gorgon-training/ckpt/mvp/heartbeat.json \
+    --max-budget 750 --max-runtime-hours 72 --idle-timeout 30 --auto-action terminate
+```
+
+`watch --heartbeat-uri` polls the remote `heartbeat.json` on each cycle and advances the pod's
+`last_heartbeat` only on valid, strictly newer finite timestamps (missing, stale, or corrupt JSON
+is ignored without regressing the tracker).
+
+### 3. Downstream eval weight streaming and verification CLI
+
+Downstream evaluation suites can verify or pull only the live slot's portable weights
+(`weights.safetensors`, `weights.safetensors.config.json`, `resume_meta.json`) without downloading
+the inactive slot or multi-GB DCP optimizer shards:
+
+```bash
+set -a; . ./.env; set +a
+
+# Verify LATEST -> live slot, config sidecar, 100% finite tensors, and SHA-256 digests:
+python -m src.data.r2_sync verify-ckpt s3://gorgon-training/ckpt/mvp/ --json
+
+# Stream only the live slot's portable weights + sidecar to a local directory:
+python -m src.data.r2_sync fetch-weights s3://gorgon-training/ckpt/mvp/ runs/eval-ckpt --json
+```
+
+`verify-ckpt` optionally accepts `--cache-dir <dir>` to retain the downloaded live slot locally;
+both commands exit non-zero on missing/invalid `LATEST` slots, corrupted sidecars/tensors, or
+non-finite (`NaN`/`Inf`) weights.
 
 ---
 

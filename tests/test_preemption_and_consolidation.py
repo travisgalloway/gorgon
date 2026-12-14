@@ -120,6 +120,82 @@ def test_preemption_guard_signal_and_budget_limit(tmp_path):
         assert sig_guard.stop_reason == "signal:SIGTERM"
 
 
+def test_preemption_guard_budget_validation_and_remote_heartbeat_mirroring(tmp_path):
+    """#431: Reject max_budget_usd without hourly_rate_usd > 0; mirror heartbeats with non-fatal errors."""
+    pytest.importorskip("fsspec")
+    from src.data.r2_sync import read_json_if_exists
+
+    # Budget limit without positive hourly rate fails fast
+    with pytest.raises(ValueError, match="max_budget_usd requires hourly_rate_usd > 0"):
+        PreemptionGuard(max_budget_usd=50.0, hourly_rate_usd=0.0, install_signals=False)
+
+    # Non-finite, non-positive, or bool limits rejected
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True):
+        with pytest.raises(ValueError, match="max_budget_usd"):
+            PreemptionGuard(max_budget_usd=bad, hourly_rate_usd=1.0, install_signals=False)
+        with pytest.raises(ValueError, match="max_runtime_seconds"):
+            PreemptionGuard(max_runtime_seconds=bad, install_signals=False)
+    for bad_rate in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+        with pytest.raises(ValueError, match="hourly_rate_usd"):
+            PreemptionGuard(hourly_rate_usd=bad_rate, install_signals=False)
+
+    # Remote heartbeat mirroring with enriched fields + r2_sync telemetry
+    hb_local = tmp_path / "heartbeat.json"
+    hb_remote_uri = f"file://{tmp_path / 'r2_hb' / 'heartbeat.json'}"
+    now = [1000.0]
+    guard = PreemptionGuard(
+        heartbeat_path=hb_local,
+        heartbeat_uri=hb_remote_uri,
+        sync_status_fn=lambda: {"completed_uploads": 3, "in_flight": False, "retry_count": 1},
+        max_budget_usd=10.0,
+        hourly_rate_usd=4.0,
+        install_signals=False,
+        clock=lambda: now[0],
+        wall_clock=lambda: 1700001000.0,
+    )
+    now[0] += 900.0  # 15 min -> 0.25h -> $1.00 spent, $9.00 remaining
+    payload = guard.heartbeat(step=50, tokens_seen=50000, status="running")
+    assert payload["elapsed_hours"] == pytest.approx(0.25)
+    assert payload["estimated_cost_usd"] == pytest.approx(1.0)
+    assert payload["budget_remaining_usd"] == pytest.approx(9.0)
+    assert payload["r2_sync"]["completed_uploads"] == 3
+    assert guard.last_remote_heartbeat_error is None
+
+    # Exceeding budget clamps budget_remaining_usd at 0.0 (never negative)
+    now[0] += 3600.0 * 5  # +5h -> $21.00 spent > $10.00 cap
+    over_payload = guard.heartbeat(step=51, tokens_seen=51000, status="preempted")
+    assert over_payload["estimated_cost_usd"] > 10.0
+    assert over_payload["budget_remaining_usd"] == 0.0
+
+    remote_data = read_json_if_exists(hb_remote_uri)
+    assert remote_data == over_payload
+    assert json.loads(hb_local.read_text(encoding="utf-8")) == over_payload
+
+    # Transient remote heartbeat error is non-fatal, local heartbeat still updates, and subsequent success clears error
+    fail_next = [True]
+
+    def flaky_upload(_payload, _uri):
+        if fail_next[0]:
+            raise OSError("simulated R2 timeout")
+
+    guard_flaky = PreemptionGuard(
+        heartbeat_path=hb_local,
+        heartbeat_uri="s3://fake/heartbeat.json",
+        heartbeat_upload_fn=flaky_upload,
+        install_signals=False,
+        wall_clock=lambda: 1700002000.0,
+    )
+    p2 = guard_flaky.heartbeat(step=51, tokens_seen=51000, status="running")
+    assert p2["step"] == 51
+    assert json.loads(hb_local.read_text(encoding="utf-8"))["step"] == 51
+    assert "simulated R2 timeout" in (guard_flaky.last_remote_heartbeat_error or "")
+
+    fail_next[0] = False
+    p3 = guard_flaky.heartbeat(step=52, tokens_seen=52000, status="running")
+    assert p3["step"] == 52
+    assert guard_flaky.last_remote_heartbeat_error is None
+
+
 def test_simulated_preemption_teardown_and_r2_bit_exact_recovery(tmp_path):
     """#431: Spot termination + R2 restore resumes bit-exact weights and dataloader position."""
     pytest.importorskip("fsspec")
@@ -323,4 +399,512 @@ def test_train_dist_cli_parses_mvp_orchestration_flags(monkeypatch, tmp_path):
     assert train_dist._resolve_train_data_path(shard_dir) == shard_dir
     (shard_dir / "train.bin").write_bytes(b"\x00\x00")
     assert train_dist._resolve_train_data_path(shard_dir) == shard_dir / "train.bin"
+
+    # #431 new CLI flags: --max-runtime-hours, --r2-heartbeat-uri, --r2-sync-retries, --r2-sync-backoff
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_dist.py",
+            "--data", str(shard_dir),
+            "--total-steps", "10",
+            "--r2-ckpt-uri", "s3://gorgon-training/ckpt/mvp/",
+            "--r2-heartbeat-uri", "s3://gorgon-training/ckpt/mvp/custom_hb.json",
+            "--r2-sync-retries", "5",
+            "--r2-sync-backoff", "0.5",
+            "--max-runtime-hours", "12.0",
+        ],
+    )
+    args2 = train_dist._parse_args()
+    assert args2.r2_heartbeat_uri == "s3://gorgon-training/ckpt/mvp/custom_hb.json"
+    assert args2.r2_sync_retries == 5
+    assert args2.r2_sync_backoff == pytest.approx(0.5)
+    assert args2.max_runtime_seconds == pytest.approx(43200.0)
+
+    # Reject --max-budget-usd without positive --hourly-rate-usd (including NaN rate bypass attempt)
+    for bad_args in (
+        ["--max-budget-usd", "50.0"],
+        ["--max-budget-usd", "50.0", "--hourly-rate-usd", "0"],
+        ["--max-budget-usd", "50.0", "--hourly-rate-usd", "nan"],
+        ["--max-budget-usd", "-10.0", "--hourly-rate-usd", "5.0"],
+        ["--max-budget-usd", "nan", "--hourly-rate-usd", "5.0"],
+        ["--hourly-rate-usd", "-1.0"],
+        ["--hourly-rate-usd", "inf"],
+        ["--max-runtime-seconds", "0"],
+        ["--max-runtime-seconds", "-5"],
+        ["--max-runtime-seconds", "nan"],
+        ["--max-runtime-hours", "0"],
+        ["--max-runtime-hours", "inf"],
+        ["--r2-sync-retries", "-1"],
+        ["--r2-sync-backoff", "-0.5"],
+        ["--r2-sync-backoff", "nan"],
+        ["--max-runtime-hours", "1.0", "--max-runtime-seconds", "3600"],
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["train_dist.py", "--data", str(shard_dir), "--total-steps", "10", *bad_args],
+        )
+        with pytest.raises(SystemExit):
+            train_dist._parse_args()
+
+
+def test_real_model_slot_ab_r2_spot_teardown_bit_exact_resume_and_downstream_eval(tmp_path):
+    """#431: Real backend model + optimizer, alternating Slot-A/Slot-B R2 sync, spot teardown, bit-exact resume, and downstream eval."""
+    pytest.importorskip("fsspec")
+    import shutil
+    from src.data.r2_sync import (
+        fetch_latest_weights,
+        read_json_if_exists,
+        verify_remote_checkpoint,
+    )
+    from src.eval.val_loss import evaluate
+    from src.model.backend import get_backend
+    from src.train.checkpoint import load_config_sidecar, load_weights
+    from src.train.consolidate import available_backends
+
+    backends = available_backends()
+    if not backends:
+        pytest.skip("No torch or mlx backend available on this host")
+    backend = get_backend(backends[0])
+
+    rng = np.random.default_rng(123)
+    train_tokens = rng.integers(0, 64, size=1024, dtype=np.uint16)
+    val_tokens = rng.integers(0, 64, size=256, dtype=np.uint16)
+    train_bin = tmp_path / "train.bin"
+    val_bin = tmp_path / "val.bin"
+    pack_ids(train_tokens, train_bin)
+    pack_ids(val_tokens, val_bin)
+
+    cfg = MambaConfig(
+        vocab_size=64, d_model=16, n_layers=2, d_state=4, d_conv=4,
+        expand=2, head_dim=8, chunk_size=8, seq_len=16, precision="fp32",
+    )
+    tcfg = TrainConfig(
+        total_steps=6, base_lr=1e-3, warmup_steps=2,
+        lr_schedule="wsd", decay_frac=0.34, decay_shape="cosine",
+        grad_clip=1.0, log_every=1, eval_every=100, ckpt_every=2,
+    )
+
+    # 1. Uninterrupted 6-step reference run
+    backend.seed(42)
+    ref_model = backend.model_cls(cfg)
+    ref_opt = backend.make_optimizer(ref_model, tcfg.base_lr)
+    ref_step_fn = backend.make_train_step(ref_model, ref_opt, grad_clip=tcfg.grad_clip)
+    ref_losses: list[float] = []
+    ref_loader = PackedLoader(train_bin, seq_len=cfg.seq_len, batch_size=2, shuffle=True, seed=9)
+    train(
+        ref_model, ref_loader, tcfg, ref_step_fn,
+        logger=lambda row: ref_losses.append(float(row["loss"])) if "loss" in row else None,
+    )
+    ref_sd = ref_model._portable_state_dict()
+    val_loader_ref = PackedLoader(val_bin, seq_len=cfg.seq_len, batch_size=2, shuffle=False, drop_last=False)
+    ref_eval = evaluate(ref_model, val_loader_ref, to_numpy=backend.to_numpy)
+
+    # 2. Pod 1: alternating Slot-A (step 2) -> Slot-B (step 4) -> SIGTERM at step 5 -> Slot-A emergency ckpt
+    r2_uri = f"file://{tmp_path / 'r2_bucket' / 'ckpt_mvp'}"
+    hb_uri = f"{r2_uri}/heartbeat.json"
+    pod1_dir = tmp_path / "pod1"
+    pod1_resume = pod1_dir / "resume"
+    store1 = CheckpointStore(str(pod1_resume))
+
+    backend.seed(42)
+    model1 = backend.model_cls(cfg)
+    opt1 = backend.make_optimizer(model1, tcfg.base_lr)
+    raw_step1 = backend.make_train_step(model1, opt1, grad_clip=tcfg.grad_clip)
+    pod1_losses: list[float] = []
+    seen_slots: list[str] = []
+    step_counter = [0]
+
+    with BackgroundCheckpointSync(r2_uri, retry_backoff_seconds=0.0) as bg1:
+        guard1 = PreemptionGuard(
+            heartbeat_path=pod1_dir / "heartbeat.json",
+            heartbeat_uri=hb_uri,
+            sync_status_fn=bg1.status,
+            install_signals=False,
+        )
+
+        def step1_with_preempt(m, micro, lr):
+            out = raw_step1(m, micro, lr)
+            step_counter[0] += 1
+            if step_counter[0] == 5:
+                guard1.request_stop("signal:SIGTERM")
+            return out
+
+        def on_ckpt_1(step: int, data_state=None):
+            bg1.wait_idle()
+            store1.save(
+                step=step,
+                loss_scale_state=None,
+                weights_serializer=lambda p: save_weights(model1._portable_state_dict(), p, config=cfg),
+                optimizer_serializer=lambda p: backend.save_optimizer(opt1, p),
+                data_state=data_state,
+            )
+            seen_slots.append(store1.latest_slot() or "")
+            bg1.submit(pod1_resume)
+
+        loader1 = PackedLoader(train_bin, seq_len=cfg.seq_len, batch_size=2, shuffle=True, seed=9)
+        res1 = train(
+            model1, loader1, tcfg, step1_with_preempt,
+            logger=lambda row: pod1_losses.append(float(row["loss"])) if "loss" in row else None,
+            on_checkpoint=on_ckpt_1,
+            stop_guard=guard1,
+        )
+        bg1.wait_idle()
+        guard1.heartbeat(step=res1["step"], tokens_seen=res1["tokens_seen"], status="preempted")
+
+    assert res1["stopped_early"] is True
+    assert res1["stop_reason"] == "signal:SIGTERM"
+    assert res1["step"] == 5
+    # Verify Slot-A/Slot-B alternation: step 2 -> slot-a, step 4 -> slot-b, step 5 -> slot-a
+    assert seen_slots == ["slot-a", "slot-b", "slot-a"]
+    remote_hb = read_json_if_exists(hb_uri)
+    assert remote_hb is not None
+    assert remote_hb["status"] == "preempted"
+    assert remote_hb["r2_sync"]["completed_uploads"] >= 1
+
+    # Simulate total spot-instance local disk loss
+    shutil.rmtree(pod1_dir)
+    assert not pod1_dir.exists()
+
+    # 3. Fresh Pod 2 restores from R2 and completes step 5..6
+    pod2_resume = tmp_path / "pod2" / "resume"
+    restored = download_dir_if_exists(r2_uri, pod2_resume)
+    assert restored
+    store2 = CheckpointStore(str(pod2_resume))
+    assert store2.latest_slot() == "slot-a"
+
+    backend.seed(999)  # intentionally different seed to prove weights come from R2
+    model2 = backend.model_cls(cfg)
+    opt2 = backend.make_optimizer(model2, tcfg.base_lr)
+    meta2 = store2.load(
+        weights_deserializer=lambda p: load_weights(model2, p),
+        optimizer_deserializer=lambda p: backend.load_optimizer(opt2, p),
+    )
+    assert meta2["step"] == 5
+
+    step2_fn = backend.make_train_step(model2, opt2, grad_clip=tcfg.grad_clip)
+    pod2_losses: list[float] = []
+    with BackgroundCheckpointSync(r2_uri, retry_backoff_seconds=0.0) as bg2:
+        def on_ckpt_2(step: int, data_state=None):
+            bg2.wait_idle()
+            store2.save(
+                step=step,
+                loss_scale_state=None,
+                weights_serializer=lambda p: save_weights(model2._portable_state_dict(), p, config=cfg),
+                optimizer_serializer=lambda p: backend.save_optimizer(opt2, p),
+                data_state=data_state,
+            )
+            bg2.submit(pod2_resume)
+
+        loader2 = PackedLoader(train_bin, seq_len=cfg.seq_len, batch_size=2, shuffle=True, seed=9)
+        res2 = train(
+            model2, loader2, tcfg, step2_fn,
+            logger=lambda row: pod2_losses.append(float(row["loss"])) if "loss" in row else None,
+            on_checkpoint=on_ckpt_2,
+            start_step=meta2["step"],
+            start_data_state=meta2["data_state"],
+        )
+
+    assert res2["step"] == 6
+    assert res2["stopped_early"] is False
+    combined_losses = pod1_losses + pod2_losses
+    assert len(combined_losses) == len(ref_losses) == 6
+    np.testing.assert_allclose(combined_losses, ref_losses, rtol=1e-5, atol=1e-6)
+
+    resumed_sd = model2._portable_state_dict()
+    assert set(resumed_sd.keys()) == set(ref_sd.keys())
+    for k in ref_sd:
+        np.testing.assert_allclose(resumed_sd[k], ref_sd[k], rtol=1e-5, atol=1e-5, err_msg=f"mismatch on {k}")
+
+    # 4. Downstream eval streams ONLY live slot (slot-b, step 6) from R2 and runs val_loss.evaluate()
+    verified = verify_remote_checkpoint(r2_uri, expected_keys=ref_sd)
+    assert verified["slot"] == "slot-b"
+    assert verified["step"] == 6
+    assert verified["n_tensors"] == len(ref_sd)
+    assert verified["total_params"] > 0
+
+    eval_cache = tmp_path / "downstream_eval_cache"
+    fetched = fetch_latest_weights(r2_uri, eval_cache)
+    assert fetched["slot"] == "slot-b"
+    assert not (eval_cache / "slot-a").exists()
+    assert not (eval_cache / "slot-b" / "optimizer.bin").exists()
+
+    eval_cfg = load_config_sidecar(fetched["weights_path"])
+    assert eval_cfg is not None
+    eval_model = backend.model_cls(eval_cfg)
+    load_weights(eval_model, fetched["weights_path"])
+    val_loader_eval = PackedLoader(val_bin, seq_len=cfg.seq_len, batch_size=2, shuffle=False, drop_last=False)
+    streamed_eval = evaluate(eval_model, val_loader_eval, to_numpy=backend.to_numpy)
+    assert math.isfinite(streamed_eval["val_loss"])
+    assert math.isfinite(streamed_eval["val_perplexity"])
+    assert streamed_eval["val_loss"] == pytest.approx(ref_eval["val_loss"], rel=1e-5, abs=1e-5)
+
+
+@pytest.mark.parametrize("limit_kind", ["budget_limit", "runtime_limit"])
+def test_budget_and_runtime_limit_teardown_r2_sync_and_resume(tmp_path, limit_kind):
+    """#431: Exceeding budget or runtime ceiling triggers cooperative checkpoint, R2 sync, and clean resume."""
+    pytest.importorskip("fsspec")
+    import shutil
+    from src.data.r2_sync import read_json_if_exists
+
+    tokens = np.arange(400, dtype=np.uint16) % 64
+    bin_path = tmp_path / "train.bin"
+    pack_ids(tokens, bin_path)
+
+    tcfg = TrainConfig(
+        total_steps=6, base_lr=1e-2, warmup_steps=2,
+        lr_schedule="wsd", decay_frac=0.34, decay_shape="cosine",
+        log_every=1, eval_every=100, ckpt_every=10,
+    )
+
+    def make_step(state: dict, clock_ref: list[float] | None = None):
+        def _step(_model, micro, lr):
+            x, y = micro[0]
+            grad = (x.mean() + y.mean()) * 1e-4
+            state["w"] = state["w"] - lr * grad
+            if clock_ref is not None:
+                # Advance 600s (10 min) per step
+                clock_ref[0] += 600.0
+            return {"loss": float(abs(state["w"][0])), "grad_norm": float(abs(grad))}
+        return _step
+
+    # Reference run
+    ref_state = {"w": np.array([1.0, 2.0, 3.0], dtype=np.float32)}
+    train(None, PackedLoader(bin_path, seq_len=8, batch_size=2, shuffle=True, seed=11), tcfg, make_step(ref_state), logger=lambda _: None)
+
+    # Pod 1 hits budget ($1.00 @ $2/hr -> 1800s -> step 3) or runtime (1800s -> step 3)
+    r2_uri = f"file://{tmp_path / f'r2_{limit_kind}'}"
+    hb_uri = f"{r2_uri}/heartbeat.json"
+    pod1_dir = tmp_path / f"pod1_{limit_kind}"
+    pod1_resume = pod1_dir / "resume"
+    store1 = CheckpointStore(str(pod1_resume))
+    part1_state = {"w": np.array([1.0, 2.0, 3.0], dtype=np.float32)}
+    mono = [0.0]
+
+    guard_kwargs: dict = {
+        "heartbeat_path": pod1_dir / "heartbeat.json",
+        "heartbeat_uri": hb_uri,
+        "install_signals": False,
+        "clock": lambda: mono[0],
+        "wall_clock": lambda: 1700000000.0 + mono[0],
+    }
+    if limit_kind == "budget_limit":
+        guard_kwargs.update({"max_budget_usd": 1.0, "hourly_rate_usd": 2.0})
+    else:
+        guard_kwargs.update({"max_runtime_seconds": 1800.0})
+
+    with BackgroundCheckpointSync(r2_uri, retry_backoff_seconds=0.0) as bg1:
+        guard1 = PreemptionGuard(sync_status_fn=bg1.status, **guard_kwargs)
+
+        def on_ckpt_1(step: int, data_state=None):
+            bg1.wait_idle()
+            store1.save(
+                step=step, loss_scale_state=None,
+                weights_serializer=lambda p: save_weights({"w": part1_state["w"]}, p),
+                optimizer_serializer=lambda p: Path(p).write_text("opt"),
+                data_state=data_state,
+            )
+            bg1.submit(pod1_resume)
+
+        res1 = train(
+            None,
+            PackedLoader(bin_path, seq_len=8, batch_size=2, shuffle=True, seed=11),
+            tcfg,
+            make_step(part1_state, clock_ref=mono),
+            logger=lambda _: None,
+            on_checkpoint=on_ckpt_1,
+            stop_guard=guard1,
+        )
+
+    assert res1["stopped_early"] is True
+    assert res1["stop_reason"] == limit_kind
+    assert res1["step"] == 3
+    hb = read_json_if_exists(hb_uri)
+    assert hb is not None
+    assert hb["status"] == "preempted"
+    assert hb["stop_reason"] == limit_kind
+
+    # Wipe local disk and resume on fresh Pod 2
+    shutil.rmtree(pod1_dir)
+    pod2_resume = tmp_path / f"pod2_{limit_kind}" / "resume"
+    assert download_dir_if_exists(r2_uri, pod2_resume)
+    store2 = CheckpointStore(str(pod2_resume))
+    part2_state = {"w": np.zeros(3, dtype=np.float32)}
+    meta = store2.load(
+        weights_deserializer=lambda p: part2_state.__setitem__("w", load_weights_dict(p)["w"]),
+        optimizer_deserializer=lambda p: Path(p).read_text(),
+    )
+    assert meta["step"] == 3
+    res2 = train(
+        None,
+        PackedLoader(bin_path, seq_len=8, batch_size=2, shuffle=True, seed=11),
+        tcfg,
+        make_step(part2_state),
+        logger=lambda _: None,
+        start_step=meta["step"],
+        start_data_state=meta["data_state"],
+    )
+    assert res2["step"] == 6
+    assert res2["stopped_early"] is False
+    assert np.allclose(part2_state["w"], ref_state["w"], atol=1e-7)
+
+
+def test_mid_sync_r2_failure_preserves_previous_latest_slot(tmp_path, monkeypatch):
+    """#431: Exhausted upload failure on slot-b leaves previously committed slot-a LATEST intact on R2."""
+    pytest.importorskip("fsspec")
+    import src.data.r2_sync as r2_sync
+    from src.data.r2_sync import inspect_remote_checkpoint, verify_remote_checkpoint
+
+    cfg = MambaConfig(
+        vocab_size=64, d_model=16, n_layers=1, d_state=4, d_conv=4,
+        expand=2, head_dim=8, chunk_size=8, seq_len=16, precision="fp32",
+    )
+    sd_a = {"embed.weight": np.ones((64, 16), dtype=np.float32)}
+    sd_b = {"embed.weight": np.full((64, 16), 3.0, dtype=np.float32)}
+
+    local_resume = tmp_path / "resume"
+    store = CheckpointStore(str(local_resume))
+    store.save(
+        step=2, loss_scale_state=None,
+        weights_serializer=lambda p: save_weights(sd_a, p, config=cfg),
+        optimizer_serializer=lambda p: Path(p).write_text("opt-a"),
+    )
+
+    remote_uri = f"file://{tmp_path / 'remote_safe'}"
+    with BackgroundCheckpointSync(remote_uri, retry_backoff_seconds=0.0) as bg_ok:
+        bg_ok.submit(local_resume)
+        bg_ok.wait_idle()
+
+    info1 = inspect_remote_checkpoint(remote_uri)
+    assert info1["slot"] == "slot-a"
+    assert info1["step"] == 2
+
+    # Advance local CheckpointStore to slot-b (step 4), then fail every upload of slot-b/weights.safetensors
+    store.save(
+        step=4, loss_scale_state=None,
+        weights_serializer=lambda p: save_weights(sd_b, p, config=cfg),
+        optimizer_serializer=lambda p: Path(p).write_text("opt-b"),
+    )
+    assert store.latest_slot() == "slot-b"
+
+    fs, root = r2_sync._fs_for(remote_uri)
+    orig_put_file = fs.put_file
+
+    def fail_slot_b_weights(lpath, rpath, **kwargs):
+        if str(rpath).endswith("slot-b/weights.safetensors"):
+            raise OSError("persistent R2 503 during slot-b upload")
+        return orig_put_file(lpath, rpath, **kwargs)
+
+    monkeypatch.setattr(fs, "put_file", fail_slot_b_weights)
+    monkeypatch.setattr(r2_sync, "_fs_for", lambda uri: (fs, root))
+
+    bg_fail = BackgroundCheckpointSync(remote_uri, max_retries=2, retry_backoff_seconds=0.0)
+    bg_fail.submit(local_resume)
+    with pytest.raises(OSError, match="persistent R2 503 during slot-b upload"):
+        bg_fail.close(drain=True)
+
+    st = bg_fail.status()
+    assert st["failed_uploads"] == 1
+    assert st["retry_count"] == 2
+
+    # Restore real _fs_for and verify remote LATEST is still intact at slot-a (step 2)
+    monkeypatch.undo()
+    info_after = inspect_remote_checkpoint(remote_uri)
+    assert info_after["slot"] == "slot-a"
+    assert info_after["step"] == 2
+    verified = verify_remote_checkpoint(remote_uri, expected_keys=sd_a)
+    assert verified["slot"] == "slot-a"
+    assert verified["step"] == 2
+
+
+def test_spot_resume_prunes_stale_heartbeat_before_background_sync(tmp_path):
+    """#431: Restoring from an R2 prefix with Pod 1's heartbeat must not clobber Pod 2's live remote heartbeat."""
+    pytest.importorskip("fsspec")
+    from scripts.train_dist import _prune_restored_heartbeat, _resolve_heartbeat_uri
+    from src.data.r2_sync import read_json_if_exists
+
+    r2_uri = f"file://{tmp_path / 'r2_spot_hb'}"
+    default_hb_uri = _resolve_heartbeat_uri(r2_uri, None, False)
+    assert default_hb_uri == f"{r2_uri}/heartbeat.json"
+    assert _resolve_heartbeat_uri(r2_uri, None, True) is None
+    custom_hb_uri = _resolve_heartbeat_uri(r2_uri, f"{r2_uri}/telemetry/custom_hb.json", False)
+    assert custom_hb_uri == f"{r2_uri}/telemetry/custom_hb.json"
+
+    # 1. Pod 1 writes a checkpoint and stale remote heartbeats (both default and custom relative path)
+    pod1_resume = tmp_path / "pod1_resume"
+    store1 = CheckpointStore(str(pod1_resume))
+    store1.save(
+        step=10,
+        loss_scale_state=None,
+        weights_serializer=lambda p: save_weights({"w": np.ones(4, dtype=np.float32)}, p),
+        optimizer_serializer=lambda p: Path(p).write_text("opt-1"),
+    )
+    upload_dir(pod1_resume, r2_uri)
+
+    pod1_guard = PreemptionGuard(
+        heartbeat_path=tmp_path / "pod1_hb.json",
+        heartbeat_uri=default_hb_uri,
+        install_signals=False,
+        wall_clock=lambda: 1700000100.0,
+    )
+    pod1_guard.heartbeat(step=10, tokens_seen=1000, status="preempted")
+
+    pod1_custom_guard = PreemptionGuard(
+        heartbeat_path=tmp_path / "pod1_custom_hb.json",
+        heartbeat_uri=custom_hb_uri,
+        install_signals=False,
+        wall_clock=lambda: 1700000101.0,
+    )
+    pod1_custom_guard.heartbeat(step=10, tokens_seen=1000, status="preempted")
+
+    # 2. Pod 2 restores from r2_uri and prunes restored heartbeat files before training/syncing
+    pod2_resume = tmp_path / "pod2_resume"
+    restored = download_dir_if_exists(r2_uri, pod2_resume)
+    assert restored
+    assert (pod2_resume / "heartbeat.json").is_file()
+    assert (pod2_resume / "telemetry" / "custom_hb.json").is_file()
+
+    _prune_restored_heartbeat(pod2_resume, r2_uri, custom_hb_uri)
+    assert not (pod2_resume / "heartbeat.json").exists()
+    assert not (pod2_resume / "telemetry" / "custom_hb.json").exists()
+
+    # Path traversal outside resume_root must never be unlinked
+    outside_sentinel = tmp_path / "outside.json"
+    outside_sentinel.write_text('{"keep": true}', encoding="utf-8")
+    _prune_restored_heartbeat(pod2_resume, r2_uri, f"{r2_uri}/../outside.json")
+    assert outside_sentinel.is_file()
+
+    # 3. Pod 2 emits live heartbeats and syncs a new checkpoint to r2_uri
+    pod2_guard = PreemptionGuard(
+        heartbeat_path=tmp_path / "pod2_hb.json",
+        heartbeat_uri=default_hb_uri,
+        install_signals=False,
+        wall_clock=lambda: 1700000200.0,
+    )
+    live_default_hb = pod2_guard.heartbeat(step=20, tokens_seen=2000, status="running")
+
+    pod2_custom_guard = PreemptionGuard(
+        heartbeat_path=tmp_path / "pod2_custom_hb.json",
+        heartbeat_uri=custom_hb_uri,
+        install_signals=False,
+        wall_clock=lambda: 1700000201.0,
+    )
+    live_custom_hb = pod2_custom_guard.heartbeat(step=20, tokens_seen=2000, status="running")
+
+    store2 = CheckpointStore(str(pod2_resume))
+    store2.save(
+        step=20,
+        loss_scale_state=None,
+        weights_serializer=lambda p: save_weights({"w": np.full(4, 2.0, dtype=np.float32)}, p),
+        optimizer_serializer=lambda p: Path(p).write_text("opt-2"),
+    )
+    with BackgroundCheckpointSync(r2_uri, retry_backoff_seconds=0.0) as bg2:
+        bg2.submit(pod2_resume)
+        bg2.wait_idle()
+
+    # 4. Remote heartbeats still reflect Pod 2's live payloads (not Pod 1's stale step=10 preempted payload)
+    assert read_json_if_exists(default_hb_uri) == live_default_hb
+    assert read_json_if_exists(custom_hb_uri) == live_custom_hb
+
 

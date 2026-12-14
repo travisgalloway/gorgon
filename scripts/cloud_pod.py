@@ -686,6 +686,7 @@ def watch_pod(
     poll_interval: int = 30,
     once: bool = False,
     dry_run: bool = False,
+    heartbeat_uri: str | None = None,
 ) -> int:
     """Watch a pod and enforce lifecycle limits (max runtime, budget cap, idle timeout).
 
@@ -747,6 +748,35 @@ def watch_pod(
         cost_per_hr = float(cost_per_hr)
 
         now = time.time()
+        if heartbeat_uri:
+            try:
+                if str(REPO_ROOT) not in sys.path:
+                    sys.path.insert(0, str(REPO_ROOT))
+                from src.data.r2_sync import read_json_if_exists
+
+                remote_hb = read_json_if_exists(heartbeat_uri)
+                if isinstance(remote_hb, dict):
+                    raw_ts = remote_hb.get("timestamp")
+                    if (
+                        isinstance(raw_ts, (int, float))
+                        and not isinstance(raw_ts, bool)
+                        and raw_ts == raw_ts  # finite check (NaN != NaN)
+                        and float(raw_ts) != float("inf")
+                        and float(raw_ts) != float("-inf")
+                    ):
+                        remote_ts = float(raw_ts)
+                        baseline_ts = float(
+                            record.get("last_heartbeat") or record.get("started_at") or 0.0
+                        )
+                        if remote_ts > 0.0 and remote_ts > baseline_ts:
+                            tracker.record_heartbeat(pod_id, timestamp=remote_ts)
+                            record = tracker.get_pod(pod_id) or record
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[warn] Failed to read remote heartbeat {heartbeat_uri}: {exc}",
+                    file=sys.stderr,
+                )
+
         is_breached, reason, details = evaluate_limits(record, uptime, cost_per_hr, now=now)
 
         if is_breached and reason:
@@ -876,6 +906,12 @@ def main() -> None:
         action="store_true",
         default=False,
         help="Report breaches without executing stop or terminate",
+    )
+    p_watch.add_argument(
+        "--heartbeat-uri",
+        type=str,
+        default=None,
+        help="Optional remote fsspec/R2 URI for training heartbeat.json ingestion",
     )
 
     # Stop
@@ -1012,6 +1048,7 @@ def main() -> None:
             poll_interval=args.poll_interval,
             once=args.once,
             dry_run=args.dry_run,
+            heartbeat_uri=args.heartbeat_uri,
         )
         sys.exit(code)
 
