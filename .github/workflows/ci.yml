@@ -221,8 +221,22 @@ jobs:
         with:
           path: ~/.quint
           key: quint-apalache-${{ runner.os }}-v1
-      - name: Install Quint
-        run: npm install -g @informalsystems/quint
+      - name: Install Quint & pre-fetch Rust evaluator
+        run: |
+          npm install -g @informalsystems/quint
+          # Quint's Rust evaluator bootstrap calls api.github.com unauthenticated,
+          # which hits shared runner rate limits on cache miss. Pre-fetch the
+          # release tarball directly from github.com into ~/.quint so Quint finds
+          # it locally without touching api.github.com.
+          NPM_ROOT="$(npm root -g)"
+          EVAL_VER="$(node -e "console.log(require(process.argv[1]).QUINT_EVALUATOR_VERSION)" "$NPM_ROOT/@informalsystems/quint/dist/src/rust/binaryManager.js")"
+          EVAL_DIR="$HOME/.quint/rust-evaluator-${EVAL_VER}"
+          if [ ! -x "$EVAL_DIR/quint_evaluator" ]; then
+            mkdir -p "$EVAL_DIR"
+            curl -fsSL "https://github.com/quint-co/quint/releases/download/evaluator/${EVAL_VER}/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz" \
+              | tar -xz -C "$EVAL_DIR"
+            chmod +x "$EVAL_DIR/quint_evaluator"
+          fi
       - name: Quint typecheck, tests, simulation & live ITF trace
         run: |
           quint typecheck harness/specs/stateful_serving.qnt
