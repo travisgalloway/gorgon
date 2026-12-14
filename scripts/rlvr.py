@@ -113,11 +113,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, default=Path("config/poc.yaml"))
+    ap.add_argument("--seq-len", type=int, default=None,
+                    help="optional context length override for --config (e.g. 32768)")
+    ap.add_argument("--rope-base", type=float, default=None,
+                    help="optional RoPE base override for --config (e.g. 1000000.0)")
     ap.add_argument("--backend", choices=("auto", "mlx", "cuda"), default="auto",
                     help="hardware backend (default auto: mlx if available else cuda/torch)")
     ap.add_argument("--init", type=Path, required=True, help="checkpoint weights (SFT base)")
     ap.add_argument("--problems", type=Path, required=True, help="JSONL {prompt, answer}")
-    ap.add_argument("--reward", choices=("math", "exact", "lsp", "tool-schema", "when2call", "sympy", "z3", "rust-static", "cpp-static", "c-static", "swift-static", "kotlin-static", "sql", "data-pipeline", "pipeline", "openapi", "graphql", "protobuf", "clean-architecture", "architecture", "data-contracts", "ts-web", "typescript-web", "react", "python-web", "fastapi", "django", "go-web", "java-web", "spring", "csharp-web", "dotnet", "php-web", "laravel", "ruby-web", "rails", "web-backend", "web", "cloud-infra", "terraform", "docker", "kubernetes", "k8s", "shell", "bash", "html-tailwind", "tailwind", "migration-replay", "migration", "contract-diff", "contract_diff", "execution", "blast-radius"), default="math")
+    ap.add_argument("--reward", choices=("math", "exact", "lsp", "tool-schema", "when2call", "sympy", "z3", "rust-static", "cpp-static", "c-static", "swift-static", "kotlin-static", "sql", "data-pipeline", "pipeline", "openapi", "graphql", "protobuf", "clean-architecture", "architecture", "data-contracts", "ts-web", "typescript-web", "react", "python-web", "fastapi", "django", "go-web", "java-web", "spring", "csharp-web", "dotnet", "php-web", "laravel", "ruby-web", "rails", "web-backend", "web", "cloud-infra", "terraform", "docker", "kubernetes", "k8s", "shell", "bash", "html-tailwind", "tailwind", "migration-replay", "migration", "contract-diff", "contract_diff", "execution", "mutation-exec-lsp", "blast-radius"), default="math")
+    ap.add_argument("--mutation-gamma", type=float, default=0.5,
+                    help="--reward mutation-exec-lsp only: AST mutation kill weight gamma (default 0.5)")
+    ap.add_argument("--mutation-max-mutants", type=int, default=10,
+                    help="--reward mutation-exec-lsp only: max AST mutants per passing sample (default 10)")
+    ap.add_argument("--exec-timeout-s", type=float, default=2.0,
+                    help="--reward mutation-exec-lsp only: per-execution sandbox timeout in seconds (default 2.0)")
+    ap.add_argument("--exec-memory-mb", type=int, default=256,
+                    help="--reward mutation-exec-lsp only: per-execution sandbox memory limit in MB (default 256)")
+    ap.add_argument("--diag-clean-bonus", type=float, default=0.5,
+                    help="--reward mutation-exec-lsp only: bonus for zero diagnostics on passing code (default 0.5)")
+    ap.add_argument("--require-lsp-oracle", action=argparse.BooleanOptionalAction, default=False,
+                    help="--reward mutation-exec-lsp only: fail preflight if TS LSP oracle is unavailable (default off)")
     ap.add_argument("--blast-radius-toolchain", choices=("auto", "tsc", "pyright"), default="auto",
                     help="--reward blast-radius only: compiler toolchain for preflight & diagnostics (default auto)")
     ap.add_argument("--blast-radius-timeout-s", type=float, default=5.0,
@@ -209,6 +225,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ap.error("--use-gspo and --use-sapo are mutually exclusive")
     if not math.isfinite(args.max_kl_threshold) or args.max_kl_threshold <= 0.0:
         ap.error(f"--max-kl-threshold must be finite and > 0, got {args.max_kl_threshold}")
+    if args.seq_len is not None and args.seq_len <= 0:
+        ap.error(f"--seq-len must be a positive integer, got {args.seq_len}")
+    if args.rope_base is not None and (not math.isfinite(args.rope_base) or args.rope_base <= 0.0):
+        ap.error(f"--rope-base must be a finite positive float, got {args.rope_base}")
 
     # Fail fast BEFORE any model load — an --reward lsp run with no toolchain
     # should not pay the checkpoint-load cost only to die on step 0's first reward.
@@ -279,6 +299,56 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         from src.train.verifiers.execution import resolve_execution_toolchain
         if not resolve_execution_toolchain():
             raise SystemExit("no toolchain for --reward execution (python or node required on PATH)")
+    elif args.reward == "mutation-exec-lsp":
+        if not math.isfinite(args.mutation_gamma) or args.mutation_gamma < 0.0:
+            raise SystemExit(
+                f"invalid --mutation-gamma {args.mutation_gamma!r} (must be finite and >= 0)"
+            )
+        if args.mutation_max_mutants < 0:
+            raise SystemExit(
+                f"invalid --mutation-max-mutants {args.mutation_max_mutants!r} (must be >= 0)"
+            )
+        if not math.isfinite(args.exec_timeout_s) or args.exec_timeout_s <= 0.0:
+            raise SystemExit(
+                f"invalid --exec-timeout-s {args.exec_timeout_s!r} (must be finite and > 0)"
+            )
+        if args.exec_memory_mb <= 0:
+            raise SystemExit(
+                f"invalid --exec-memory-mb {args.exec_memory_mb!r} (must be > 0)"
+            )
+        if not math.isfinite(args.diag_clean_bonus) or args.diag_clean_bonus < 0.0:
+            raise SystemExit(
+                f"invalid --diag-clean-bonus {args.diag_clean_bonus!r} (must be finite and >= 0)"
+            )
+        if not math.isfinite(args.lsp_timeout_s) or args.lsp_timeout_s <= 0.0:
+            raise SystemExit(
+                f"invalid --lsp-timeout-s {args.lsp_timeout_s!r} (must be finite and > 0)"
+            )
+        if args.lsp_syntax_penalty is not None and (
+            not math.isfinite(args.lsp_syntax_penalty) or args.lsp_syntax_penalty < 0.0
+        ):
+            raise SystemExit(
+                f"invalid --lsp-syntax-penalty {args.lsp_syntax_penalty!r} (must be finite and >= 0)"
+            )
+        if args.lsp_hallucinated_import_penalty is not None and (
+            not math.isfinite(args.lsp_hallucinated_import_penalty)
+            or args.lsp_hallucinated_import_penalty < 0.0
+        ):
+            raise SystemExit(
+                f"invalid --lsp-hallucinated-import-penalty "
+                f"{args.lsp_hallucinated_import_penalty!r} (must be finite and >= 0)"
+            )
+        from src.train.verifiers.execution import resolve_execution_toolchain
+        if not resolve_execution_toolchain():
+            raise SystemExit(
+                "no toolchain for --reward mutation-exec-lsp (python or node required on PATH)"
+            )
+        if args.require_lsp_oracle:
+            from src.lsp.oracle import resolve_oracle
+            if not resolve_oracle(args.oracle):
+                raise SystemExit(
+                    f"no LSP toolchain for --oracle {args.oracle} while --require-lsp-oracle is set"
+                )
     elif args.reward == "blast-radius":
         if not math.isfinite(args.blast_radius_timeout_s) or args.blast_radius_timeout_s <= 0:
             raise SystemExit(
@@ -309,10 +379,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     from src.serve.generate import enforce_chat_eos_consistency, resolve_eos_ids
     from src.train.moe_balance import attach_balancer, balancer_for_config
     from src.train.checkpoint import check_weight_keys, load_weights_dict
+    from src.train.mvp_rlvr import apply_rlvr_config_overrides
 
     backend = get_backend(args.backend)
     backend.seed(args.seed)
-    cfg = load_config(str(args.config))
+    cfg = apply_rlvr_config_overrides(
+        load_config(str(args.config)),
+        seq_len=args.seq_len,
+        rope_base=args.rope_base,
+    )
     model = backend.model_cls(cfg)
     # #214: MLX's load is silently lenient (missing key -> stays at random init, wrong
     # shape -> silently rebound), so check explicitly before loading. Load the
@@ -561,6 +636,31 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raw_verifier = SandboxedCodeVerifier(fail_fast=args.fail_fast)
             stack.enter_context(raw_verifier)
             reward_fn = None
+        elif args.reward == "mutation-exec-lsp":
+            from src.train.verifiers.execution import MutationExecutionLspVerifier
+            raw_verifier = MutationExecutionLspVerifier(
+                oracle_kind=args.oracle,
+                oracle_timeout_s=args.lsp_timeout_s,
+                require_lsp_oracle=args.require_lsp_oracle,
+                timeout_s=args.exec_timeout_s,
+                memory_limit_mb=args.exec_memory_mb,
+                gamma=args.mutation_gamma,
+                max_mutants=args.mutation_max_mutants,
+                diag_clean_bonus=args.diag_clean_bonus,
+                syntax_penalty=(
+                    args.lsp_syntax_penalty if args.lsp_syntax_penalty is not None else 0.50
+                ),
+                hallucinated_import_penalty=(
+                    args.lsp_hallucinated_import_penalty
+                    if args.lsp_hallucinated_import_penalty is not None
+                    else 0.45
+                ),
+                hatches=args.lsp_hatches,
+                ignore_module_resolution=args.lsp_ignore_module_resolution,
+                fail_fast=args.fail_fast,
+            )
+            stack.enter_context(raw_verifier)
+            reward_fn = None
         elif args.reward == "blast-radius":
             from src.train.verifiers.repository_context import BlastRadiusVerifier
             raw_verifier = BlastRadiusVerifier(
@@ -684,6 +784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 extra_kwargs["language"] = prob["language"]
             if "runner" in prob:
                 extra_kwargs["runner"] = prob["runner"]
+            if "allowed_imports" in prob:
+                extra_kwargs["allowed_imports"] = prob["allowed_imports"]
             if "repo" in prob:
                 extra_kwargs["repo"] = prob["repo"]
             if "mutated_file" in prob:
@@ -831,6 +933,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                                     f"syntax_err {t.get('n_syntax_errors', 0)}  "
                                     f"hallucinated_imports {t.get('n_hallucinated_imports', 0)}  "
                                     f"symbol_err {t.get('n_symbol_errors', 0)}")
+                        if "mutant_kill_rate" in t:
+                            line += (f"  pass_rate {t.get('pass_rate', 0.0):.3f}  "
+                                    f"mut_kill {t.get('mutant_kill_rate', 0.0):.3f}  "
+                                    f"mut_score {t.get('mean_mutation_score', 0.0):.3f}")
                         if "n_abstain_success" in t:
                             line += (f"  frac_abstain {t.get('n_abstain_success', 0) / n:.3f}  "
                                     f"frac_spurious {t.get('n_spurious_calls', 0) / n:.3f}")

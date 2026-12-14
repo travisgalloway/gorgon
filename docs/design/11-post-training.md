@@ -204,6 +204,22 @@ Deterministic static analysis and in-memory relational replay verifiers grade da
 - **API Contract Breaking-Change Detection**: Detects breaking changes across OpenAPI specs (v3.0/v3.1) and Protobuf schemas (`proto2`/`proto3`). Forbids endpoint, method, and field removals, tag and type mutations, and tightening parameter requirements or nullability, while scoring non-breaking additive extensions.
 - **Telemetry and Unified Evaluators**: Provides `MigrationReplayVerifier` and `ContractDiffVerifier` in `src/train/verifiers/schema_evolution.py`, wires `--reward migration` and `--reward contract-diff` into `scripts/rlvr.py`, and records benchmark evaluations via `evaluate_schema_evolution` in `src/eval/code_suite.py`.
 
+### MVP Large-Scale RLVR with Mutation Testing & Execution Verifier Reward (#434)
+
+Large-scale RLVR post-training on the MVP ~4.84B paired `[Mixer + MoE]` backbone (`config/code-large-v2.yaml`, initialized from the 32k dual-mode SFT checkpoint `#433`) fuses three verifiable reward signals into `MutationExecutionLspVerifier` (`src/train/verifiers/execution.py`) and wires them into the single cross-backend GRPO/GSPO/SAPO/R3 driver (`scripts/rlvr.py --reward mutation-exec-lsp`):
+
+1. **Anti-Hacking & Degeneracy Short-Circuit**: Escape hatches (TypeScript `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `as any`, `as unknown as`, `non_null_assertion`, `empty_body`, `throw_not_implemented`, `declare_stub`; Python `# type: ignore`, `# noqa`, `pytest.skip`/`pytest.xfail`/`pytest.exit`/`SkipTest`, `os._exit`/`sys.exit`/`raise SystemExit`, pytest monkeypatching, and empty/stub function bodies) and degenerate completions immediately return `hack_reward = -1.0` strictly below `diag_floor = -0.5` without invoking the sandbox or mutation engine.
+2. **Binary Unit-Test Execution & Fail-Fast AST Mutation Scoring**: `SandboxedCodeVerifier` (`#361`, `pytest` / `node:test`, 256 MB memory limit, 2s timeout, restricted syscalls) computes `r_pass_binary in {0.0, 1.0}`. Only passing completions (`r_pass_binary == 1.0`) run `MutationEngine` (`InvertConditionals`, `AlterArithmetic`, `ModifyBoundaryConstants`), yielding `r_exec_mut = r_pass_binary * (1.0 + gamma * r_mutation)`.
+3. **Diagnostic Compliance (`r_diag`)**: TypeScript completions run the TS LSP oracle (`ignore_module_resolution=False`) with `classify_ts_diagnostic()`; Python completions run deterministic `ast.parse` + stdlib/allowed-import grounding (`analyze_python_static_diagnostics`). Passing diagnostic-clean solutions earn `+diag_clean_bonus` (`+0.5`), while syntax errors and hallucinated imports incur explicit deductions clamped at `diag_floor = -0.5`.
+
+The portable orchestrator (`src/train/mvp_rlvr.py`, registered in `tests/test_import_guard.py::PORTABLE_MODULES`) and CLI (`scripts/mvp_rlvr.py`: `plan`, `build-prompts`, `verify --strict`) validate KL-regularized launch plans (`beta > 0`, `--track-kl`, `--max-kl-threshold`, optional `--seq-len`/`--rope-base` overrides) and gate SFT baseline vs. RLVR checkpoints on a clean-license 12-task independent coding battery (`>= 5` assertions per task) enforcing statistically significant functional `pass@1` lift (`p < alpha`), AST mutation score non-regression, zero syntax errors, zero hallucinated imports, finite bounded KL, and zero reward hacking.
+
+```bash
+.venv/bin/python scripts/mvp_rlvr.py plan --config config/code-large-v2.yaml
+.venv/bin/python scripts/mvp_rlvr.py build-prompts --out data/shared/rlvr/mvp_coding_train.jsonl
+.venv/bin/python scripts/mvp_rlvr.py verify --stub-model --byte-fallback --strict
+```
+
 
 ## Tool use (#102, optional)
 

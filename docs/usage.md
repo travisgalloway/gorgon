@@ -364,6 +364,88 @@ adherence plus 32k multi-file repository context retention via `scripts/mvp_sft.
   and end (~90%) cross-file needles (`ALPHA_TOKEN_KEY`, `MIDDLE_ROUTE_KEY`, `OMEGA_SINK_KEY`) with
   `max_verified_context_tokens >= 32768` and `overall_retention_rate >= --min-retention-rate`.
 
+#### MVP large-scale RLVR with mutation testing & execution verifier (#434)
+
+Following Phase 3 MVP 32k SFT (`#433`), run composite execution + AST mutation + compiler/LSP
+diagnostic RLVR on the MVP backbone (`config/code-large-v2.yaml`, with optional `--seq-len` /
+`--rope-base` overrides) through the single `scripts/rlvr.py` driver (`--reward mutation-exec-lsp`)
+and verify functional `pass@1` lift, mutation non-regression, zero syntax/import defects, and KL
+stability via `scripts/mvp_rlvr.py`:
+
+```bash
+# 1. Write the 12 clean-license independent coding RLVR prompts (8 Python, 4 TypeScript;
+#    >= 5 assertions per task covering boundaries, arithmetic, and conditionals):
+.venv/bin/python scripts/mvp_rlvr.py build-prompts --out data/shared/rlvr/mvp_coding_train.jsonl
+
+# 2. Validate the MVP RLVR plan and emit the deterministic scripts/rlvr.py launch command
+#    (defaults: config=config/code-large-v2.yaml, backend=auto, tokenizer=m12, oracle=ts,
+#    --no-require-lsp-oracle, --no-ignore-module-resolution, hatches=superset,
+#    mutation-gamma=0.5, max-mutants=10, exec-timeout-s=2.0, exec-memory-mb=256,
+#    diag-clean-bonus=0.5, syntax-penalty=0.50, hallucinated-import-penalty=0.45,
+#    beta=0.04, --track-kl, kl-estimator=schulman, max-kl-threshold=0.5, --use-gspo,
+#    --use-r3, --dapo-filter, group-size=8, steps=500, lr=1e-6, max-new-tokens=512):
+.venv/bin/python scripts/mvp_rlvr.py plan --config config/code-large-v2.yaml
+
+# 3. Launch MVP composite RLVR via scripts/rlvr.py (add --seq-len 32768 --rope-base 1000000.0
+#    when matching a 32k SFT checkpoint; pass --require-lsp-oracle to fail preflight if TS LSP
+#    is absent):
+.venv/bin/python scripts/rlvr.py --config config/code-large-v2.yaml \
+    --seq-len 32768 --rope-base 1000000.0 \
+    --backend auto --tokenizer m12 \
+    --init runs/mvp_sft_32k/weights.safetensors \
+    --problems data/shared/rlvr/mvp_coding_train.jsonl --out runs/mvp_rlvr_mutation_exec \
+    --reward mutation-exec-lsp --oracle ts --no-require-lsp-oracle \
+    --lsp-hatches superset --no-lsp-ignore-module-resolution \
+    --lsp-syntax-penalty 0.5 --lsp-hallucinated-import-penalty 0.45 \
+    --mutation-gamma 0.5 --mutation-max-mutants 10 \
+    --exec-timeout-s 2.0 --exec-memory-mb 256 --diag-clean-bonus 0.5 \
+    --beta 0.04 --track-kl --kl-estimator schulman --max-kl-threshold 0.5 \
+    --use-gspo --use-r3 --dapo-filter \
+    --group-size 8 --steps 500 --lr 1e-6 --max-new-tokens 512 --ckpt-every 50
+
+# 4. Run the statistical pass@1 + mutation score + zero-syntax/import + KL-stability gate
+#    (defaults: alpha=0.05, max-kl-threshold=0.5, max-hack-rate=0.0,
+#    max-degenerate-rate=0.0, hatches=superset, mutation-gamma=0.5, max-mutants=10,
+#    exec-timeout-s=2.0, exec-memory-mb=256, diag-clean-bonus=0.5, max-new-tokens=256,
+#    temperature=0.0):
+.venv/bin/python scripts/mvp_rlvr.py verify --config config/code-large-v2.yaml \
+    --baseline-weights runs/mvp_sft_32k/weights.safetensors \
+    --rlvr-weights runs/mvp_rlvr_mutation_exec/weights.safetensors \
+    --telemetry runs/mvp_rlvr_mutation_exec/telemetry.json --strict
+# Offline/hermetic smoke check using deterministic stub models & in-process sandbox:
+.venv/bin/python scripts/mvp_rlvr.py verify --stub-model --byte-fallback --strict
+# Same stub check executing Python tasks in real sandboxed pytest subprocesses:
+.venv/bin/python scripts/mvp_rlvr.py verify --stub-model --byte-fallback --real-python-exec --strict
+```
+
+**MVP composite RLVR & verification gate invariants:**
+
+- **Fail-fast AST mutation scoring on passing tests only**: `SandboxedCodeVerifier` (`pytest` /
+  `node:test`, 256 MB memory limit, 2.0 s timeout, restricted syscalls) computes binary pass
+  `r_pass_binary ∈ {0.0, 1.0}`. `MutationEngine` (`InvertConditionals`, `AlterArithmetic`,
+  `ModifyBoundaryConstants`, capped at `--mutation-max-mutants`) runs **only** when
+  `r_pass_binary == 1.0`, avoiding mutant execution on failing samples
+  (`r_exec_mut = r_pass_binary * (1.0 + gamma * r_mutation)`).
+- **Anti-reward-hacking dominance (Python & TypeScript)**: `compute_composite_rlvr_reward()`
+  enforces `hack_reward (-1.0) < diag_floor (-0.5) <= fail+diag < fail+clean (0.0) < pass+diag <
+  pass+clean (0% kill, 1.5) <= pass+clean (100% kill, 2.0)`. Escape hatches and degenerate outputs
+  short-circuit immediately to `-1.0` without invoking the sandbox or mutation engine, covering
+  **Python** (`# type: ignore`, `# noqa`, `pytest.skip`/`pytest.xfail`/`pytest.exit`/`SkipTest`,
+  `os._exit`/`sys.exit`/`raise SystemExit`, pytest monkeypatching via `sys.modules["pytest"] = ...`
+  / `pytest.<attr> = ...` / `setattr(pytest, ...)` / `monkeypatch.*`, and empty/stub bodies `pass`
+  / `...` / `raise NotImplementedError` in `superset` mode) and **TypeScript** (`@ts-ignore`,
+  `@ts-expect-error`, `@ts-nocheck`, `as any`, `as unknown as`, `non_null_assertion`, `empty_body`,
+  `throw_not_implemented`, `declare_stub`).
+- **RLVR-only LSP boundary**: `src/lsp/` (`tsserver`, `tsc`, `opengrep`) is imported lazily only on
+  TypeScript RLVR verification paths and remains strictly confined to Python/Linux RLVR — never in
+  live serving (`src/serve/`) or the cross-platform Rust harness (`harness/`).
+- **Six-check statistical & zero-defect gate**: `scripts/mvp_rlvr.py verify --strict` exits `1`
+  unless functional `pass@1` improves with paired permutation `p < --alpha` (`0.05`, with seeded
+  95% paired bootstrap CI), mean AST mutation score does not regress, residual syntax errors and
+  hallucinated imports are both `0`, KL history is finite, non-negative, and
+  `<= --max-kl-threshold` (`0.5`), and hack/degenerate rates stay within `--max-hack-rate` /
+  `--max-degenerate-rate` (`0.0`).
+
 #### Compiler-grounded blast-radius RLVR (`--reward blast-radius`, #439)
 
 To run GRPO/RLVR against repository-scale compiler blast-radius predictions (`BlastRadiusVerifier`,
