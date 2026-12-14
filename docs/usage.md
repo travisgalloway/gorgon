@@ -216,14 +216,29 @@ CLIs:
 # 3. Verify or stream only the live slot's portable weights from R2 for downstream eval:
 .venv/bin/python -m src.data.r2_sync verify-ckpt s3://gorgon-training/ckpt/mvp/
 .venv/bin/python -m src.data.r2_sync fetch-weights s3://gorgon-training/ckpt/mvp/ runs/eval-ckpt
+
+# 4. Plan the final 20% cosine WSD decay phase, verify completion, and consolidate to R2 (#432):
+.venv/bin/python scripts/mvp_pretrain.py decay-plan \
+    --config config/code-large-v2.yaml --template 4x-a100-sxm4 --ep-size 4 \
+    --total-tokens 60000000000 --resume-dir runs/mvp-pretrain/resume \
+    --baseline-out runs/mvp-baseline --publish-uri s3://gorgon-training/baselines/mvp/
+.venv/bin/python scripts/mvp_pretrain.py verify-completion runs/mvp-pretrain/metrics.jsonl --strict
+.venv/bin/python scripts/consolidate_checkpoint.py \
+    --source runs/mvp-pretrain/resume --out runs/mvp-baseline \
+    --metrics runs/mvp-pretrain/metrics.jsonl --require-completion \
+    --verify-backends auto --publish-uri s3://gorgon-training/baselines/mvp/
 ```
 
 See [`infrastructure.md`](infrastructure.md#mvp-50b70b-multi-gpu-pretraining-orchestration-430)
 for full multi-GPU RunPod provisioning (`scripts/cloud_pod.py`), `--stream-r2-shards`
-(`scripts/train_dist.py`), flag details, and exit codes, and
+(`scripts/train_dist.py`), flag details, and exit codes;
 [`infrastructure.md`](infrastructure.md#durable-r2-checkpoint-sync-and-preemption-recovery-431)
 for durable Slot-A/Slot-B R2 checkpoint sync, spot preemption / budget / runtime guards, remote R2
-heartbeat watching (`scripts/cloud_pod.py watch --heartbeat-uri`), and eval weight streaming.
+heartbeat watching (`scripts/cloud_pod.py watch --heartbeat-uri`), and eval weight streaming; and
+[`infrastructure.md`](infrastructure.md#mvp-wsd-cosine-decay-completion-and-weight-consolidation-432)
+for final 20% cosine WSD decay planning (`decay-plan`), completion verification
+(`verify-completion`), portable/Swift MLX conformance, `dcp_meta.json` provenance, and
+manifest-last R2 baseline publication (`consolidate_checkpoint.py`).
 
 ---
 

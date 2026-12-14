@@ -10,13 +10,19 @@ import yaml
 
 from scripts.mvp_pretrain import main as cli_main
 from src.train.mvp_pretrain import (
+    CompletionThresholds,
     MVPPretrainPlan,
     MonitorThresholds,
     build_cloud_pod_command,
+    build_consolidate_command,
+    build_decay_torchrun_command,
     build_torchrun_command,
+    evaluate_completion_file,
+    evaluate_completion_log,
     evaluate_metrics_file,
     evaluate_metrics_log,
     project_run_metrics,
+    validate_decay_plan,
     validate_plan,
 )
 
@@ -528,3 +534,465 @@ def test_default_mvp_plan_r2_ckpt_sync_cadence_and_runtime_limit_wiring(
     with mock.patch.object(sys, "argv", tiny_cmd[3:]):
         tiny_args = train_dist_parse()
     assert tiny_args.max_runtime_seconds == pytest.approx(1.0)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. WSD 20% cosine decay orchestration & 50B-70B completion verification (#432)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _completed_60b_wsd_records(
+    *,
+    total_tokens: int = 60_000_000_000,
+    total_steps: int = 100,
+    base_lr: float = 3e-4,
+    min_lr_ratio: float = 0.1,
+    decay_frac: float = 0.2,
+    include_val_ppl: bool = True,
+) -> list[dict]:
+    from src.train.schedule import WSDSchedule
+
+    decay_steps = max(1, round(total_steps * decay_frac))
+    sched = WSDSchedule(
+        base_lr=base_lr,
+        warmup_steps=10,
+        total_steps=total_steps,
+        decay_steps=decay_steps,
+        min_lr_ratio=min_lr_ratio,
+        decay_shape="cosine",
+    )
+    rows: list[dict] = []
+    for step in range(0, total_steps + 1, 5):
+        frac = step / total_steps
+        row: dict = {
+            "step": step,
+            "tokens": int(round(total_tokens * frac)),
+            "lr": sched.lr_at(step),
+            "tokens_per_sec": 300_000.0,
+            "val_loss": 2.40 - 0.65 * frac,
+            "val_bpb": 1.15 - 0.30 * frac,
+            "grad_norm": 1.1 + 0.1 * (step % 2),
+            "moe_max_vio": 0.08,
+            "moe_first_layer_max_vio": 0.10,
+            "moe_util_var": 0.02,
+        }
+        if include_val_ppl:
+            row["val_perplexity"] = round(float(2.718281828459045 ** row["val_loss"]), 4)
+        rows.append(row)
+    return rows
+
+
+def test_decay_plan_command_generation_and_validation() -> None:
+    """#432: Decay-phase torchrun + consolidation commands enforce WSD cosine invariants and parse cleanly."""
+    import sys
+    from unittest import mock
+    from scripts.consolidate_checkpoint import _parse_args as consolidate_parse
+    from scripts.train_dist import _parse_args as train_dist_parse
+
+    plan = MVPPretrainPlan(
+        config_path=PROD_CONFIG,
+        hardware_template="4x-a100-sxm4",
+        ep_size=4,
+        total_tokens=60_000_000_000,
+        out_dir="runs/mvp-60b",
+        r2_ckpt_uri="s3://gorgon-training/ckpt/mvp/",
+        lr_schedule="wsd",
+        decay_frac=0.2,
+        decay_shape="cosine",
+        freeze_router_bias_at_decay=True,
+    )
+    validated = validate_plan(plan)
+    validate_decay_plan(validated)
+
+    decay_resume_cmd = build_decay_torchrun_command(validated, resume_dir="runs/mvp-60b/resume")
+    assert "--lr-schedule" in decay_resume_cmd and decay_resume_cmd[decay_resume_cmd.index("--lr-schedule") + 1] == "wsd"
+    assert "--decay-frac" in decay_resume_cmd and decay_resume_cmd[decay_resume_cmd.index("--decay-frac") + 1] == "0.2"
+    assert "--decay-shape" in decay_resume_cmd and decay_resume_cmd[decay_resume_cmd.index("--decay-shape") + 1] == "cosine"
+    assert "--freeze-router-bias-at-decay" in decay_resume_cmd
+    assert "--resume" in decay_resume_cmd and decay_resume_cmd[decay_resume_cmd.index("--resume") + 1] == "runs/mvp-60b/resume"
+    assert "--r2-ckpt-uri" in decay_resume_cmd
+
+    with mock.patch.object(sys, "argv", decay_resume_cmd[3:]):
+        dist_args = train_dist_parse()
+    assert dist_args.lr_schedule == "wsd"
+    assert dist_args.decay_shape == "cosine"
+    assert dist_args.decay_frac == pytest.approx(0.2)
+    assert dist_args.freeze_router_bias_at_decay is True
+    assert str(dist_args.resume) == "runs/mvp-60b/resume"
+
+    # Branching via --init instead of --resume
+    decay_init_cmd = build_decay_torchrun_command(validated, init_weights="runs/stable/weights.safetensors")
+    assert "--init" in decay_init_cmd and "--resume" not in decay_init_cmd
+
+    # Mutually exclusive resume_dir + init_weights rejected
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        build_decay_torchrun_command(validated, resume_dir="runs/r", init_weights="runs/w.safetensors")
+
+    # Paired post-decay consolidation command parses cleanly through scripts/consolidate_checkpoint.py
+    cons_cmd = build_consolidate_command(
+        validated,
+        baseline_out="runs/mvp-baseline",
+        publish_uri="s3://gorgon-training/baselines/mvp/",
+        max_val_perplexity=8.0,
+        max_val_bpb=0.95,
+    )
+    assert cons_cmd[:2] == ["python", "scripts/consolidate_checkpoint.py"]
+    assert "--require-completion" in cons_cmd
+    c_args = consolidate_parse(cons_cmd[2:])
+    assert c_args.source == "runs/mvp-60b/resume"
+    assert str(c_args.out) == "runs/mvp-baseline"
+    assert str(c_args.metrics) == "runs/mvp-60b/metrics.jsonl"
+    assert c_args.require_completion is True
+    assert c_args.min_tokens == 60_000_000_000
+    assert c_args.publish_uri == "s3://gorgon-training/baselines/mvp/"
+    assert c_args.max_val_ppl == pytest.approx(8.0)
+    assert c_args.max_val_bpb == pytest.approx(0.95)
+
+    # Non-WSD, non-cosine, zero decay_frac, and unfrozen router bias fail fast
+    bad_sched = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, lr_schedule="cosine"))
+    with pytest.raises(ValueError, match="lr_schedule='wsd'"):
+        validate_decay_plan(bad_sched)
+
+    bad_shape = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, decay_shape="sqrt"))
+    with pytest.raises(ValueError, match="decay_shape='cosine'"):
+        validate_decay_plan(bad_shape)
+
+    bad_frac = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, decay_frac=0.0))
+    with pytest.raises(ValueError, match="decay_frac"):
+        validate_decay_plan(bad_frac)
+
+    bad_freeze = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, freeze_router_bias_at_decay=False))
+    with pytest.raises(ValueError, match="freeze_router_bias_at_decay"):
+        validate_decay_plan(bad_freeze)
+
+
+def test_completion_verification_passes_on_60b_wsd_cosine_trace() -> None:
+    """#432: Completed 60B WSD cosine trace passes token budget, LR floor, val perplexity/BPB, and stability."""
+    rows = _completed_60b_wsd_records(total_tokens=60_000_000_000)
+    report = evaluate_completion_log(
+        rows,
+        thresholds=CompletionThresholds(
+            min_tokens=50_000_000_000,
+            max_tokens=70_000_000_000,
+            max_val_perplexity=8.0,
+            max_val_bpb=0.95,
+        ),
+    )
+    assert report.passed is True
+    assert report.failures == []
+    assert report.tokens_completed == 60_000_000_000
+    assert report.final_step == 100
+    assert report.peak_lr == pytest.approx(3e-4)
+    assert report.final_lr == pytest.approx(3e-5)
+    assert report.wsd_decay_verified is True
+    assert report.final_val_perplexity is not None and report.final_val_perplexity <= 8.0
+    assert report.final_val_bpb is not None and report.final_val_bpb <= 0.95
+
+    # Also derives val_perplexity from val_loss when val_perplexity key is absent
+    rows_loss_only = _completed_60b_wsd_records(include_val_ppl=False)
+    rep_loss = evaluate_completion_log(
+        rows_loss_only,
+        thresholds=CompletionThresholds(max_val_perplexity=8.0, max_val_bpb=0.95),
+    )
+    assert rep_loss.passed is True
+    assert rep_loss.final_val_perplexity == pytest.approx(report.final_val_perplexity, rel=1e-3)
+
+
+def test_completion_verification_rejects_incomplete_undecayed_or_regressed_traces() -> None:
+    """#432: Under-budget tokens, un-decayed/rebounding LR, missed perplexity/BPB ceiling, or NaN fail."""
+    # 1. Incomplete token budget (40B < 50B)
+    short_rows = _completed_60b_wsd_records(total_tokens=40_000_000_000)
+    rep_short = evaluate_completion_log(short_rows)
+    assert rep_short.passed is False
+    assert any("token_budget" in f for f in rep_short.failures)
+
+    # 2. Un-decayed LR (stays flat at peak 3e-4 through step 100)
+    flat_lr_rows = _completed_60b_wsd_records()
+    for r in flat_lr_rows:
+        r["lr"] = 3e-4
+    rep_flat = evaluate_completion_log(flat_lr_rows)
+    assert rep_flat.passed is False
+    assert rep_flat.wsd_decay_verified is False
+    assert any("wsd_decay" in f for f in rep_flat.failures)
+
+    # 3. Non-monotonic LR bump inside decay window
+    bump_rows = _completed_60b_wsd_records()
+    bump_rows[-2]["lr"] = 2.9e-4  # step 95 jumps back up above step 90
+    rep_bump = evaluate_completion_log(bump_rows)
+    assert rep_bump.passed is False
+    assert rep_bump.wsd_decay_verified is False
+    assert any("non-monotonic" in f for f in rep_bump.failures)
+
+    # 4. Missed validation perplexity & BPB ceilings
+    high_val_rows = _completed_60b_wsd_records()
+    rep_ceil = evaluate_completion_log(
+        high_val_rows,
+        thresholds=CompletionThresholds(max_val_perplexity=3.0, max_val_bpb=0.5),
+    )
+    assert rep_ceil.passed is False
+    assert any("val_perplexity" in f for f in rep_ceil.failures)
+    assert any("val_bpb" in f for f in rep_ceil.failures)
+
+    # 5. Non-finite val_bpb fails even without explicit ceiling
+    nan_rows = _completed_60b_wsd_records()
+    nan_rows[-1]["val_bpb"] = float("nan")
+    rep_nan = evaluate_completion_log(nan_rows)
+    assert rep_nan.passed is False
+    assert any("non-finite val_bpb" in f for f in rep_nan.failures)
+
+
+def test_cli_decay_plan_and_verify_completion_subcommands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#432: CLI `decay-plan` and `verify-completion` emit JSON and enforce strict exit codes."""
+    rc_plan = cli_main(
+        [
+            "decay-plan",
+            "--config",
+            PROD_CONFIG,
+            "--template",
+            "4x-a100-sxm4",
+            "--ep-size",
+            "4",
+            "--total-tokens",
+            "60000000000",
+            "--resume-dir",
+            "runs/mvp-pretrain/resume",
+            "--baseline-out",
+            "runs/mvp-baseline",
+            "--publish-uri",
+            "s3://gorgon-training/baselines/mvp/",
+            "--json",
+        ]
+    )
+    assert rc_plan == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "--decay-shape cosine" in payload["decay_torchrun_command"]
+    assert "--freeze-router-bias-at-decay" in payload["decay_torchrun_command"]
+    assert "--resume runs/mvp-pretrain/resume" in payload["decay_torchrun_command"]
+    assert "--require-completion" in payload["consolidate_command"]
+
+    # Non-cosine decay-plan exits with code 2
+    rc_bad_plan = cli_main(["decay-plan", "--config", PROD_CONFIG, "--decay-shape", "sqrt"])
+    assert rc_bad_plan == 2
+    assert "Decay plan validation error:" in capsys.readouterr().err
+
+    # Passing completion file exits 0 under --strict
+    ok_file = tmp_path / "completed_60b.jsonl"
+    ok_file.write_text(
+        "\n".join(json.dumps(r) for r in _completed_60b_wsd_records()) + "\n",
+        encoding="utf-8",
+    )
+    rc_ok = cli_main(
+        ["verify-completion", str(ok_file), "--max-val-ppl", "8.0", "--max-val-bpb", "0.95", "--strict", "--json"]
+    )
+    assert rc_ok == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["passed"] is True
+    assert ok_out["wsd_decay_verified"] is True
+    assert evaluate_completion_file(ok_file).passed is True
+
+    # Failing completion file exits 1 under --strict
+    short_file = tmp_path / "incomplete_30b.jsonl"
+    short_file.write_text(
+        "\n".join(json.dumps(r) for r in _completed_60b_wsd_records(total_tokens=30_000_000_000)) + "\n",
+        encoding="utf-8",
+    )
+    rc_fail = cli_main(["verify-completion", str(short_file), "--strict", "--json"])
+    assert rc_fail == 1
+    fail_out = json.loads(capsys.readouterr().out)
+    assert fail_out["passed"] is False
+    assert fail_out["failures"]
+
+    # Missing file exits 2
+    rc_missing = cli_main(["verify-completion", str(tmp_path / "missing.jsonl"), "--strict"])
+    assert rc_missing == 2
+    assert "Completion verification error:" in capsys.readouterr().err
+
+
+def test_decay_plan_adversarial_bounds_and_parser_parity() -> None:
+    """#432: Adversarial decay_frac bounds, --init parser parity, and consolidate command validation."""
+    import sys
+    from dataclasses import replace
+    from unittest import mock
+    from scripts.consolidate_checkpoint import _parse_args as consolidate_parse
+    from scripts.train_dist import _parse_args as train_dist_parse
+
+    base_validated = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=60_000_000_000))
+
+    # decay_frac boundary & non-finite rejections (0, negative, >0.5, NaN, Inf)
+    for bad_frac in (0.0, -0.1, 0.5001, 0.8, float("nan"), float("inf"), float("-inf")):
+        mut_plan = replace(base_validated.plan, decay_frac=bad_frac)
+        mut_val = replace(base_validated, plan=mut_plan)
+        with pytest.raises(ValueError, match="decay_frac"):
+            validate_decay_plan(mut_val)
+
+    # Exact upper boundary 0.5 passes
+    val_half = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, decay_frac=0.5))
+    validate_decay_plan(val_half)
+
+    # --init branch parses cleanly through scripts/train_dist.py::_parse_args
+    init_cmd = build_decay_torchrun_command(base_validated, init_weights="runs/stable/weights.safetensors")
+    with mock.patch.object(sys, "argv", init_cmd[3:]):
+        init_args = train_dist_parse()
+    assert str(init_args.init) == "runs/stable/weights.safetensors"
+    assert init_args.resume is None
+
+    # build_consolidate_command rejects bad args and emits --max-tokens for >70B override
+    with pytest.raises(ValueError, match="baseline_out"):
+        build_consolidate_command(base_validated, baseline_out="   ")
+    for bad_val in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_val_perplexity"):
+            build_consolidate_command(base_validated, baseline_out="runs/out", max_val_perplexity=bad_val)
+        with pytest.raises(ValueError, match="max_val_bpb"):
+            build_consolidate_command(base_validated, baseline_out="runs/out", max_val_bpb=bad_val)
+
+    big_val = validate_plan(
+        MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=80_000_000_000, allow_non_mvp_budget=True)
+    )
+    big_cmd = build_consolidate_command(big_val, baseline_out="runs/big-baseline")
+    big_args = consolidate_parse(big_cmd[2:])
+    assert big_args.min_tokens == 80_000_000_000
+    assert big_args.max_tokens == 80_000_000_000
+    assert "--decay-frac" not in big_cmd
+    assert big_args.decay_frac == pytest.approx(0.2)
+
+    # Non-default decay_frac is forwarded to scripts/consolidate_checkpoint.py
+    custom_decay_val = validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, decay_frac=0.3))
+    custom_decay_cmd = build_consolidate_command(custom_decay_val, baseline_out="runs/decay30-baseline")
+    assert "--decay-frac" in custom_decay_cmd
+    custom_decay_args = consolidate_parse(custom_decay_cmd[2:])
+    assert custom_decay_args.decay_frac == pytest.approx(0.3)
+
+
+def test_completion_verification_adversarial_edge_cases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#432: OverflowError in exp(val_loss), decay-phase val regression, NaN threshold bypasses, and CLI exit codes."""
+    # 1. Exact 50B / 70B token boundaries pass; +/-1 token fails
+    assert evaluate_completion_log(_completed_60b_wsd_records(total_tokens=50_000_000_000)).passed is True
+    assert evaluate_completion_log(_completed_60b_wsd_records(total_tokens=70_000_000_000)).passed is True
+    assert evaluate_completion_log(_completed_60b_wsd_records(total_tokens=49_999_999_999)).passed is False
+    rep_over = evaluate_completion_log(_completed_60b_wsd_records(total_tokens=70_000_000_001))
+    assert rep_over.passed is False
+    assert any("token_budget" in f for f in rep_over.failures)
+
+    # 2. val_loss overflow (exp(1000) -> OverflowError) handled cleanly as non-finite failure
+    overflow_rows = _completed_60b_wsd_records(include_val_ppl=False)
+    overflow_rows[-1]["val_loss"] = 1000.0
+    rep_ovf = evaluate_completion_log(overflow_rows)
+    assert rep_ovf.passed is False
+    assert any("val_perplexity" in f for f in rep_ovf.failures)
+
+    # 3. Missing val_perplexity/val_loss/val_bpb fails when ceilings are configured
+    no_val_rows = _completed_60b_wsd_records()
+    for r in no_val_rows:
+        r.pop("val_perplexity", None)
+        r.pop("val_loss", None)
+        r.pop("val_bpb", None)
+    rep_missing_val = evaluate_completion_log(
+        no_val_rows,
+        thresholds=CompletionThresholds(max_val_perplexity=8.0, max_val_bpb=0.95),
+    )
+    assert rep_missing_val.passed is False
+    assert any("no val_perplexity or val_loss" in f for f in rep_missing_val.failures)
+    assert any("no val_bpb" in f for f in rep_missing_val.failures)
+
+    # 4. LR decays partially but never reaches floor (stops at 1.5e-4 vs 3e-5 floor)
+    partial_lr = _completed_60b_wsd_records()
+    for r in partial_lr:
+        if r["step"] >= 80:
+            frac = (r["step"] - 80) / 20.0
+            r["lr"] = 3e-4 - frac * 1.5e-4
+    rep_floor = evaluate_completion_log(partial_lr)
+    assert rep_floor.passed is False
+    assert rep_floor.wsd_decay_verified is False
+    assert any("outside floor target" in f for f in rep_floor.failures)
+
+    # 5. Degrading validation loss during decay phase fails even when final < initial
+    decay_regress = _completed_60b_wsd_records()
+    for r in decay_regress:
+        if r["step"] < 80:
+            r["val_bpb"] = 1.50 - 0.70 * (r["step"] / 80.0)
+            r["val_perplexity"] = 12.0 - 7.0 * (r["step"] / 80.0)
+        else:
+            frac = (r["step"] - 80) / 20.0
+            r["val_bpb"] = 0.80 + 0.30 * frac  # regresses 0.80 -> 1.10 (< 1.50 initial!)
+            r["val_perplexity"] = 5.0 + 3.0 * frac  # regresses 5.0 -> 8.0 (< 12.0 initial!)
+    rep_deg = evaluate_completion_log(decay_regress)
+    assert rep_deg.passed is False
+    assert any("val_bpb_trend" in f for f in rep_deg.failures)
+    assert any("val_perplexity_trend" in f for f in rep_deg.failures)
+
+    # 6. Non-finite lr / tokens / grad_norm / step fail cleanly
+    for field_name, bad_val in (
+        ("lr", float("nan")),
+        ("tokens", float("inf")),
+        ("grad_norm", float("nan")),
+        ("step", float("nan")),
+    ):
+        bad_rows = _completed_60b_wsd_records()
+        bad_rows[-1][field_name] = bad_val
+        rep_nf = evaluate_completion_log(bad_rows)
+        assert rep_nf.passed is False
+
+    # 7. Invalid CompletionThresholds (NaN bypass attempts, decay_frac<=0, max<min) raise ValueError
+    good_rows = _completed_60b_wsd_records()
+    for bad_thr in (
+        CompletionThresholds(min_lr_ratio=float("nan")),
+        CompletionThresholds(lr_floor_rel_tol=float("nan")),
+        CompletionThresholds(lr_monotonic_tol=float("nan")),
+        CompletionThresholds(decay_frac=0.0),
+        CompletionThresholds(decay_frac=float("nan")),
+        CompletionThresholds(min_tokens=60_000_000_000, max_tokens=50_000_000_000),
+    ):
+        with pytest.raises(ValueError):
+            evaluate_completion_log(good_rows, thresholds=bad_thr)
+
+    # 8. CLI exit codes: malformed JSONL -> 2, empty JSONL under --strict -> 1, non-strict failure -> 0, bad threshold -> 2
+    malformed = tmp_path / "malformed_comp.jsonl"
+    malformed.write_text('{"step": 0}\n{bad\n', encoding="utf-8")
+    assert cli_main(["verify-completion", str(malformed), "--strict"]) == 2
+    _ = capsys.readouterr()
+
+    empty_f = tmp_path / "empty_comp.jsonl"
+    empty_f.write_text("\n", encoding="utf-8")
+    assert cli_main(["verify-completion", str(empty_f), "--strict"]) == 1
+    _ = capsys.readouterr()
+    assert cli_main(["verify-completion", str(empty_f)]) == 0
+    _ = capsys.readouterr()
+
+    ok_f = tmp_path / "ok_comp.jsonl"
+    ok_f.write_text("\n".join(json.dumps(r) for r in good_rows) + "\n", encoding="utf-8")
+    assert cli_main(["verify-completion", str(ok_f), "--min-lr-ratio", "nan", "--strict"]) == 2
+    assert "Completion verification error:" in capsys.readouterr().err
+
+    # 9. min_lr_ratio == 0.0 allows full cosine decay to final_lr == 0.0, while rejecting peak_lr <= 0 and lr < 0
+    import math
+    zero_floor_rows = [dict(r) for r in good_rows]
+    for r in zero_floor_rows:
+        if r["step"] >= 80:
+            frac = (r["step"] - 80) / 20.0
+            r["lr"] = 0.5 * 3e-4 * (1.0 + math.cos(math.pi * frac))
+    assert zero_floor_rows[-1]["lr"] == pytest.approx(0.0)
+    rep_zero = evaluate_completion_log(zero_floor_rows, thresholds=CompletionThresholds(min_lr_ratio=0.0))
+    assert rep_zero.passed is True
+    assert rep_zero.wsd_decay_verified is True
+    assert rep_zero.final_lr == pytest.approx(0.0)
+
+    # min_lr_ratio > 0.0 still rejects lr == 0.0
+    rep_zero_disallowed = evaluate_completion_log(zero_floor_rows, thresholds=CompletionThresholds(min_lr_ratio=0.1))
+    assert rep_zero_disallowed.passed is False
+    assert any("non-positive lr" in f for f in rep_zero_disallowed.failures)
+
+    # min_lr_ratio == 0.0 rejects all-zero LR (peak_lr <= 0) and negative LR
+    all_zero_lr = [dict(r, lr=0.0) for r in zero_floor_rows]
+    rep_all_zero = evaluate_completion_log(all_zero_lr, thresholds=CompletionThresholds(min_lr_ratio=0.0))
+    assert rep_all_zero.passed is False
+    assert any("peak_lr" in f for f in rep_all_zero.failures)
+
+    neg_lr = [dict(r) for r in zero_floor_rows]
+    neg_lr[-1]["lr"] = -1e-6
+    rep_neg = evaluate_completion_log(neg_lr, thresholds=CompletionThresholds(min_lr_ratio=0.0))
+    assert rep_neg.passed is False
+    assert any("negative lr" in f for f in rep_neg.failures)
