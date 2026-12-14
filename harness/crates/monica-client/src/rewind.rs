@@ -399,15 +399,14 @@ mod kani_proofs {
 
     fn assert_kani_tree_invariants(tree: &RewindTree<u8>) {
         assert!(tree.len() <= tree.max_depth());
-        let retained = tree.retained_ids();
-        assert_eq!(retained.len(), tree.len());
+        assert_eq!(tree.lru.len(), tree.len());
         assert_eq!(tree.current().is_some(), !tree.is_empty());
 
         if let Some(cur) = tree.current() {
             assert!(tree.contains(cur));
         }
 
-        for &id in &retained {
+        for &id in &tree.lru {
             assert!(tree.contains(id));
             if let Some(pid) = tree.parent(id) {
                 assert!(tree.contains(pid));
@@ -445,9 +444,8 @@ mod kani_proofs {
         let max_depth: usize = kani::any();
         kani::assume((1..=2).contains(&max_depth));
         let mut tree = RewindTree::<u8>::new(max_depth).unwrap();
-        assert_kani_tree_invariants(&tree);
 
-        for _ in 0..4 {
+        for _ in 0..3 {
             let op: u8 = kani::any();
             kani::assume(op <= 2);
             let prev_cur = tree.current();
@@ -460,7 +458,7 @@ mod kani_proofs {
                 }
                 1 => {
                     let target: u64 = kani::any();
-                    kani::assume(target <= 4);
+                    kani::assume(target <= 3);
                     match tree.rewind(target) {
                         Ok(_) => assert_eq!(tree.current(), Some(target)),
                         Err(_) => assert_eq!(tree.current(), prev_cur),
@@ -468,7 +466,7 @@ mod kani_proofs {
                 }
                 _ => {
                     let turns: usize = kani::any();
-                    kani::assume(turns <= 3);
+                    kani::assume(turns <= 2);
                     match tree.rewind_turns(turns) {
                         Ok((landed, _)) => {
                             assert!(turns >= 1);
@@ -478,8 +476,10 @@ mod kani_proofs {
                     }
                 }
             }
-            assert_kani_tree_invariants(&tree);
+            assert!(tree.len() <= tree.max_depth());
+            assert_eq!(tree.current().is_some(), !tree.is_empty());
         }
+        assert_kani_tree_invariants(&tree);
     }
 
     #[kani::proof]

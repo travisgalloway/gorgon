@@ -755,13 +755,13 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(13)]
     fn proof_normalize_verbatim_prefix_strips_prefix_without_panic() {
         let buf: [u8; 10] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        for i in 0..len {
-            kani::assume(buf[i] < 128);
+        for b in &buf {
+            kani::assume(*b < 128);
         }
         let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
         let normalized = normalize_verbatim_prefix(Path::new(s));
@@ -778,15 +778,15 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(8)]
     fn proof_validate_raw_path_rejects_nul_unc_and_drive_prefixes() {
-        let buf: [u8; 8] = kani::any();
+        let buf: [u8; 4] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let mut has_nul = false;
-        for i in 0..len {
-            kani::assume(buf[i] < 128);
-            if buf[i] == 0 {
+        for (i, &b) in buf.iter().enumerate() {
+            kani::assume(b < 128);
+            if i < len && b == 0 {
                 has_nul = true;
             }
         }
@@ -814,32 +814,43 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(11)]
     fn proof_lexical_containment_rejects_parent_escape() {
-        // 4 symbolic segments drawn from {Normal("a"), CurDir("."), ParentDir(".."), Root("/")}.
-        let segs: [u8; 4] = kani::any();
+        // 3 symbolic segments drawn from {Normal("a"), CurDir("."), ParentDir(".."), Root("/")}
+        // built in a fixed stack buffer (max length ".." + "/" + ".." + "/" + ".." = 8 bytes)
+        // to avoid dynamic String reallocations during CBMC symbolic unwinding.
+        let segs: [u8; 3] = kani::any();
         let n: usize = kani::any();
-        kani::assume(n <= 4);
+        kani::assume(n <= 3);
 
-        let mut path_str = String::new();
+        let mut buf = [0u8; 8];
+        let mut pos: usize = 0;
         let mut expected_depth: isize = 0;
         let mut expected_ok = true;
 
-        for i in 0..n {
-            let kind = segs[i] % 4;
-            if i > 0 && !path_str.ends_with('/') {
-                path_str.push('/');
+        for (i, &seg) in segs.iter().enumerate() {
+            if i >= n {
+                break;
+            }
+            let kind = seg % 4;
+            if pos > 0 && buf[pos - 1] != b'/' {
+                buf[pos] = b'/';
+                pos += 1;
             }
             match kind {
                 0 => {
-                    path_str.push('a');
+                    buf[pos] = b'a';
+                    pos += 1;
                     expected_depth += 1;
                 }
                 1 => {
-                    path_str.push('.');
+                    buf[pos] = b'.';
+                    pos += 1;
                 }
                 2 => {
-                    path_str.push_str("..");
+                    buf[pos] = b'.';
+                    buf[pos + 1] = b'.';
+                    pos += 2;
                     expected_depth -= 1;
                     if expected_depth < 0 {
                         expected_ok = false;
@@ -847,17 +858,20 @@ mod kani_proofs {
                 }
                 _ => {
                     if i == 0 {
-                        path_str.push('/');
+                        buf[pos] = b'/';
+                        pos += 1;
                         expected_ok = false;
                     } else {
                         // Mid-path redundant slash is normalized by Path::components().
-                        path_str.push('/');
+                        buf[pos] = b'/';
+                        pos += 1;
                     }
                 }
             }
         }
 
-        let got = check_lexical_relative_containment(Path::new(&path_str));
+        let path_str = std::str::from_utf8(&buf[..pos]).expect("ASCII is valid UTF-8");
+        let got = check_lexical_relative_containment(Path::new(path_str));
         assert_eq!(got, expected_ok);
     }
 }

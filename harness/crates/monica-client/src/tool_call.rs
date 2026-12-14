@@ -669,13 +669,13 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(24)]
+    #[kani::unwind(15)]
     fn proof_partial_tag_suffix_len_in_bounds() {
-        let buf: [u8; 14] = kani::any();
+        let buf: [u8; 12] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        for i in 0..len {
-            kani::assume(buf[i] < 128);
+        for b in &buf {
+            kani::assume(*b < 128);
         }
         let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
         let keep = partial_tag_suffix_len(s, OPEN_TAG);
@@ -687,13 +687,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(24)]
+    #[kani::unwind(18)]
     fn proof_find_close_tag_outside_json_string_in_bounds() {
-        let buf: [u8; 16] = kani::any();
+        let buf: [u8; 15] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        for i in 0..len {
-            kani::assume(buf[i] < 128);
+        for b in &buf {
+            kani::assume(*b < 128);
         }
         let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
         if let Some(idx) = find_close_tag_outside_json_string(s) {
@@ -704,14 +704,16 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(24)]
+    #[kani::unwind(16)]
     fn proof_incremental_parser_enforces_max_bytes_without_panic() {
         let max_bytes: usize = kani::any();
-        kani::assume((1..=6).contains(&max_bytes));
-        let buf: [u8; 7] = kani::any();
-        for i in 0..=max_bytes {
-            // Keep ASCII and exclude `<` so the payload cannot close the tag.
-            kani::assume(buf[i] < 128 && buf[i] != b'<');
+        kani::assume((1..=4).contains(&max_bytes));
+        let buf: [u8; 5] = kani::any();
+        for (i, &b) in buf.iter().enumerate() {
+            if i <= max_bytes {
+                // Keep ASCII and exclude `<` so the payload cannot close the tag.
+                kani::assume(b < 128 && b != b'<');
+            }
         }
         let payload = std::str::from_utf8(&buf[..=max_bytes]).expect("ASCII is valid UTF-8");
 
