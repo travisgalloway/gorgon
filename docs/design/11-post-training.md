@@ -71,6 +71,21 @@ python -m src.data.dual_mode_sft --sources handauthored code mot --tokenizer m12
     --weights runs/poc_sft_dual_mode/weights.safetensors --strict
 ```
 
+### Compiler-Guided POC TypeScript LSP RLVR/GRPO (#425)
+
+Following Phase 1 dual-mode SFT (`#424`), Phase 2 closes the POC post-training loop with compiler-guided RLVR/GRPO driven by Python/Linux TypeScript LSP diagnostics (`src/lsp/` strictly confined to Python RLVR, never in live serving or the Rust harness):
+
+- **Canonical Diagnostic Taxonomy (`src/lsp/diagnostics.py`)**: classifies TypeScript diagnostics into `"syntax"` (`TS1xxx` via `is_syntax_diagnostic`), `"hallucinated_import"` (`HALLUCINATED_IMPORT_CODES = {TS2307, TS2305, TS2614, TS2792, TS2306}`), `"symbol_resolution"` (`SYMBOL_RESOLUTION_CODES = {TS2304, TS2552, TS2339, TS2503, TS2551, TS2693, TS2749}`), and `"type_or_other"` via `classify_ts_diagnostic()`. `MODULE_RESOLUTION_CODES` (which includes `TS6133`) remains untouched for `#201`/`#230` backward compatibility.
+- **Reward Modes & Anti-Reward-Hacking Dominance (`src/train/verifiers/core.py`)**: `diagnostics_to_reward()` and `LspVerifier` support `reward_mode` in `{"graded", "binary", "hybrid"}` (default `"graded"` for legacy callers; POC RLVR uses `"hybrid"` with `--no-lsp-ignore-module-resolution`). Across all modes, anti-reward-hacking dominance holds: `hack_reward (-1.0) < diag_floor (-0.5) <= honest_error < +1.0`. Zero diagnostics earns `+1.0`, category penalties weight syntax (`0.50`), hallucinated imports (`0.45`), and symbol-resolution errors (`0.40`) above generic errors, honest errors clamp at `diag_floor = -0.5`, and escape hatches (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `as any`, `as unknown as`, empty bodies) or degenerate outputs strictly short-circuit to `-1.0`. `LspVerifier.telemetry()` reports `n_syntax_errors`, `n_hallucinated_imports`, `n_symbol_errors`, `n_zero_diag_clean`, `clean_rate`, `hack_rate`, and `degenerate_rate`.
+- **Cross-Backend Driver & KL-Stability Telemetry (`scripts/rlvr.py`)**: supports `--backend auto|mlx|cuda`, `--tokenizer m12`, `--lsp-reward-mode`, per-category penalty overrides, and `--max-kl-threshold` (default `0.5`), writing `kl_history`, `max_kl`, `mean_kl_over_run`, `kl_spike_count`, `kl_threshold`, and `kl_stable` into `telemetry.json["grpo"]`.
+- **Portable Orchestrator & Statistical Gate (`src/train/poc_rlvr.py`, `scripts/poc_rlvr.py`)**: `POCRLVRPlan` validates `config/code-small-moe.yaml`, KL regularization (`beta > 0`), anti-hacking (`hatches != "none"`), and emits deterministic `scripts/rlvr.py` commands. `scripts/poc_rlvr.py verify --strict` compares SFT vs. RLVR on 16 clean-license held-out TypeScript prompts (`DEFAULT_TS_HELD_OUT_PROMPTS`), reporting a seeded 95% paired bootstrap CI and enforcing positive mean diagnostic reduction with paired permutation `p < alpha` (default `0.05`), non-regression on hallucinated imports & symbol errors, finite non-negative bounded KL (`<= max_kl_threshold`), and bounded escape-hatch / degenerate rates (`<= max_hack_rate` / `<= max_degenerate_rate`, default `0.05`).
+
+```bash
+.venv/bin/python scripts/poc_rlvr.py build-prompts --out data/shared/rlvr/ts_lsp_train.jsonl
+.venv/bin/python scripts/poc_rlvr.py plan --config config/code-small-moe.yaml
+.venv/bin/python scripts/poc_rlvr.py verify --stub-model --byte-fallback --strict
+```
+
 ## Thinking (#96 SFT, #103 GRPO)
 
 **What.** Reason through a long trace before committing to an answer — the headline skill.

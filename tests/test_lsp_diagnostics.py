@@ -9,12 +9,15 @@ from __future__ import annotations
 import pytest
 
 from src.lsp.diagnostics import (Diagnostic, ESCAPE_HATCH_PATTERNS, FORWARD_RESOLVABLE_CODES,
-                                  MODULE_RESOLUTION_CODES, SUPPRESSION_RE,
-                                  close_open_delimiters, deletion_of_target, drop_codes,
+                                  HALLUCINATED_IMPORT_CODES, MODULE_RESOLUTION_CODES,
+                                  SUPPRESSION_RE, SYMBOL_RESOLUTION_CODES,
+                                  classify_ts_diagnostic, close_open_delimiters,
+                                  deletion_of_target, drop_codes,
                                   filter_diagnostics, find_escape_hatches, has_escape_hatch,
-                                  is_incomplete, is_source_balanced, line_col_to_offset,
-                                  mask_strings_and_comments, offset_to_lsp_position,
-                                  parse_tsc_output, statement_boundary, strip_suggestion)
+                                  is_incomplete, is_source_balanced, is_syntax_diagnostic,
+                                  line_col_to_offset, mask_strings_and_comments,
+                                  offset_to_lsp_position, parse_tsc_output,
+                                  statement_boundary, strip_suggestion)
 
 
 # --------------------------------------------------------------------------- #
@@ -528,3 +531,75 @@ def test_deletion_of_target_empty_when_anchor_survives():
     before = "function target(): void { return; }\n"
     after = "function target(): void { return 1; }\n"
     assert deletion_of_target(before, after, anchors=["function target"]) == []
+
+
+# --------------------------------------------------------------------------- #
+# #425 -- Canonical TypeScript diagnostic taxonomy for RLVR
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("code,expected", [
+    ("TS1003", "syntax"),
+    ("TS1005", "syntax"),
+    ("TS1109", "syntax"),
+    ("TS2307", "hallucinated_import"),
+    ("TS2305", "hallucinated_import"),
+    ("TS2614", "hallucinated_import"),
+    ("TS2792", "hallucinated_import"),
+    ("TS2306", "hallucinated_import"),
+    ("TS2304", "symbol_resolution"),
+    ("TS2552", "symbol_resolution"),
+    ("TS2339", "symbol_resolution"),
+    ("TS2503", "symbol_resolution"),
+    ("TS2551", "symbol_resolution"),
+    ("TS2693", "symbol_resolution"),
+    ("TS2749", "symbol_resolution"),
+    ("TS2322", "type_or_other"),
+    ("TS2345", "type_or_other"),
+    ("TS6133", "type_or_other"),
+])
+def test_classify_ts_diagnostic_categories(code, expected):
+    d = _diag(code, 0)
+    assert classify_ts_diagnostic(d) == expected
+    assert is_syntax_diagnostic(d) is (expected == "syntax")
+
+
+def test_ts6133_excluded_from_hallucinated_import_codes():
+    assert "TS6133" in MODULE_RESOLUTION_CODES
+    assert "TS6133" not in HALLUCINATED_IMPORT_CODES
+    assert classify_ts_diagnostic(_diag("TS6133", 0)) == "type_or_other"
+
+
+def test_taxonomy_sets_disjoint():
+    assert HALLUCINATED_IMPORT_CODES.isdisjoint(SYMBOL_RESOLUTION_CODES)
+    assert HALLUCINATED_IMPORT_CODES == frozenset({"TS2307", "TS2305", "TS2614", "TS2792", "TS2306"})
+    assert SYMBOL_RESOLUTION_CODES == frozenset({
+        "TS2304", "TS2552", "TS2339", "TS2503", "TS2551", "TS2693", "TS2749",
+    })
+
+
+@pytest.mark.parametrize("code,source,severity,expected_cat,expected_syn", [
+    (1005, "ts", 1, "syntax", True),
+    ("1005", "ts", 1, "syntax", True),
+    ("ts1005", "ts", 1, "syntax", True),
+    ("TS1005", "ts", "error", "syntax", True),
+    (2307, "ts", 1, "hallucinated_import", False),
+    ("2305", "ts", 1, "hallucinated_import", False),
+    (2304, "ts", 1, "symbol_resolution", False),
+    ("2339", "ts", 1, "symbol_resolution", False),
+    (None, "ts", 1, "type_or_other", False),
+    (True, "ts", 1, "type_or_other", False),
+    (-1005, "ts", 1, "type_or_other", False),
+    ("no-unused-vars", "ts", 1, "type_or_other", False),
+    ("E0308", "ts", 1, "type_or_other", False),
+    ("TS100", "ts", 1, "type_or_other", False),
+    ("TS10000", "ts", 1, "type_or_other", False),
+    ("TS1005", "opengrep", 1, "type_or_other", False),
+    (1005, "opengrep", 1, "type_or_other", False),
+    ("TS1005", "ts", 2, "type_or_other", False),
+    ("TS2307", "ts", "warning", "type_or_other", False),
+    ("TS2304", "ts", 3, "type_or_other", False),
+])
+def test_classify_ts_diagnostic_edge_cases(code, source, severity, expected_cat, expected_syn):
+    d = Diagnostic(code=code, line=1, col=1, message="m", offset=0, source=source, severity=severity)
+    assert classify_ts_diagnostic(d) == expected_cat
+    assert is_syntax_diagnostic(d) is expected_syn
