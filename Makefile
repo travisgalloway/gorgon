@@ -96,9 +96,6 @@ eval-code:
 eval-code-cuda:
 	$(MAKE) eval-code BACKEND=cuda
 
-bench-lsp:
-	swift/.build/release/monica-lsp --bench --eval-set-dir eval_sets/ts_error_injection
-
 eval: eval-diagnostic eval-cross-path eval-ar eval-code
 
 e2e: smoke train generate eval-diagnostic eval-cross-path

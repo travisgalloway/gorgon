@@ -110,7 +110,7 @@ src/train/                 loop · schedule (warmup+cosine, WSD) · checkpoint �
 src/eval/                  val_loss (Tier-1) · olmes_adapter (Tier-2 lm-eval) · long_context · probes
 src/conformance/           forward_step_parity · backend_parity · doc_boundary_parity (fp32 guards)
 src/serve/                 sessions · rewind · sampling · generate · spec_decode · server (HTTP/SSE seam)
-harness/                   cross-platform Rust workspace (`monica-tools`, `monica-client`) — Linux/macOS/Windows
+harness/                   cross-platform Rust workspace (`monica-tools`, `monica-client`, `monica-agent`, `monica-cli`) — Linux/macOS/Windows
 scripts/train.py           pretrain driver       scripts/generate.py   serve + chat CLI
 scripts/smoke_test.py      milestone-4 gate
 scripts/sft.py dpo.py rlvr.py   post-training    scripts/eval_olmes.py lm-eval harness
@@ -277,9 +277,11 @@ python scripts/generate.py --config config/poc.yaml --weights runs/poc/weights.s
 At ~100M params expect roughly grammatical English, weak semantics — the goal is the learning
 curve, not answer quality. See [`docs/usage.md`](docs/usage.md) for flags, sampling tips, and
 embedding the generation core in an app, [`docs/runbooks/stateful-model-server.md`](docs/runbooks/stateful-model-server.md)
-for the stateful HTTP/SSE model server workflows (`python -m src.serve.server`), and
+for the stateful HTTP/SSE model server workflows (`python -m src.serve.server`),
+[`docs/runbooks/rust-agent-cli.md`](docs/runbooks/rust-agent-cli.md) for operating the standalone
+cross-platform Rust coding agent and `monica` CLI (`monica run`, `monica repl`, `monica benchmark`), and
 [`docs/runbooks/rust-harness-foundation.md`](docs/runbooks/rust-harness-foundation.md) for building,
-testing, and integrating the cross-platform Rust harness (`harness/`: `monica-tools` & `monica-client`).
+testing, and integrating the foundation Rust harness crates (`harness/`: `monica-tools` & `monica-client`).
 
 ### Eval (M6, Tier-2)
 

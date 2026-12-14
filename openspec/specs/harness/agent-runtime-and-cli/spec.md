@@ -1,0 +1,85 @@
+# agent-runtime-and-cli Specification
+
+## Purpose
+
+Defines the cross-platform Rust coding-agent runtime (`harness/crates/monica-agent`) and CLI (`harness/crates/monica-cli`), covering the multi-turn ReAct loop with anti-spin circuit breakers, staged context compaction, capability-adaptive planning, deterministic safety gates, turn-boundary rewind-on-failure, headless benchmark parity against the stateful model server, and zero live LSP coupling across Linux, macOS, and Windows.
+
+## Requirements
+
+### Requirement: Multi-Turn ReAct Loop and Anti-Spin Circuit Breaker
+The agent runtime SHALL execute an iterative Thought -> Action -> Tool Observation loop over declared workspace and planning tools, monitor consecutive identical tool calls using canonicalized JSON arguments, inject a corrective redirection warning at 5 consecutive identical calls or failures, and terminate early with a dedicated failure reason at 8 consecutive identical calls or failures.
+
+#### Scenario: Normal multi-turn tool execution completes cleanly
+- **WHEN** the model emits a valid `<tool_call>` to read and edit a workspace file followed by a final assistant response with no tool calls
+- **THEN** the runtime executes each tool, records structured turn telemetry (prompt/completion tokens, wall timings, observations), and returns a completed run result with the final response
+
+#### Scenario: Canonical argument comparison detects spin despite key reordering
+- **WHEN** the model emits 5 consecutive tool calls with the same tool name and semantically identical JSON arguments in different key orders
+- **THEN** the circuit breaker treats them as identical and injects a redirection warning into the 5th observation without terminating the loop
+
+#### Scenario: Eight consecutive identical failures trigger early termination
+- **WHEN** the model emits 8 consecutive identical failing tool calls while the max-turn budget is higher (e.g. 20)
+- **THEN** the runtime terminates immediately on the 8th repeat with a circuit-breaker termination status and failure reason rather than exhausting remaining turns
+
+### Requirement: Staged Two-Tier Context Compaction with Protected Window
+The agent runtime SHALL enforce staged context compaction when estimated token usage crosses the soft threshold (default 0.60 of usable context) by eliding bulky middle-region tool observations to `[Output elided: N chars]`, and when usage still exceeds the hard threshold (default 0.85) by summarizing the oldest middle turns, while preserving the initial preamble and at least the 2 most recent turns verbatim and exposing zero lossless-recall tools.
+
+#### Scenario: Soft threshold elides middle-region tool observations verbatim-preserving preamble and recent turns
+- **WHEN** conversation history exceeds 60% of `max_context_tokens` and contains large tool responses in middle turns
+- **THEN** the compactor replaces middle-region tool outputs above the character threshold with `[Output elided: N chars]`, leaves the system/initial user preamble and the most recent `>= 2` turns untouched, and reports elided observation and character counts
+
+#### Scenario: Hard threshold summarizes oldest middle turns
+- **WHEN** conversation history remains above 85% of `max_context_tokens` after soft elision
+- **THEN** the compactor compresses the oldest middle turns into a concise summary turn while preserving the preamble and the most recent `>= 2` turns verbatim
+
+### Requirement: Capability-Adaptive Planning and Out-of-History Plan Injection
+The agent runtime SHALL support capability-adaptive planning policies (`sub_frontier`, `frontier`, `adaptive`, `none`), parse markdown checklists, maintain plan state outside conversation history, inject a clean `{PLAN}` conditioning block into prompts, update state via `update_plan`, and enforce completion exit-gating under `frontier` policy.
+
+#### Scenario: Adaptive policy resolves based on model size or name
+- **WHEN** a caller configures `adaptive` planning with `model_size_b < 100.0` (or a sub-frontier model name) versus `model_size_b >= 100.0` (or a frontier model name)
+- **THEN** the planner resolves to `sub_frontier` for sub-100B models and `frontier` for >=100B / frontier models
+
+#### Scenario: Out-of-history plan injection and frontier exit gate
+- **WHEN** the agent updates all checklist items to completed under `frontier` policy with exit gating enabled
+- **THEN** the runtime renders the updated `{PLAN}` block without accumulating stale planning turns in history and terminates cleanly upon checklist completion
+
+### Requirement: Deterministic Safety Gates and Workspace Containment
+The agent runtime SHALL enforce workspace-root path and symlink containment via `monica-tools` on every file operation and SHALL require read-before-write verification tracked by a session-scoped SHA-256 `FileReadRegistry` before allowing edits to existing files.
+
+#### Scenario: Editing an unread existing file is rejected
+- **WHEN** the model invokes `edit` on an existing workspace file that has not yet been read in the active session
+- **THEN** the safety gate rejects the edit with a structured read-before-write error without modifying the file on disk
+
+#### Scenario: Reading a file unlocks editing and updates its SHA-256 hash
+- **WHEN** the model reads a workspace file and subsequently invokes `edit` on that file with valid arguments
+- **THEN** the safety gate permits the edit, applies the atomic update via `monica-tools`, and updates the file's recorded SHA-256 digest in `FileReadRegistry`
+
+#### Scenario: Path traversal or escaped symlink is blocked
+- **WHEN** the model attempts to read or edit a path escaping the workspace root via `..`, external absolute path, or external symlink
+- **THEN** the safety gate returns a structured containment error without accessing external filesystem paths
+
+### Requirement: Turn-Boundary Rewind-on-Failure and Pluggable Model Backends
+The agent runtime SHALL checkpoint turn boundaries using `monica-client`'s `RewindTree` and support automatic or explicit rewind-on-failure against both `StatefulModelClient` (`POST /v1/sessions/{id}/snapshot` and `/rewind`) and `OpenAiCompatClient` (client-side history prefix truncation).
+
+#### Scenario: Stateful backend rewinds SSM/KV session snapshot on failed edit retry
+- **WHEN** the agent snapshots before a turn on a stateful model server, encounters a recoverable turn failure configured for rollback, and rewinds to the prior turn boundary
+- **THEN** the runtime invokes `POST /v1/sessions/{id}/rewind` with the saved `snapshot_id`, restores the `RewindTree` cursor and conversation state, and continues on a clean branch
+
+#### Scenario: OpenAI-compatible fallback rewinds via history prefix truncation
+- **WHEN** the agent runs against an OpenAI-compatible server without stateful snapshot endpoints and rewinds to a prior turn boundary
+- **THEN** the runtime restores the saved message prefix from `RewindTree` without issuing stateful snapshot/rewind HTTP requests
+
+### Requirement: Headless Benchmark Runner, CLI Binary, and Zero Live LSP Coupling
+The workspace SHALL provide a headless benchmark runner (covering POC stress checks and MVP coding tasks with pass@k, token, trajectory, and latency summaries plus JSON/JSONL outputs) and a cross-platform `monica` CLI binary (`monica-cli`), with zero live LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`) registered anywhere in `harness/`.
+
+#### Scenario: Headless benchmark parity passes against loopback stateful model server
+- **WHEN** the benchmark runner executes POC stress validation and MVP synthetic coding tasks against a loopback HTTP/SSE stateful model server implementing `src/serve/server.py`'s wire contract on Linux, macOS, or Windows
+- **THEN** all POC stress invariants (anti-spin, compaction, read-before-write safety, planning) and MVP tasks pass with deterministic JSON summary and JSONL trajectory outputs
+
+#### Scenario: CLI supports one-shot, benchmark, and backend-selection flags
+- **WHEN** a user invokes `monica-cli` with `--server <url>` (stateful) or `--openai-url <url>` (stateless fallback), `--workspace <dir>`, and either a one-shot prompt or the `benchmark` subcommand
+- **THEN** the CLI validates arguments, executes against the selected backend, and exits with status 0 on success or non-zero with a clear diagnostic on failure
+
+#### Scenario: Agent tool registry enforces zero live LSP primitives
+- **WHEN** the agent runtime assembles its full tool descriptor list (native workspace tools + `update_plan` + optional sandbox command tool)
+- **THEN** zero descriptors contain `lsp`, `tsserver`, `tsc`, `diagnostic`, `vocabtrie`, or `completionmasker`

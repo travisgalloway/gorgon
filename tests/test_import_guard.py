@@ -64,14 +64,6 @@ PORTABLE_MODULES = [
     "src.data.tool_sources",
     "src.data.tool_sft",
     "src.data.synthetic_sft",
-    "src.agent",
-    "src.agent.fetcher",
-    "src.agent.search",
-    "src.agent.runtime",
-    "src.agent.compaction",
-    "src.agent.safety",
-    "src.agent.planning",
-    "src.agent.benchmark",
     "src.runtime.sandbox",
     "src.data.sft_data",
     "src.data.sft_loader",
@@ -207,8 +199,7 @@ def test_portable_modules_do_not_import_backends():
 
 LSP_ISOLATED_MODULES = [
     m for m in PORTABLE_MODULES
-    if m == "src.agent"
-    or m.startswith(("src.serve.", "src.agent.", "src.runtime."))
+    if m.startswith(("src.serve.", "src.runtime."))
 ]
 
 

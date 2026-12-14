@@ -159,7 +159,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | LSP-6 | A person can normalize generated code with prettier | done | n/a | n/a | n/a | Shipped | — | design/12 |
 | LSP-7 | A person can drive the harness with a chat/LM adapter | done | done | n/a | n/a | Shipped | — | design/12 |
 | LSP-8 | A person can execute generated code and capture the result | done | n/a | n/a | n/a | Shipped | — | design/12 |
-| LSP-9 | A person can run the LSP harness natively, no Python runtime | n/a | n/a | n/a | done | Shipped | #197 | design/13 |
+| LSP-9 | A person can run the LSP harness natively, no Python runtime (retired in `#467`; LSP stays in Python RLVR `src/lsp/`) | n/a | n/a | n/a | retired | Retired | #197, #467 | design/13, design/20 |
 | LSP-10 | A person can get TS diagnostics without the LSP client debounce | done | n/a | n/a | none | Shipped | #279 | design/12 |
 | LSP-11 | A person can compare a discrete-diffusion generation path against the autoregressive path | done | n/a | n/a | n/a | Shipped | #204 | design/12 |
 | LSP-12 | A person can score multi-step coding RLVR rollouts with content-hashed diagnostic-delta process rewards, anti-reward-hacking edit-safety guards, and `execute_bash` CLI compiler diagnostic alignment (strictly RLVR-only) | done | n/a | n/a | n/a | Shipped | #497 | design/12 |
@@ -208,7 +208,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | done | done | done | n/a | Shipped | #465 | design/20 |
 | HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/monica-tools`, `monica-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
-| HARNESS-3 | A person can run the standalone Rust coding agent (`gorgon-agent`) with zero live LSP coupling | n/a | n/a | n/a | n/a | Planned | #467 | design/20 |
+| HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/monica-agent`, `monica-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `MonicaLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
 | HARNESS-4 | A person can run cross-platform Rust BPE tokenization and FIM/SPM packing (`gorgon-tok`) | n/a | n/a | n/a | n/a | Planned | #468 | design/20 |
 
 ## Conformance
