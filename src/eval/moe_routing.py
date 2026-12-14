@@ -14,7 +14,7 @@ would be the earliest, cheapest signal that MoE capacity is buying nothing.
 
 Packed training shards carry no domain tag — `src/data/shard.py`'s manifest is
 `{seq_len, dtype, tokenizer, n_documents, n_sequences, n_tokens, shards}`, and the Swift
-packer (`swift/Sources/MonicaTokenizer/Packing.swift`) writes the identical shape; the
+packer (`swift/Sources/gorgon-tok/Packing.swift`) writes the identical shape; the
 per-record `source`/`lang` that exist at the cleaned-Parquet stage are dropped by the time
 tokens are packed (documented at `src/eval/domain_bpb.py:15-31`). #252, which would add a
 `.domains` sidecar carrying that tag through packing, is open and blocked on #251. So —

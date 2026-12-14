@@ -3,7 +3,7 @@
 Runs the staged datatrove pipeline (`src/data/datatrove_pipeline.py`): ingest a source, apply the
 project filters (reusing `src/data/filters.py` semantics), write cleaned text shards, then
 optionally run cross-source MinHash dedup. The cleaned shards then feed the native Swift
-`monica-tokenize pack` step (or `src/data/shard.py`) to emit packed uint16 shards
+`gorgon-tokenize pack` step (or `src/data/shard.py`) to emit packed uint16 shards
 (`.bin` + `.bounds` + `manifest.json`) readable directly by `src/data/loader.py`.
 
 MUST run in the py3.11 datatrove venv (`.venv-dt`), not the main py3.14 env:
@@ -15,7 +15,7 @@ MUST run in the py3.11 datatrove venv (`.venv-dt`), not the main py3.14 env:
 
     # Pod/cluster production run (#252 Phase 2):
     .venv-dt/bin/python scripts/build_corpus.py --source fineweb-edu \
-        --out s3://monica-training/reserve-pretrain --executor slurm --tasks 200 \
+        --out s3://gorgon-training/reserve-pretrain --executor slurm --tasks 200 \
         --quality --license-filter --scrub --decontam --dedup
 """
 
@@ -37,20 +37,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 
-def find_monica_tokenize(explicit: str | Path | None = None) -> Path | None:
-    """Locate the Rust `monica-tokenize` binary across known build directories and PATH."""
+def find_gorgon_tokenize(explicit: str | Path | None = None) -> Path | None:
+    """Locate the Rust `gorgon-tokenize` binary across known build directories and PATH."""
     if explicit:
         p = Path(explicit)
         return p if p.exists() else None
-    env = os.environ.get("MONICA_TOKENIZE")
+    env = os.environ.get("GORGON_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
+    exe = "gorgon-tokenize.exe" if os.name == "nt" else "gorgon-tokenize"
     for mode in ("release", "debug"):
         cand = REPO_ROOT / "harness" / "target" / mode / exe
         if cand.exists():
             return cand
-    found = shutil.which("monica-tokenize")
+    found = shutil.which("gorgon-tokenize")
     return Path(found) if found else None
 
 
@@ -62,15 +62,15 @@ def find_default_tokenizer(explicit: str | Path | None = None) -> Path | None:
     candidates = [
         REPO_ROOT / "data" / "tokenizer" / "vocab-49152.json",
         REPO_ROOT / "configs" / "tokenizer" / "vocab-49152.json",
-        Path.home() / "monica-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
-        Path.home() / "monica-data" / "vocab-sweep-251" / "tok" / "vocab-49152.json",
+        Path.home() / "gorgon-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
+        Path.home() / "gorgon-data" / "vocab-sweep-251" / "tok" / "vocab-49152.json",
         REPO_ROOT / "configs" / "tokenizer" / "vocab.json",
         REPO_ROOT / "data" / "tokenizer" / "vocab-32768.json",
     ]
     for c in candidates:
         if c.exists():
             return c
-    tok_bin = find_monica_tokenize()
+    tok_bin = find_gorgon_tokenize()
     if tok_bin is not None:
         fixture = REPO_ROOT / "swift" / "Fixtures" / "parity-corpus.jsonl"
         if fixture.exists():
@@ -380,8 +380,8 @@ def find_default_sample(explicit: str | Path | None = None) -> Path | None:
         return p if p.exists() else None
     candidates = [
         REPO_ROOT / "data" / "sample" / "sample.jsonl",
-        Path.home() / "monica-data" / "vocab-sweep-251-half" / "sample" / "sample.jsonl",
-        Path.home() / "monica-data" / "vocab-sweep-251" / "sample" / "sample.jsonl",
+        Path.home() / "gorgon-data" / "vocab-sweep-251-half" / "sample" / "sample.jsonl",
+        Path.home() / "gorgon-data" / "vocab-sweep-251" / "sample" / "sample.jsonl",
         REPO_ROOT / "data" / "sample_slice" / "raw.jsonl",
     ]
     for c in candidates:
@@ -664,7 +664,7 @@ def run_corpus_pipeline(
         if sample_path is None or not Path(sample_path).exists():
             raise FileNotFoundError(
                 f"Sample corpus not found (given: {from_jsonl}). Provide --from-jsonl <path> "
-                "or run scripts/vocab_sweep.py --sample-only to populate monica-data/."
+                "or run scripts/vocab_sweep.py --sample-only to populate gorgon-data/."
             )
         # Check if sample source contains repository file entries to sort by DAG (#359)
         if dag_sort:
@@ -799,7 +799,7 @@ def run_corpus_pipeline(
     # 6. Packing
     if pack:
         shards_dir = Path(shards_out or (out_dir / "shards"))
-        tok_bin = find_monica_tokenize(tokenize_bin)
+        tok_bin = find_gorgon_tokenize(tokenize_bin)
         tok_file = find_default_tokenizer(tokenizer)
         if tok_bin is not None and tok_file is None:
             raise FileNotFoundError(
@@ -949,7 +949,7 @@ def main() -> None:
     ap.add_argument("--pack", action="store_true",
                     help="tokenize and pack cleaned docs into .bin + .bounds + manifest.json shards")
     ap.add_argument("--tokenizer", default=None,
-                    help="path to tokenizer.json / vocab-49152.json for monica-tokenize pack")
+                    help="path to tokenizer.json / vocab-49152.json for gorgon-tokenize pack")
     ap.add_argument("--shards-out", default=None,
                     help="output directory for packed shards (default: <out>/shards)")
     ap.add_argument("--seq-len", type=int, default=8192,
@@ -959,7 +959,7 @@ def main() -> None:
     ap.add_argument("--val-tokens", type=int, default=None,
                     help="carve out a validation split with split_shards")
     ap.add_argument("--tokenize-bin", default=None,
-                    help="path to monica-tokenize binary")
+                    help="path to gorgon-tokenize binary")
     args = ap.parse_args()
 
     if args.stage:
@@ -1033,7 +1033,7 @@ def main() -> None:
     if args.tokenize_pack:
         from src.data import datatrove_pipeline as dt
         cleaned_src = args.from_cleaned or args.from_jsonl or (Path(args.out) / "cleaned.jsonl" if args.out else None) or (REPO_ROOT / "data" / "pretrain_clean" / "cleaned.jsonl")
-        shards_dst = args.shards_out or args.r2_sync or (Path(args.out) / "shards" if args.out else None) or "s3://monica-training/data/shards"
+        shards_dst = args.shards_out or args.r2_sync or (Path(args.out) / "shards" if args.out else None) or "s3://gorgon-training/data/shards"
         manifest = dt.run_tokenization_packing(
             cleaned_uri=cleaned_src,
             shards_out_uri=shards_dst,

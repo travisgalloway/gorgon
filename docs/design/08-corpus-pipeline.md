@@ -13,7 +13,7 @@ How the scale-up corpus is built, stored, and post-trained. The offline
 laptop-scale version of this; at scale the same shape runs on **Hugging Face
 [`datatrove`](https://github.com/huggingface/datatrove)**, stores intermediates on
 **Cloudflare R2**, and processes on **RunPod**. This doc is the decision record for the
-M10-era flow (now reserve); the GitHub tracker was [issue #65](https://github.com/travisgalloway/monica/issues/65)
+M10-era flow (now reserve); the GitHub tracker was [issue #65](https://github.com/travisgalloway/gorgon/issues/65)
 and its phase children (#69–#81). Model choice for that reserve plan is in
 [hybrid architectures](09-hybrid-architectures.md); the live M12 model plan is
 [`13-code-model-moe.md`](13-code-model-moe.md).
@@ -90,10 +90,10 @@ it early (only the IDs stream from the Hub; the blobs come from SWH S3).
 > tokenizer question with its **own byte-level BPE** trained on the M12 mixture (#191) — see
 > [`13-code-model-moe.md`](13-code-model-moe.md). **For M12, tokenize + shard is no longer a
 > Python stage:** Python only *cleans* the corpus (`build_corpus` → Parquet shards via
-> `write_shards`), and the native Swift `monica-tokenize pack` (`swift/`, #191/#245) tokenizes +
+> `write_shards`), and the native Swift `gorgon-tokenize pack` (`swift/`, #191/#245) tokenizes +
 > packs it — emitting the same `.bin`/`.bounds`/`manifest.json` layout described below, so the
-> training loop is unchanged. Since #247, `monica-tokenize` reads those Parquet shards
-> **directly** (a minimal pure-Swift reader, `swift/Sources/MonicaTokenizer/Parquet/`) — the
+> training loop is unchanged. Since #247, `gorgon-tokenize` reads those Parquet shards
+> **directly** (a minimal pure-Swift reader, `swift/Sources/GorgonTokenizer/Parquet/`) — the
 > earlier `cleaned.jsonl` round trip is no longer required. The pure-Swift reader deliberately
 > supports only `UNCOMPRESSED`/`SNAPPY` codecs (no zstd decoder), so shards destined for it must
 > be written `write_shards(..., compression="snappy")` (`--compression snappy` on the

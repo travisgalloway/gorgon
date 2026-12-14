@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""CLI utility to manage on-demand RunPod CUDA instances for Monica (#198, #354).
+"""CLI utility to manage on-demand RunPod CUDA instances for Gorgon (#198, #354).
 
 Supports:
-    python scripts/cloud_pod.py launch --template rtx4090 --name monica-cuda-poc --max-budget 10.0 --idle-timeout 30
+    python scripts/cloud_pod.py launch --template rtx4090 --name gorgon-cuda-poc --max-budget 10.0 --idle-timeout 30
     python scripts/cloud_pod.py list
     python scripts/cloud_pod.py status <pod_id>
     python scripts/cloud_pod.py heartbeat <pod_id>
@@ -295,7 +295,7 @@ class RunPodClient:
             url = f"{self.api_url}/graphql"
             headers = {
                 "Content-Type": "application/json",
-                "User-Agent": "monica-cloud-pod/1.0",
+                "User-Agent": "gorgon-cloud-pod/1.0",
                 "Authorization": f"Bearer {self.api_key}",
             }
             payload: dict[str, Any] = {"query": query}
@@ -328,7 +328,7 @@ class RunPodClient:
         url = f"{self.api_url}/{path.lstrip('/')}"
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "monica-cloud-pod/1.0",
+            "User-Agent": "gorgon-cloud-pod/1.0",
             "Authorization": f"Bearer {self.api_key}",
         }
         payload = json.dumps(body).encode("utf-8") if body is not None else None
@@ -707,7 +707,7 @@ def main() -> None:
     # Launch
     p_launch = sub.add_parser("launch", help="Launch a RunPod instance")
     p_launch.add_argument("--template", choices=list(POD_TEMPLATES.keys()), help="Hardware template preset")
-    p_launch.add_argument("--name", help="Pod name (default from RUNPOD_POD_NAME or 'monica-cuda-poc')")
+    p_launch.add_argument("--name", help="Pod name (default from RUNPOD_POD_NAME or 'gorgon-cuda-poc')")
     p_launch.add_argument("--gpu", help="GPU type ID (default from RUNPOD_GPU_TYPE or template)")
     p_launch.add_argument("--image", help="Docker image (default from RUNPOD_IMAGE_NAME or template)")
     p_launch.add_argument("--volume-gb", type=int, help="Volume size in GB (0 = standalone, default 0)")
@@ -922,7 +922,7 @@ def main() -> None:
         tmpl_key = args.template or env.get("RUNPOD_TEMPLATE")
         tmpl = POD_TEMPLATES.get(tmpl_key, {}) if tmpl_key else {}
 
-        name = args.name or env.get("RUNPOD_POD_NAME") or env.get("RUNPOD_DEFAULT_NAME") or "monica-cuda-poc"
+        name = args.name or env.get("RUNPOD_POD_NAME") or env.get("RUNPOD_DEFAULT_NAME") or "gorgon-cuda-poc"
         gpu = args.gpu or env.get("RUNPOD_GPU_TYPE") or tmpl.get("gpu") or "NVIDIA GeForce RTX 4090"
         image = (
             args.image
@@ -993,7 +993,7 @@ def main() -> None:
                 "AWS_ACCESS_KEY_ID": env.get("AWS_ACCESS_KEY_ID", ""),
                 "AWS_SECRET_ACCESS_KEY": env.get("AWS_SECRET_ACCESS_KEY", ""),
                 "AWS_DEFAULT_REGION": "auto",
-                "R2_BUCKET": env.get("R2_BUCKET", "monica-training"),
+                "R2_BUCKET": env.get("R2_BUCKET", "gorgon-training"),
             }
 
             print(f"Launching pod '{name}' with GPU '{gpu}' (template: {tmpl_key or 'custom'})...")

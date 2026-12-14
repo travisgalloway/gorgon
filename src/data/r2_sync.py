@@ -19,8 +19,8 @@ extra.
 
 CLI:
     set -a; . ./.env; set +a                          # load HF/R2 secrets into the env
-    python -m src.data.r2_sync up   data/poc-distill   s3://monica/poc-distill
-    python -m src.data.r2_sync down s3://monica/poc-distill   data/poc-distill
+    python -m src.data.r2_sync up   data/poc-distill   s3://gorgon/poc-distill
+    python -m src.data.r2_sync down s3://gorgon/poc-distill   data/poc-distill
 """
 
 from __future__ import annotations

@@ -164,7 +164,7 @@ def test_run_sweep_arms_filter_restricts_to_ssm_only():
     assert len(rows) == len(LENGTHS)
 
 
-def test_write_json_schema_matches_monica_bench_source_field(tmp_path):
+def test_write_json_schema_matches_gorgon_bench_source_field(tmp_path):
     """Not a byte-identical Swift Codable match (different languages/ecosystems) — the
     'same record schema' the plan asks for is a `source` field distinguishing the two
     harnesses plus directly comparable per-row prefill/decode numbers, so the two

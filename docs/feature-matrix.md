@@ -180,7 +180,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | ENGINE-10 | A person can trust a checked-in parity oracle was not silently corrupted † | done | done | n/a | n/a | Shipped | #298 | design/14 |
 
 **† The Swift/MLX model-parity gate is nondeterministically unreliable on macOS while
-[#298](https://github.com/travisgalloway/monica/issues/298) is open.** An unfixed MLX buffer-reuse
+[#298](https://github.com/travisgalloway/gorgon/issues/298) is open.** An unfixed MLX buffer-reuse
 defect can silently corrupt a computation inside a long-lived process — correct shapes, no
 exception, catastrophically wrong numbers — and it is deterministic per process, so a rerun makes
 it disappear. **A green parity run therefore proves the corruption did not fire that time; it does
@@ -207,9 +207,9 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | done | done | done | n/a | Shipped | #465 | design/20 |
-| HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/monica-tools`, `monica-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
-| HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/monica-agent`, `monica-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `MonicaLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
-| HARNESS-4 | A person can run cross-platform Rust BPE tokenization, pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/monica-tok`, `monica-tokenize`) with 3-OS bit-identity (retires `swift/Sources/MonicaTokenizer/`) | done | n/a | n/a | n/a | Shipped | #468 | design/20 |
+| HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/gorgon-tools`, `gorgon-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
+| HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/gorgon-agent`, `gorgon-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `GorgonLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
+| HARNESS-4 | A person can run cross-platform Rust BPE tokenization, pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS bit-identity (retires `swift/Sources/GorgonTokenizer/`) | done | n/a | n/a | n/a | Shipped | #468 | design/20 |
 
 ## Conformance
 

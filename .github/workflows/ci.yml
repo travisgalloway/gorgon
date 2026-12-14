@@ -149,8 +149,8 @@ jobs:
         run: pytest -q -rs tests/test_cuda_*.py tests/test_backend_parity.py tests/test_backward_causality.py tests/test_init_health.py tests/test_state_tracking.py
 
   # ── Job 4: Cross-platform Rust harness (Linux, macOS, Windows) (#466/#467/#468) ─
-  # Verifies `harness/` (`monica-tools`, `monica-client`, `monica-agent`, `monica-cli`,
-  # `monica-tok`) across all 3 OSes with zero `if:` guards, covering formatting, clippy
+  # Verifies `harness/` (`gorgon-tools`, `gorgon-client`, `gorgon-agent`, `gorgon-cli`,
+  # `gorgon-tok`) across all 3 OSes with zero `if:` guards, covering formatting, clippy
   # `-D warnings`, workspace tests, 3-OS golden SHA-256 tokenizer & FIM shard bit-identity,
   # stateful-server parity, CLI integration, and optional `--features wasi` tests.
   rust-harness:
@@ -180,10 +180,10 @@ jobs:
         run: cargo test --workspace
       - name: Verify 3-OS golden tokenizer & FIM shard bit-identity (#468)
         working-directory: harness
-        run: cargo test -p monica-tok --test golden_parity -- --nocapture
+        run: cargo test -p gorgon-tok --test golden_parity -- --nocapture
       - name: Test optional WASI sandbox feature
         working-directory: harness
-        run: cargo test -p monica-tools --features wasi
+        run: cargo test -p gorgon-tools --features wasi
 
   # ── Job 5: Formal verification (Quint/Apalache + ITF replay + Kani) (#485) ─
   # Runs on ubuntu-latest with zero `if:` guards:
@@ -192,8 +192,8 @@ jobs:
   #      model checking (`quint verify`) for `harness/specs/stateful_serving.qnt`.
   #   2. Python Quint ITF trace replay (`tests/test_quint_trace_replay.py`)
   #      against `src/serve/server.py` (checked-in fixtures + live ITF trace).
-  #   3. Bounded Kani model checking (`cargo kani`) for `monica-tools` (path/prefix
-  #      containment guards) and `monica-client` (SSE, RewindTree, tool_call framing).
+  #   3. Bounded Kani model checking (`cargo kani`) for `gorgon-tools` (path/prefix
+  #      containment guards) and `gorgon-client` (SSE, RewindTree, tool_call framing).
   formal-verification:
     name: formal-verification (Quint + Kani)
     runs-on: ubuntu-latest
@@ -270,9 +270,9 @@ jobs:
             cargo install --locked kani-verifier
           fi
           cargo kani setup
-      - name: Run Kani proofs (monica-tools)
+      - name: Run Kani proofs (gorgon-tools)
         working-directory: harness
-        run: cargo kani -p monica-tools
-      - name: Run Kani proofs (monica-client)
+        run: cargo kani -p gorgon-tools
+      - name: Run Kani proofs (gorgon-client)
         working-directory: harness
-        run: cargo kani -p monica-client
+        run: cargo kani -p gorgon-client

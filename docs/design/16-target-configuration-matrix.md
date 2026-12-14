@@ -2,13 +2,13 @@
 
 [← Index](README.md)
 
-This specification defines the authoritative target matrix for the Monica code model project across development, scale verification, and production tiers, standardizing on two deployment precision regimes: **Native FP16 / BF16** and **Mixed Precision W4 + KV8**.
+This specification defines the authoritative target matrix for the Gorgon code model project across development, scale verification, and production tiers, standardizing on two deployment precision regimes: **Native FP16 / BF16** and **Mixed Precision W4 + KV8**.
 
 ---
 
 ## 1. Executive Summary
 
-Monica's Mamba-2 Hybrid MoE (MHM) architecture decouples token-generation compute from context length by combining:
+Gorgon's Mamba-2 Hybrid MoE (MHM) architecture decouples token-generation compute from context length by combining:
 1. **Mamba-2 / SSD State-Space Layers (87.5%)**: Constant $O(1)$ memory footprint across arbitrary sequence lengths with linear $O(L)$ prefill.
 2. **Causal Multi-Head Attention Layers (12.5%)**: Scaled KV cache capturing cross-file symbol resolution and in-context retrieval.
 3. **Sparse Mixture-of-Experts (MoE)**: SwiGLU experts with Loss-Free Balancing and additive shared experts (DeepSeek-V2/V3 style).
@@ -117,6 +117,6 @@ To scale from nominal training lengths to 64k, 128k, and 256k tokens without qua
 2. **Dynamic NTK-Aware RoPE Interpolation**:
    Applies base frequency scaling ($base = 10000 \cdot \alpha$) to the 12.5% attention layers to extrapolate positional representations beyond the base training length.
 3. **Repository-Context Packing**:
-   Multi-file TypeScript AST and import-graph packing in the Swift data packer (`monica-tokenize pack`), bundling entire project modules into contiguous 32k–128k shards.
+   Multi-file TypeScript AST and import-graph packing in the Swift data packer (`gorgon-tokenize pack`), bundling entire project modules into contiguous 32k–128k shards.
 4. **FlashAttention / Metal SDPA Chunking**:
    Intra-chunk attention tiling prevents materialization of $L \times L$ attention matrices in unified memory during prefill.

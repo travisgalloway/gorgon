@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts.build_corpus import find_default_tokenizer, find_monica_tokenize
+from scripts.build_corpus import find_default_tokenizer, find_gorgon_tokenize
 from src.data.datatrove_pipeline import (
     generate_tokenization_manifest,
     run_tokenization_packing,
@@ -31,10 +31,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope="module")
-def monica_tokenize():
-    tok = find_monica_tokenize()
+def gorgon_tokenize():
+    tok = find_gorgon_tokenize()
     if tok is None:
-        pytest.skip("monica-tokenize binary not found (cd harness && cargo build -p monica-tok)")
+        pytest.skip("gorgon-tokenize binary not found (cd harness && cargo build -p gorgon-tok)")
     return tok
 
 
@@ -120,7 +120,7 @@ def test_sharded_token_array_direct_and_packed_loader(tmp_path):
     loader_from_manifest.close()
 
 
-def test_run_tokenization_packing_swift_bpe_and_joint_fim(monica_tokenize, tokenizer_json, tmp_path):
+def test_run_tokenization_packing_swift_bpe_and_joint_fim(gorgon_tokenize, tokenizer_json, tmp_path):
     """Verify end-to-end tokenization and packing with native Swift tokenizer and >50B tokens documented (#420)."""
     # Sample TypeScript docs with indentation to exercise Pretokenizer (#357) and FIM (#358)
     sample_docs = [
@@ -179,7 +179,7 @@ export class MemoryCache<T> {
         docs=sample_docs,
         shards_out_uri=str(out_shards_dir),
         tokenizer_path=str(tokenizer_json),
-        tokenize_bin=str(monica_tokenize),
+        tokenize_bin=str(gorgon_tokenize),
         seq_len=64,
         shard_size_mb=1,
         fim_mode="joint",
@@ -227,20 +227,20 @@ export class MemoryCache<T> {
     loader.close()
 
 
-def test_r2_upload_tokenized_shards(monica_tokenize, tokenizer_json, tmp_path):
+def test_r2_upload_tokenized_shards(gorgon_tokenize, tokenizer_json, tmp_path):
     """Verify packed shards upload mirroring to Cloudflare R2 / S3 memory target (#420)."""
     pytest.importorskip("fsspec")
 
     sample_docs = ["""export const port: number = 8080;
 export const host: string = 'localhost';
 """] * 10
-    r2_uri = "memory://monica-training/data/shards"
+    r2_uri = "memory://gorgon-training/data/shards"
 
     manifest = run_tokenization_packing(
         docs=sample_docs,
         shards_out_uri=r2_uri,
         tokenizer_path=str(tokenizer_json),
-        tokenize_bin=str(monica_tokenize),
+        tokenize_bin=str(gorgon_tokenize),
         seq_len=32,
         shard_size_mb=1,
         fim_mode="joint",

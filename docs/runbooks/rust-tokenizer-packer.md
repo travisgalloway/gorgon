@@ -1,18 +1,18 @@
-# Rust BPE Tokenizer & Shard Packer (`monica-tok` / `monica-tokenize`) — Operator & Developer Workflows
+# Rust BPE Tokenizer & Shard Packer (`gorgon-tok` / `gorgon-tokenize`) — Operator & Developer Workflows
 
 [← Usage Guide](../usage.md) | [Rust Harness Foundation](rust-harness-foundation.md) | [Rust Agent & CLI Runbook](rust-agent-cli.md) | [Design Spec](../design/20-cross-platform-harness.md) | [Feature Matrix](../feature-matrix.md) | [Test Plan](../test-plan.md)
 
-This runbook covers operator and developer workflows for **`monica-tok`** (`harness/crates/monica-tok/`) and its cross-platform **`monica-tokenize`** CLI binary (`train`, `encode`, `decode`, `pack`, `stats`).
+This runbook covers operator and developer workflows for **`gorgon-tok`** (`harness/crates/gorgon-tok/`) and its cross-platform **`gorgon-tokenize`** CLI binary (`train`, `encode`, `decode`, `pack`, `stats`).
 
-`monica-tok` replaces the retired Swift `MonicaTokenizer` package with a pure-Rust (`#![forbid(unsafe_code)]`) byte-level BPE tokenizer, Snappy/uncompressed Parquet reader, integer-only SplitMix64 FIM transformer, and `uint16` shard / repository-DAG packer that produces **bit-identical outputs across macOS, Linux, and Windows**.
+`gorgon-tok` replaces the retired Swift `GorgonTokenizer` package with a pure-Rust (`#![forbid(unsafe_code)]`) byte-level BPE tokenizer, Snappy/uncompressed Parquet reader, integer-only SplitMix64 FIM transformer, and `uint16` shard / repository-DAG packer that produces **bit-identical outputs across macOS, Linux, and Windows**.
 
 ```mermaid
 flowchart LR
     Input["Corpus Inputs\n.parquet (Snappy/Uncompressed)\n.jsonl · .txt · Directory\n--repo-manifest (RepoProject)"]
-    CLI["monica-tokenize\n(harness/crates/monica-tok)"]
+    CLI["gorgon-tokenize\n(harness/crates/gorgon-tok)"]
     Tok["tokenizer.json (v1)\nsorted-key LF JSON"]
     Shards["Packed Shards\npart-NNNNN.bin (u16 LE)\npart-NNNNN.bounds (u8)\nmanifest.json (LF JSON)"]
-    Consumers["Downstream Consumers\nPython Training/Tests · swift/engine (monica-generate)"]
+    Consumers["Downstream Consumers\nPython Training/Tests · swift/engine (gorgon-generate)"]
 
     Input -->|"train"| CLI
     CLI --> Tok
@@ -25,10 +25,10 @@ flowchart LR
 
 ---
 
-## Workflow 1: Building & Running `monica-tokenize` (macOS / Linux / Windows)
+## Workflow 1: Building & Running `gorgon-tokenize` (macOS / Linux / Windows)
 
 ### Goal / When to use
-Build the native release binary for local corpus preparation, Python differential tests, or `swift/engine` (`monica-generate`) invocation on any supported OS.
+Build the native release binary for local corpus preparation, Python differential tests, or `swift/engine` (`gorgon-generate`) invocation on any supported OS.
 
 ### Prerequisites
 - Stable Rust toolchain (`rustup` with `cargo`, `rustfmt`, `clippy`).
@@ -41,24 +41,24 @@ Run from the `harness/` directory (identical commands on macOS, Linux, and Windo
 cd harness
 
 # Build the optimized release binary
-cargo build --release -p monica-tok
+cargo build --release -p gorgon-tok
 ```
 
 Binary path after building:
-- **macOS / Linux:** `harness/target/release/monica-tokenize`
-- **Windows:** `harness\target\release\monica-tokenize.exe`
+- **macOS / Linux:** `harness/target/release/gorgon-tokenize`
+- **Windows:** `harness\target\release\gorgon-tokenize.exe`
 
 Verify the binary responds:
 
 ```bash
 # macOS / Linux
-./target/release/monica-tokenize encode --help 2>&1 || true
+./target/release/gorgon-tokenize encode --help 2>&1 || true
 
 # Or run directly via Cargo without manual path resolution
-cargo run --release -p monica-tok --bin monica-tokenize -- --help
+cargo run --release -p gorgon-tok --bin gorgon-tokenize -- --help
 ```
 
-> **Tip:** Python scripts/tests and `swift/engine` (`monica-generate`) auto-discover `harness/target/release/monica-tokenize[.exe]` (falling back to `harness/target/debug/monica-tokenize[.exe]`, `MONICA_TOKENIZE`, or `PATH`).
+> **Tip:** Python scripts/tests and `swift/engine` (`gorgon-generate`) auto-discover `harness/target/release/gorgon-tokenize[.exe]` (falling back to `harness/target/debug/gorgon-tokenize[.exe]`, `GORGON_TOKENIZE`, or `PATH`).
 
 ---
 
@@ -68,7 +68,7 @@ cargo run --release -p monica-tok --bin monica-tokenize -- --help
 Train a deterministic code-oriented byte-level BPE vocabulary (`v1` `tokenizer.json`), inspect tokenizations via CLI or pipes, and measure compression (`bytes/token`) across languages.
 
 ### Reserved vocabulary layout
-`monica-tokenize train` assigns token IDs positionally:
+`gorgon-tokenize train` assigns token IDs positionally:
 - **`0..8` (8 special tokens):** `<|endoftext|>` (`0`, EOS), `<|fim_prefix|>` (`1`), `<|fim_middle|>` (`2`), `<|fim_suffix|>` (`3`), `<|fim_pad|>` (`4`), `<mask|>` (`5`), `<|repo_name|>` (`6`), `<|file_sep|>` (`7`).
 - **`8..264`:** 256 base bytes.
 - **`264..vocab_size`:** Learned BPE merges (seeded with 2/4/8/12/16-space indentation merges; no composite `\n`/`\r` tokens; `digit_group = 1`).
@@ -76,8 +76,8 @@ Train a deterministic code-oriented byte-level BPE vocabulary (`v1` `tokenizer.j
 ### 2a. Train a tokenizer (`train`)
 
 ```bash
-harness/target/release/monica-tokenize train \
-  --in harness/crates/monica-tok/fixtures/parity-corpus.jsonl \
+harness/target/release/gorgon-tokenize train \
+  --in harness/crates/gorgon-tok/fixtures/parity-corpus.jsonl \
   --out data/tokenizer.json \
   --vocab-size 49152
 ```
@@ -97,15 +97,15 @@ trained 49152 tokens (48888 merges, 8 special) -> data/tokenizer.json
 
 ```bash
 # Space-separated token IDs from stdin
-printf 'fn main() {}\n' | harness/target/release/monica-tokenize encode \
+printf 'fn main() {}\n' | harness/target/release/gorgon-tokenize encode \
   --tokenizer data/tokenizer.json
 
 # JSON array output from a file
-harness/target/release/monica-tokenize encode \
+harness/target/release/gorgon-tokenize encode \
   --tokenizer data/tokenizer.json --in src/lib.rs --json
 
 # Decode space-, comma-, or newline-separated token IDs back to UTF-8
-printf '102 110 32\n' | harness/target/release/monica-tokenize decode \
+printf '102 110 32\n' | harness/target/release/gorgon-tokenize decode \
   --tokenizer data/tokenizer.json
 ```
 
@@ -120,14 +120,14 @@ Input must be JSONL with a `"text"` string field and an optional `"lang"` string
 
 ```bash
 # Human-readable table
-harness/target/release/monica-tokenize stats \
+harness/target/release/gorgon-tokenize stats \
   --tokenizer data/tokenizer.json \
-  --in harness/crates/monica-tok/fixtures/parity-corpus.jsonl
+  --in harness/crates/gorgon-tok/fixtures/parity-corpus.jsonl
 
 # Machine-readable LF JSON (by_lang, overall, vocab_size)
-harness/target/release/monica-tokenize stats \
+harness/target/release/gorgon-tokenize stats \
   --tokenizer data/tokenizer.json \
-  --in harness/crates/monica-tok/fixtures/parity-corpus.jsonl \
+  --in harness/crates/gorgon-tok/fixtures/parity-corpus.jsonl \
   --json
 ```
 
@@ -150,7 +150,7 @@ Every `pack` run writes three artifact types into `--out <dir>`:
 
 ```bash
 # Pack from JSONL, plain text, a single .parquet file, or a directory of .parquet shards
-harness/target/release/monica-tokenize pack \
+harness/target/release/gorgon-tokenize pack \
   --tokenizer data/tokenizer.json \
   --in data/cleaned_parquet_dir \
   --out data/packed_shards \
@@ -158,15 +158,15 @@ harness/target/release/monica-tokenize pack \
   --shard-size-mb 512
 ```
 
-**Parquet reader support:** `monica-tok` uses a pure-Rust minimal Parquet reader for flat, non-repeated `BYTE_ARRAY` `"text"` columns compressed with **`UNCOMPRESSED`** or **`SNAPPY`** (`DATA_PAGE` V1, `DICTIONARY_PAGE`, `PLAIN`/`PLAIN_DICTIONARY`/`RLE_DICTIONARY`). Null `"text"` rows are skipped with a stderr warning; empty strings are preserved. **ZSTD-compressed Parquet files are rejected** with an actionable error (see [Common Errors & Recovery](#reference-common-errors--recovery)).
+**Parquet reader support:** `gorgon-tok` uses a pure-Rust minimal Parquet reader for flat, non-repeated `BYTE_ARRAY` `"text"` columns compressed with **`UNCOMPRESSED`** or **`SNAPPY`** (`DATA_PAGE` V1, `DICTIONARY_PAGE`, `PLAIN`/`PLAIN_DICTIONARY`/`RLE_DICTIONARY`). Null `"text"` rows are skipped with a stderr warning; empty strings are preserved. **ZSTD-compressed Parquet files are rejected** with an actionable error (see [Common Errors & Recovery](#reference-common-errors--recovery)).
 
 ### 3b. Deterministic Fill-in-the-Middle (FIM) packing
 
-`monica-tokenize pack` transforms documents with an integer-only `SplitMix64` PRNG (zero float drift across OSes):
+`gorgon-tokenize pack` transforms documents with an integer-only `SplitMix64` PRNG (zero float drift across OSes):
 
 ```bash
 # 50% FIM in Joint (50/50 PSM/SPM) mode with deterministic seed
-harness/target/release/monica-tokenize pack \
+harness/target/release/gorgon-tokenize pack \
   --tokenizer data/tokenizer.json \
   --in data/corpus.jsonl \
   --out data/packed_fim_joint \
@@ -194,7 +194,7 @@ Pack multi-file repositories with `<|repo_name|>` and `<|file_sep|>` delimiters 
 
 ```bash
 # From a JSON / JSONL RepoProject manifest (defaults to --seq-len 32768)
-harness/target/release/monica-tokenize pack \
+harness/target/release/gorgon-tokenize pack \
   --tokenizer data/tokenizer.json \
   --repo-manifest data/repos.jsonl \
   --out data/packed_repos \
@@ -202,7 +202,7 @@ harness/target/release/monica-tokenize pack \
   --shard-size-mb 512
 
 # Or pack a local source directory directly as a single named repository
-harness/target/release/monica-tokenize pack \
+harness/target/release/gorgon-tokenize pack \
   --tokenizer data/tokenizer.json \
   --in path/to/my-repo \
   --repo my-repo \
@@ -221,27 +221,27 @@ harness/target/release/monica-tokenize pack \
 ## Workflow 4: 3-OS Golden SHA-256 Parity Gate & Swift Tokenizer Retirement
 
 ### Goal / When to use
-Verify bit-identical cross-platform output against the pre-retirement Swift `MonicaTokenizer` golden checksums and confirm Python/Swift engine integration after retirement.
+Verify bit-identical cross-platform output against the pre-retirement Swift `GorgonTokenizer` golden checksums and confirm Python/Swift engine integration after retirement.
 
 ### 4a. Running the golden parity suite
 
 ```bash
 cd harness
-cargo test -p monica-tok --test golden_parity
+cargo test -p gorgon-tok --test golden_parity
 ```
 
-What `golden_parity` verifies against `harness/crates/monica-tok/fixtures/golden-checksums.json`:
-1. `monica-tokenize train` on `fixtures/parity-corpus.jsonl` (`--vocab-size 2000`) matches `tokenizer_json_sha256` bit-for-bit.
-2. `monica-tokenize pack` (`--seq-len 64 --shard-size-mb 1`) across all four FIM modes (`off`, and `--fim-rate 0.5 --fim-seed 1234` for `psm`, `spm`, `joint`) matches every SHA-256 for `manifest.json`, `part-00000.bin`, and `part-00000.bounds`.
+What `golden_parity` verifies against `harness/crates/gorgon-tok/fixtures/golden-checksums.json`:
+1. `gorgon-tokenize train` on `fixtures/parity-corpus.jsonl` (`--vocab-size 2000`) matches `tokenizer_json_sha256` bit-for-bit.
+2. `gorgon-tokenize pack` (`--seq-len 64 --shard-size-mb 1`) across all four FIM modes (`off`, and `--fim-rate 0.5 --fim-seed 1234` for `psm`, `spm`, `joint`) matches every SHA-256 for `manifest.json`, `part-00000.bin`, and `part-00000.bounds`.
 3. This exact suite runs in `.github/workflows/ci.yml` (`rust-harness` matrix) across `ubuntu-latest`, `macos-latest`, and `windows-latest` with zero `if:` guards.
 
 To run the full crate unit + integration suite (including Parquet, FIM, pretokenizer, and BPE tests):
 ```bash
 cd harness
-cargo test -p monica-tok
+cargo test -p gorgon-tok
 ```
 
-To run Python differential and workflow contract tests from the repo root (after building `monica-tokenize`):
+To run Python differential and workflow contract tests from the repo root (after building `gorgon-tokenize`):
 ```bash
 .venv/bin/python -m pytest \
   tests/test_swift_fim.py \
@@ -255,13 +255,13 @@ To run Python differential and workflow contract tests from the repo root (after
 
 ### 4b. Swift tokenizer retirement & `swift/engine/` decoupling
 
-- **Retired (removed from the tree):** root `swift/Package.swift`, `swift/Sources/MonicaTokenizer/`, `swift/Sources/monica-tokenize/`, `swift/Sources/monica-selfcheck/`, `swift/Fixtures/`, and the scheduled Swift tokenizer CI jobs (`swift-macos`, `swift-linux`, `swift-parity`).
-- **Retained and decoupled:** `swift/engine/` (Apple Silicon MLX inference engine: `MonicaEngine`, `monica-generate`, `monica-parity`, `monica-bench`, `monica-train`) depends **only** on `mlx-swift` with zero dependency on `..`.
-- **How `monica-generate` calls `monica-tokenize`:** `monica-generate` validates `tokenizer.json` metadata directly and shells out to Rust `monica-tokenize` (`encode`/`decode`), resolving the binary in order:
+- **Retired (removed from the tree):** root `swift/Package.swift`, `swift/Sources/GorgonTokenizer/`, `swift/Sources/gorgon-tokenize/`, `swift/Sources/gorgon-selfcheck/`, `swift/Fixtures/`, and the scheduled Swift tokenizer CI jobs (`swift-macos`, `swift-linux`, `swift-parity`).
+- **Retained and decoupled:** `swift/engine/` (Apple Silicon MLX inference engine: `GorgonEngine`, `gorgon-generate`, `gorgon-parity`, `gorgon-bench`, `gorgon-train`) depends **only** on `mlx-swift` with zero dependency on `..`.
+- **How `gorgon-generate` calls `gorgon-tokenize`:** `gorgon-generate` validates `tokenizer.json` metadata directly and shells out to Rust `gorgon-tokenize` (`encode`/`decode`), resolving the binary in order:
   1. `--tokenizer-bin <path>`
-  2. `MONICA_TOKENIZE` environment variable
-  3. `harness/target/{release,debug}/monica-tokenize` (or `../../harness/target/...`)
-  4. `monica-tokenize` on `PATH`
+  2. `GORGON_TOKENIZE` environment variable
+  3. `harness/target/{release,debug}/gorgon-tokenize` (or `../../harness/target/...`)
+  4. `gorgon-tokenize` on `PATH`
 
 ---
 
@@ -276,5 +276,5 @@ To run Python differential and workflow contract tests from the repo root (after
 | `--vocab-size must be >= 264 (specials + 256 base bytes), got <N>` / `--vocab-size must be <= 65536 for the uint16 packing path, got <N>` | `--vocab-size` is below the minimum base vocabulary or exceeds the `uint16` ceiling. | Choose `--vocab-size` in `264..=65536` (default `49152`). |
 | `pack: failed to load --repo-manifest <path>` | Manifest file does not exist, is empty, or is not valid `RepoProject` JSON/JSONL. | Verify the file path and ensure each record has a `"files"` array of `{ "path": "...", "content": "..." }` objects (with `"repo"` or `"repo_name"`). |
 | `invalid pack argument: seqLen <S> must be a multiple of chunkAlign <C>` / `chunkAlign must be positive, got 0` | `--chunk-align` is `0` or does not evenly divide `--seq-len`. | Set `--chunk-align` to a positive divisor of `--seq-len` (e.g., `64` or `128` for `--seq-len 8192`), or omit `--chunk-align`. |
-| `invalid tokenizer format: unsupported version ...` / `digit_group must be positive` / `special_tokens[0] must be "<\|endoftext\|>"` | Corrupt or non-v1 `tokenizer.json` artifact. | Re-train or restore a valid v1 `tokenizer.json` generated by `monica-tokenize train`. |
-| `decode: non-integer token id '<token>'` | Non-numeric token passed to `monica-tokenize decode` (e.g. raw JSON brackets `[1,2]`). | Strip brackets or pass whitespace-/comma-separated integer IDs only. |
+| `invalid tokenizer format: unsupported version ...` / `digit_group must be positive` / `special_tokens[0] must be "<\|endoftext\|>"` | Corrupt or non-v1 `tokenizer.json` artifact. | Re-train or restore a valid v1 `tokenizer.json` generated by `gorgon-tokenize train`. |
+| `decode: non-integer token id '<token>'` | Non-numeric token passed to `gorgon-tokenize decode` (e.g. raw JSON brackets `[1,2]`). | Strip brackets or pass whitespace-/comma-separated integer IDs only. |

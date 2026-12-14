@@ -6,7 +6,7 @@
 > exist yet under either plan. It was written against the M10 distillation program (issue #65,
 > **dropped 2026-07-19** — reserve under
 > [`../reserve/10-distillation.md`](../reserve/10-distillation.md)). The live program is **M12**
-> ([issue #198](https://github.com/travisgalloway/monica/issues/198)), whose post-training arms
+> ([issue #198](https://github.com/travisgalloway/gorgon/issues/198)), whose post-training arms
 > are **#101 (SFT)** and **#103 (RLVR)**, currently **parked** behind the MHM spine
 > (corpus/tokenizer/MoE backend/ablation sweep/full run — see
 > [`13-code-model-moe.md`](13-code-model-moe.md)). The instruct → thinking → GRPO shape and the
@@ -18,7 +18,7 @@ layers in order**. Instruct is the substrate that makes the model usable at all;
 headline skill of this POC; tool use is the extensibility layer enabled when the product needs it.
 All three are taught by **SFT** on data from the shared post-training track, with **GRPO** as a
 final reinforcement pass on the thinking layer. This design record was tracked under
-[issue #65](https://github.com/travisgalloway/monica/issues/65) (reserve); live tracking is under
+[issue #65](https://github.com/travisgalloway/gorgon/issues/65) (reserve); live tracking is under
 issue #198's #101/#103. The data lives under the `shared/` prefix
 ([corpus pipeline](08-corpus-pipeline.md)) and reuses the M9 SFT/DPO machinery
 (`make_sft_train_step`, `make_dpo_train_step`, the response-masked loaders).

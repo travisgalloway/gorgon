@@ -2,7 +2,7 @@
 
 [← Design Docs](../design/README.md) | [Target Configuration Matrix](../design/16-target-configuration-matrix.md) | [Feature Matrix](../feature-matrix.md)
 
-This runbook documents the complete end-to-end lifecycle for Monica across training, verification, evaluation, quantization, and model serving. It covers all three target tiers specified in [16-target-configuration-matrix.md](../design/16-target-configuration-matrix.md):
+This runbook documents the complete end-to-end lifecycle for Gorgon across training, verification, evaluation, quantization, and model serving. It covers all three target tiers specified in [16-target-configuration-matrix.md](../design/16-target-configuration-matrix.md):
 - **Tier 1: Mac-Trained POC** (~100M params, ~64k context window)
 - **Tier 2: CUDA-Trained POC** (~1B active params, 128k context window)
 - **Tier 3: CUDA-Trained MVP** (~4B active params, 128k–256k context window)
@@ -21,8 +21,8 @@ Requires macOS 14+, Xcode CLI tools, and Python 3.11+.
 
 ```bash
 # Clone repository
-git clone https://github.com/travisgalloway/monica.git
-cd monica
+git clone https://github.com/travisgalloway/gorgon.git
+cd gorgon
 
 # Create and activate virtualenv
 python3 -m venv .venv
@@ -58,7 +58,7 @@ python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}, De
 
 ## 2. Stage 1: Data Preparation & Tokenization
 
-Monica uses an in-house byte-level BPE tokenizer (`vocab_size=49,152`, uint16 packing) built natively in Swift (`monica-tokenize`) with full TypeScript and Python keyword pre-tokenization.
+Gorgon uses an in-house byte-level BPE tokenizer (`vocab_size=49,152`, uint16 packing) built natively in Swift (`gorgon-tokenize`) with full TypeScript and Python keyword pre-tokenization.
 
 ### 2.1 Build Decontamination Blocklist
 
@@ -77,7 +77,7 @@ Tokenize Essential-Web and Stack-v2 corpus shards into packed binary uint16 arra
 
 ```bash
 # Using native Swift tokenizer CLI
-.build/release/monica-tokenize pack \
+.build/release/gorgon-tokenize pack \
   --vocab configs/tokenizer/vocab.json \
   --merges configs/tokenizer/merges.txt \
   --input data/raw/corpus.jsonl \
@@ -166,7 +166,7 @@ python scripts/sparse_upcycle.py \
 torchrun \
   --nnodes=8 \
   --nproc_per_node=8 \
-  --rdzv_id=monica-mvp \
+  --rdzv_id=gorgon-mvp \
   --rdzv_backend=c10d \
   --rdzv_endpoint=$MASTER_ADDR:29500 \
   scripts/train.py \
@@ -187,7 +187,7 @@ torchrun \
 
 ## 4. Stage 3: Evaluation and Verification Suite
 
-Monica incorporates comprehensive structural syntax, diagnostic guidance, and cross-path evaluation suites.
+Gorgon incorporates comprehensive structural syntax, diagnostic guidance, and cross-path evaluation suites.
 
 ### 4.1 Automated Structural Syntax & AR Ablation
 
@@ -304,13 +304,13 @@ The native Swift inference engine leverages parallel-scan SSD kernels and decoup
 
 ```bash
 # Benchmark prefill speedup (sequential vs. parallel-scan)
-.build/release/monica-engine bench-prefill \
+.build/release/gorgon-engine bench-prefill \
   --model checkpoints/tier1-poc/model_w4_kv8.safetensors \
   --prompt-len 2048 \
   --iterations 10
 
 # Launch local HTTP OpenAI-compatible completions server
-.build/release/monica-engine serve \
+.build/release/gorgon-engine serve \
   --model checkpoints/tier1-poc/model_w4_kv8.safetensors \
   --port 8080 \
   --max-context 65536 \
@@ -323,7 +323,7 @@ When serving Tier 2 (~1B) or Tier 3 (~4B) at 128k–256k context lengths:
 
 ```bash
 # Launch long-context server with dynamic NTK-aware RoPE and scaled SSM delta
-.build/release/monica-engine serve \
+.build/release/gorgon-engine serve \
   --model /mnt/checkpoints/tier3-mvp-4b/model_w4_kv8.safetensors \
   --port 8080 \
   --max-context 262144 \

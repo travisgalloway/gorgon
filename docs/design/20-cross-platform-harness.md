@@ -76,13 +76,13 @@ flowchart TB
 | `gorgon-tools` | `src/runtime/sandbox.py`, tool helpers in `src/agent/{runtime,search,fetcher}.py` | Native Rust `read`/`edit`/`glob`/`ripgrep` (eliminates `/bin/bash`, `grep`, `sed` host assumptions). Sandbox drivers talk directly to Docker/Podman API (Unix socket / Windows named pipe) or WASI (`wasmtime`) for zero-Docker execution. |
 | `gorgon-agent` | `src/agent/{runtime,compaction,planning,safety,benchmark}.py` | Single static CLI/daemon (`gorgon`) for interactive coding and headless benchmark runs across Linux, Windows, and macOS. |
 | `gorgon-client` | `src/serve/{sessions,rewind,generate}.py` (client/session half) | Streaming SSE client, tool-call parser/validator, and turn-boundary conversation rewind tree. |
-| `monica-tok` *(shipped, #468)* | `swift/Sources/MonicaTokenizer/` | Unifies byte-level BPE tokenization, pure-Rust Parquet reading, SplitMix64 FIM (PSM/SPM/joint/off), and uint16 shard + repo-DAG packing into one `#![forbid(unsafe_code)]` crate (`monica-tokenize`) that produces bit-identical outputs on Linux, Windows, and macOS. |
+| `gorgon-tok` *(shipped, #468)* | `swift/Sources/GorgonTokenizer/` | Unifies byte-level BPE tokenization, pure-Rust Parquet reading, SplitMix64 FIM (PSM/SPM/joint/off), and uint16 shard + repo-DAG packing into one `#![forbid(unsafe_code)]` crate (`gorgon-tokenize`) that produces bit-identical outputs on Linux, Windows, and macOS. |
 
 ### Retire Once Parity Gates Pass
 
-- `swift/Sources/MonicaLSP/`: Retired completely (eliminates POSIX-only `Glibc`/`Darwin` pipe and signal-handling code in `PipeTransport.swift` and `ProcessSupervisor.swift`).
+- `swift/Sources/GorgonLSP/`: Retired completely (eliminates POSIX-only `Glibc`/`Darwin` pipe and signal-handling code in `PipeTransport.swift` and `ProcessSupervisor.swift`).
 - `src/agent/` and `src/runtime/sandbox.py`: Retired once `gorgon-agent` and `gorgon-tools` pass `benchmark.py` parity.
-- `swift/Sources/MonicaTokenizer/`: Retired in `#468` after `harness/crates/monica-tok` passed byte-for-byte parity against Swift on `parity-corpus.jsonl` (`tokenizer.json`, `manifest.json`, and FIM `part-*.bin`/`.bounds` shards across `off`, `psm`, `spm`, `joint`), with golden SHA-256 verification gated across Linux, macOS, and Windows in `ci.yml`. `swift/engine/` (`MonicaEngine`, `monica-generate`, etc.) remains intact and invokes Rust `monica-tokenize` for `--tokenizer` paths.
+- `swift/Sources/GorgonTokenizer/`: Retired in `#468` after `harness/crates/gorgon-tok` passed byte-for-byte parity against Swift on `parity-corpus.jsonl` (`tokenizer.json`, `manifest.json`, and FIM `part-*.bin`/`.bounds` shards across `off`, `psm`, `spm`, `joint`), with golden SHA-256 verification gated across Linux, macOS, and Windows in `ci.yml`. `swift/engine/` (`GorgonEngine`, `gorgon-generate`, etc.) remains intact and invokes Rust `gorgon-tokenize` for `--tokenizer` paths.
 
 ---
 
@@ -107,8 +107,8 @@ Because LSP logit masking is removed from live inference, the harness never bloc
 
 1. **Phase 1 — Thin Stateful Python Server:** Expose the 5-endpoint HTTP/SSE + `snapshot`/`rewind` server over `ModelInterface` (`cuda_backend` + `mlx_backend`) with parity tests against `src/serve/sessions.py` and `rewind.py`.
 2. **Phase 2 — `gorgon-tools` + `gorgon-client` (Rust):** Implement native cross-platform file tools, Docker/Podman API + WASI sandbox drivers, and the streaming SSE/rewind client; add Linux/Windows/macOS CI build jobs.
-3. **Phase 3 — `gorgon-agent` (Rust):** Port the ReAct loop, context compaction, planning, and safety gates from `src/agent/`; verify parity on the agent benchmark suite, then retire `src/agent/` and `swift/Sources/MonicaLSP/`.
-4. **Phase 4 *(shipped, #468)* — `monica-tok` (Rust):** Ported BPE + pure-Rust Parquet + SplitMix64 FIM + uint16/repo-DAG packing into `harness/crates/monica-tok` (`monica-tokenize`), verified byte-for-byte parity against Swift before retirement, retired `swift/Sources/MonicaTokenizer/` + root `swift/Package.swift` + Swift tokenizer CI jobs, and gated 3-OS golden SHA-256 bit-identity in `.github/workflows/ci.yml`.
+3. **Phase 3 — `gorgon-agent` (Rust):** Port the ReAct loop, context compaction, planning, and safety gates from `src/agent/`; verify parity on the agent benchmark suite, then retire `src/agent/` and `swift/Sources/GorgonLSP/`.
+4. **Phase 4 *(shipped, #468)* — `gorgon-tok` (Rust):** Ported BPE + pure-Rust Parquet + SplitMix64 FIM + uint16/repo-DAG packing into `harness/crates/gorgon-tok` (`gorgon-tokenize`), verified byte-for-byte parity against Swift before retirement, retired `swift/Sources/GorgonTokenizer/` + root `swift/Package.swift` + Swift tokenizer CI jobs, and gated 3-OS golden SHA-256 bit-identity in `.github/workflows/ci.yml`.
 
 ---
 

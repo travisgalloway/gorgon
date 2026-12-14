@@ -24,7 +24,7 @@ decontamination blocklist by `scripts/build_decontam_blocklist.py`.
 The probe plants
 
 ```ts
-export const MONICA_NEEDLE_<KEY> = "<VALUE>";
+export const GORGON_NEEDLE_<KEY> = "<VALUE>";
 ```
 
 at a fractional `depth` inside a haystack tiled from these files up to an exact token

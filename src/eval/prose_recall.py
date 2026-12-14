@@ -4,11 +4,11 @@ ABOVE THE SEAM. Pure numpy + stdlib; never imports `mlx`, `torch`, or hardware b
 
 What it measures and architectural motivation
 ----------------------------------------------
-Monica's MHM spine employs a mostly Mamba-2/SSD recurrent backbone with ~12.5% hybrid
+Gorgon's MHM spine employs a mostly Mamba-2/SSD recurrent backbone with ~12.5% hybrid
 attention layers. Pure state-space models compress context into a fixed-width hidden
 state (d_state), leading to the "phone book problem" where associative recall decays
 over long token distances. While issue #221 introduced `src/eval/code_recall.py` for
-cross-file symbol resolution in code, 45% of Monica's pretraining mix is non-code (15%
+cross-file symbol resolution in code, 45% of Gorgon's pretraining mix is non-code (15%
 curated web, 15% architecture & technical prose, 15% math & logic).
 
 Factual and conceptual recall over specifications (RFCs, PEPs, system design docs)

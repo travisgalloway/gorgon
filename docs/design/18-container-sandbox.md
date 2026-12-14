@@ -1,6 +1,6 @@
 # Containerized Execution Sandbox for Agent Tools and RLVR Verifiers (#353)
 
-> **Migration note:** `src/runtime/sandbox.py` remains active for Python RLVR verifiers; user-facing agent tool execution and cross-platform Docker/Podman/WASI sandboxing migrate to `harness/crates/monica-tools` per [20-cross-platform-harness.md](20-cross-platform-harness.md).
+> **Migration note:** `src/runtime/sandbox.py` remains active for Python RLVR verifiers; user-facing agent tool execution and cross-platform Docker/Podman/WASI sandboxing migrate to `harness/crates/gorgon-tools` per [20-cross-platform-harness.md](20-cross-platform-harness.md).
 
 This document describes the design and implementation of the containerized execution sandbox backend (`src/runtime/sandbox.py`, #353) for autonomous coding agent tools and Reinforcement Learning from Verifiable Rewards (RLVR) reward verifiers.
 
@@ -13,7 +13,7 @@ Current evaluation, RLVR reward grading (`src/train/verifiers.py`), and autonomo
 - Reward verifiers in RLVR sweeps execute thousands of model-generated rollouts; a single fork bomb or unbounded memory allocation can crash training nodes.
 - Environmental reproducibility requires strict control over installed packages, network access, and execution limits.
 
-To provide safe, reproducible execution without introducing heavy third-party framework dependencies, Monica implements a standard-library-first containerized execution backend supporting Docker and Podman CLI backends.
+To provide safe, reproducible execution without introducing heavy third-party framework dependencies, Gorgon implements a standard-library-first containerized execution backend supporting Docker and Podman CLI backends.
 
 ---
 
@@ -71,7 +71,7 @@ The sandbox architecture separates execution provider interfaces from concrete e
 Each command executes in a newly launched, self-contained container:
 ```bash
 docker run --rm \
-  --name monica_sb_<uuid> \
+  --name gorgon_sb_<uuid> \
   --cpus 2.0 \
   --memory 2g \
   --pids-limit 256 \
@@ -122,11 +122,11 @@ reward = verifier.reward("def add(a, b): return a + b", ["assert add(1, 2) == 3"
 
 ## 5. Seamless Toggling
 
-The factory `create_sandbox` and environment variable `MONICA_SANDBOX_BACKEND` allow seamless switching between environments:
+The factory `create_sandbox` and environment variable `GORGON_SANDBOX_BACKEND` allow seamless switching between environments:
 
 | Mode / Backend | Engine | Use Case |
 |---|---|---|
 | `"local"` / `"subprocess"` | Host Python | Fast unit tests and trusted smoke gates |
 | `"docker"` | Docker CLI | Ephemeral containerized agent execution & RLVR sweeps |
 | `"podman"` | Podman CLI | Rootless daemonless containerized execution |
-| `"auto"` | Detected / Env | Automatic detection: inspects `MONICA_SANDBOX_BACKEND` or `docker`/`podman` in PATH |
+| `"auto"` | Detected / Env | Automatic detection: inspects `GORGON_SANDBOX_BACKEND` or `docker`/`podman` in PATH |

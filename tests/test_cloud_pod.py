@@ -288,7 +288,7 @@ def test_graphql_get_pod() -> None:
     """Verify get_pod parses RunPod GraphQL response correctly."""
     mock_pod_data = {
         "id": "pod-12345",
-        "name": "monica-cuda-poc",
+        "name": "gorgon-cuda-poc",
         "desiredStatus": "RUNNING",
         "costPerHr": 0.44,
         "uptimeSeconds": 3600,
@@ -670,7 +670,7 @@ def test_main_list_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
     mock_pods = [
         {
             "id": "pod-1",
-            "name": "monica-run",
+            "name": "gorgon-run",
             "desiredStatus": "RUNNING",
             "machine": {"gpuDisplayName": "NVIDIA A40"},
         }
@@ -683,14 +683,14 @@ def test_main_list_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
         captured = capsys.readouterr()
         assert "Active pods (1):" in captured.out
         assert "pod-1" in captured.out
-        assert "monica-run" in captured.out
+        assert "gorgon-run" in captured.out
 
 
 def test_main_status_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
     """Verify status subcommand prints pod status and tracker metrics."""
     mock_pod = {
         "id": "pod-123",
-        "name": "monica-test",
+        "name": "gorgon-test",
         "desiredStatus": "RUNNING",
         "costPerHr": 0.44,
         "runtime": {"uptimeInSeconds": 3600},
@@ -779,7 +779,7 @@ def test_main_launch_reuses_existing_active_pod(capsys: pytest.CaptureFixture[st
     existing_pods = [
         {
             "id": "pod-existing-1",
-            "name": "monica-poc-retry",
+            "name": "gorgon-poc-retry",
             "desiredStatus": "RUNNING",
             "costPerHr": 0.40,
         }
@@ -791,13 +791,13 @@ def test_main_launch_reuses_existing_active_pod(capsys: pytest.CaptureFixture[st
     ) as mock_create:
         with mock.patch(
             "sys.argv",
-            ["cloud_pod.py", "launch", "--template", "a40", "--name", "monica-poc-retry", "--no-wait"],
+            ["cloud_pod.py", "launch", "--template", "a40", "--name", "gorgon-poc-retry", "--no-wait"],
         ):
             main()
 
         mock_create.assert_not_called()
         captured = capsys.readouterr()
-        assert "Reusing existing active pod 'monica-poc-retry'! ID: pod-existing-1" in captured.out
+        assert "Reusing existing active pod 'gorgon-poc-retry'! ID: pod-existing-1" in captured.out
         assert "RUNNING" in captured.out
 
 
@@ -807,9 +807,9 @@ def test_main_launch_force_new_creates_despite_existing(
     """#441: --force-new explicitly bypasses existing-pod reuse."""
     tracker_file = tmp_path / "tracker.json"
     existing_pods = [
-        {"id": "pod-existing-1", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
+        {"id": "pod-existing-1", "name": "gorgon-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
     ]
-    mock_new_pod = {"id": "pod-new-2", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
+    mock_new_pod = {"id": "pod-new-2", "name": "gorgon-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
     with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
         "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
     ), mock.patch.object(RunPodClient, "get_pods", return_value=existing_pods), mock.patch.object(
@@ -823,7 +823,7 @@ def test_main_launch_force_new_creates_despite_existing(
                 "--template",
                 "a40",
                 "--name",
-                "monica-poc-retry",
+                "gorgon-poc-retry",
                 "--force-new",
                 "--no-wait",
             ],
@@ -841,9 +841,9 @@ def test_main_launch_ignores_inactive_pod_with_same_name(
     """#441: Terminated/exited/stopped pods with the same name do not block launching a new pod."""
     tracker_file = tmp_path / "tracker.json"
     existing_pods = [
-        {"id": "pod-old-dead", "name": "monica-poc-retry", "desiredStatus": inactive_status, "costPerHr": 0.40}
+        {"id": "pod-old-dead", "name": "gorgon-poc-retry", "desiredStatus": inactive_status, "costPerHr": 0.40}
     ]
-    mock_new_pod = {"id": "pod-fresh-3", "name": "monica-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
+    mock_new_pod = {"id": "pod-fresh-3", "name": "gorgon-poc-retry", "desiredStatus": "RUNNING", "costPerHr": 0.40}
     with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
         "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
     ), mock.patch.object(RunPodClient, "get_pods", return_value=existing_pods), mock.patch.object(
@@ -851,7 +851,7 @@ def test_main_launch_ignores_inactive_pod_with_same_name(
     ) as mock_create:
         with mock.patch(
             "sys.argv",
-            ["cloud_pod.py", "launch", "--template", "a40", "--name", "monica-poc-retry", "--no-wait"],
+            ["cloud_pod.py", "launch", "--template", "a40", "--name", "gorgon-poc-retry", "--no-wait"],
         ):
             main()
 

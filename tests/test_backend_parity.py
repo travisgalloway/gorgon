@@ -12,7 +12,7 @@ SKIP cleanly, so the suite stays green:
 but it is also how these five comparisons sat dormant in *every* CI job for the whole
 M12 build: a check that cannot observe its target reads identical to the good outcome.
 So the CI job designated as the cross-backend gate (`parity-macos`, which installs
-`.[dev,data,mlx,cuda]`) sets ``MONICA_REQUIRE_BOTH_BACKENDS=1``. Under that flag
+`.[dev,data,mlx,cuda]`) sets ``GORGON_REQUIRE_BOTH_BACKENDS=1``. Under that flag
 ``requires_both_backends`` attaches **no marker at all**, so a missing backend raises
 ImportError from the test body — an error, not a silent `s`.
 
@@ -45,7 +45,7 @@ CFG = "config/toy.yaml"
 
 # #303/#315: set by exactly one CI job (ci.yml's `parity-macos`, guarded by
 # tests/test_ci_backend_matrix.py). On that host a missing backend must be an ERROR.
-REQUIRE_BOTH = os.environ.get("MONICA_REQUIRE_BOTH_BACKENDS") == "1"
+REQUIRE_BOTH = os.environ.get("GORGON_REQUIRE_BOTH_BACKENDS") == "1"
 
 # The contract: these five are the real MLX-vs-torch comparisons. Named literally so a
 # rename that drops one from the gate is a loud KeyError, not a quiet coverage hole.
@@ -82,7 +82,7 @@ def requires_both_backends(fn):
         return fn
     return pytest.mark.skipif(
         not (HAVE_MLX and HAVE_TORCH),
-        reason="needs both mlx and torch (set MONICA_REQUIRE_BOTH_BACKENDS=1 to make this an error)",
+        reason="needs both mlx and torch (set GORGON_REQUIRE_BOTH_BACKENDS=1 to make this an error)",
     )(fn)
 
 
@@ -900,14 +900,14 @@ def test_designated_job_has_both_backends():
     erroring only via ImportError deep in a test body; this says it once, up front.
     """
     if not REQUIRE_BOTH:
-        pytest.skip("not the designated both-backends host (MONICA_REQUIRE_BOTH_BACKENDS unset)")
+        pytest.skip("not the designated both-backends host (GORGON_REQUIRE_BOTH_BACKENDS unset)")
     assert HAVE_MLX, (
-        "MONICA_REQUIRE_BOTH_BACKENDS=1 but `import mlx.core` failed — this job is the "
+        "GORGON_REQUIRE_BOTH_BACKENDS=1 but `import mlx.core` failed — this job is the "
         "cross-backend parity gate and its install step must resolve an mlx wheel "
         "(ci.yml `parity-macos`: pip install -e '.[dev,data,mlx,cuda]')"
     )
     assert HAVE_TORCH, (
-        "MONICA_REQUIRE_BOTH_BACKENDS=1 but `import torch` failed — this job is the "
+        "GORGON_REQUIRE_BOTH_BACKENDS=1 but `import torch` failed — this job is the "
         "cross-backend parity gate and its install step must resolve a torch wheel "
         "(the macOS arm64 PyPI wheel is CPU-only, which is the surface cuda_backend.py "
         "is compared on)"
@@ -923,7 +923,7 @@ def test_cross_backend_tests_carry_no_skip_marker_when_required():
     the regression #303 exists to prevent.
     """
     if not REQUIRE_BOTH:
-        pytest.skip("not the designated both-backends host (MONICA_REQUIRE_BOTH_BACKENDS unset)")
+        pytest.skip("not the designated both-backends host (GORGON_REQUIRE_BOTH_BACKENDS unset)")
     for name in CROSS_BACKEND_TESTS:
         fn = globals()[name]
         marks = {m.name for m in getattr(fn, "pytestmark", [])}

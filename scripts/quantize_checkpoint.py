@@ -1,7 +1,7 @@
 """Portable quantized-checkpoint driver (#168) — numpy + safetensors ONLY, no MLX/torch
 import. Distinct from `scripts/quantize.py` (the #51 fake-quant MEASUREMENT driver,
 which stays untouched): this script writes a REAL packed checkpoint — the format an
-mlx-swift loader (`swift/engine/Sources/MonicaEngine/Quantization.swift`) consumes —
+mlx-swift loader (`swift/engine/Sources/GorgonEngine/Quantization.swift`) consumes —
 using the `mx.quantize`-compatible affine core (`src.eval.quantize.mlx_affine_quantize`).
 
     .venv/bin/python scripts/quantize_checkpoint.py \\

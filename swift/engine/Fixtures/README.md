@@ -1,8 +1,8 @@
 # Swift/MLX logit-parity fixtures (#166 / #167 / #169)
 
-Each directory here is one **frozen oracle** for `monica-parity`: the Python MLX backend's
+Each directory here is one **frozen oracle** for `gorgon-parity`: the Python MLX backend's
 answer for a fixed config, a fixed token batch, and a fixed seed. Every fixture declares
-its `precision` in `meta.json`; `monica-parity` looks up that precision's band from
+its `precision` in `meta.json`; `gorgon-parity` looks up that precision's band from
 `src/conformance/tolerances.py` (hand-mirrored in `main.swift`'s `precisionBands`) and
 compares against it, with the Python array as the reference operand (numpy's `allclose`
 formula is asymmetric). fp32 fixtures — everything below `toy-fp16`/`toy-bf16`/
@@ -16,7 +16,7 @@ function and a mismatch between them is exactly the bug this harness exists to c
 
 * `forward_logits` — the SSD chunked-matmul scan
 * `step_logits` — the same tokens fed one at a time through the one-step recurrence
-* `greedy_ids` (#167 AC1) — greedy (`temperature=0`) decode ids from `monica-generate`'s
+* `greedy_ids` (#167 AC1) — greedy (`temperature=0`) decode ids from `gorgon-generate`'s
   `Sampler`/`Generator`, compared **exactly** (not at a tolerance) against Python's
   step-driven argmax
 * `prefill_logits`/`prefill_last_logits` + per-layer `state.{i}.{slot}` (#169) — one
@@ -24,7 +24,7 @@ function and a mismatch between them is exactly the bug this harness exists to c
   off to `step` for generation to continue correctly. State is the load-bearing part: a
   wrong carry-out is silent (the prompt's own logits still look right) and only corrupts
   tokens generated afterwards, so it is checked element-wise, not just via logits.
-* `packed_logits` (#68/#263, `monica-parity`'s P6) — multiple documents packed into one
+* `packed_logits` (#68/#263, `gorgon-parity`'s P6) — multiple documents packed into one
   sequence with `seg_ids`, exercising the packing-aware forward path (chunk-boundary SSM
   mask, boundary-aware conv, block-diagonal attention). See "The packed (`seg_ids`) oracle"
   below.
@@ -37,7 +37,7 @@ function and a mismatch between them is exactly the bug this harness exists to c
 
 ## The checkpoint round trip (#196) adds NO fixture
 
-`monica-parity`'s round-trip section (`Checkpoint.save`/`portableStateDict`, #196) proves the
+`gorgon-parity`'s round-trip section (`Checkpoint.save`/`portableStateDict`, #196) proves the
 Swift **writer** produces a checkpoint Swift can read back byte-for-byte, and
 `scripts/check_swift_checkpoint.py` proves Python can too — but neither check needed, or got,
 a new checked-in tensor. Every comparison is computed **in-process** from the fixture already
@@ -68,11 +68,11 @@ regardless of what hardware CI runs on next.
 | `generation.safetensors` | `prompt_ids` `int32 (P,)`, `greedy_ids` `int32 (S,)`, `margins` `fp32 (S,)` — #167's greedy-decode oracle |
 | `prefill.safetensors` | `prefill_logits` `fp32 (B, L, V)`, `prefill_last_logits` `fp32 (B, V)`, plus `state.{i}.conv`/`state.{i}.ssm` (Mamba layers) or `state.{i}.k`/`state.{i}.v` (attention layers) — #169's state-handoff oracle. MoE layers are stateless and emit no keys. Also #264's `verifyBlock` oracle — see below; it adds no new tensor. |
 | `packed.safetensors` (OPTIONAL) | `packed_tokens`/`packed_seg_ids` `int32 (1, Lp)`, `doc_lengths` `int32 (D,)` (real, pre-pad token count per doc), `packed_logits` `fp32 (1, Lp, V)` — #68/#263's packing-aware `seg_ids` oracle. Present only for `toy`/`toy-hybrid`/`toy-moe`; see "The packed (`seg_ids`) oracle" below. |
-| `train.safetensors` (#195, `toy`/`toy-hybrid`/`toy-moe` only) | `mb.{j}.inputs`/`mb.{j}.targets` int32 micro-batches, and per step `k` in `0..<train_steps`: `loss.{k}`, `grad_norm.{k}` (scalars), `grad.{k}.<param>` (the full gradient tree, pre-clip), `weights_after.{k}.<param>` (the full parameter tree, post-optimizer-update) — the K-step training-trajectory oracle `monica-train` gates against |
-| `meta.json` | config name, B/L, seed, precision (#266: REQUIRED — `monica-parity`'s band lookup key, missing/unrecognised is a hard failure), vocab_size, gen_steps, mlx version, Python's own forward-vs-step max-abs-diff, the prefill/decode max-abs-diff and max-abs-state-diff, the minimum greedy margin, (when `packed.safetensors` was written) `packed_doc_lengths`/`packed_seq_len`, (non-quantized fixtures only) `mixing_layers` — the ABSOLUTE layer indices `mixing.{i}` was exported for (#264), (when the fixture has unquantized MoE layers with `top_k < n_experts`) `moe_load_layers` — the ABSOLUTE layer indices `load.{i}` was exported for — and `moe_route_margin_min` — the exactness-hazard guard for `load.{i}`'s exact comparison (#265), (low-precision fixtures only) `lowp_self_mean_kl` — a MEASUREMENT, never a threshold (`monica-parity` reads thresholds only from its own table), (only if the #266 `--allow-moe-load-omit` fallback fired) `moe_load_omitted_reason` — a DECLARED skip of the load-count oracle, never a silent one, and (when `train.safetensors` was written) `train_steps`/`train_grad_accum`/`train_grad_clip`/`train_lrs`/`train_loss`/`train_grad_norm`/`train_clipped_steps`/`train_rtol`/`train_atol` — see "A third tolerance regime: training (#195)" below |
+| `train.safetensors` (#195, `toy`/`toy-hybrid`/`toy-moe` only) | `mb.{j}.inputs`/`mb.{j}.targets` int32 micro-batches, and per step `k` in `0..<train_steps`: `loss.{k}`, `grad_norm.{k}` (scalars), `grad.{k}.<param>` (the full gradient tree, pre-clip), `weights_after.{k}.<param>` (the full parameter tree, post-optimizer-update) — the K-step training-trajectory oracle `gorgon-train` gates against |
+| `meta.json` | config name, B/L, seed, precision (#266: REQUIRED — `gorgon-parity`'s band lookup key, missing/unrecognised is a hard failure), vocab_size, gen_steps, mlx version, Python's own forward-vs-step max-abs-diff, the prefill/decode max-abs-diff and max-abs-state-diff, the minimum greedy margin, (when `packed.safetensors` was written) `packed_doc_lengths`/`packed_seq_len`, (non-quantized fixtures only) `mixing_layers` — the ABSOLUTE layer indices `mixing.{i}` was exported for (#264), (when the fixture has unquantized MoE layers with `top_k < n_experts`) `moe_load_layers` — the ABSOLUTE layer indices `load.{i}` was exported for — and `moe_route_margin_min` — the exactness-hazard guard for `load.{i}`'s exact comparison (#265), (low-precision fixtures only) `lowp_self_mean_kl` — a MEASUREMENT, never a threshold (`gorgon-parity` reads thresholds only from its own table), (only if the #266 `--allow-moe-load-omit` fallback fired) `moe_load_omitted_reason` — a DECLARED skip of the load-count oracle, never a silent one, and (when `train.safetensors` was written) `train_steps`/`train_grad_accum`/`train_grad_clip`/`train_lrs`/`train_loss`/`train_grad_norm`/`train_clipped_steps`/`train_rtol`/`train_atol` — see "A third tolerance regime: training (#195)" below |
 
 `hidden.{i}` is the per-layer output (`hidden.0` is the embedding, `hidden.{i+1}` is layer
-`i`'s output — the HF convention). As of #264 `monica-parity` checks it UNCONDITIONALLY on
+`i`'s output — the HF convention). As of #264 `gorgon-parity` checks it UNCONDITIONALLY on
 every fixture (previously only on a forward/step failure, to localize it) — a whole-model
 logit mismatch is still localized to "first divergence at layer N" the same way, but an
 accessor bug that leaves `forward`'s own separate loop unaffected (e.g. appending a hidden
@@ -81,8 +81,8 @@ previously never have fired this check at all.
 
 ## Interpretability accessors (#264)
 
-Two more accessors, both `MonicaModel.mixingMatrices`/`SelectiveSSM.mixingMatrix`/
-`MonicaModel.verifyBlock` ports of the `#100`/`#52` Python interpretability/speculative-
+Two more accessors, both `GorgonModel.mixingMatrices`/`SelectiveSSM.mixingMatrix`/
+`GorgonModel.verifyBlock` ports of the `#100`/`#52` Python interpretability/speculative-
 decoding auxiliaries (`mlx_backend.py:280-298`/`:426-435`/`:938-950`/`:897-920`), gated at
 the SAME strict fp32 contract as everything else here — interpretability accessors are not
 a lossy path, so neither uses the #168/#266 per-fixture `rtol`/`atol` hook.
@@ -91,7 +91,7 @@ a lossy path, so neither uses the #168/#266 per-fixture `rtol`/`atol` hook.
   its ABSOLUTE layer index (attention AND MoE layers are skipped — a MoE block is pointwise,
   not a mixer). `meta.json`'s `mixing_layers` records which indices to expect; a fixture
   whose config has at least one Mamba layer but an EMPTY `mixing_layers` would make the
-  whole section a silent no-op, so the exporter refuses to write one. `monica-parity`
+  whole section a silent no-op, so the exporter refuses to write one. `gorgon-parity`
   additionally re-derives the FULL (un-averaged) per-head matrix of the first Mamba layer
   in-process and checks two properties a numeric compare against the head-averaged oracle
   alone cannot: strict causality (`max|upper triangle| == 0` exactly — `segsum`'s `-inf`
@@ -101,14 +101,14 @@ a lossy path, so neither uses the #168/#266 per-fixture `rtol`/`atol` hook.
   miss (averaging over heads can wash out an antisymmetric structural defect that survives
   in the full tensor). Present only for non-quantized fixtures — quantization is a lossy
   path and must not drag the loose #168/#266 tolerance hook into this strict gate (same
-  carve-out `packed.safetensors` already uses); `monica-parity` prints an explicit
+  carve-out `packed.safetensors` already uses); `gorgon-parity` prints an explicit
   `SKIP (no mixing oracle: quantized fixture)` line for `toy-moe-int8`/`toy-moe-int4`
   rather than silently doing nothing.
 * **`verifyBlock`** — the #172 speculative-decoding prerequisite: consumes a batch of
   tokens through `step` from a given state in ONE `MLX.eval`, returning per-token logits
   and per-token states. Adds **no new checked-in tensor** (same rationale as the checkpoint
   round trip above, and the reason #195's checked-in gradient oracle is not reproduced
-  here): `monica-parity` gates row 0's per-token logits against the already-checked-in
+  here): `gorgon-parity` gates row 0's per-token logits against the already-checked-in
   `step_logits`, the FINAL returned state against `prefill.safetensors`'s `state.{i}.{slot}`
   sliced to row 0 (prefill's state after `L` tokens is, by contract, the stepped state
   after `L` tokens — already gated Python-side by `check_prefill_decode_parity`), and an
@@ -147,7 +147,7 @@ than waiting on a train step or a config change.
   the exporter refuses to write a `load.{i}` oracle unless `moe_load_layers` is non-empty,
   not every count is zero, and each layer's counts sum to exactly `tokens.size * top_k` (the
   cheapest possible proof the counter observed the real routing, not a no-op).
-* **`monica-parity`'s gate**, run on `toy-moe`/`toy-moe-biased` after the mixing-matrix
+* **`gorgon-parity`'s gate**, run on `toy-moe`/`toy-moe-biased` after the mixing-matrix
   section: (1) exact per-layer equality against `load.{i}`; (2) the same sum-identity check,
   independent of (1); (3) counting OFF → forward → pop returns all-zero (catches a counter
   that ignores its own gate — a leak that would otherwise grow the lazy MLX graph for a
@@ -162,7 +162,7 @@ than waiting on a train step or a config change.
   `packed.safetensors`/`mixing.{i}` already take), gets an explicit `SKIP` line rather than
   silently doing nothing; a fixture WITH unquantized MoE layers but no `moe_load_layers` in
   `meta.json` is a stale-fixture FAILURE, not a skip.
-* **The parameter-tree canary.** `monica-parity`'s existing checkpoint key-set equality
+* **The parameter-tree canary.** `gorgon-parity`'s existing checkpoint key-set equality
   check fires on every fixture if the Swift load-count accumulator ever leaks into
   `parameters()` — no new assertion needed; the failure would be immediate and total.
 
@@ -186,7 +186,7 @@ explicitly NOT ported — out of scope for #265.
 (`seg_ids`) oracle above only carries `packed_logits`, and per-layer hidden states or
 mixing matrices under packing would need a new exporter key this issue does not add.
 
-`monica-generate --dump-activations <file.safetensors>` (#264) is the CLI surface these
+`gorgon-generate --dump-activations <file.safetensors>` (#264) is the CLI surface these
 accessors get: given `--weights` + `--prompt-ids` (the tokenizer-free debug path, so no
 tokenizer is required), it writes `hidden.{i}`/`mixing.{i}` for the prompt batch using the
 SAME key convention as `reference.safetensors` above, so a user can diff a Swift dump
@@ -195,7 +195,7 @@ against a Python one directly.
 `generation.safetensors`'s `prompt_ids` are the first `min(8, L)` ids of the token batch's
 row 0; `greedy_ids` are `gen_steps` (default 16) ids produced by driving `model.step`
 token-by-token with `temperature=0` (argmax, first-max-on-tie) — the same shape
-`monica-parity` reproduces in Swift. `margins[i]` is `top1_logit - top2_logit` at step `i`;
+`gorgon-parity` reproduces in Swift. `margins[i]` is `top1_logit - top2_logit` at step `i`;
 the exporter **refuses to write a fixture** whose margin at any step falls inside the parity
 band (`atol + rtol*|top1|`), because a near-tie greedy argmax makes cross-implementation id
 equality flaky rather than well-posed — random-init toy weights produce near-uniform logits,
@@ -208,12 +208,12 @@ exporter-private step loop.
 
 | Fixture | Config | B × L | Why it exists |
 | --- | --- | --- | --- |
-| `toy/` | `config/toy.yaml` | 2 × 129 | Pure Mamba, **3 chunks** (`2*64 + 1`) — exercises the inter-chunk state handoff AND a ragged final chunk. At a single chunk the scan degenerates and the likeliest train/infer divergence is never hit. Also `monica-parity`'s primary #169 P3 fixture, for the same reason. |
+| `toy/` | `config/toy.yaml` | 2 × 129 | Pure Mamba, **3 chunks** (`2*64 + 1`) — exercises the inter-chunk state handoff AND a ragged final chunk. At a single chunk the scan degenerates and the likeliest train/infer divergence is never hit. Also `gorgon-parity`'s primary #169 P3 fixture, for the same reason. |
 | `toy-short/` | `config/toy.yaml` | 1 × 2 | #169: `L=2 < d_conv-1=3` — the ONLY fixture that exercises `convWindow`'s LEFT-PAD branch (`toy` at L=129 and `toy-gen` at L=8 never reach it). Mirrors `tests/test_mlx_parity.py::test_prefill_short_sequence_conv_window`. |
 | `toy-hybrid/` | `config/toy-hybrid.yaml` | 2 × 40 | RoPE + KV-cache growth (attention at layers 1 and 3) |
 | `toy-moe/` | `config/toy-moe.yaml` | 2 × 40 | Router top-2-of-4, bias inactive — the pre-#213 ranking path |
 | `toy-moe-biased/` | `config/toy-moe.yaml` | 2 × 40 | Loss-Free-Balancing biased ranking (#213) + the `moe_route_bias.*` load path |
-| `toy-gen/` | `config/toy.yaml`, `--vocab-size 512` | 1 × 8 | #167: exercises `monica-generate`'s real `--prompt` path (tokenizer → ids → model) end to end in CI. A `monica-tokenize`-trained tokenizer's vocab (256 base bytes + specials) cannot fit `toy.yaml`'s default 256-wide model, so this fixture widens the model instead of shrinking the tokenizer. Not in `monica-parity`'s default fixture list — it is consumed directly by `monica-generate` in the `swift-engine` CI job. |
+| `toy-gen/` | `config/toy.yaml`, `--vocab-size 512` | 1 × 8 | #167: exercises `gorgon-generate`'s real `--prompt` path (tokenizer → ids → model) end to end in CI. A `gorgon-tokenize`-trained tokenizer's vocab (256 base bytes + specials) cannot fit `toy.yaml`'s default 256-wide model, so this fixture widens the model instead of shrinking the tokenizer. Not in `gorgon-parity`'s default fixture list — it is consumed directly by `gorgon-generate` in the `swift-engine` CI job. |
 | `toy-moe-int8/` | `config/toy-moe.yaml`, `--quant-bits 8` | 2 × 40 | #168: int8 weight-only quantization (group 64, affine, `mx.quantize`-compatible). Exercises the MoE experts, Mamba projections, AND the tied embedding/head in one artifact. |
 | `toy-moe-int4/` | `config/toy-moe.yaml`, `--quant-bits 4 --quant-head-bits 8` | 2 × 40 | #168: int4, with the tied head kept at int8 — plain int4-on-embedding pushed this particular random-init toy model's KL past the int4 threshold (an accuracy risk the design doc flags), so `--quant-head-bits 8` is the recorded default for int4 fixtures. |
 | `toy-fp16/` | `config/toy.yaml`, `--precision fp16` | 2 × 40 | #266: the fp16 elementwise-band + KL-tier contract, plain Mamba. fp16 is poc's native compute precision and #167's fast-decode target. |
@@ -238,14 +238,14 @@ reason:
   entirely: `QuantizedLinear`'s packed uint32 codes have no meaningful weight gradient.
   The exporter refuses `--train-steps` combined with `--quant-bits`.
 
-`monica-train` carries its OWN default fixture list (`toy`, `toy-hybrid`, `toy-moe`,
-narrower than `monica-parity`'s seven) and treats a missing `train.safetensors` in a
+`gorgon-train` carries its OWN default fixture list (`toy`, `toy-hybrid`, `toy-moe`,
+narrower than `gorgon-parity`'s seven) and treats a missing `train.safetensors` in a
 fixture it was asked to check as a **FAILURE, not a skip** — the same standing rule every
 other oracle file in this directory follows.
 
 ## The packed (`seg_ids`) oracle (#68/#263)
 
-`monica-parity`'s P6 section gates the three packing-aware forward-path arms (`chunkSegMask`
+`gorgon-parity`'s P6 section gates the three packing-aware forward-path arms (`chunkSegMask`
 in `SelectiveSSM.swift`, `convSeqSeg` in `MambaBlock.swift`, the block-diagonal mask in
 `AttentionBlock.swift`) against `packed.safetensors`, present on `toy`/`toy-hybrid`/`toy-moe`
 only. Regenerated with `--packed-doc-lengths` (a comma-separated, chunk-length-relative doc
@@ -284,7 +284,7 @@ If assertion 3's gap were ever comfortably inside `1e-2` on a real fixture, the 
 GEOMETRY is wrong (a boundary too near the end, or a document too short for state to
 accumulate) — never the threshold. The exporter itself refuses to write a `packed.
 safetensors` whose packed sequence carries fewer than 2 distinct document ids (a
-single-document fixture is vacuous by construction), and `monica-parity` re-asserts
+single-document fixture is vacuous by construction), and `gorgon-parity` re-asserts
 `spans.count >= 2` on the Swift side for the same reason. On the three checked-in
 fixtures, computing the blind-vs-standalone gap directly (`.venv/bin/python` against the
 Python oracle, the exact numbers a silently no-op Swift port would reproduce) gives, per
@@ -311,7 +311,7 @@ described above. Three regimes share the same lookup-by-`precision` machinery:
    `docs/design/03-conformance.md`'s "The low-precision contract (#266)" and
    `src/conformance/tolerances.py`. Never combined with the quantized override: a
    low-precision fixture carrying `rtol`/`atol` without `quant_bits` is a hard FAILURE in
-   `monica-parity`, not a silently-honoured loosening.
+   `gorgon-parity`, not a silently-honoured loosening.
 
 A quantized fixture is checked THREE separate ways, because "Swift's true quantized kernel
 vs a Python reference" bundles two very different questions that must not be conflated:
@@ -330,10 +330,10 @@ vs a Python reference" bundles two very different questions that must not be con
    `quantizedMM`, which is why this comparison gets its own, looser tolerance instead of the
    fp32 one.
 3. **Quality vs the fp model (statistical, never `allclose`).** `fp_forward_logits` in
-   `reference.safetensors` is the ORIGINAL fp model's logits. `monica-parity` computes
+   `reference.safetensors` is the ORIGINAL fp model's logits. `gorgon-parity` computes
    top-1 agreement + mean KL of Swift's quantized logits against it and gates on
    bits-dependent thresholds (`src/conformance/quant_parity.QUANT_THRESHOLDS`, mirrored in
-   `monica-parity/main.swift`'s `quantThresholds`): int8 top1≥0.99/KL≤1e-3, int4
+   `gorgon-parity/main.swift`'s `quantThresholds`): int8 top1≥0.99/KL≤1e-3, int4
    top1≥0.95/KL≤5e-2. This is the statistical acceptance criterion #168 asks for.
 
 `generation.safetensors`'s greedy-margin guard (see above) uses a WIDER minimum margin for
@@ -469,7 +469,7 @@ considerably; `--seed 15` was the first of a short sweep (`0..19`, biased) to cl
 guard, at margin `0.371` — about 6x clear. If a future regeneration needs a new seed, the
 documented ladder is unchanged: seed search at the default ranking, then `--moe-bias` +
 seed search, then (only if both fail) `--allow-moe-load-omit`, which records
-`moe_load_omitted_reason` in `meta.json` instead of raising — `monica-parity` accepts a
+`moe_load_omitted_reason` in `meta.json` instead of raising — `gorgon-parity` accepts a
 DECLARED omission as a legitimate skip, never a silent one.
 
 **A local MLX (0.32.0) buffer-protocol gap surfaced while adding `toy-bf16`:** converting
@@ -495,7 +495,7 @@ weights, the greedy-margin guard (below) has less room before a longer decode ru
 into a near-tie; 8 steps clears it comfortably at `--seed 0`. If a future regeneration
 trips the margin guard here, the documented fallback ladder is: bump `--seed`, then reduce
 `--gen-steps` further; if neither works, drop the fixture and cover the conv-window
-left-pad branch with a synthetic shape/zero-row assertion in `monica-parity` instead.
+left-pad branch with a synthetic shape/zero-row assertion in `gorgon-parity` instead.
 
 The exporter refuses to write a fixture whose Python model fails its own forward/step
 check (or its own prefill/decode-state check — `src/conformance/prefill_decode_parity.py`,
@@ -510,7 +510,7 @@ That is what stops a future change to `mlx_backend.py`'s math from silently leav
 Swift gate testing a stale oracle. `tests/test_train_parity_fixture_export.py` does the same
 for `train.safetensors` (#195), re-exporting `toy` with `--train-steps 3` and comparing every
 key at the training tolerance above — the guard against `mlx_train_step.py`'s math silently
-drifting from `monica-train`'s oracle. **This guard's `grad.*.conv.weight` comparison once
+drifting from `gorgon-train`'s oracle. **This guard's `grad.*.conv.weight` comparison once
 appeared to have a cross-machine caveat, RESOLVED as an export-layout bug** — see
 "train.safetensors is host-portable" above and `docs/design/14-inference-engine.md`'s
 #195 entry for the measured numbers and the fix applied.
@@ -543,8 +543,8 @@ Run it locally the same way CI does:
 ```bash
 .venv/bin/python scripts/export_parity_fixture.py \
     --config config/poc.yaml --precision fp32 --batch 1 --seq 128 \
-    --out /tmp/monica-poc-fixture
-cd swift/engine && swift run monica-parity --fixtures /tmp/monica-poc-fixture
+    --out /tmp/gorgon-poc-fixture
+cd swift/engine && swift run gorgon-parity --fixtures /tmp/gorgon-poc-fixture
 ```
 
 **Why generate-on-runner isn't vacuous.** The oracle (Python/MLX,

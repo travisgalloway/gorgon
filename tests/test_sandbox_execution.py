@@ -372,7 +372,7 @@ def test_create_sandbox_factory():
     assert sb_podman.engine == "podman"
 
     # Environment variable override
-    with patch.dict(os.environ, {"MONICA_SANDBOX_BACKEND": "docker"}):
+    with patch.dict(os.environ, {"GORGON_SANDBOX_BACKEND": "docker"}):
         sb_auto = create_sandbox("auto")
         assert isinstance(sb_auto, ContainerSandbox)
 

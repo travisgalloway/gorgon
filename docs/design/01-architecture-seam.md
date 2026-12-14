@@ -26,7 +26,7 @@ what lets `make_optimizer` select Muon-vs-AdamW without the training loop knowin
 backend exists.
 
 **Outside this Python seam entirely:** the `swift/` native toolchain (the repo's first Swift
-package — the code tokenizer `MonicaTokenizer` + `monica-tokenize` CLI, #191/#245). It is neither
+package — the code tokenizer `GorgonTokenizer` + `gorgon-tokenize` CLI, #191/#245). It is neither
 above-seam Python nor a Python hardware backend; it builds and runs natively on macOS **and**
 Linux/CUDA with bit-identical output and is not covered by the import guard below. The
 bit-identical claim is CI-enforced, not just asserted: `.github/workflows/ci.yml`'s

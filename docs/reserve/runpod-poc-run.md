@@ -2,7 +2,7 @@
 
 > **⛔ Reserve / historical (M10 distillation, superseded 2026-07-19).** This program is no longer
 > active — see [`../design/13-code-model-moe.md`](../design/13-code-model-moe.md) and
-> [issue #198](https://github.com/travisgalloway/monica/issues/198) for the live M12 code-model
+> [issue #198](https://github.com/travisgalloway/gorgon/issues/198) for the live M12 code-model
 > arc. The ~205M `poc-qwen` run this documents is **complete** (val-ppl 75.7); kept as a RunPod
 > provisioning/run record and R2 asset inventory.
 
@@ -13,7 +13,7 @@ context. Related: [`infrastructure.md`](../infrastructure.md) (general pod flow)
 
 ## Current state (already done)
 
-- **Corpus on R2** — `s3://monica-training/reserve-pretrain/`:
+- **Corpus on R2** — `s3://gorgon-training/reserve-pretrain/`:
   - `tokenized/v1-qwen25-1k/` — **1.91B Qwen2.5 tokens**, uint32, seq_len 1024, 15 shards
     (`part-000NN.{bin,bounds}` + `manifest.json`), 9.56 GB.
   - `cleaned/` — durable tokenizer-agnostic JSONL (3.54 GB), for cheap OLMo re-tokenization later.
@@ -24,7 +24,7 @@ context. Related: [`infrastructure.md`](../infrastructure.md) (general pod flow)
   stays on its already-built Qwen2.5 corpus.)
 - **Code** — in **PR #134** (branch `feature/80-r2-datatrove-corpus-pipeline`): `r2_sync`,
   datatrove pipeline, `split.py --shards`, `poc-qwen.yaml`. CUDA backend is A40-verified.
-- **R2 creds** work (bucket-scoped read/write on `monica-training`). **RunPod auth not yet set up.**
+- **R2 creds** work (bucket-scoped read/write on `gorgon-training`). **RunPod auth not yet set up.**
 
 ## Decisions locked
 
@@ -51,14 +51,14 @@ pip install "s3fs==2026.2.0"               # for R2; pin to match fsspec (datase
 # secrets in the pod env (HF_TOKEN is NOT needed — training reads packed shards, no tokenizer):
 export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
 export AWS_ENDPOINT_URL_S3=https://<account-id>.r2.cloudflarestorage.com
-export R2_BUCKET=monica-training
+export R2_BUCKET=gorgon-training
 ```
 
 ## Step 3 — pull the corpus + make a train/val split
 
 ```bash
 python -m src.data.r2_sync down \
-    s3://monica-training/reserve-pretrain/tokenized/v1-qwen25-1k /vol/corpus
+    s3://gorgon-training/reserve-pretrain/tokenized/v1-qwen25-1k /vol/corpus
 python -m src.data.split --shards /vol/corpus --out /vol/split --val-tokens 10000000
 #   -> /vol/split/{train.bin,val.bin} (+ .meta.json), ~1.9B train / 10M val, uint32. No re-tokenize.
 ```
@@ -87,7 +87,7 @@ python scripts/train.py --backend cuda --config config/poc-qwen.yaml --data /vol
     --out /vol/runs/poc-qwen --total-tokens 1900000000 --batch-size 32 --grad-accum 4 \
     --eval-every 200 --ckpt-every 500
 # sync checkpoints to R2 periodically AND at the end (pod is not durable):
-python -m src.data.r2_sync up /vol/runs/poc-qwen s3://monica-training/ckpt/poc-qwen
+python -m src.data.r2_sync up /vol/runs/poc-qwen s3://gorgon-training/ckpt/poc-qwen
 # resume after an interruption: re-run with  --resume /vol/runs/poc-qwen/resume
 ```
 

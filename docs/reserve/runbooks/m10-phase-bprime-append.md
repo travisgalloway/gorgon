@@ -3,7 +3,7 @@
 > **⛔ Reserve / historical (M10 distillation, superseded 2026-07-19).** This program is no longer
 > active — the runbook below is **parked**, not live. See
 > [`../../design/13-code-model-moe.md`](../../design/13-code-model-moe.md) and
-> [issue #198](https://github.com/travisgalloway/monica/issues/198) for the live M12 code-model
+> [issue #198](https://github.com/travisgalloway/gorgon/issues/198) for the live M12 code-model
 > arc. Retained as the inventory of the frozen ~566 GB teacher top-k cache on R2 (paid storage).
 
 Ready-to-fire runbook for **#177**: extend the frozen 566 GB Qwen3-4B-Thinking teacher top-k cache
@@ -23,7 +23,7 @@ banner; this doc replaces its Step 3 for the *extension* leg), [`m10-pod-chain.m
 - **Base corpus + base teacher precompute: DONE (2026-07-02).** 4× A100-SXM4-80GB pods ran the
   4B-teacher top-k forward (k=50, seq_len=8192) over the base 1.897B-token FineWeb-derived corpus
   and merged: **230,318 train chunks (~1.887B rows), 305 val chunks**, at
-  `s3://monica-training/poc-distill/teacher-outputs/topk-logits-merged/` (IDX 377 GB + VALS 189 GB
+  `s3://gorgon-training/poc-distill/teacher-outputs/topk-logits-merged/` (IDX 377 GB + VALS 189 GB
   ≈ 566 GB total). Pod terminated.
 - **Corpus extension: DONE (2026-07-05), real numbers confirmed — bigger than the original
   estimate.** **3,356,712,960 new tokens (~3.36B)** — not the ~1.9B originally estimated (#176) —
@@ -35,8 +35,8 @@ banner; this doc replaces its Step 3 for the *extension* leg), [`m10-pod-chain.m
   `SEQ_LEN+1 = 8193` per chunk, so the actual precomputed-chunk count is **409,704**, an
   8,088-token tail dropped; informational, not a bug — don't change any commands over this).
   Pushed to a **separate top-level R2 prefix**, not nested under `poc-distill`:
-  **`s3://monica-training/poc-distill-ext/corpus/tokenized/qwen3-8k`** (61 files, 16.784 GB) +
-  `s3://monica-training/poc-distill-ext/corpus/cleaned/` (28 parquet shards, 3.830 GB
+  **`s3://gorgon-training/poc-distill-ext/corpus/tokenized/qwen3-8k`** (61 files, 16.784 GB) +
+  `s3://gorgon-training/poc-distill-ext/corpus/cleaned/` (28 parquet shards, 3.830 GB
   pre-tokenization text).
   Decontamination-checked against MATH-500/AIME25/LiveCodeBench/IFEval: zero overlap on three of
   four; 5/500 MATH-500 problems (1%) matched `openwebmath` (expected/low-severity web-crawl
@@ -79,10 +79,10 @@ a full re-precompute if violated:
   merge's scratch space (regenerated/trimmed/combined `train.bin`).
 
 ```bash
-git clone https://github.com/travisgalloway/monica && cd monica
+git clone https://github.com/travisgalloway/gorgon && cd gorgon
 pip install -e ".[dev,data,cuda-fast]"      # fused Mamba Triton scan + causal-conv1d (#40)
 pip install "s3fs==2026.2.0"                 # pin to fsspec; a bare install upgrades fsspec and breaks datasets
-set -a; . ./.env; set +a                     # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, R2_BUCKET=monica-training
+set -a; . ./.env; set +a                     # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, R2_BUCKET=gorgon-training
 #   HF_TOKEN optional — Qwen/Qwen3-4B-Thinking-2507 is Apache-2.0 and openly downloadable.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
@@ -91,14 +91,14 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 ```bash
 # regenerated FineWeb corpus (the ORIGINAL base corpus — must still tokenize to 230318 chunks):
-python -m src.data.r2_sync down s3://monica-training/poc-distill/corpus/tokenized/qwen3-8k /vol/fineweb-shards
+python -m src.data.r2_sync down s3://gorgon-training/poc-distill/corpus/tokenized/qwen3-8k /vol/fineweb-shards
 
 # the new-source corpus extension (#176/#182, real numbers confirmed 2026-07-05) -- note this is
 # a SEPARATE top-level prefix, not nested under poc-distill:
-python -m src.data.r2_sync down s3://monica-training/poc-distill-ext/corpus/tokenized/qwen3-8k /vol/extension-shards
+python -m src.data.r2_sync down s3://gorgon-training/poc-distill-ext/corpus/tokenized/qwen3-8k /vol/extension-shards
 
 # the frozen base teacher cache (shard-0 for the merge):
-python -m src.data.r2_sync down s3://monica-training/poc-distill/teacher-outputs/topk-logits-merged /vol/topk-logits-merged
+python -m src.data.r2_sync down s3://gorgon-training/poc-distill/teacher-outputs/topk-logits-merged /vol/topk-logits-merged
 ```
 
 ## Step 2 — the alignment gate (run FIRST, abort on FAIL)
@@ -160,7 +160,7 @@ python scripts/append_new_chunks.py \
     --work-dir /vol/append-work \
     --topk-dir /vol/topk-logits-merged \
     --shard1-local /vol/teacher-outputs/shard1-new \
-    --push s3://monica-training/poc-distill/teacher-outputs/topk-logits-ext-merged \
+    --push s3://gorgon-training/poc-distill/teacher-outputs/topk-logits-ext-merged \
     --val-tokens 10000000
 ```
 
@@ -185,7 +185,7 @@ pair.
   `val`'s positional partner for the sweep — the extension contributes no val chunks, so the
   sweep's val-loss is computed against the same 305 frozen FineWeb val chunks as the base run.
 - Flip the local PHASE marker → `B′:append-done` (the ops-state convention recorded in
-  `~/.claude/monica-runpod-ops/` from prior pod runs — reuse it, don't invent a new mechanism).
+  `~/.claude/gorgon-runpod-ops/` from prior pod runs — reuse it, don't invent a new mechanism).
 - **Repoint the sweep at the extended cache.** The two sweep manifests
   (`config/manifests/student-1b-attn-{hi,lo}.yaml`) list
   `teacher_outputs: poc-distill/teacher-outputs/topk-logits` (the base-only cache), but
@@ -193,7 +193,7 @@ pair.
   **sole** source of truth (mandatory whenever the `logit-distill` stage runs), not an override of
   a manifest default. So the only real way to point the Step 4 sweep (in `m10-pod-chain.md`) at
   the extended cache is:
-  - Pass `--teacher-outputs s3://monica-training/poc-distill/teacher-outputs/topk-logits-ext-merged`
+  - Pass `--teacher-outputs s3://gorgon-training/poc-distill/teacher-outputs/topk-logits-ext-merged`
     (or the local synced copy) to `scripts/distill.py`.
   - Editing the manifests' `teacher_outputs:` field is **decorative only** — `distill.py` won't
     pick it up; do it for documentation/record-keeping if you like, but it has no effect on the run.

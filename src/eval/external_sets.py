@@ -53,7 +53,7 @@ Fixtures are **synthetic**
 match the upstream schema as observed live. No third-party rows are checked in, so no
 upstream licence is redistributed and there is no benchmark data in this repo to leak into
 training. They test the adapter offline; they are **not** evidence that a live pull works —
-that is what the `MONICA_EXTERNAL_LIVE=1` test and the recorded row counts in
+that is what the `GORGON_EXTERNAL_LIVE=1` test and the recorded row counts in
 `eval_sets/external/README.md` are for.
 
 The normalized shape

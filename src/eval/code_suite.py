@@ -433,8 +433,8 @@ def make_byte_encoder():
     return ByteTokenizer().encode
 
 
-def make_swift_encoder(tokenizer_json, binary: str = "monica-tokenize"):
-    """Shell out to the native Swift tokenizer: `monica-tokenize encode --tokenizer X --json`.
+def make_swift_encoder(tokenizer_json, binary: str = "gorgon-tokenize"):
+    """Shell out to the native Swift tokenizer: `gorgon-tokenize encode --tokenizer X --json`.
 
     The real encoder for anything that has to match the packed training corpus. One
     subprocess per document (the CLI reads one text from stdin), so this is for eval-set
@@ -454,7 +454,7 @@ def make_swift_encoder(tokenizer_json, binary: str = "monica-tokenize"):
         except FileNotFoundError as e:
             raise FileNotFoundError(
                 f"{binary!r} not found on PATH — build it with "
-                "`cargo build --release --manifest-path harness/Cargo.toml -p monica-tok --bin monica-tokenize` "
+                "`cargo build --release --manifest-path harness/Cargo.toml -p gorgon-tok --bin gorgon-tokenize` "
                 "and add `harness/target/release` to PATH, or use the byte encoder for offline "
                 "fixture runs") from e
         return list(json.loads(proc.stdout))

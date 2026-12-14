@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Sweep the code-BPE vocab size on a multilingual sample and print the bytes/token table (#251).
 
-    .venv/bin/python scripts/vocab_sweep.py [--work-dir ~/monica-data/vocab-sweep-251]
+    .venv/bin/python scripts/vocab_sweep.py [--work-dir ~/gorgon-data/vocab-sweep-251]
         [--vocab-sizes 16384,32768,49152] [--threads 64] [--mixture-scale 1.0]
         [--rebuild-sample] [--retrain] [--no-truncate] [--sample-only] [--tokenize-bin PATH]
 
 Flow: build (or reuse) the tagged sample -> train the BPE **once** at the largest size ->
-derive the smaller sizes by truncating `merges` -> `monica-tokenize stats` per size ->
+derive the smaller sizes by truncating `merges` -> `gorgon-tokenize stats` per size ->
 bytes/token table (overall + per language) + the sanity checks.
 
 **Why one train and truncate.** `Trainer.train` is greedy with no lookahead, so a k-vocab
 run's merge list is exactly the first k-262 merges of any larger run (262 = 6 specials + 256
-base bytes) — verified empirically on a 2.46 MB corpus and guarded by `monica-tok` unit tests.
+base bytes) — verified empirically on a 2.46 MB corpus and guarded by `gorgon-tok` unit tests.
 Training once is ~2.5x cheaper than three independent runs on the dominant cost.
 `--no-truncate` trains each size independently and is kept as the audit path.
 
-The sample lives outside the repo (default `~/monica-data/vocab-sweep-251/`) and is cached, as
+The sample lives outside the repo (default `~/gorgon-data/vocab-sweep-251/`) and is cached, as
 are the trained tokenizers: a re-run costs zero network time and no retraining, so re-emitting
 the table is cheap. `--rebuild-sample` / `--retrain` force each half.
 """
@@ -37,7 +37,7 @@ from src.data.vocab_sample import (  # noqa: E402
 
 #: 6 special tokens + the 256 base bytes precede the merges in the id space.
 BASE_OFFSET = 262
-DEFAULT_WORK_DIR = Path.home() / "monica-data" / "vocab-sweep-251"
+DEFAULT_WORK_DIR = Path.home() / "gorgon-data" / "vocab-sweep-251"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -46,24 +46,24 @@ def log(msg: str) -> None:
 
 
 def resolve_tokenize_bin(explicit: str | None) -> Path:
-    """The **release** Rust `monica-tokenize` binary — built on demand if absent."""
+    """The **release** Rust `gorgon-tokenize` binary — built on demand if absent."""
     if explicit:
         return Path(explicit)
-    env = os.environ.get("MONICA_TOKENIZE")
+    env = os.environ.get("GORGON_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
+    exe = "gorgon-tokenize.exe" if os.name == "nt" else "gorgon-tokenize"
     harness_dir = REPO_ROOT / "harness"
     binary = harness_dir / "target" / "release" / exe
     if not binary.exists():
-        log("building monica-tokenize (release)...")
+        log("building gorgon-tokenize (release)...")
         subprocess.run(
-            ["cargo", "build", "--release", "-p", "monica-tok", "--bin", "monica-tokenize"],
+            ["cargo", "build", "--release", "-p", "gorgon-tok", "--bin", "gorgon-tokenize"],
             cwd=harness_dir,
             check=True,
         )
     if not binary.exists():
-        raise SystemExit(f"monica-tokenize not found at {binary}")
+        raise SystemExit(f"gorgon-tokenize not found at {binary}")
     return binary
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Activation Caching and Ground Truth Labeling CLI for Auxiliary Decision Critic Head (#387).
 
-Passes dataset prompts/completions through the frozen Monica model backbone and persists
+Passes dataset prompts/completions through the frozen Gorgon model backbone and persists
 the final-token post-norm hidden state vectors h_t in R^{d_model} along with ground-truth
 labels from LspVerifier (P(clean) for `noul` primitive and severity for `score` primitive).
 
@@ -157,7 +157,7 @@ def collect_samples(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract and cache frozen Monica backbone representations against LSP verifier ground truth"
+        description="Extract and cache frozen Gorgon backbone representations against LSP verifier ground truth"
     )
     parser.add_argument("--config", type=Path, default=Path("config/poc-small.yaml"),
                         help="Model YAML config path (default: config/poc-small.yaml)")
@@ -211,7 +211,7 @@ def main():
         has_custom_weights = True
         print(f"Loaded backbone checkpoint: {args.weights}")
     else:
-        print("Using frozen Monica backbone initialization (no checkpoint weights provided)")
+        print("Using frozen Gorgon backbone initialization (no checkpoint weights provided)")
 
     # 3. Initialize Verifier
     verifier = None

@@ -220,7 +220,7 @@ def get_cloud_run_spec(
         "approx_hourly_rate_usd": hourly,
         "runpod_launch_command": (
             f"python scripts/cloud_pod.py launch --template {hardware} "
-            f"--name monica-dense-poc-2b --max-budget {math.ceil(max_cost * 1.5)} "
+            f"--name gorgon-dense-poc-2b --max-budget {math.ceil(max_cost * 1.5)} "
             f"--idle-timeout 30"
         ),
     }

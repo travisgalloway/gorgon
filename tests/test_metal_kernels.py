@@ -36,7 +36,7 @@ def _np(a):
 
 def test_metal_fast_availability_and_toggle(monkeypatch):
     assert is_metal_fast_available() is True
-    monkeypatch.setenv("MONICA_DISABLE_METAL_FAST", "1")
+    monkeypatch.setenv("GORGON_DISABLE_METAL_FAST", "1")
     from src.model import metal_kernels
     # Re-read disabled flag
     old_disabled = metal_kernels._METAL_FAST_DISABLED
@@ -203,7 +203,7 @@ def test_model_prefill_and_step_parity():
 
 
 def test_metal_fast_toggle_preserves_mlx_backward_grads(monkeypatch):
-    """#481: Toggling MONICA_DISABLE_METAL_FAST preserves MLX training backward p.grad
+    """#481: Toggling GORGON_DISABLE_METAL_FAST preserves MLX training backward p.grad
     within fp32 conformance tolerance (guards inference-only Metal boundary)."""
     import mlx.nn as mx_nn
     from mlx.utils import tree_flatten
@@ -228,7 +228,7 @@ def test_metal_fast_toggle_preserves_mlx_backward_grads(monkeypatch):
     assert metal_kernels.is_metal_fast_available() is True
     grads_enabled = _run_grads()
 
-    monkeypatch.setenv("MONICA_DISABLE_METAL_FAST", "1")
+    monkeypatch.setenv("GORGON_DISABLE_METAL_FAST", "1")
     monkeypatch.setattr(metal_kernels, "_METAL_FAST_DISABLED", True)
     assert metal_kernels.is_metal_fast_available() is False
     grads_disabled = _run_grads()

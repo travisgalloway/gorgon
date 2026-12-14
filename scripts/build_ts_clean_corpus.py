@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the M12 TS "LSP-clean" corpus: Stack v2 TypeScript -> dedup -> prettier -> the
 LSP-clean filter -> cleaned JSONL (#193). Tokenize + pack is now the native Swift
-`monica-tokenize pack` step (`swift/`, #191/M13), which consumes this stage's `cleaned.jsonl`.
+`gorgon-tokenize pack` step (`swift/`, #191/M13), which consumes this stage's `cleaned.jsonl`.
 
 WHY THIS EXISTS. Locked composability decision #3 (`docs/design/13-code-model-moe.md`):
 train the code model only on TypeScript `tsc --noEmit` already accepts with **zero**
@@ -14,7 +14,7 @@ is validated machinery, not a speculative bet.
 This issue's acceptance is a **sample** end-to-end run -> a `cleaned.jsonl` + a manifest
 recording the LSP-clean filter rate -- NOT the full ~2-3B-token build (that spend is a
 separate, user-driven decision once #199 unblocks it). The uint16 packing is verified
-separately by the Swift `monica-tokenize` toolchain (swift/, its self-check + the
+separately by the Swift `gorgon-tokenize` toolchain (swift/, its self-check + the
 Python-reads-Swift-shards smoke).
 
 THE FIVE STAGES:
@@ -32,7 +32,7 @@ THE FIVE STAGES:
      `scripts/build_clean_prefix_set.py`). Gracefully skipped (pass-through, unfiltered,
      filter rate recorded as `null`) on a host with no local `tsc`.
   5. Write the surviving cleaned files as `{"text": ...}` JSONL (`cleaned.jsonl`). The
-     native Swift `monica-tokenize pack` then tokenizes + packs this into fixed-length
+     native Swift `gorgon-tokenize pack` then tokenizes + packs this into fixed-length
      uint16 shards (same `src/data/shard.py` layout the training loop reads).
 
 Stages 2-5's logic lives in `run_pipeline` below (importable, not locked inside `main`), so
@@ -49,7 +49,7 @@ tiny local JSONL of `{"text": ...}` rows):
         --from-jsonl /tmp/sample.jsonl \\
         --out /tmp/ts-clean-sample
     # then tokenize + pack natively:
-    ( cd harness && cargo run --release -p monica-tok --bin monica-tokenize -- pack \\
+    ( cd harness && cargo run --release -p gorgon-tok --bin gorgon-tokenize -- pack \\
         --tokenizer /tmp/tokenizer.json \\
         --in /tmp/ts-clean-sample/cleaned.jsonl --out /tmp/ts-clean-shards )
 
@@ -115,11 +115,11 @@ def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
     `<out_dir>/manifest.json`, and returns the manifest dict.
 
     Tokenize + pack is NO LONGER done here. The code tokenizer (#191) is now the native
-    Swift `monica-tokenize` toolchain (`swift/`, cross-platform), which reads the
+    Swift `gorgon-tokenize` toolchain (`swift/`, cross-platform), which reads the
     `cleaned.jsonl` this stage emits and writes the uint16 `.bin`/`.bounds`/`manifest.json`
     training shards in the same `src/data/shard.py` layout the training loop consumes:
 
-        monica-tokenize pack --tokenizer <tokenizer.json> --in <out_dir>/cleaned.jsonl \\
+        gorgon-tokenize pack --tokenizer <tokenizer.json> --in <out_dir>/cleaned.jsonl \\
                              --out <shards_dir> --seq-len <N>
 
     `prettier_runner`/`tsc_runner` being `None` means "skip that stage, pass records
@@ -183,9 +183,9 @@ def run_pipeline(records: Iterable[Record], out_dir, *, seq_len: int = 1024,
         "n_cleaned_docs": len(cleaned),
         "cleaned_jsonl": cleaned_path.name,
         "seq_len": seq_len,
-        # Tokenize + pack is the native Rust step (`harness/crates/monica-tok`, #468);
+        # Tokenize + pack is the native Rust step (`harness/crates/gorgon-tok`, #468);
         # this pipeline stops at cleaned text.
-        "pack_note": "tokenize+pack with `monica-tokenize pack` (native Rust, #468)",
+        "pack_note": "tokenize+pack with `gorgon-tokenize pack` (native Rust, #468)",
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
@@ -199,7 +199,7 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True,
                     help="output dir for cleaned.jsonl + manifest.json (feed cleaned.jsonl "
-                    "to `monica-tokenize pack` for the uint16 training shards)")
+                    "to `gorgon-tokenize pack` for the uint16 training shards)")
     ap.add_argument("--limit", type=int, default=-1,
                     help="cap the number of Stage-1 source records (-1: no cap)")
     ap.add_argument("--seq-len", type=int, default=1024,
@@ -278,7 +278,7 @@ def main() -> int:
     print(f"cleaned {manifest['n_cleaned_docs']} doc(s) -> {out_dir}/{manifest['cleaned_jsonl']}")
     print(f"  stage counts: {manifest['stage_counts']}")
     print(f"  LSP-clean filter rate: {manifest['clean_rate']}")
-    print(f"  next: monica-tokenize pack --tokenizer <tokenizer.json> "
+    print(f"  next: gorgon-tokenize pack --tokenizer <tokenizer.json> "
          f"--in {out_dir}/{manifest['cleaned_jsonl']} --out <shards> --seq-len {args.seq_len}")
     return 0
 

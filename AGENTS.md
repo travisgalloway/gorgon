@@ -10,7 +10,7 @@ cross-platform **Rust agent harness & BPE tokenizer** (`harness/` — Linux, Win
 - **Install (optional MLX backend):** `pip install -e ".[dev,data,mlx]"`
 - **Single test (default during iteration):** `.venv/bin/python -m pytest path/to/test.py -k name`
 - **Portable seam guard:** `.venv/bin/python -m pytest tests/test_import_guard.py`
-- **Cross-backend parity (requires both backends):** `MONICA_REQUIRE_BOTH_BACKENDS=1 .venv/bin/python -m pytest tests/test_backend_parity.py`
+- **Cross-backend parity (requires both backends):** `GORGON_REQUIRE_BOTH_BACKENDS=1 .venv/bin/python -m pytest tests/test_backend_parity.py`
 - **M4 smoke gate (resume exactness + eval):** `.venv/bin/python scripts/smoke_test.py --data data/split`
 - **Full test suite (run before finishing):** `.venv/bin/python -m pytest -q -rs`
 - **Rust harness & tokenizer gates:** `(cd harness && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace)`

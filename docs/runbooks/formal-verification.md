@@ -6,7 +6,7 @@ This guide documents developer and CI workflows for Gorgon's formal verification
 
 1. **Quint + Apalache** (`harness/specs/stateful_serving.qnt`) to formally model and bounded-model-check the 5-endpoint + `DELETE` stateful HTTP/SSE serving seam (`src/serve/server.py`, `src/serve/sessions.py`, `src/serve/rewind.py`) across all six mutable recurrent/cache state slots (`ssm_state`, `kv_cache`, `engram_token_history`, `engram_conv_state`, `gdn_prev_v`, `gdn_pos_offset`).
 2. **Portable Python ITF trace replay** (`tests/test_quint_trace_replay.py`) to replay checked-in and live Quint Informal Trace Format (ITF) traces against both `StatefulModelService` and loopback HTTP/SSE (`create_server`) using an in-place-mutating 6-slot NumPy test double.
-3. **Kani bounded model checking** (`cargo kani`) to prove panic-freedom, overflow-freedom, and containment/framing invariants on security- and protocol-critical pure Rust logic in `monica-tools` and `monica-client`.
+3. **Kani bounded model checking** (`cargo kani`) to prove panic-freedom, overflow-freedom, and containment/framing invariants on security- and protocol-critical pure Rust logic in `gorgon-tools` and `gorgon-client`.
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,7 @@ flowchart LR
     ITF["ITF Traces\n(checked-in + live --out-itf)"]
     Replay["Python Replay Suite\n(tests/test_quint_trace_replay.py)"]
     Server["Stateful Server Seam\n(src/serve/server.py)"]
-    Kani["Kani CBMC Proofs\n(cargo kani -p monica-tools / monica-client)"]
+    Kani["Kani CBMC Proofs\n(cargo kani -p gorgon-tools / gorgon-client)"]
     Rust["Rust Pure Logic\n(path.rs · sse.rs · rewind.rs · tool_call.rs)"]
 
     Spec --> Apalache
@@ -121,7 +121,7 @@ If `GORGON_QUINT_LIVE_ITF` is unset and `quint` is on `PATH`, `test_live_quint_g
 ## Workflow 3: Running Kani Bounded Verification on `harness/` (`cargo kani`)
 
 ### Goal / When to use
-Run CBMC-backed symbolic model checking on security- and protocol-critical pure Rust functions in `monica-tools` (path containment and prefix validation) and `monica-client` (SSE framing, `RewindTree` transitions, and `<tool_call>` parsing).
+Run CBMC-backed symbolic model checking on security- and protocol-critical pure Rust functions in `gorgon-tools` (path containment and prefix validation) and `gorgon-client` (SSE framing, `RewindTree` transitions, and `<tool_call>` parsing).
 
 ### Prerequisites
 - Stable Rust toolchain (`rustup`).
@@ -138,32 +138,32 @@ Run from `harness/`:
 ```bash
 cd harness
 
-# 1. Verify all path-guard proofs in monica-tools (3 harnesses)
-cargo kani -p monica-tools
+# 1. Verify all path-guard proofs in gorgon-tools (3 harnesses)
+cargo kani -p gorgon-tools
 
-# 2. Verify all SSE, RewindTree, and <tool_call> proofs in monica-client (8 harnesses)
-cargo kani -p monica-client
+# 2. Verify all SSE, RewindTree, and <tool_call> proofs in gorgon-client (8 harnesses)
+cargo kani -p gorgon-client
 
 # 3. Iterate on a single proof harness by name
-cargo kani -p monica-tools --harness proof_lexical_containment_rejects_parent_escape
-cargo kani -p monica-client --harness proof_rewind_tree_bounded_transitions_preserve_invariants
+cargo kani -p gorgon-tools --harness proof_lexical_containment_rejects_parent_escape
+cargo kani -p gorgon-client --harness proof_rewind_tree_bounded_transitions_preserve_invariants
 ```
 
 ### Proof Harness Inventory (11 Harnesses)
 
 | Crate / File | Harness Name | `#[kani::unwind]` | Property Proven |
 |---|---|---:|---|
-| `monica-tools/src/path.rs` | `proof_normalize_verbatim_prefix_strips_prefix_without_panic` | `16` | Symbolic ASCII paths (`<= 10` B): strips `\\?\UNC\` / `\\?\` without panic and preserves non-verbatim paths. |
-| `monica-tools/src/path.rs` | `proof_validate_raw_path_rejects_nul_unc_and_drive_prefixes` | `14` | Symbolic ASCII paths (`<= 8` B): rejects NUL bytes (`InvalidPath`) and, on non-Windows, UNC `\\` and drive-letter prefixes (`PathContainment`). |
-| `monica-tools/src/path.rs` | `proof_lexical_containment_rejects_parent_escape` | `16` | Symbolic 4-segment paths over `{a, ., .., /}`: `check_lexical_relative_containment` matches exact depth/root oracle. |
-| `monica-client/src/sse.rs` | `proof_sse_decoder_bounded_bytes_no_panic` | `20` | Two symbolic byte chunks (`<= 4` B each) + `finish()` with `max_bytes in 1..=6`: panic-free and every emitted `frame.data.len() <= max_bytes`. |
-| `monica-client/src/sse.rs` | `proof_sse_decoder_rejects_oversized_line` | `12` | Unterminated line of `max_bytes + 1` non-CR/LF bytes returns `Err(ClientError::SseProtocol(_))` and clears `raw_buf`. |
-| `monica-client/src/rewind.rs` | `proof_rewind_tree_rejects_zero_max_depth` | `6` | `RewindTree::new(0)` returns `Err(ClientError::InvalidRewind(_))`. |
-| `monica-client/src/rewind.rs` | `proof_rewind_tree_bounded_transitions_preserve_invariants` | `14` | 4-step symbolic sequence of `commit`/`rewind`/`rewind_turns` (`max_depth in 1..=2`): preserves capacity, LRU bijection, current-node presence, parent-child bidirectionality, and acyclicity. |
-| `monica-client/src/rewind.rs` | `proof_rewind_tree_eviction_reparents_child_preserving_invariants` | `14` | Symbolic payloads with `max_depth = 3`: LRU eviction of `n1` reparents `n2 -> n0` and preserves all tree invariants. |
-| `monica-client/src/tool_call.rs` | `proof_partial_tag_suffix_len_in_bounds` | `24` | Symbolic ASCII (`<= 14` B): `partial_tag_suffix_len` stays `< OPEN_TAG.len()`, `<= s.len()`, on a valid char boundary, and matches a prefix of `<tool_call>`. |
-| `monica-client/src/tool_call.rs` | `proof_find_close_tag_outside_json_string_in_bounds` | `24` | Symbolic ASCII (`<= 16` B): any returned index is a char boundary with `idx + CLOSE_TAG.len() <= s.len()` and starts with `</tool_call>`. |
-| `monica-client/src/tool_call.rs` | `proof_incremental_parser_enforces_max_bytes_without_panic` | `24` | Symbolic payload (`max_bytes + 1` bytes, `max_bytes in 1..=6`, no `<`) after `<tool_call>`: returns `Err(ClientError::ToolCallParse(_))`, clears `in_tool_call`, and drains `buffer`. |
+| `gorgon-tools/src/path.rs` | `proof_normalize_verbatim_prefix_strips_prefix_without_panic` | `16` | Symbolic ASCII paths (`<= 10` B): strips `\\?\UNC\` / `\\?\` without panic and preserves non-verbatim paths. |
+| `gorgon-tools/src/path.rs` | `proof_validate_raw_path_rejects_nul_unc_and_drive_prefixes` | `14` | Symbolic ASCII paths (`<= 8` B): rejects NUL bytes (`InvalidPath`) and, on non-Windows, UNC `\\` and drive-letter prefixes (`PathContainment`). |
+| `gorgon-tools/src/path.rs` | `proof_lexical_containment_rejects_parent_escape` | `16` | Symbolic 4-segment paths over `{a, ., .., /}`: `check_lexical_relative_containment` matches exact depth/root oracle. |
+| `gorgon-client/src/sse.rs` | `proof_sse_decoder_bounded_bytes_no_panic` | `20` | Two symbolic byte chunks (`<= 4` B each) + `finish()` with `max_bytes in 1..=6`: panic-free and every emitted `frame.data.len() <= max_bytes`. |
+| `gorgon-client/src/sse.rs` | `proof_sse_decoder_rejects_oversized_line` | `12` | Unterminated line of `max_bytes + 1` non-CR/LF bytes returns `Err(ClientError::SseProtocol(_))` and clears `raw_buf`. |
+| `gorgon-client/src/rewind.rs` | `proof_rewind_tree_rejects_zero_max_depth` | `6` | `RewindTree::new(0)` returns `Err(ClientError::InvalidRewind(_))`. |
+| `gorgon-client/src/rewind.rs` | `proof_rewind_tree_bounded_transitions_preserve_invariants` | `14` | 4-step symbolic sequence of `commit`/`rewind`/`rewind_turns` (`max_depth in 1..=2`): preserves capacity, LRU bijection, current-node presence, parent-child bidirectionality, and acyclicity. |
+| `gorgon-client/src/rewind.rs` | `proof_rewind_tree_eviction_reparents_child_preserving_invariants` | `14` | Symbolic payloads with `max_depth = 3`: LRU eviction of `n1` reparents `n2 -> n0` and preserves all tree invariants. |
+| `gorgon-client/src/tool_call.rs` | `proof_partial_tag_suffix_len_in_bounds` | `24` | Symbolic ASCII (`<= 14` B): `partial_tag_suffix_len` stays `< OPEN_TAG.len()`, `<= s.len()`, on a valid char boundary, and matches a prefix of `<tool_call>`. |
+| `gorgon-client/src/tool_call.rs` | `proof_find_close_tag_outside_json_string_in_bounds` | `24` | Symbolic ASCII (`<= 16` B): any returned index is a char boundary with `idx + CLOSE_TAG.len() <= s.len()` and starts with `</tool_call>`. |
+| `gorgon-client/src/tool_call.rs` | `proof_incremental_parser_enforces_max_bytes_without_panic` | `24` | Symbolic payload (`max_bytes + 1` bytes, `max_bytes in 1..=6`, no `<`) after `<tool_call>`: returns `Err(ClientError::ToolCallParse(_))`, clears `in_tool_call`, and drains `buffer`. |
 
 ### `#[cfg(kani)]` Lint Hygiene & `#[kani::unwind(...)]` Bounds
 - **`unexpected_cfgs` configuration:** `harness/Cargo.toml` declares under `[workspace.lints.rust]`:
@@ -183,7 +183,7 @@ The `formal-verification` job runs on **`ubuntu-latest`** (`timeout-minutes: 20`
 
 1. **Quint & Apalache:** `quint typecheck`, `quint test`, `quint run --max-samples=200 --max-steps=20 --invariant=allInvariants --out-itf="$RUNNER_TEMP/live_trace.itf.json"`, and `quint verify --max-steps=4 --invariant=allInvariants` on `harness/specs/stateful_serving.qnt` (Node 20 + Temurin Java 21; `~/.quint` cached).
 2. **Python ITF Replay:** `GORGON_QUINT_LIVE_ITF="$RUNNER_TEMP/live_trace.itf.json" pytest -q -rs tests/test_quint_trace_replay.py` (Python 3.12, portable `[dev,data]` extras only).
-3. **Kani Bounded Proofs:** `cargo kani -p monica-tools` and `cargo kani -p monica-client` from `harness/` (`~/.kani` and `~/.cargo/bin/{cargo-kani,kani}` cached).
+3. **Kani Bounded Proofs:** `cargo kani -p gorgon-tools` and `cargo kani -p gorgon-client` from `harness/` (`~/.kani` and `~/.cargo/bin/{cargo-kani,kani}` cached).
 
 ### Verifying CI Trigger & Budget Contracts Locally
 Whenever `.github/workflows/ci.yml` or `harness/Cargo.toml` is modified, run the portable workflow-contract and seam-guard checks:

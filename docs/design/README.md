@@ -5,8 +5,8 @@ choices and their rationale** — the *what* and *why*. The POC core (M1–M7), 
 backend (M8, A40-verified — that run predates the M12 MoE/fp8/8-bit paths, which have not
 been exercised on it)**, and the **post-training machinery (M9, SFT/DPO/GRPO)** are
 implemented and verified; the M1–M8 milestones were tracked in
-[issue #2](https://github.com/travisgalloway/monica/issues/2). The **active program is M12 — the
-from-scratch SSM / Transformer MoE hybrid code model** ([issue #198](https://github.com/travisgalloway/monica/issues/198));
+[issue #2](https://github.com/travisgalloway/gorgon/issues/2). The **active program is M12 — the
+from-scratch SSM / Transformer MoE hybrid code model** ([issue #198](https://github.com/travisgalloway/gorgon/issues/198));
 see topic 13 below. (The earlier M10 distillation program, #65, was dropped 2026-07-19 — reserve
 under [`../reserve/`](../reserve/10-distillation.md).) For the
 project overview, see the root [`README.md`](../../README.md); for end-to-end commands
@@ -102,7 +102,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
     Gating + QK-Norm, Engram `[2, 14]`), adopt Tree-sitter AST-FIM + 3-stage WSD annealing soup, and
     forbid plain Hadamard rotations on Mamba-2 W4+KV8.
 
-> **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/monica/issues/198)):
+> **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/gorgon/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a
 > secondary axis (topic 12 is its measurement record + assessment). Topics 8/9/11 are reusable
 > **foundation** (corpus pipeline, hybrid-architecture sizing, post-training design). Topic 10 (the
@@ -117,7 +117,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Decision | Choice | Why | Source |
 |---|---|---|---|
 | Hardware isolation | one seam (`ModelInterface`) | clean MLX→CUDA migration | `src/model/interface.py` |
-| Token storage | uint16/uint32 packing (per vocab, #90) | uint16 when vocab < 65536, uint32 at/above it (the M12 code BPE is uint16; the reserve Qwen3 vocab 151,669 is uint32). The native Swift packer emits this same layout | `src/data/pack.py` (Python), `swift/` `monica-tokenize pack` (M12 code path) |
+| Token storage | uint16/uint32 packing (per vocab, #90) | uint16 when vocab < 65536, uint32 at/above it (the M12 code BPE is uint16; the reserve Qwen3 vocab 151,669 is uint32). The native Swift packer emits this same layout | `src/data/pack.py` (Python), `swift/` `gorgon-tokenize pack` (M12 code path) |
 | Tokenizer (POC) | `allenai/OLMo-7B-hf` (vocab 50280) | fits uint16; matches AI2 for comparison | `src/data/tokenize.py` |
 | Embedding | tied (input = output) | ~38M of ~100M budget at POC scale | `config/poc.yaml` |
 | dt-bias init | inverse-softplus, log-uniform (per head) | **load-bearing** — model can't learn recall without it | `src/model/mlx_backend.py` |
@@ -131,12 +131,12 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Success metric | held-out val perplexity (Tier-1) | a smoothly decreasing curve *is* the POC goal | `src/eval/val_loss.py` |
 | OLMES / lm-eval | implemented (Tier-2); scores near chance at POC scale | loglikelihood + generative tasks run end-to-end | `src/eval/olmes_adapter.py` |
 | Build method (M12) | **from-scratch** Mamba-2 hybrid **MoE** code model (not distillation) | model quality is the primary axis; MoE = capability per active param | `docs/design/13-code-model-moe.md` |
-| Tokenizer (M12) | **own byte-level BPE — native Swift** (`swift/Sources/MonicaTokenizer`, #191/#245) | cross-platform (macOS + Linux/CUDA), bit-identical; own tiktoken-style format; o200k-style pretokenizer (digit-split ≤3, indentation merge); uint16; **MLX deliberately not used** (BPE is CPU/integer work). Python code-path retired | `docs/design/13-code-model-moe.md` (MHM-P1b) |
+| Tokenizer (M12) | **own byte-level BPE — native Swift** (`swift/Sources/GorgonTokenizer`, #191/#245) | cross-platform (macOS + Linux/CUDA), bit-identical; own tiktoken-style format; o200k-style pretokenizer (digit-split ≤3, indentation merge); uint16; **MLX deliberately not used** (BPE is CPU/integer work). Python code-path retired | `docs/design/13-code-model-moe.md` (MHM-P1b) |
 | Model sizes (M12) | small ~120M-act/700M-tot; large "Large A" ~700M-act/3.5B-tot — **both at `d_model 768`** | large is **sparse-upcycled** from the small dense ckpt (#200); ablation sweep picks the layout (#219). **Resolved 2026-08-09 (#272):** Large A was re-shaped from `d_model 1536` to 768 (56 layers, `moe_every 3`, 64 experts top-8, `moe_d_ff = d_inner` → 3.88B/710M) so a single dense run seeds both rungs. **#271** (FSDP/expert-parallel) is **built** (`src/model/cuda_distributed.py`, `src/train/parallel.py`, `scripts/train_dist.py`); #288 — grad_checkpoint not composing with FSDP2 — is what now blocks the large run | `docs/design/13-code-model-moe.md` |
 | Structural signal (M12, secondary) | LSP/opengrep as measurement + training signal (SSI) | validated clean-rate tool, functional ceiling found; #225/#226/#227/#230 | `docs/design/13-code-model-moe.md` |
 | SSI measurement contract | M1–M5: one variable/arm, ≥3 seeds + paired stats, repo-level split, null arms, ten-hatch lint gate | prevents confounded arms and reward hacking from reading as a win (#225) | `src/eval/ssi_contract.py`, `docs/design/15-ssi-measurement-contract.md` |
-| Data framework | `datatrove` + R2 + RunPod | builds the M12 corpus (Essential-Web + Stack-v2, #193) + reserve data. For the M12 code corpus, Python **cleans** (→ `cleaned.jsonl`); the native Swift `monica-tokenize pack` **tokenizes+packs** | `docs/design/08-corpus-pipeline.md` |
-| Native engine (M13) | **Swift + MLX, Mac-first** (B1); ggml/llama.cpp port deferred | reuses our MLX numerics/weights/quant and the native `swift/Sources/MonicaTokenizer`; parity-checkable against the Python seam at fp32 ~1e-4. Not Mac-locked (mlx-swift#320 CUDA build) but Apple Silicon first; ggml is gated on arch freeze + MoE-Mamba support and has no training path | `docs/design/14-inference-engine.md` |
+| Data framework | `datatrove` + R2 + RunPod | builds the M12 corpus (Essential-Web + Stack-v2, #193) + reserve data. For the M12 code corpus, Python **cleans** (→ `cleaned.jsonl`); the native Swift `gorgon-tokenize pack` **tokenizes+packs** | `docs/design/08-corpus-pipeline.md` |
+| Native engine (M13) | **Swift + MLX, Mac-first** (B1); ggml/llama.cpp port deferred | reuses our MLX numerics/weights/quant and the native `swift/Sources/GorgonTokenizer`; parity-checkable against the Python seam at fp32 ~1e-4. Not Mac-locked (mlx-swift#320 CUDA build) but Apple Silicon first; ggml is gated on arch freeze + MoE-Mamba support and has no training path | `docs/design/14-inference-engine.md` |
 | Build method (reserve) | **distillation** from a frozen teacher — Qwen3 vocab, `Qwen/Qwen3-4B-Thinking-2507`, ~1B student | M10 program, **dropped 2026-07-19**; machinery built then pruned from the tree (#189/#248), design record kept as history | `docs/reserve/10-distillation.md` |
 | Sandboxed execution (M12) | Docker / Podman CLI with resource & timeout guards | environmental isolation for untrusted rollouts and verifiers (arXiv:2609.20804) | `src/runtime/sandbox.py`, `docs/design/18-container-sandbox.md` |
 | Live LSP vs. RLVR | **LSP strictly in RLVR training; tools for live ops** | LSP logit masking hit a flat pass@1 ceiling; removes live `tsserver`/`VocabTrie` from user-facing harness | `docs/design/12-lsp-in-the-loop.md`, `docs/design/20-cross-platform-harness.md` |

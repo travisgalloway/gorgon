@@ -31,7 +31,7 @@ help:
 	@echo "  make generate         Generate text from trained demo weights"
 	@echo "  make generate-poc     Generate text from Tier 1 POC native weights"
 	@echo "  make generate-q4      Generate text from Tier 1 POC quantized weights"
-	@echo "  make build-tokenizer  Build cross-platform Rust monica-tokenize binary"
+	@echo "  make build-tokenizer  Build cross-platform Rust gorgon-tokenize binary"
 	@echo "  make build-swift      Build Apple-only Swift/MLX inference engine tools (swift/engine)"
 	@echo "  make eval-ar          Run AR harness ablation across 4 cells (Issue #201)"
 	@echo "  make eval-diagnostic  Run diagnostic supervision evaluation (Issue #227)"
@@ -79,7 +79,7 @@ generate-q4-cuda:
 	$(MAKE) generate-q4 BACKEND=cuda
 
 build-tokenizer:
-	cd harness && cargo build --release -p monica-tok --bin monica-tokenize
+	cd harness && cargo build --release -p gorgon-tok --bin gorgon-tokenize
 
 build-swift:
 	cd swift/engine && swift build -c release

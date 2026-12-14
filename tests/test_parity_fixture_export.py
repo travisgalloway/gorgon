@@ -1,6 +1,6 @@
 """The checked-in Swift parity fixtures are not stale (#166).
 
-`swift/engine/Fixtures/` holds frozen Python-MLX logits that `monica-parity` gates the
+`swift/engine/Fixtures/` holds frozen Python-MLX logits that `gorgon-parity` gates the
 Swift port against. That makes them a CONTRACT, and contracts rot: a future change to
 `src/model/mlx_backend.py`'s math would leave the Swift gate happily green against an
 oracle that no longer describes this repo's model.
@@ -44,7 +44,7 @@ from src.conformance.tolerances import band_for           # noqa: E402
 FIXTURE = Path(__file__).resolve().parents[1] / "swift" / "engine" / "Fixtures" / "toy"
 MOE_FIXTURE = FIXTURE.parent / "toy-moe"
 MOE_BIASED_FIXTURE = FIXTURE.parent / "toy-moe-biased"
-# The same tolerance monica-parity applies, with the checked-in array as the reference
+# The same tolerance gorgon-parity applies, with the checked-in array as the reference
 # operand (np.allclose is asymmetric in rtol).
 RTOL, ATOL = 1e-4, 1e-5
 
@@ -62,7 +62,7 @@ def test_checked_in_toy_fixture_matches_todays_backend(tmp_path):
             f"{key} drifted from the checked-in Swift-parity oracle "
             f"(max|d| = {np.abs(fresh[key] - meta_ref[key]).max():.3e}). If the backend "
             "change is intended, regenerate the fixtures — see "
-            "swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE
+            "swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE
         )
 
     # #264: extend the staleness check to every hidden.{i} and mixing.{i} key. A silently
@@ -75,7 +75,7 @@ def test_checked_in_toy_fixture_matches_todays_backend(tmp_path):
         f"reference.safetensors key set drifted from the checked-in Swift-parity oracle "
         f"(missing={sorted(ref_keys - fresh_keys)}, extra={sorted(fresh_keys - ref_keys)}). "
         "If the backend change is intended, regenerate the fixtures — see "
-        "swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE
+        "swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE
     )
     for key in sorted(ref_keys):
         if not (key.startswith("hidden.") or key.startswith("mixing.")):
@@ -84,11 +84,11 @@ def test_checked_in_toy_fixture_matches_todays_backend(tmp_path):
             f"reference.safetensors[{key!r}] drifted from the checked-in Swift-parity "
             f"oracle (max|d| = {np.abs(fresh[key] - meta_ref[key]).max():.3e}). If the "
             "backend change is intended, regenerate the fixtures — see "
-            "swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE
+            "swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE
         )
 
     # #167: extend the staleness check to the greedy-id oracle. Unlike the logits above,
-    # this is EXACT int equality, not a tolerance — `monica-parity`'s AC1 check is exact too,
+    # this is EXACT int equality, not a tolerance — `gorgon-parity`'s AC1 check is exact too,
     # so a fixture that silently drifted here would rot just as quietly as a logit fixture
     # would without the check above.
     gen_ref = load_file(str(FIXTURE / "generation.safetensors"))
@@ -97,7 +97,7 @@ def test_checked_in_toy_fixture_matches_todays_backend(tmp_path):
         fresh_gen["greedy_ids"], gen_ref["greedy_ids"],
         err_msg="greedy_ids drifted from the checked-in Swift-parity oracle. If the backend "
                 "change is intended, regenerate the fixtures — see "
-                "swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE)
+                "swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE)
     np.testing.assert_array_equal(fresh_gen["prompt_ids"], gen_ref["prompt_ids"])
 
     # #169: extend the staleness check to the prefill state-handoff oracle — the same
@@ -114,11 +114,11 @@ def test_checked_in_toy_fixture_matches_todays_backend(tmp_path):
             f"prefill.safetensors[{key!r}] drifted from the checked-in Swift-parity oracle "
             f"(max|d| = {np.abs(fresh_pre[key] - pre_ref[key]).max():.3e}). If the backend "
             "change is intended, regenerate the fixtures — see "
-            "swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE
+            "swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE
         )
 
     # #68/#263: extend the staleness check to the packed (seg_ids) oracle — same
-    # rationale as the extensions above, applied to monica-parity's P6 fixture. The
+    # rationale as the extensions above, applied to gorgon-parity's P6 fixture. The
     # tokens/seg_ids/doc_lengths are EXACT int equality (the packing is deterministic
     # from the seed, same as the tokens themselves); packed_logits is a tolerance
     # comparison, same as every other logit array here.
@@ -132,14 +132,14 @@ def test_checked_in_toy_fixture_matches_todays_backend(tmp_path):
             err_msg=f"packed.safetensors[{key!r}] drifted from the checked-in "
                     "Swift-parity oracle. If the backend change is intended, regenerate "
                     "the fixtures — see swift/engine/Fixtures/README.md — and re-run "
-                    "`swift run monica-parity`.")
+                    "`swift run gorgon-parity`.")
     assert np.allclose(fresh_packed["packed_logits"], packed_ref["packed_logits"],
                        rtol=RTOL, atol=ATOL), (
         "packed.safetensors['packed_logits'] drifted from the checked-in Swift-parity "
         f"oracle (max|d| = "
         f"{np.abs(fresh_packed['packed_logits'] - packed_ref['packed_logits']).max():.3e})"
         ". If the backend change is intended, regenerate the fixtures — see "
-        "swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE
+        "swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE
     )
 
 
@@ -159,7 +159,7 @@ def test_checked_in_toy_fp16_fixture_matches_todays_backend(tmp_path):
     change to `mlx_backend.py`'s math must be caught here, not first noticed as a
     stale-fixture failure in Swift CI. Compared at fp16's OWN band (not fp32's 1e-4/1e-5,
     which would be meaningless here — see src/conformance/tolerances.py), matching
-    `monica-parity`'s own resolved band for this fixture.
+    `gorgon-parity`'s own resolved band for this fixture.
 
     If fp16 re-export ever proves non-deterministic in CI (see #298), the documented
     fallback is to downgrade this to 'recorded measurements agree within 2x' rather than
@@ -184,7 +184,7 @@ def test_checked_in_toy_fp16_fixture_matches_todays_backend(tmp_path):
             f"Swift-parity oracle (max|d| = "
             f"{np.abs(fresh[key] - meta_ref[key]).max():.3e}, band rtol={rtol} "
             f"atol={atol}). If the backend change is intended, regenerate the fixtures "
-            "— see swift/engine/Fixtures/README.md — and re-run `swift run monica-parity`." + REGEN_ADVICE
+            "— see swift/engine/Fixtures/README.md — and re-run `swift run gorgon-parity`." + REGEN_ADVICE
         )
 
 

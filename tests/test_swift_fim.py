@@ -1,12 +1,12 @@
-"""Differential / determinism test for FIM insertion in the Rust `monica-tokenize pack` path (#215, #468).
+"""Differential / determinism test for FIM insertion in the Rust `gorgon-tokenize pack` path (#215, #468).
 
-`cargo test -p monica-tok` covers round-trip reassembly and golden 3-OS SHA-256 parity in-process.
+`cargo test -p gorgon-tok` covers round-trip reassembly and golden 3-OS SHA-256 parity in-process.
 This file covers what only a shell-out can: that the **CLI flags** are wired to the transform,
 that two packs with the same `--fim-seed` are byte-identical while a different seed is not
 (anti-vacuity), that `--fim-rate 0` is byte-identical to omitting the flag entirely, and that
 the **Python trainer** sees the sentinels where the PSM/SPM/joint frame says they should be.
 
-Skips cleanly if `monica-tokenize` isn't built (`cd harness && cargo build -p monica-tok`).
+Skips cleanly if `gorgon-tokenize` isn't built (`cd harness && cargo build -p gorgon-tok`).
 """
 import json
 import os
@@ -19,39 +19,39 @@ import pytest
 from src.data.shard import doc_start_offsets, open_shard, read_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = REPO_ROOT / "harness" / "crates" / "monica-tok" / "fixtures" / "parity-corpus.jsonl"
+FIXTURE = REPO_ROOT / "harness" / "crates" / "gorgon-tok" / "fixtures" / "parity-corpus.jsonl"
 
 PREFIX_ID, MIDDLE_ID, SUFFIX_ID = 1, 2, 3
 
 
-def _find_monica_tokenize() -> Path | None:
-    env = os.environ.get("MONICA_TOKENIZE")
+def _find_gorgon_tokenize() -> Path | None:
+    env = os.environ.get("GORGON_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
+    exe = "gorgon-tokenize.exe" if os.name == "nt" else "gorgon-tokenize"
     for mode in ("release", "debug"):
         cand = REPO_ROOT / "harness" / "target" / mode / exe
         if cand.exists():
             return cand
-    found = shutil.which("monica-tokenize")
+    found = shutil.which("gorgon-tokenize")
     return Path(found) if found else None
 
 
 @pytest.fixture(scope="module")
-def monica_tokenize() -> Path:
-    binary = _find_monica_tokenize()
+def gorgon_tokenize() -> Path:
+    binary = _find_gorgon_tokenize()
     if binary is None:
-        pytest.skip("monica-tokenize not built (cd harness && cargo build -p monica-tok)")
+        pytest.skip("gorgon-tokenize not built (cd harness && cargo build -p gorgon-tok)")
     return binary
 
 
 @pytest.fixture(scope="module")
-def tokenizer(monica_tokenize, tmp_path_factory) -> Path:
-    """One tokenizer for the whole module — training determinism is guarded by `monica-tok` tests."""
+def tokenizer(gorgon_tokenize, tmp_path_factory) -> Path:
+    """One tokenizer for the whole module — training determinism is guarded by `gorgon-tok` tests."""
     if not FIXTURE.exists():
         pytest.skip(f"fixture corpus missing: {FIXTURE}")
     out = tmp_path_factory.mktemp("tok") / "tok.json"
-    r = _run(monica_tokenize, "train", "--in", str(FIXTURE), "--out", str(out),
+    r = _run(gorgon_tokenize, "train", "--in", str(FIXTURE), "--out", str(out),
              "--vocab-size", "2000")
     assert r.returncode == 0, r.stderr
     return out
@@ -76,40 +76,40 @@ def _dir_bytes(d: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted(d.iterdir())}
 
 
-def test_same_seed_packs_are_byte_identical(monica_tokenize, tokenizer, tmp_path):
+def test_same_seed_packs_are_byte_identical(gorgon_tokenize, tokenizer, tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     for out in (a, b):
-        _pack(monica_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234")
+        _pack(gorgon_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234")
     assert _dir_bytes(a) == _dir_bytes(b)
 
 
-def test_a_different_seed_changes_the_tokens(monica_tokenize, tokenizer, tmp_path):
+def test_a_different_seed_changes_the_tokens(gorgon_tokenize, tokenizer, tmp_path):
     """Anti-vacuity: without this, a transform that silently did nothing would pass the
     same-seed identity test."""
     a, c = tmp_path / "a", tmp_path / "c"
-    _pack(monica_tokenize, tokenizer, a, "--fim-rate", "0.5", "--fim-seed", "1234")
-    _pack(monica_tokenize, tokenizer, c, "--fim-rate", "0.5", "--fim-seed", "4321")
+    _pack(gorgon_tokenize, tokenizer, a, "--fim-rate", "0.5", "--fim-seed", "1234")
+    _pack(gorgon_tokenize, tokenizer, c, "--fim-rate", "0.5", "--fim-seed", "4321")
     assert (a / "part-00000.bin").read_bytes() != (c / "part-00000.bin").read_bytes()
 
 
-def test_rate_zero_is_identical_to_omitting_the_flag(monica_tokenize, tokenizer, tmp_path):
+def test_rate_zero_is_identical_to_omitting_the_flag(gorgon_tokenize, tokenizer, tmp_path):
     """The no-regression proof: the pre-#215 pipeline (and `tests/test_swift_parquet.py`'s
     byte-identity assertion) must not move because FIM exists."""
     off1, off2 = tmp_path / "off1", tmp_path / "off2"
-    _pack(monica_tokenize, tokenizer, off1)
-    _pack(monica_tokenize, tokenizer, off2, "--fim-rate", "0")
+    _pack(gorgon_tokenize, tokenizer, off1)
+    _pack(gorgon_tokenize, tokenizer, off2, "--fim-rate", "0")
     assert _dir_bytes(off1) == _dir_bytes(off2)
 
 
-def test_fim_changes_the_output_relative_to_no_fim(monica_tokenize, tokenizer, tmp_path):
+def test_fim_changes_the_output_relative_to_no_fim(gorgon_tokenize, tokenizer, tmp_path):
     off, on = tmp_path / "off", tmp_path / "on"
-    _pack(monica_tokenize, tokenizer, off)
-    _pack(monica_tokenize, tokenizer, on, "--fim-rate", "0.5", "--fim-seed", "1234")
+    _pack(gorgon_tokenize, tokenizer, off)
+    _pack(gorgon_tokenize, tokenizer, on, "--fim-rate", "0.5", "--fim-seed", "1234")
     assert (off / "part-00000.bin").read_bytes() != (on / "part-00000.bin").read_bytes()
 
 
-def test_stats_line_reports_the_transform(monica_tokenize, tokenizer, tmp_path):
-    r = _pack(monica_tokenize, tokenizer, tmp_path / "out",
+def test_stats_line_reports_the_transform(gorgon_tokenize, tokenizer, tmp_path):
+    r = _pack(gorgon_tokenize, tokenizer, tmp_path / "out",
               "--fim-rate", "0.5", "--fim-seed", "1234")
     line = next(ln for ln in r.stdout.splitlines() if ln.startswith("fim:"))
     assert "seed 1234" in line
@@ -117,25 +117,25 @@ def test_stats_line_reports_the_transform(monica_tokenize, tokenizer, tmp_path):
     assert transformed > 0, f"no document was FIM-transformed: {line}"
 
 
-def test_rate_outside_the_intended_band_warns_but_proceeds(monica_tokenize, tokenizer, tmp_path):
-    r = _pack(monica_tokenize, tokenizer, tmp_path / "out", "--fim-rate", "0.9")
+def test_rate_outside_the_intended_band_warns_but_proceeds(gorgon_tokenize, tokenizer, tmp_path):
+    r = _pack(gorgon_tokenize, tokenizer, tmp_path / "out", "--fim-rate", "0.9")
     assert "0.4" in r.stderr and "#215" in r.stderr
 
 
 @pytest.mark.parametrize("bad", ["1.5", "-0.1", "abc"])
-def test_invalid_rate_fails_fast(monica_tokenize, tokenizer, tmp_path, bad):
-    r = _run(monica_tokenize, "pack", "--tokenizer", str(tokenizer), "--in", str(FIXTURE),
+def test_invalid_rate_fails_fast(gorgon_tokenize, tokenizer, tmp_path, bad):
+    r = _run(gorgon_tokenize, "pack", "--tokenizer", str(tokenizer), "--in", str(FIXTURE),
              "--out", str(tmp_path / f"out-{bad}"), "--seq-len", "64", "--fim-rate", bad)
     assert r.returncode != 0
     assert "fim-rate" in r.stderr
 
 
-def test_python_reads_the_psm_frame_the_swift_packer_wrote(monica_tokenize, tokenizer, tmp_path):
+def test_python_reads_the_psm_frame_the_swift_packer_wrote(gorgon_tokenize, tokenizer, tmp_path):
     """End-to-end: the trainer's own shard reader must see `<|fim_prefix|>` at a document start
     and `<|fim_suffix|>` before `<|fim_middle|>` within that document. This is the assertion that
     a Swift-inserted FIM stream is what the Python side actually consumes."""
     out = tmp_path / "fim"
-    _pack(monica_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234")
+    _pack(gorgon_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234")
 
     manifest = read_manifest(out)
     fim_docs = 0
@@ -156,11 +156,11 @@ def test_python_reads_the_psm_frame_the_swift_packer_wrote(monica_tokenize, toke
     assert fim_docs > 0, "no FIM-framed document reached the Python shard reader"
 
 
-def test_python_reads_the_spm_frame_the_swift_packer_wrote(monica_tokenize, tokenizer, tmp_path):
+def test_python_reads_the_spm_frame_the_swift_packer_wrote(gorgon_tokenize, tokenizer, tmp_path):
     """End-to-end SPM: the trainer's own shard reader must see `<|fim_suffix|>` at document start,
     with `<|fim_prefix|>` appearing before `<|fim_middle|>` (#358)."""
     out = tmp_path / "fim-spm"
-    _pack(monica_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234", "--fim-mode", "spm")
+    _pack(gorgon_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234", "--fim-mode", "spm")
 
     manifest = read_manifest(out)
     fim_docs = 0
@@ -180,10 +180,10 @@ def test_python_reads_the_spm_frame_the_swift_packer_wrote(monica_tokenize, toke
     assert fim_docs > 0, "no SPM-framed document reached the Python shard reader"
 
 
-def test_joint_mode_emits_both_psm_and_spm(monica_tokenize, tokenizer, tmp_path):
+def test_joint_mode_emits_both_psm_and_spm(gorgon_tokenize, tokenizer, tmp_path):
     """Joint mode produces both PSM (starts with prefix sentinel) and SPM (starts with suffix sentinel) (#358)."""
     out = tmp_path / "fim-joint"
-    _pack(monica_tokenize, tokenizer, out, "--fim-rate", "0.9", "--fim-seed", "42", "--fim-mode", "joint")
+    _pack(gorgon_tokenize, tokenizer, out, "--fim-rate", "0.9", "--fim-seed", "42", "--fim-mode", "joint")
 
     manifest = read_manifest(out)
     psm_count = 0
@@ -205,16 +205,16 @@ def test_joint_mode_emits_both_psm_and_spm(monica_tokenize, tokenizer, tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["spm", "joint"])
-def test_same_seed_packs_are_byte_identical_for_modes(monica_tokenize, tokenizer, tmp_path, mode):
+def test_same_seed_packs_are_byte_identical_for_modes(gorgon_tokenize, tokenizer, tmp_path, mode):
     a, b = tmp_path / f"a-{mode}", tmp_path / f"b-{mode}"
     for out in (a, b):
-        _pack(monica_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234", "--fim-mode", mode)
+        _pack(gorgon_tokenize, tokenizer, out, "--fim-rate", "0.5", "--fim-seed", "1234", "--fim-mode", mode)
     assert _dir_bytes(a) == _dir_bytes(b)
 
 
 @pytest.mark.parametrize("bad_mode", ["foo", "prefix", "suffix", "123"])
-def test_invalid_fim_mode_fails_fast(monica_tokenize, tokenizer, tmp_path, bad_mode):
-    r = _run(monica_tokenize, "pack", "--tokenizer", str(tokenizer), "--in", str(FIXTURE),
+def test_invalid_fim_mode_fails_fast(gorgon_tokenize, tokenizer, tmp_path, bad_mode):
+    r = _run(gorgon_tokenize, "pack", "--tokenizer", str(tokenizer), "--in", str(FIXTURE),
              "--out", str(tmp_path / f"out-{bad_mode}"), "--seq-len", "64",
              "--fim-rate", "0.5", "--fim-mode", bad_mode)
     assert r.returncode != 0

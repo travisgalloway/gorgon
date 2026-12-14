@@ -268,9 +268,9 @@ def test_r2_folder_configuration(monkeypatch):
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://test.r2.cloudflarestorage.com")
     monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
 
-    spec = dt._folder("s3://monica-training/data/raw")
+    spec = dt._folder("s3://gorgon-training/data/raw")
     assert isinstance(spec, tuple)
-    assert spec[0] == "s3://monica-training/data/raw"
+    assert spec[0] == "s3://gorgon-training/data/raw"
     assert spec[1]["client_kwargs"]["endpoint_url"] == "https://test.r2.cloudflarestorage.com"
     assert spec[1]["client_kwargs"]["region_name"] == "auto"
 
@@ -618,14 +618,14 @@ def test_run_tokenization_packing_ast_fim_determinism_and_manifest(tmp_path):
     assert (out1 / "part-00000.domains").read_bytes() == (out2 / "part-00000.domains").read_bytes()
 
 
-def test_run_tokenization_packing_ast_fim_passes_fim_off_to_monica_tokenize(tmp_path, monkeypatch):
-    """When monica-tokenize is invoked under fim_mode='ast', --fim-mode off is passed so FIM is never doubled (#490)."""
+def test_run_tokenization_packing_ast_fim_passes_fim_off_to_gorgon_tokenize(tmp_path, monkeypatch):
+    """When gorgon-tokenize is invoked under fim_mode='ast', --fim-mode off is passed so FIM is never doubled (#490)."""
     import subprocess
     from src.data.datatrove_pipeline import run_tokenization_packing
     from src.data.shard import pack_sequences
     from src.data.tokenize import ByteTokenizer
 
-    fake_bin = tmp_path / "monica-tokenize"
+    fake_bin = tmp_path / "gorgon-tokenize"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_tok = tmp_path / "tokenizer.json"
     fake_tok.write_text("{}", encoding="utf-8")

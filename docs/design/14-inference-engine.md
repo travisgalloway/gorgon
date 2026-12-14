@@ -2,18 +2,18 @@
 
 [← Index](README.md)
 
-The design record for **M13** ([issue #163](https://github.com/travisgalloway/monica/issues/163)):
+The design record for **M13** ([issue #163](https://github.com/travisgalloway/gorgon/issues/163)):
 a performant, native, **no-Python-runtime** engine for the Mamba-2 hybrid — *"like llama.cpp,
 tailored for our model"* — targeting **Apple Silicon first**, written in **Swift on MLX**. This
 document is #164; the issues it records are #165–#172 and #195–#197.
 
 > **Read this as the design record; much of it has since shipped.** As of 2026-08-19 the tree
-> holds both the **tokenizer** — `swift/Sources/MonicaTokenizer` + the `monica-tokenize` /
-> `monica-selfcheck` executables (#191/#245, `swift/Package.swift`) — and the **Swift engine**:
-> `swift/engine/Sources/MonicaEngine/` (`MonicaModel`, `MambaBlock`, `AttentionBlock`,
+> holds both the **tokenizer** — `swift/Sources/GorgonTokenizer` + the `gorgon-tokenize` /
+> `gorgon-selfcheck` executables (#191/#245, `swift/Package.swift`) — and the **Swift engine**:
+> `swift/engine/Sources/GorgonEngine/` (`GorgonModel`, `MambaBlock`, `AttentionBlock`,
 > `SelectiveSSM`, `MoEBlock`, `Generator`, `Sampler`, `Checkpoint`, `Quantization`, `Bench`,
-> and `TrainStep`/`LossScaler`) plus the `monica-parity` / `monica-generate` / `monica-bench` /
-> `monica-train` runners, landed across #166/#169/#170/#195/#196/#197 and the #265–#267
+> and `TrainStep`/`LossScaler`) plus the `gorgon-parity` / `gorgon-generate` / `gorgon-bench` /
+> `gorgon-train` runners, landed across #166/#169/#170/#195/#196/#197 and the #265–#267
 > MoE/parity work. The Swift **train step** shipped with #195 (PR #293) — see its detailed
 > record at the end of this document. Remaining unbuilt: the fused Metal kernel (#171) and
 > Swift speculative decoding (#172). On the Python side, `prefill` **landed via #165**
@@ -40,7 +40,7 @@ were taken — hence the 12 → 14 renumber recorded on the issue.
   `scripts/bench_train_step.py --mode decode`), posted on #30 and cited in
   `scripts/spec_decode.py:8`. That number is the record to beat.
 - **Ship a native macOS artifact** — a CLI (and optionally an app) that loads the existing
-  safetensors checkpoints, tokenizes with `swift/Sources/MonicaTokenizer`, generates, and quantizes, with
+  safetensors checkpoints, tokenizes with `swift/Sources/GorgonTokenizer`, generates, and quantizes, with
   no Python runtime installed. This is the POC's stated success metric doing its job: **the win is
   the local-hardware win — context length + tok/s** (CLAUDE.md; [13-code-model-moe.md](13-code-model-moe.md)),
   not benchmark scores.
@@ -97,7 +97,7 @@ this section — three of the four are further along than they look.
 |---|---|---|---|
 | **Prefill via parallel scan** (#165 → Swift #169) | `prefill(token_batch, seg_ids=None, *, last_only=False) -> (logits, State)` — **genuinely new** to `ModelInterface` | The scan **already computes the carry-out state and throws it away**: `new_states` is `(B, nc+1, H, P, N)` at `src/model/mlx_backend.py:252`, and `S_enter = new_states[:, :-1]` at `:253` drops the last entry. CUDA does exactly the same. **Shipped in #165**: `parallel(..., return_state=True)` surfaces the carry-out (the CUDA fused path passes `return_final_states=True`), `forward_prefill` on each block class pairs it with the conv window and the attention KV, and `prefill` is on the seam in both backends. `seg_ids` and continuing a non-fresh session are explicit non-goals in v1 (the packing-aware scan masks the carry-out row to zeros; RoPE positions are seeded from 0). `src/serve/generate.py` now prefills the prompt in one call | `src/conformance/prefill_decode_parity.py` (shipped): prefill-then-decode logits == pure step-by-step decode, **and** the extracted `State` == the step-produced state, element-wise, fp32 ~1e-4 |
 | **Quantization** (#168 — **done**, see below) | quantized `load` — `Checkpoint.load` decodes an optional `quant` block from the `.config.json` sidecar (`mode`, `group_size`, `targets: {module_path: bits}`) and applies `MLXNN.quantize` before loading. Absence of the block = an fp checkpoint, byte-identical to before | `src/eval/quantize.py`'s `mlx_affine_quantize`/`mlx_affine_dequantize` (the ACTUAL `mx.quantize`-compatible format — see below; `quantize_dequantize` is a DIFFERENT, older variant, #51's measurement contract only) + `scripts/quantize_checkpoint.py` driver, weight-only W8/W4/W2 | `src/conformance/quant_parity.py`: top-1 agreement + KL vs the fp model, bits-dependent thresholds. The fp32 gates stay on the fp model, unchanged |
-| **Speculative decoding** (#172) | `verify_block(tokens, state) -> (logits_list, state_list)` — implemented on **MLX only, both languages now** (`src/model/mlx_backend.py:897` / `swift/engine/Sources/MonicaEngine/MonicaModel.swift`'s `verifyBlock`, #264). It is **not** on `ModelInterface` and CUDA has no equivalent; promoting it to the seam is still the open work — #264 was a Swift-only port of the existing MLX-only shape, not a seam change | Drafter + accept rule are already portable: `src/serve/spec_decode.py` (`propose:27`, a prompt-lookup drafter needing no second model; `first_mismatch:53`). Driver: `scripts/spec_decode.py`, which calls `verify_block` at `:127`. **Greedy-only by construction** — `first_mismatch` compares against the verifier's *argmax*, stated in the module docstring | output **byte-identical to greedy decode** — what `tests/test_spec_decode.py:85` already asserts on MLX — plus accept-rate and speedup reported by the bench (#170). The Swift port is gated by `monica-parity` (row-0 logits vs `step_logits`, final state vs `prefill.safetensors`, an in-process rollback identity) — no new checked-in fixture |
+| **Speculative decoding** (#172) | `verify_block(tokens, state) -> (logits_list, state_list)` — implemented on **MLX only, both languages now** (`src/model/mlx_backend.py:897` / `swift/engine/Sources/GorgonEngine/GorgonModel.swift`'s `verifyBlock`, #264). It is **not** on `ModelInterface` and CUDA has no equivalent; promoting it to the seam is still the open work — #264 was a Swift-only port of the existing MLX-only shape, not a seam change | Drafter + accept rule are already portable: `src/serve/spec_decode.py` (`propose:27`, a prompt-lookup drafter needing no second model; `first_mismatch:53`). Driver: `scripts/spec_decode.py`, which calls `verify_block` at `:127`. **Greedy-only by construction** — `first_mismatch` compares against the verifier's *argmax*, stated in the module docstring | output **byte-identical to greedy decode** — what `tests/test_spec_decode.py:85` already asserts on MLX — plus accept-rate and speedup reported by the bench (#170). The Swift port is gated by `gorgon-parity` (row-0 logits vs `step_logits`, final state vs `prefill.safetensors`, an in-process rollback identity) — no new checked-in fixture |
 | **Continuous batching** (**deferred**, per #163) | `step_batch` | `step` already takes a `(B,)` token array against a `(B, …)` state (`init_state(batch_size)`, `src/model/mlx_backend.py:681`), so **uniform** batching works today. What is missing is per-sequence admission / eviction / ragged lengths layered on `SessionStore`'s LRU (`src/serve/sessions.py:65`) | batched decode == per-sequence decode for the same inputs, fp32 ~1e-4. Specify the gate now; the lever stays **deferred** until the single-stream Mac path works |
 
 **Prefill, concretely.** The carry-out is `new_states[:, -1]` — the entry `S_enter` discards —
@@ -180,14 +180,14 @@ quantized path cannot meet it by definition.
    model's logits, bits-dependent thresholds (`QUANT_THRESHOLDS`: int8 top1≥0.99/KL≤1e-3,
    int4 top1≥0.95/KL≤5e-2). This is the statistical acceptance criterion the issue asks for.
 
-`monica-parity` reads a fixture's optional `rtol`/`atol` from `meta.json`, defaulting to the
+`gorgon-parity` reads a fixture's optional `rtol`/`atol` from `meta.json`, defaulting to the
 fp32 constants when absent (**this is the ONLY piece of #266's general precision→tolerance
 contract #168 needed** — a minimal per-fixture hook, not a general table or an fp16/bf16
 fixture family; #266 builds the general contract on top of this hook rather than duplicating
 it), and runs all three checks above for any fixture whose `meta.json` declares
 `quant_bits`.
 
-**The tied head.** `MonicaModel.head` was changed to call `embedding.asLinear(h)` instead of
+**The tied head.** `GorgonModel.head` was changed to call `embedding.asLinear(h)` instead of
 `matmul(h, embedding.weight.transposed(1, 0))` — semantically identical for the fp `Embedding`
 base class (a no-op for the existing fp32 gate, landed and verified as its own commit), but
 load-bearing under quantization: `QuantizedEmbedding.weight` is the packed codes, so the old
@@ -248,7 +248,7 @@ in the spirit of `src/conformance/backend_parity.py` — fp32, ~1e-4.
 load in Swift and Swift-written checkpoints load in Python, bit-for-bit on the tensors.
 
 *The reader half already existed.* `Checkpoint.load`/`loadInto`
-(`swift/engine/Sources/MonicaEngine/Checkpoint.swift`) landed with #166/#168 — decode the
+(`swift/engine/Sources/GorgonEngine/Checkpoint.swift`) landed with #166/#168 — decode the
 sidecar, apply an optional `quant` block, pop the non-parameter `moe_route_bias.{i}` keys, and
 `update(parameters:verify: .all)`. #196's net-new work was the **writer**
 (`Checkpoint.save`/`portableStateDict`) and the Swift→Python direction of the round trip.
@@ -269,7 +269,7 @@ path reads. Re-encoding just that subset on save would silently reset every othe
 Python dataclass default on the next Python read — a quiet corruption of the cross-backend
 bridge. Instead, `MambaConfig.load(sidecar:)` decodes the file **twice**: once into
 `MambaConfig` (typed, known fields), once into a raw `[String: JSONValue]`
-(`swift/engine/Sources/MonicaEngine/Config.swift`'s minimal `Any`-Codable enum, order-sensitive
+(`swift/engine/Sources/GorgonEngine/Config.swift`'s minimal `Any`-Codable enum, order-sensitive
 — `Int` is tried before `Double` so `"d_model": 64` doesn't become `64.0`). `save(sidecar:)`
 writes the raw dict back, **overlaid** with the known fields' current values, so an unmodeled
 field (or `quant`) survives verbatim while a config actually mutated in Swift is still
@@ -280,7 +280,7 @@ equality (`scripts/check_swift_checkpoint.py`), not `cmp`. A config built direct
 site, and not a path any checkpoint destined for Python should go through.
 
 *The round-trip gate* has two halves, because a Swift binary alone cannot prove the direction
-that matters to Python. `monica-parity --roundtrip-out <dir>` (Swift side, no new checked-in
+that matters to Python. `gorgon-parity --roundtrip-out <dir>` (Swift side, no new checked-in
 fixture — see `swift/engine/Fixtures/README.md`) exercises, per fixture: (a) an identity round
 trip — save, reload, assert every parameter tensor is **bit-identical** (save/load is lossless
 by construction, so `rtol`/`atol` would be the wrong tool here), the sidecar round-trips to an
@@ -307,7 +307,7 @@ dataloader position) is **not** implemented here. That's the within-backend conc
 two-concern split exists to keep separate from portable weights (optimizer state does not need
 to port across backends), and #196 delivers exactly concern (1) of that split. Concretely: at
 the time #196 landed, #195 (the Swift train step) had not merged — `main` had no Swift
-optimizer type, no `monica-train`, and no `train.safetensors` fixture — so there was nothing
+optimizer type, no `gorgon-train`, and no `train.safetensors` fixture — so there was nothing
 real to serialize yet, and inventing an optimizer-state format against nonexistent types would
 have collided with #195 when it eventually lands. `Checkpoint.save` takes only a model and a
 destination URL, so a future optimizer serializer is an orthogonal file written into the same
@@ -318,19 +318,19 @@ its own issue once #195 lands, referencing this note.
 plus a per-step completion-list logit-mask hook, ported from `src/lsp/ts_service.py` /
 `src/lsp/jsonrpc.py` / `src/serve/constrained.py` / `src/lsp/completion_mask.py`. The
 constrained-decode hook itself (`Generator.allowedIdsFor`) already existed from #167/#169 — #197
-built the native **producer** and wired it through `monica-generate`.
+built the native **producer** and wired it through `gorgon-generate`.
 
-*Package placement.* `MonicaLSP` is a new **target** in `swift/` (the zero-dependency
-`MonicaTokenizer` package), not a new package and not a new dependency edge —
+*Package placement.* `GorgonLSP` is a new **target** in `swift/` (the zero-dependency
+`GorgonTokenizer` package), not a new package and not a new dependency edge —
 `swift/Package.swift` stays `dependencies: []`. It needs no MLX at all (`Process` + pipes + JSON
 + string scanning), so the framing/demux/trie/scanner majority of the code — the parts with real
-correctness risk — is built and self-checked (`swift run monica-lsp --self-test`, binary-free, no
+correctness risk — is built and self-checked (`swift run gorgon-lsp --self-test`, binary-free, no
 subprocess) on **both** `swift-macos` and `swift-linux`, with no mlx-swift build in the loop. Only
-the wiring lives in `swift/engine/`: `monica-generate` gains `--lsp-mask`/`--lsp-project`/
+the wiring lives in `swift/engine/`: `gorgon-generate` gains `--lsp-mask`/`--lsp-project`/
 `--lsp-file` flags that construct a `TsLspClient` + `CompletionMasker` and hand
-`allowedIdsFor:` to `Generator.generate` (`.product(name: "MonicaLSP", package: "swift")` — same
+`allowedIdsFor:` to `Generator.generate` (`.product(name: "GorgonLSP", package: "swift")` — same
 path-dependency identity trap as the tokenizer edge, see #167's note two sections up). Absent the
-flags, `allowedIdsFor` stays `nil`: an exact no-op, so every existing `monica-generate`
+flags, `allowedIdsFor` stays `nil`: an exact no-op, so every existing `gorgon-generate`
 invocation is byte-identical in behavior to before this issue.
 
 *Why this doesn't reduce `diagnostics` latency* — and does not claim to. #278 diagnosed ~350ms of
@@ -342,15 +342,15 @@ loop instead runs on `completions` (debounce-free, 2,500+ calls/s on the Python 
 and the masker issues exactly **one completion query per identifier span, not per token** — the
 load-bearing amortization, reported as queries per 100 generated tokens in the bench output.
 
-*Reaping.* `ProcessSupervisor` (`swift/Sources/MonicaLSP/ProcessSupervisor.swift`) is the only
+*Reaping.* `ProcessSupervisor` (`swift/Sources/GorgonLSP/ProcessSupervisor.swift`) is the only
 type in the codebase allowed to own the child process: a scoped `withServer { }` entry point
 reaps on return/throw via `defer`, `shutdown()` is idempotent and follows the same
 terminate-then-bounded-wait-then-kill ladder as `src/lsp/ts_service.py:446`, and a process-wide
 `sig_atomic_t` + `SIGINT`/`SIGTERM`/`SIGHUP`/`atexit` backstop kills the last-spawned child even
 on a signal Swift's `defer` never runs for. `typescript-language-server` 5.3.0 also empirically
-honors the LSP `processId` parent-death watch (verified via `monica-lsp --probe-reap`'s SIGKILL
+honors the LSP `processId` parent-death watch (verified via `gorgon-lsp --probe-reap`'s SIGKILL
 scenario on this pin — the server exits on its own even when the parent is killed with no chance
-to run a handler), so a `SIGKILL`ed `monica-lsp` still leaves no orphan in practice.
+to run a handler), so a `SIGKILL`ed `gorgon-lsp` still leaves no orphan in practice.
 
 *Out of scope, filed as follow-ups rather than built here*: a Swift port of #279's raw-`tsserver`-
 protocol (`semanticDiagnosticsSync`) transport, if #279 lands and the bypass proves worth a second
@@ -368,7 +368,7 @@ wholesale. mlx-swift ops mirror the Python backend close to 1:1 (`einsum`, `cums
 `SelectiveSSM.recurrence` (`src/model/mlx_backend.py:282`) is mechanical and, more importantly, **directly
 parity-checkable** against the oracle. The surrounding ecosystem is turnkey: `mlx-swift-lm` for
 generation/sampling/KV/quantized loading, `mlx-swift-examples`' `llm-tool` as a CLI shell to fork
-— and the **tokenizer is ours** (`swift/Sources/MonicaTokenizer`), already cross-platform, already
+— and the **tokenizer is ours** (`swift/Sources/GorgonTokenizer`), already cross-platform, already
 bit-identical, already CI-gated, so there is no swift-transformers dependency and no separate
 Linux-tokenizer question. **Not Mac-locked:** MLX has a CUDA backend and mlx-swift builds with
 CUDA on Linux (ml-explore/mlx-swift **#320**, *"new[CMake, CI]: add CUDA GPU backend to Linux CMake
@@ -414,10 +414,10 @@ Risks below.
 
 | Library | What we'd use it for | macOS | Linux/CUDA | Notes |
 |---|---|---|---|---|
-| **`swift/Sources/MonicaTokenizer` (ours)** | tokenize / detokenize; the corpus packer | ✅ | ✅ | #191/#245. Own byte-level BPE, **no external deps** (`swift/Package.swift`), bit-identical across platforms, CI-gated by `swift-macos` / `swift-linux` / `swift-parity` (#246). **Displaces swift-transformers entirely** |
+| **`swift/Sources/GorgonTokenizer` (ours)** | tokenize / detokenize; the corpus packer | ✅ | ✅ | #191/#245. Own byte-level BPE, **no external deps** (`swift/Package.swift`), bit-identical across platforms, CI-gated by `swift-macos` / `swift-linux` / `swift-parity` (#246). **Displaces swift-transformers entirely** |
 | `mlx-swift` | tensors, autodiff, the model port | ✅ | ✅ (build) | The core dependency. CUDA build via ml-explore/mlx-swift#320 (merged 2025-12-18) — available, deferred |
-| `mlx-swift-lm` | generation loop, sampling, KV cache, quantized loading | ✅ | untested | **NOT used — a deliberate deviation, #167.** `mlx-swift-lm`'s `LanguageModel`/`KVCache` protocols assume a transformer whose state *is* a KV cache; `MonicaModel`'s state is a `[LayerState]` enum carrying Mamba conv windows + SSM state, so the adapter would be larger than the ~200-line native port it replaces (`Sampler.swift`, `Generator.swift`). It would also pull `swift-transformers` + Hub into the `swift-engine` CI job for a tokenizer we deliberately do not use, and its MLX-RNG samplers cannot reproduce `src/serve/sampling.py`'s numpy draws — porting the sampler directly is what makes "matches `src/serve/sampling.py`'s semantics" a checkable claim (AC1: greedy ids are bit-for-bit; sampled draws are semantically but not id-identical, since numpy's `Generator` stream cannot be reproduced in Swift) |
-| `mlx-swift-examples` (`llm-tool`) | CLI shell to fork for #167 | ✅ | untested | **Not forked** — `monica-generate` is a new executable target in `swift/engine/`, written against `scripts/generate.py`'s flag surface (the design doc's own table already called this example code, not a dependency) |
+| `mlx-swift-lm` | generation loop, sampling, KV cache, quantized loading | ✅ | untested | **NOT used — a deliberate deviation, #167.** `mlx-swift-lm`'s `LanguageModel`/`KVCache` protocols assume a transformer whose state *is* a KV cache; `GorgonModel`'s state is a `[LayerState]` enum carrying Mamba conv windows + SSM state, so the adapter would be larger than the ~200-line native port it replaces (`Sampler.swift`, `Generator.swift`). It would also pull `swift-transformers` + Hub into the `swift-engine` CI job for a tokenizer we deliberately do not use, and its MLX-RNG samplers cannot reproduce `src/serve/sampling.py`'s numpy draws — porting the sampler directly is what makes "matches `src/serve/sampling.py`'s semantics" a checkable claim (AC1: greedy ids are bit-for-bit; sampled draws are semantically but not id-identical, since numpy's `Generator` stream cannot be reproduced in Swift) |
+| `mlx-swift-examples` (`llm-tool`) | CLI shell to fork for #167 | ✅ | untested | **Not forked** — `gorgon-generate` is a new executable target in `swift/engine/`, written against `scripts/generate.py`'s flag surface (the design doc's own table already called this example code, not a dependency) |
 | `swift-transformers` | — | — | — | **Not used.** Superseded by our own tokenizer (#163's tokenizer note, #167) |
 | `mlx-c` | the B2 C++ path | ✅ | ✅ | Only if an embeddable C-ABI library becomes a requirement |
 | `mx.fast.metal_kernel` | fused SSD-scan/conv kernel (#171) | ✅ | ❌ | **Metal-only.** A CUDA sibling kernel would be separate work (#171) |
@@ -444,7 +444,7 @@ The #163 dependency order:
    two new jobs, `poc-fixture-oracle` (macOS, Python+MLX, no Swift toolchain — generates the
    fixture, hashes it, uploads a ~2 KB sha256 manifest + `meta.json`) and `poc-parity`
    (macOS, `needs: [poc-fixture-oracle]` — regenerates its own independent copy, `cmp`s the
-   two manifests, THEN runs `monica-parity --fixtures` against the verified fixture; #267
+   two manifests, THEN runs `gorgon-parity --fixtures` against the verified fixture; #267
    also gave it a `needs: swift-engine` edge purely to inherit that job's warm xcodebuild
    cache, which #302 dropped when the two jobs ended up in different workflow files —
    `needs:` cannot cross files, and the cache is still shared via `restore-keys`). Measured
@@ -557,7 +557,7 @@ The #163 dependency order:
    something an in-repo test can encode. Shape 3 also produces no stable-ref signal, which is the
    specific thing that was lost.
 
-   *Monthly, not weekly.* Cost is not the deciding factor — `monica` is public, so GitHub-hosted
+   *Monthly, not weekly.* Cost is not the deciding factor — `gorgon` is public, so GitHub-hosted
    macOS minutes are free. Signal-to-noise is: a red run on unchanged `main` has to be rare enough
    that someone reads it, and the drift sources move on a multi-week cadence. Going weekly later is
    a one-token edit to the cron plus the literal in the test.
@@ -594,19 +594,19 @@ the whole block in ONE graph eval, and greedy acceptance keeps the emitted ids *
 plain greedy decode**. The Python side has had this since #52 (`src/serve/spec_decode.py` +
 `scripts/spec_decode.py`); #172 is the Swift port.
 
-**`verifyBlock` was pre-landed by #264 and is reused unchanged.** `MonicaModel.verifyBlock`
-(`MonicaModel.swift`) already consumes a token block through the `step` recurrence in one
+**`verifyBlock` was pre-landed by #264 and is reused unchanged.** `GorgonModel.verifyBlock`
+(`GorgonModel.swift`) already consumes a token block through the `step` recurrence in one
 `MLX.eval`, returns every intermediate state so a caller can roll back to an accepted prefix
 without recompute, guards batch-1 over every state leaf (`LayerState.arrays`, also #264), and
-contracts `([], [])` for empty input. `monica-parity` already gates it against the Python oracle
+contracts `([], [])` for empty input. `gorgon-parity` already gates it against the Python oracle
 on logits, final state and intermediate-state rollback. #172 consumes it and adds nothing to it.
 
 **The file split is the provability boundary, and that is deliberate.**
 
 | File | Contents | Where it can be proven |
 |---|---|---|
-| `Sources/MonicaEngine/SpecDecode.swift` | the `Drafter` protocol, `PromptLookupDrafter.propose`, `SpecDecode.firstMismatch`, `SpecStats` — **no `import MLX`** | **locally**, via `swift run monica-bench --self-test` |
-| `Sources/MonicaEngine/SpecDecodeLoop.swift` | `SpecDecode.generate` (draft-and-verify) and `SpecDecode.greedyReference` — imports MLX | **CI only** (`swift-engine`) |
+| `Sources/GorgonEngine/SpecDecode.swift` | the `Drafter` protocol, `PromptLookupDrafter.propose`, `SpecDecode.firstMismatch`, `SpecStats` — **no `import MLX`** | **locally**, via `swift run gorgon-bench --self-test` |
+| `Sources/GorgonEngine/SpecDecodeLoop.swift` | `SpecDecode.generate` (draft-and-verify) and `SpecDecode.greedyReference` — imports MLX | **CI only** (`swift-engine`) |
 
 The reason is the same host constraint recorded under #195 and in `docs/benchmarks.md`: mlx-swift's
 `default.metallib` is an **Xcode-only build product**, so on a Command-Line-Tools-only Mac any
@@ -616,13 +616,13 @@ The reason is the same host constraint recorded under #195 and in `docs/benchmar
 | Command | Result |
 |---|---|
 | `swift build` | `Build complete!` |
-| `swift run monica-bench --self-test` | `OK — all checks passed` |
-| `swift run monica-parity` | **fails**: `MLX error: Failed to load the default metallib` |
+| `swift run gorgon-bench --self-test` | `OK — all checks passed` |
+| `swift run gorgon-parity` | **fails**: `MLX error: Failed to load the default metallib` |
 | `xcode-select -p` | `/Library/Developer/CommandLineTools` (no Xcode ⇒ no Metal toolchain) |
 
 So the drafter and the accept rule sit in a file that compiles and runs anywhere — the port's
 faithfulness to the Python is a **local** claim — while the loop, and therefore the byte-identity
-claim, is gated by the `swift-engine` CI step `monica-bench --mode spec` and **nowhere else**. The
+claim, is gated by the `swift-engine` CI step `gorgon-bench --mode spec` and **nowhere else**. The
 same caveat `docs/test-plan.md` ENGINE-1 carries applies: a green run proves #298's buffer-reuse
 corruption did not fire on that run, not that it cannot.
 
@@ -640,9 +640,9 @@ single-eval win `verifyBlock` exists for.
 preserved is the greedy decode. Temperature>0 rejection sampling (Leviathan et al.) is **not**
 implemented and stays a follow-up, as #172 itself scoped it.
 
-**Speedup is informational, and there is no local Apple-Silicon number.** `monica-bench --mode
+**Speedup is informational, and there is no local Apple-Silicon number.** `gorgon-bench --mode
 spec` reports plain tok/s, speculative tok/s, speedup and accept rate, and emits them in `--json`;
-no step asserts a threshold on any of them, matching every other `monica-bench` CI step. A number
+no step asserts a threshold on any of them, matching every other `gorgon-bench` CI step. A number
 measured on a hosted runner is not an Apple-Silicon performance record by this repo's own
 provenance convention, and this host cannot execute the engine at all — so `docs/benchmarks.md`
 records the **absence** and its reason rather than a fabricated figure. `spec` is also deliberately
@@ -670,7 +670,7 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
 - **`seg_ids` packing-aware forward path — RESOLVED (#263).** The three forward-path arms
   (`_chunk_seg_mask` -> `SelectiveSSM.chunkSegMask`, `_conv_seq_seg` -> `MambaBlock.
   convSeqSeg`, `AttentionBlock.forward_seq`'s block-diagonal mask) are ported and gated by
-  `monica-parity`'s P6 section against a new checked-in `packed.safetensors` oracle
+  `gorgon-parity`'s P6 section against a new checked-in `packed.safetensors` oracle
   (`toy`/`toy-hybrid`/`toy-moe`; see `swift/engine/Fixtures/README.md`). Deliberately
   scoped to inference: `forwardPrefill`/`prefill` still take no `segIds` — that is the
   same #165 exclusion as before (a packing-aware carry-out reads as zeros; see
@@ -709,34 +709,34 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
   `swift/Package.swift`, so `cd swift && swift build` ignores it exactly the way it already ignores
   `Fixtures/`. CI gains one job, `swift-engine` (macOS only); jobs 4/5/6 are unchanged.
 - **Cross-package dependency direction — RESOLVED (#167): engine -> tokenizer, never the
-  reverse.** `monica-generate` needs `swift/Sources/MonicaTokenizer` for encode/decode, so
+  reverse.** `gorgon-generate` needs `swift/Sources/GorgonTokenizer` for encode/decode, so
   `swift/engine/Package.swift` gained a **path** dependency, `.package(path: "..")`, and the
-  `monica-generate` executable target references
-  `.product(name: "MonicaTokenizer", package: "swift")` — the product's `package:` argument is
+  `gorgon-generate` executable target references
+  `.product(name: "GorgonTokenizer", package: "swift")` — the product's `package:` argument is
   the path dependency's **directory basename** (`"swift"`), *not* its `Package(name:)`
-  (`"MonicaTokenizer"`); the wrong form fails with `unknown package … valid packages are:
+  (`"GorgonTokenizer"`); the wrong form fails with `unknown package … valid packages are:
   'swift'`, verified empirically on Swift 6.3.3. `swift/Package.swift` is untouched — it still
   declares `dependencies: []`, so `cd swift && swift build` on Linux still resolves nothing,
   and `swift package show-dependencies --format flatlist` from `swift/` still prints nothing
   (CI-guarded, `swift-engine` job). Path dependencies are not recorded in `Package.resolved`,
-  so this does not perturb the `swift-engine` cache key. Only the `monica-generate`
-  **executable** gained the tokenizer edge — the `MonicaEngine` library and `monica-parity`
+  so this does not perturb the `swift-engine` cache key. Only the `gorgon-generate`
+  **executable** gained the tokenizer edge — the `GorgonEngine` library and `gorgon-parity`
   stay exactly as coupled as before (`Sampler.swift`'s RNG is a deliberate ~10-line duplicate
-  of `MonicaTokenizer.SplitMix64` rather than a shared type, precisely to keep the library's
+  of `GorgonTokenizer.SplitMix64` rather than a shared type, precisely to keep the library's
   dependency shape unchanged).
-- **#169 shipped the parallel-scan prefill.** `MonicaModel.prefill(tokens, lastOnly:)` runs
+- **#169 shipped the parallel-scan prefill.** `GorgonModel.prefill(tokens, lastOnly:)` runs
   one SSD chunked-matmul scan over the whole prompt (`SelectiveSSM.parallelWithState`,
   `MambaBlock`/`AttentionBlock`/`MoEBlock.forwardPrefill`) and hands `Generator.generate`
   (default `usePrefill: true`) the exact `[LayerState]` an `L`-step walk of `model.step`
   would have left. The old per-token sequential prefill stays reachable as
-  `usePrefill: false` (`monica-generate --no-prefill`) — the AC3 baseline and the AC1 A/B
-  reference, not dead code. `monica-parity`'s P1-P5 checks (fp32 `rtol=1e-4`/`atol=1e-5`,
+  `usePrefill: false` (`gorgon-generate --no-prefill`) — the AC3 baseline and the AC1 A/B
+  reference, not dead code. `gorgon-parity`'s P1-P5 checks (fp32 `rtol=1e-4`/`atol=1e-5`,
   unchanged) gate: prefill logits vs the Python oracle and vs `forward`; `lastOnly`
   honesty; **state handoff, element-wise, both cross-language (vs a new
   `prefill.safetensors` oracle) and intra-Swift (vs `step`'s own recurrence)** — the
   load-bearing check, since a wrong carry-out is silent in the prompt's own logits and only
   corrupts tokens generated afterward; prefill-then-decode vs pure step-by-step; and exact
-  greedy-id equality through the prefill path. AC3 (`monica-generate --bench-prefill`,
+  greedy-id equality through the prefill path. AC3 (`gorgon-generate --bench-prefill`,
   wired into CI's `swift-engine` job as an informational, non-gating step) measures
   sequential-vs-parallel prefill latency. First green-CI numbers, from run
   **31777284815 on `main`** (`Fixtures/toy`, prompt_len=128, iterations=5), on the
@@ -747,8 +747,8 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
   bench-prefill: sequential argmax=186  parallel-scan argmax=186
   ```
 
-- **#170 — the benchmark harness.** `swift/engine/Sources/MonicaEngine/Bench.swift` +
-  the `monica-bench` executable (`Package.swift`; deps `MonicaEngine` + `MLX` only, no
+- **#170 — the benchmark harness.** `swift/engine/Sources/GorgonEngine/Bench.swift` +
+  the `gorgon-bench` executable (`Package.swift`; deps `GorgonEngine` + `MLX` only, no
   tokenizer edge — `swift/Package.swift` is untouched) generalize the AC3 measurement
   into a reusable harness: `--mode prefill/decode/memory/all`, `--weights` (a real
   checkpoint, quantized automatically via its `quant` sidecar) or `--config` (a
@@ -758,15 +758,15 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
   throughput/footprint approximation of `quant_targets` on a `--config` model, a
   machine-identified `--json` record, and `--baseline` regression flagging that
   **refuses to compare across machine ids** (`SKIPPED`, never a false-green `OK`).
-  `monica-generate --bench-prefill` now delegates to the same `Bench.prefill`, so the
+  `gorgon-generate --bench-prefill` now delegates to the same `Bench.prefill`, so the
   55.30x figure above stays the comparable historical baseline rather than being
-  orphaned. `monica-bench --self-test` (deterministic: analytic byte arithmetic, the
+  orphaned. `gorgon-bench --self-test` (deterministic: analytic byte arithmetic, the
   quant filter, baseline-comparison logic, arg validation — no weights, no timing) is a
   CI **gate**; the timing modes are informational, per the same noisy-hosted-runner
   reasoning as AC3 above. Python side: `scripts/bench_context.py` gained
   `--prefill-mode {sequential,parallel,both}` (the `parallel` arm calls `model.prefill`,
   matching the Swift default) and `--json` emitting the same `source`-tagged record
-  shape as `monica-bench --json`, so the two harnesses' output is diffable directly.
+  shape as `gorgon-bench --json`, so the two harnesses' output is diffable directly.
   Results ledger, machine-keyed tables, and the CI-vs-developer-machine provenance
   split: `docs/benchmarks.md`. **No acceptance criterion in #170 depends on a number
   this repo cannot produce on the box that authored it** — mlx-swift cannot execute
@@ -794,7 +794,7 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
   same way the existing toy-derived bands are — never an ad-hoc `rtol`/`atol` literal in the
   CI workflow YAML.
 
-- **#195 — the Swift MLX training step + optimizer.** `swift/engine/Sources/MonicaEngine/
+- **#195 — the Swift MLX training step + optimizer.** `swift/engine/Sources/GorgonEngine/
   TrainStep.swift` + `LossScaler.swift` mirror `src/model/mlx_train_step.py`'s pretraining
   `make_train_step`/`_accumulate_and_step` via mlx-swift's own autodiff
   (`MLXNN.valueAndGrad(model:_:)` differentiating `trainableParameters()`, exactly
@@ -803,7 +803,7 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
   optimizer-step tail Python's `_accumulate_and_step` is, specifically so a future SFT
   masked-CE step is a small delta (a different `lossAndGrad`, reusing this function
   unchanged) rather than a rewrite. `makePretrainLossAndGrad` is exposed publicly (not
-  inlined into `makeTrainStep`) so `monica-train`'s fixture gate can drive the exact
+  inlined into `makeTrainStep`) so `gorgon-train`'s fixture gate can drive the exact
   production gradient-producing closure through a `captureGrads` hook, rather than
   duplicating it a second time.
 
@@ -846,20 +846,20 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
   randomness in this graph, this reproduces the pre-clip gradients `_accumulate_and_step`
   computes internally but never returns, without touching `mlx_train_step.py` itself.
 
-  **The gate.** `monica-train` (same dependency-free-runner style as `monica-parity`/
-  `monica-bench`: hand-rolled args, a `failures` array, `exit(1)` on any failure, achieved
+  **The gate.** `gorgon-train` (same dependency-free-runner style as `gorgon-parity`/
+  `gorgon-bench`: hand-rolled args, a `failures` array, `exit(1)` on any failure, achieved
   numbers always printed) has four modes: `--self-test` (the `DynamicLossScaler` policy —
   pure Swift, no MLX import, so it runs even where mlx-swift cannot execute on this
   Command-Line-Tools-only development host); the fixture gate (its OWN default list —
-  `toy`/`toy-hybrid`/`toy-moe`, narrower than `monica-parity`'s seven — treating a missing
+  `toy`/`toy-hybrid`/`toy-moe`, narrower than `gorgon-parity`'s seven — treating a missing
   `train.safetensors` in a checked fixture as a FAILURE, not a skip); `--overflow-check`
   (`initScale: 1e40` forces `loss*scale -> inf` in fp32, asserting the step is skipped, the
   scale halves, and every weight is bit-identical to before — the skip branch gated end to
   end with no fp16 fixture and no new tolerance); and `--train <fixture> --steps N`
   (free-running, the issue's literal decreasing-loss acceptance criterion). CI
-  (`swift-engine`) runs all four after the existing `monica-parity` step. Tolerance
+  (`swift-engine`) runs all four after the existing `gorgon-parity` step. Tolerance
   calibration is CI-only: mlx-swift cannot execute on this development host at all — not
-  just its Metal GPU path (`MONICA_ENGINE_CPU=1` still fails, "Failed to load the default
+  just its Metal GPU path (`GORGON_ENGINE_CPU=1` still fails, "Failed to load the default
   metallib", because the checkout's Command Line Tools have no `metal` compiler) — so the
   first CI run is where the achieved max|d| numbers this design doc's tolerance table
   assumes get calibrated.
@@ -901,7 +901,7 @@ excluded from `--mode all`, whose JSON feeds `--baseline`/`--strict` regression 
      row-major layout `model.parameters()` always returns, and the exporter's plain
      `np.array(val, dtype=np.float32)` did not canonicalize this — apparently handled
      differently by MLX across host builds (a genuine MLX/export-boundary defect, not a
-     computation difference: `swift model parity`'s `monica-train` step, running mlx-swift's
+     computation difference: `swift model parity`'s `gorgon-train` step, running mlx-swift's
      own autodiff on the SAME CI runner family, matched the OLD (buggy-on-CI,
      coincidentally-correct-when-read-as-column-major-on-a-local-Mac) oracle almost exactly
      — `grad max|d|=8.941e-08` — which is what first exposed the bug: swapping to a
@@ -1212,7 +1212,7 @@ exits 0 for **that one case only**. A probe that cannot run at all — no MLX wh
 config, import error — still exits non-zero and reddens the job. There is no `|| true` and no
 `continue-on-error:` in the job; an exit status is never discarded.
 
-**First real run: 2026-08-22, run [32584500428](https://github.com/travisgalloway/monica/actions/runs/32584500428), commit `1b353122`.**
+**First real run: 2026-08-22, run [32584500428](https://github.com/travisgalloway/gorgon/actions/runs/32584500428), commit `1b353122`.**
 Runner provenance, from the job's own `host.txt` artifact: image `macos26 20260728.0273.1`,
 **Apple M1 (Virtual)**, macOS 26.5.2 (build 25F84), arm64, **mlx 0.32.1** — note the runner
 installs the newest wheel, so this is a *different MLX build* from the dev host's 0.32.0 as well as

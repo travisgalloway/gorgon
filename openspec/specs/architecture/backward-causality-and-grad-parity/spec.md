@@ -39,12 +39,12 @@ Enabling `grad_checkpoint=True` MUST produce per-parameter gradients matching `g
 - **THEN** every trainable parameter's gradient tensor matches across both runs within `rtol=1e-4, atol=1e-5` with identical parameter keys and all finite values
 
 ### Requirement: Cross-backend CUDA and MLX backward gradient parity
-Given identical portable `safetensors` weights and identical fp32 inputs, CUDA (CPU torch) and MLX MUST produce matching per-parameter gradients for every trainable parameter (accounting for canonical depthwise conv weight layout) within fp32 conformance tolerance (`rtol=1e-4, atol=1e-5`), enforced without skip markers when `MONICA_REQUIRE_BOTH_BACKENDS=1`.
+Given identical portable `safetensors` weights and identical fp32 inputs, CUDA (CPU torch) and MLX MUST produce matching per-parameter gradients for every trainable parameter (accounting for canonical depthwise conv weight layout) within fp32 conformance tolerance (`rtol=1e-4, atol=1e-5`), enforced without skip markers when `GORGON_REQUIRE_BOTH_BACKENDS=1`.
 
 #### Scenario: Core backbone parameter gradients agree between CUDA and MLX
 - **WHEN** identical portable weights are loaded into CUDA and MLX models for Mamba-2 SSD, Hybrid+MLA, MoE, Engram, Paired GDN-2 + Gated GQA + MoE, and packed `seg_ids` with `grad_checkpoint=True`, and the same fp32 cross-entropy loss is differentiated
-- **THEN** all trainable parameter gradients agree elementwise within `rtol=1e-4, atol=1e-5` after aligning depthwise conv weight axes, and the tests execute without skip markers under `MONICA_REQUIRE_BOTH_BACKENDS=1`
+- **THEN** all trainable parameter gradients agree elementwise within `rtol=1e-4, atol=1e-5` after aligning depthwise conv weight axes, and the tests execute without skip markers under `GORGON_REQUIRE_BOTH_BACKENDS=1`
 
 #### Scenario: Apple Silicon Metal fast-path toggle preserves backward gradient parity
-- **WHEN** MLX training backward runs on Apple Silicon with Metal fast kernels enabled versus disabled via `MONICA_DISABLE_METAL_FAST`
+- **WHEN** MLX training backward runs on Apple Silicon with Metal fast kernels enabled versus disabled via `GORGON_DISABLE_METAL_FAST`
 - **THEN** per-parameter gradients agree within fp32 conformance tolerance (`rtol=1e-4, atol=1e-5`), and `SelectiveSSM.parallel` backward gradients match CUDA when torch is installed

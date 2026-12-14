@@ -9,7 +9,7 @@ repository is a communication act with the project's maintainers, not a code cha
 belongs to this repository's owner. If you are that person: the sections below are written in
 issue-report form and can be pasted as-is.
 
-Tracking issue in this repository: [#298](https://github.com/travisgalloway/monica/issues/298).
+Tracking issue in this repository: [#298](https://github.com/travisgalloway/gorgon/issues/298).
 Full measurement record: [`../design/14-inference-engine.md`](../design/14-inference-engine.md),
 section *"MLX 0.32.0 buffer reuse (#298)"* §§D1–D6.
 

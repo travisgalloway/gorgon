@@ -4,20 +4,20 @@
 
 This guide documents developer and integrator workflows for Gorgon's cross-platform Rust workspace (`harness/`), which runs identically on **Linux**, **macOS**, and **Windows** with `#![forbid(unsafe_code)]` enforced workspace-wide (`harness/Cargo.toml`).
 
-The workspace provides two foundation crates (covered below) plus the standalone coding-agent runtime and CLI binary (see [Rust Coding Agent & `monica` CLI Runbook](rust-agent-cli.md)):
+The workspace provides two foundation crates (covered below) plus the standalone coding-agent runtime and CLI binary (see [Rust Coding Agent & `gorgon` CLI Runbook](rust-agent-cli.md)):
 
-- **`monica-tools`** (`harness/crates/monica-tools/`): Pure-Rust workspace-contained file tools (`read`, `edit`, `glob`, `grep`), direct Docker/Podman Engine HTTP/1.1 API sandbox transport (Unix socket / Windows named pipe / `DOCKER_HOST`), and an optional Wasmtime WASI sandbox gated behind `--features wasi`.
-- **`monica-client`** (`harness/crates/monica-client/`): Wire-compatible HTTP/SSE client for `src/serve/server.py`, incremental `<tool_call>` parser and schema/MCP validator, generic LRU `RewindTree<T>`, and a stateless OpenAI-compatible `/v1/chat/completions` fallback client.
-- **`monica-agent`** & **`monica-cli`** (`harness/crates/monica-agent/`, `harness/crates/monica-cli/`): Multi-turn ReAct runtime, SHA-256 read-before-write safety gate, anti-spin circuit breaker, staged compaction, capability-adaptive planning, turn-boundary rewind-on-failure, headless benchmark runner, and `monica` CLI (`run`, `repl`, `benchmark`) — see [Rust Coding Agent & `monica` CLI Runbook](rust-agent-cli.md).
-- **`monica-tok`** (`harness/crates/monica-tok/`): Cross-platform byte-level BPE tokenizer, pure-Rust Snappy/uncompressed Parquet reader, integer-only SplitMix64 FIM transformer, `uint16` shard / repo-DAG packer, and `monica-tokenize` CLI (`train`, `encode`, `decode`, `pack`, `stats`) — see [Rust BPE Tokenizer & Shard Packer Runbook](rust-tokenizer-packer.md).
+- **`gorgon-tools`** (`harness/crates/gorgon-tools/`): Pure-Rust workspace-contained file tools (`read`, `edit`, `glob`, `grep`), direct Docker/Podman Engine HTTP/1.1 API sandbox transport (Unix socket / Windows named pipe / `DOCKER_HOST`), and an optional Wasmtime WASI sandbox gated behind `--features wasi`.
+- **`gorgon-client`** (`harness/crates/gorgon-client/`): Wire-compatible HTTP/SSE client for `src/serve/server.py`, incremental `<tool_call>` parser and schema/MCP validator, generic LRU `RewindTree<T>`, and a stateless OpenAI-compatible `/v1/chat/completions` fallback client.
+- **`gorgon-agent`** & **`gorgon-cli`** (`harness/crates/gorgon-agent/`, `harness/crates/gorgon-cli/`): Multi-turn ReAct runtime, SHA-256 read-before-write safety gate, anti-spin circuit breaker, staged compaction, capability-adaptive planning, turn-boundary rewind-on-failure, headless benchmark runner, and `gorgon` CLI (`run`, `repl`, `benchmark`) — see [Rust Coding Agent & `gorgon` CLI Runbook](rust-agent-cli.md).
+- **`gorgon-tok`** (`harness/crates/gorgon-tok/`): Cross-platform byte-level BPE tokenizer, pure-Rust Snappy/uncompressed Parquet reader, integer-only SplitMix64 FIM transformer, `uint16` shard / repo-DAG packer, and `gorgon-tokenize` CLI (`train`, `encode`, `decode`, `pack`, `stats`) — see [Rust BPE Tokenizer & Shard Packer Runbook](rust-tokenizer-packer.md).
 
-> **Hard architectural boundary (Zero Live LSP):** `harness/` intentionally exposes **zero** live LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`). `monica_tools::native_tool_descriptors()` registers only `read`, `edit`, `glob`, and `grep`. LSP verification remains strictly in Python/Linux RLVR training (`src/lsp/`).
+> **Hard architectural boundary (Zero Live LSP):** `harness/` intentionally exposes **zero** live LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`). `gorgon_tools::native_tool_descriptors()` registers only `read`, `edit`, `glob`, and `grep`. LSP verification remains strictly in Python/Linux RLVR training (`src/lsp/`).
 
 ```mermaid
 flowchart LR
     subgraph Harness["Rust Workspace (harness/)"]
-        Client["monica-client\nStatefulModelClient · OpenAiCompatClient\nIncrementalToolCallParser · RewindTree<T>"]
-        Tools["monica-tools\nWorkspaceRoot · read/edit/glob/grep\nDockerSandboxClient · WasiSandboxRunner"]
+        Client["gorgon-client\nStatefulModelClient · OpenAiCompatClient\nIncrementalToolCallParser · RewindTree<T>"]
+        Tools["gorgon-tools\nWorkspaceRoot · read/edit/glob/grep\nDockerSandboxClient · WasiSandboxRunner"]
     end
 
     Server["Python Model Server\nsrc/serve/server.py\n(/v1/sessions · SSE · snapshot/rewind)"]
@@ -59,24 +59,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 4. Run optional Wasmtime WASI sandbox tests
-cargo test -p monica-tools --features wasi
+cargo test -p gorgon-tools --features wasi
 ```
 
 To iterate on a single crate or test filter:
 
 ```bash
-cargo test -p monica-tools path::tests
-cargo test -p monica-client tool_call::tests
+cargo test -p gorgon-tools path::tests
+cargo test -p gorgon-client tool_call::tests
 ```
 
 ### Expected outcome
 - Default `cargo test --workspace` compiles **without** `wasmtime` / `wasmtime-wasi` and verifies that `WasiSandboxRunner::new()` returns `Err(ToolError::FeatureDisabled("wasi"))`.
-- `cargo test -p monica-tools --features wasi` compiles `wasmtime` + `wasmtime-wasi`, executes a real WASI Preview 1 module capturing stdout/stderr and fuel usage, and verifies infinite-loop termination via `ToolError::SandboxTimeout`.
-- For running bounded Kani model-checking proofs (`cargo kani -p monica-tools` / `monica-client`) and Quint/Apalache stateful-protocol verification, see the [Formal Verification Runbook](formal-verification.md).
+- `cargo test -p gorgon-tools --features wasi` compiles `wasmtime` + `wasmtime-wasi`, executes a real WASI Preview 1 module capturing stdout/stderr and fuel usage, and verifies infinite-loop termination via `ToolError::SandboxTimeout`.
+- For running bounded Kani model-checking proofs (`cargo kani -p gorgon-tools` / `gorgon-client`) and Quint/Apalache stateful-protocol verification, see the [Formal Verification Runbook](formal-verification.md).
 
 ---
 
-## Workflow 2: Workspace-Contained Native File Tools (`monica-tools`)
+## Workflow 2: Workspace-Contained Native File Tools (`gorgon-tools`)
 
 ### Goal / When to use
 Read, atomically edit, glob, and regex-search files inside a user workspace across Linux, macOS, and Windows without invoking host shell binaries (`/bin/bash`, `grep`, `sed`).
@@ -89,7 +89,7 @@ Read, atomically edit, glob, and regex-search files inside a user workspace acro
 ### Step-by-step workflow
 
 ```rust
-use monica_tools::{
+use gorgon_tools::{
     edit_file, glob_files, grep_files, read_file, EditRequest, GlobRequest, GrepRequest,
     ReadRequest, WorkspaceRoot,
 };
@@ -159,7 +159,7 @@ Execute untrusted build/test commands inside an isolated container directly over
 
 ```rust
 use std::path::PathBuf;
-use monica_tools::{DockerSandboxClient, ExecSpec, MountMode, MountSpec};
+use gorgon_tools::{DockerSandboxClient, ExecSpec, MountMode, MountSpec};
 
 let docker = DockerSandboxClient::from_env()?;
 docker.ping().await?; // GET /_ping
@@ -184,11 +184,11 @@ let result = docker.run(&ExecSpec {
 
 ### Option B: Optional Wasmtime WASI Sandbox (`--features wasi`)
 
-Enable the `wasi` feature on `monica-tools` (`monica-tools = { path = "...", features = ["wasi"] }` or `cargo test -p monica-tools --features wasi`):
+Enable the `wasi` feature on `gorgon-tools` (`gorgon-tools = { path = "...", features = ["wasi"] }` or `cargo test -p gorgon-tools --features wasi`):
 
 ```rust
 use std::path::PathBuf;
-use monica_tools::{WasiExecSpec, WasiSandboxRunner};
+use gorgon_tools::{WasiExecSpec, WasiSandboxRunner};
 
 let runner = WasiSandboxRunner::new()?;
 let res = runner.run(&WasiExecSpec {
@@ -202,7 +202,7 @@ let res = runner.run(&WasiExecSpec {
 
 ---
 
-## Workflow 4: Streaming & Turn-Boundary Rewind Against `src/serve/server.py` (`monica-client`)
+## Workflow 4: Streaming & Turn-Boundary Rewind Against `src/serve/server.py` (`gorgon-client`)
 
 ### Goal / When to use
 Connect a Rust agent loop to Gorgon's stateful Python model server (`python -m src.serve.server`) for persistent SSM + hybrid KV sessions, real-time SSE token streaming, and $O(1)$ server-side `snapshot` / `rewind`.
@@ -220,7 +220,7 @@ Start the stateful model server (see [Stateful Model Server Runbook](stateful-mo
 
 ```rust
 use futures_util::StreamExt;
-use monica_client::{
+use gorgon_client::{
     CreateSessionRequest, RewindTarget, StatefulModelClient, StreamEvent, StreamRequest,
 };
 
@@ -274,7 +274,7 @@ Compile-time / pre-flight safety:
 Feed each `StreamEvent::Token { text, .. }` delta into `IncrementalToolCallParser`. It holds back only partial `<tool_call>` tag prefixes across chunk boundaries, ignores `</tool_call>` inside JSON string literals, and emits prose (`ToolStreamEvent::TextDelta`) and parsed calls (`ToolStreamEvent::ToolCall`):
 
 ```rust
-use monica_client::{
+use gorgon_client::{
     is_mcp_tool_name, parse_mcp_tool_name, validate_call_against_tools,
     IncrementalToolCallParser, ToolSchema, ToolStreamEvent,
 };
@@ -310,7 +310,7 @@ For non-streaming responses, use `parse_tool_calls(text) -> Result<(String, Vec<
 `RewindTree<T>` mirrors `src/serve/rewind.py` semantics for tracking either server `snapshot_id` + turn metadata or local message-history prefixes:
 
 ```rust
-use monica_client::RewindTree;
+use gorgon_client::RewindTree;
 
 let mut tree = RewindTree::new(32)?; // max_depth >= 1
 let n0 = tree.commit("turn-0");
@@ -332,7 +332,7 @@ When commits exceed `max_depth`, the least-recently-used non-current node is evi
 When connecting to a standard `/v1/chat/completions` server without Gorgon's stateful `/v1/sessions` seam, `OpenAiCompatClient` manages conversation history locally and backs `snapshot()` / `rewind_to(id)` / `rewind_turns(k)` with an internal `RewindTree<Vec<ChatMessage>>`:
 
 ```rust
-use monica_client::OpenAiCompatClient;
+use gorgon_client::OpenAiCompatClient;
 
 let mut fallback = OpenAiCompatClient::new(
     "http://127.0.0.1:8000",
@@ -362,7 +362,7 @@ let _branch_b = fallback.send_user_message("Try approach B", Some(256), Some(0.0
 
 ## Reference: Common Errors & Recovery
 
-### `monica-tools` (`ToolError`)
+### `gorgon-tools` (`ToolError`)
 
 | Error Variant | Common Trigger | Recovery |
 |---|---|---|
@@ -374,9 +374,9 @@ let _branch_b = fallback.send_user_message("Try approach B", Some(256), Some(0.0
 | `ToolError::SandboxUnavailable` | Docker/Podman Unix socket (`/var/run/docker.sock`) or Windows named pipe (`\\.\pipe\docker_engine`) missing or refused connection | Start Docker Desktop / Podman daemon, or set `DOCKER_HOST` (`unix://...`, `npipe://...`, `tcp://...`, `http://...`) to the active socket/pipe. |
 | `ToolError::SandboxError` | Non-2xx Docker Engine API HTTP response (e.g. missing image `404`), truncated 8-byte log frame, or WASI trap/instantiation failure | Pull the requested container image, check container permissions/mounts, or inspect the WASI module's `_start` export. |
 | `ToolError::SandboxTimeout` | Container execution exceeded `ExecSpec::timeout` (container is force-removed before returning) or WASI module exhausted `WasiExecSpec::fuel_limit` (`Trap::OutOfFuel`) | Fix infinite loops in the guest command/module or raise `timeout` / `fuel_limit` for legitimate compute-heavy runs. |
-| `ToolError::FeatureDisabled("wasi")` | `WasiSandboxRunner::new()` called without `--features wasi` | Rebuild or test with `cargo test -p monica-tools --features wasi` (or enable the `wasi` feature in `Cargo.toml`). |
+| `ToolError::FeatureDisabled("wasi")` | `WasiSandboxRunner::new()` called without `--features wasi` | Rebuild or test with `cargo test -p gorgon-tools --features wasi` (or enable the `wasi` feature in `Cargo.toml`). |
 
-### `monica-client` (`ClientError`)
+### `gorgon-client` (`ClientError`)
 
 | Error Variant | Common Trigger | Recovery |
 |---|---|---|

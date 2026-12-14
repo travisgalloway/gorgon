@@ -87,7 +87,7 @@ for the Swift port's low-precision fixtures, not a loosening of this one.
 
 ## The low-precision contract (#266)
 
-`swift/engine/`'s `monica-parity` gate runs the same forward-vs-step (and prefill/state)
+`swift/engine/`'s `gorgon-parity` gate runs the same forward-vs-step (and prefill/state)
 comparisons this document describes, but at the model's ACTUAL serving precision — #167's
 fast decode path runs at exactly that precision, and nothing gated it before #266. Reusing
 the fp32 band there is not an option (the block quote above already explains why); this
@@ -140,7 +140,7 @@ dedicated tests.
 **Cross-backend parity is automated (#303), on its own job (#315).** The `parity-macos`
 job in `.github/workflows/ci.yml` installs `.[dev,data,mlx,cuda]` — on macOS arm64 the
 PyPI `torch` wheel is CPU-only, which is precisely the surface above — and runs a
-dedicated step with `MONICA_REQUIRE_BOTH_BACKENDS=1`. Under that flag the five
+dedicated step with `GORGON_REQUIRE_BOTH_BACKENDS=1`. Under that flag the five
 cross-backend tests carry **no skip marker**, so a missing backend raises ImportError and
 the step goes red; `test_designated_job_has_both_backends` says the same thing up front
 with a message naming the cause, and pytest's exit code 5 catches the file disappearing.

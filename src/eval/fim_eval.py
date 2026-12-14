@@ -31,7 +31,7 @@ no model import, and it never raises.
 
 Where the FIM streams come from
 -------------------------------
-Insertion itself lives in the Swift `pack` path (`swift/Sources/MonicaTokenizer/FIM.swift`, #215)
+Insertion itself lives in the Swift `pack` path (`swift/Sources/gorgon-tok/FIM.swift`, #215)
 because that is where document boundaries still exist. Python has no code tokenizer any more
 (retired with #245), so this module consumes **already-tokenized** documents:
 `documents_from_shards` recovers them from a Swift-packed shard dir via `src.data.shard`. Point
@@ -64,7 +64,7 @@ DEFAULT_BUCKETS: Tuple[Tuple[str, int, Optional[int]], ...] = (
 @dataclass(frozen=True)
 class FIMSentinels:
     """Reserved special-token ids. These match the Swift tokenizer's fixed layout
-    (`swift/Sources/monica-tokenize/main.swift`: `<|endoftext|>`, `<|fim_prefix|>`,
+    (`swift/Sources/gorgon-tokenize/main.swift`: `<|endoftext|>`, `<|fim_prefix|>`,
     `<|fim_middle|>`, `<|fim_suffix|>`, `<|fim_pad|>`, `<mask>` at ids 0..5)."""
 
     prefix: int = 1

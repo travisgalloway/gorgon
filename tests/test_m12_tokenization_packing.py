@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts.build_corpus import find_monica_tokenize, find_default_tokenizer, run_corpus_pipeline
+from scripts.build_corpus import find_gorgon_tokenize, find_default_tokenizer, run_corpus_pipeline
 from src.data.loader import PackedLoader
 from src.data.shard import open_shard, read_manifest, doc_start_offsets
 
@@ -22,10 +22,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope="module")
-def monica_tokenize():
-    tok = find_monica_tokenize()
+def gorgon_tokenize():
+    tok = find_gorgon_tokenize()
     if tok is None:
-        pytest.skip("monica-tokenize binary not found (cd harness && cargo build -p monica-tok)")
+        pytest.skip("gorgon-tokenize binary not found (cd harness && cargo build -p gorgon-tok)")
     return tok
 
 
@@ -91,7 +91,7 @@ def test_m12_poc_sample_shards_manifest_and_loader():
     assert targets.shape == (2, manifest["seq_len"])
 
 
-def test_m12_spm_mode_in_repo_packing(datatrove, monica_tokenize, tokenizer_json, tmp_path):
+def test_m12_spm_mode_in_repo_packing(datatrove, gorgon_tokenize, tokenizer_json, tmp_path):
     """Verify that SPM mode in repo packing emits <|fim_suffix|> before <|fim_prefix|> (#358)."""
     repo_manifest = tmp_path / "spm_repo.jsonl"
     repo_manifest.write_text(json.dumps({
@@ -130,7 +130,7 @@ export function calculateFinalTotal(price: number, discountRate: number, taxRate
         pack=True,
         shards_out=shards_dir,
         tokenizer=tokenizer_json,
-        tokenize_bin=monica_tokenize,
+        tokenize_bin=gorgon_tokenize,
         seq_len=64,
         fim_mode="spm",
         fim_rate=1.0,
@@ -146,7 +146,7 @@ export function calculateFinalTotal(price: number, discountRate: number, taxRate
     assert np.where(toks == 3)[0][0] < np.where(toks == 1)[0][0], "SPM suffix must precede prefix"
 
 
-def test_m12_joint_mode_in_repo_packing(datatrove, monica_tokenize, tokenizer_json, tmp_path):
+def test_m12_joint_mode_in_repo_packing(datatrove, gorgon_tokenize, tokenizer_json, tmp_path):
     """Verify joint FIM mode produces both PSM and SPM documents (#358)."""
     repo_manifest = tmp_path / "joint_repo.jsonl"
     files = []
@@ -174,7 +174,7 @@ def test_m12_joint_mode_in_repo_packing(datatrove, monica_tokenize, tokenizer_js
         pack=True,
         shards_out=shards_dir,
         tokenizer=tokenizer_json,
-        tokenize_bin=monica_tokenize,
+        tokenize_bin=gorgon_tokenize,
         seq_len=64,
         fim_mode="joint",
         fim_rate=1.0,
@@ -187,7 +187,7 @@ def test_m12_joint_mode_in_repo_packing(datatrove, monica_tokenize, tokenizer_js
     assert (toks == 3).sum() > 0
 
 
-def test_m12_dag_topological_sorting_in_build_corpus(datatrove, monica_tokenize, tokenizer_json, tmp_path):
+def test_m12_dag_topological_sorting_in_build_corpus(datatrove, gorgon_tokenize, tokenizer_json, tmp_path):
     """Verify that DAG topological sorting places imported interfaces before consumers (#359)."""
     repo_dir = tmp_path / "my_project"
     repo_dir.mkdir()
@@ -214,7 +214,7 @@ export function useConfig(c: Config): string {
         pack=True,
         shards_out=shards_dir,
         tokenizer=tokenizer_json,
-        tokenize_bin=monica_tokenize,
+        tokenize_bin=gorgon_tokenize,
         seq_len=64,
         fim_rate=0.0,
     )
@@ -228,12 +228,12 @@ export function useConfig(c: Config): string {
     assert paths.index("definition.ts") < paths.index("consumer.ts"), "Dependency definition must precede consumer"
 
 
-def test_m12_space_run_and_newline_separation(monica_tokenize, tokenizer_json, tmp_path):
+def test_m12_space_run_and_newline_separation(gorgon_tokenize, tokenizer_json, tmp_path):
     """Verify that space runs (2, 4, 8 spaces) and newlines emit isolated tokens (#357)."""
     import subprocess
     code = "  \n    const x = 1;\n        const y = 2;\n"
     res = subprocess.run([
-        str(monica_tokenize), "encode",
+        str(gorgon_tokenize), "encode",
         "--tokenizer", str(tokenizer_json),
         "--json",
     ], input=code, capture_output=True, text=True, check=True)
@@ -242,7 +242,7 @@ def test_m12_space_run_and_newline_separation(monica_tokenize, tokenizer_json, t
     # Decode tokens individually
     for tid in tokens:
         dec = subprocess.run([
-            str(monica_tokenize), "decode",
+            str(gorgon_tokenize), "decode",
             "--tokenizer", str(tokenizer_json),
         ], input=str(tid), capture_output=True, text=True, check=True)
         # Ensure newline is never merged with indentation spaces (#357 rule)

@@ -1,10 +1,10 @@
-"""Export a `--config` sidecar for `monica-bench` (#170) — a shapes-only, no-weights
+"""Export a `--config` sidecar for `gorgon-bench` (#170) — a shapes-only, no-weights
 JSON so the Swift bench harness can run poc-scale timing/memory sweeps without checking
 in a ~500 MB safetensors artifact.
 
 Writes exactly the `MambaConfig.to_dict()` JSON `src/train/checkpoint.py:save_weights`
 puts in a real `<weights>.config.json` sidecar — the same shape `MambaConfig.load
-(sidecar:)` (Swift) already knows how to decode, so `monica-bench --config <out>.json`
+(sidecar:)` (Swift) already knows how to decode, so `gorgon-bench --config <out>.json`
 needs no format of its own.
 
     .venv/bin/python scripts/export_bench_config.py --config config/poc.yaml \\

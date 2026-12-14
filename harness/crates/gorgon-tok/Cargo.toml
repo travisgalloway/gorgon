@@ -1,0 +1,30 @@
+[package]
+name = "gorgon-tok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform byte-level BPE tokenizer, Parquet reader, SplitMix64 FIM transformer, and uint16 shard packer for Gorgon"
+
+[lib]
+name = "gorgon_tok"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gorgon-tokenize"
+path = "src/bin/gorgon-tokenize.rs"
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-general-category.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

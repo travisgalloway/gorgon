@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-M12 ([issue #198](https://github.com/travisgalloway/monica/issues/198)) asks whether feeding
+M12 ([issue #198](https://github.com/travisgalloway/gorgon/issues/198)) asks whether feeding
 language-server feedback *into* generation (roll back and retry, or inject a diagnostic and
 regenerate) beats re-reading diagnostics as tool-call tokens. **#199 is the gate on that whole
 program**: build a `tsc`-in-the-loop autoregressive harness on an off-the-shelf model (no
@@ -400,7 +400,7 @@ can answer that; this is the best stand-in until it exists.
 
 ## E3 — the SSM arm and #202: is the mechanism affordable on *our* architecture?
 
-The one mechanism that works needs **rollback**, and monica is an SSM. Verified against the real
+The one mechanism that works needs **rollback**, and gorgon is an SSM. Verified against the real
 library:
 
 | cache | `is_trimmable()` | rollback |
@@ -412,7 +412,7 @@ This looked like bad news for the architecture the whole project rests on. **It 
 An SSM's state is **fixed-size**, so while it cannot be *trimmed*, it can be *checkpointed* — at a
 cost that is **constant in context length**, where a transformer's is linear. That is #202, and it
 is now implemented (`MLXLMAdapter.checkpoint()/restore()`) and measured on **Mamba-Codestral-7B**
-(Mamba-2 *and* code-specialized — the closest public analogue of monica's own architecture):
+(Mamba-2 *and* code-specialized — the closest public analogue of gorgon's own architecture):
 
 | context | #202 snapshot+restore | naive re-prefill | ratio |
 |---|---|---|---|
@@ -1037,9 +1037,9 @@ section will be updated with the actual numbers once it lands
 
 ## A native Swift harness for the fast loop (#197)
 
-#197 (M13 #163) ports the `completions`-driven fast loop above to Swift — `MonicaLSP`
-(`swift/Sources/MonicaLSP/`), a new target in the zero-dependency `swift/` (`MonicaTokenizer`)
-package, wired into `monica-generate --lsp-mask`. This is a **latency/native-path** change, not a
+#197 (M13 #163) ports the `completions`-driven fast loop above to Swift — `GorgonLSP`
+(`swift/Sources/GorgonLSP/`), a new target in the zero-dependency `swift/` (`GorgonTokenizer`)
+package, wired into `gorgon-generate --lsp-mask`. This is a **latency/native-path** change, not a
 re-litigation of the Verdict/Assessment sections below: the repo has already measured that LSP
 signal raises clean rate (0.887→0.962) while leaving functional pass@1 flat (~0.503, see
 "Assessment / conclusion" below), and #197 does not touch that finding.
@@ -1063,28 +1063,28 @@ lean on the wrong term:
   single "tokens/s" number that hides where the query cost went.
 
 **Package placement — the same zero-dependency discipline as #191/#245's tokenizer.**
-`MonicaLSP` needs no MLX at all (`Process` + pipes + JSON + string scanning), so it lives in
+`GorgonLSP` needs no MLX at all (`Process` + pipes + JSON + string scanning), so it lives in
 `swift/`, not `swift/engine/`: `swift/Package.swift` stays `dependencies: []` (a new *target*
 is not a new dependency *edge* — `swift package show-dependencies --format flatlist` is still
 empty), and the framing/demux/trie/scanner majority of the code — the parts with real
-correctness risk — is self-checked by `swift run monica-lsp --self-test` (binary-free, no
+correctness risk — is self-checked by `swift run gorgon-lsp --self-test` (binary-free, no
 subprocess, no node) on **both** `swift-macos` and `swift-linux` in CI. Only the wiring —
-`monica-generate`'s `--lsp-mask`/`--lsp-project`/`--lsp-file` flags constructing a `TsLspClient`
+`gorgon-generate`'s `--lsp-mask`/`--lsp-project`/`--lsp-file` flags constructing a `TsLspClient`
 + `CompletionMasker` and handing `allowedIdsFor:` to `Generator.generate` — lives in
 `swift/engine/`, gated by the macOS-only `swift-engine` CI job (mlx-swift). Absent the flags,
 `allowedIdsFor` stays `nil`: an exact no-op, matching this document's earlier "the unconstrained
 arm is a true control" property for `masked_decode.py`.
 
 **Reaping.** A leaked `typescript-language-server` looks fine locally and wedges CI, so
-`ProcessSupervisor` (`swift/Sources/MonicaLSP/ProcessSupervisor.swift`) is the only type allowed
+`ProcessSupervisor` (`swift/Sources/GorgonLSP/ProcessSupervisor.swift`) is the only type allowed
 to own the child process, follows the same terminate → bounded-wait → kill → bounded-wait ladder
 as `src/lsp/ts_service.py:446`'s `_teardown_process`, and installs a process-wide
 `sig_atomic_t` + `SIGINT`/`SIGTERM`/`SIGHUP`/`atexit` backstop for the one exit path Swift's
-`defer` cannot cover (a signal that kills the process outright). `monica-lsp --probe-reap`
+`defer` cannot cover (a signal that kills the process outright). `gorgon-lsp --probe-reap`
 exercises clean-close, a thrown error mid-session, a request timeout, an external `SIGINT`, and
 (informationally) an external `SIGKILL` — each in `--probe-reap`'s own child invocation — and
 empirically confirmed that the pinned `typescript-language-server` 5.3.0 honors the LSP
-`processId` parent-death watch: even a `SIGKILL`ed `monica-lsp` (no handler ever runs) leaves no
+`processId` parent-death watch: even a `SIGKILL`ed `gorgon-lsp` (no handler ever runs) leaves no
 orphaned server, because the child notices its parent pid is gone on its own. CI's orphan check
 (`ci.yml`'s `swift-macos` job) reruns this and asserts `pgrep -f 'typescript-language-server|tsserver'`
 does not grow across the run, guarded so a probe that never spawned a child reports BLIND rather
@@ -1094,11 +1094,11 @@ than a vacuous pass.
 irreducible across machines), no numeric fixture is checked in. `VocabTrie`/`allowedExtensions`
 are pure integer/string operations, so CI generates the expected allowed-id sets **at run time**
 from `src/serve/constrained.py` over a small fixed synthetic vocab/label pair and `cmp`s them
-against `monica-lsp --emit-mask-parity`'s output — bit-stable by construction, no floating point
+against `gorgon-lsp --emit-mask-parity`'s output — bit-stable by construction, no floating point
 anywhere in the comparison.
 
 **Measured numbers** (local run, `n_files=500 iters=100`, same synthetic-project shape both
-sides, `swift run monica-lsp --bench` vs `scripts/bench_ts_lsp.py`; both PASS/non-BLIND —
+sides, `swift run gorgon-lsp --bench` vs `scripts/bench_ts_lsp.py`; both PASS/non-BLIND —
 sanity probes confirmed real answers before timing started):
 
 | op          | Python median | Python calls/s | Swift median | Swift calls/s |
@@ -1122,7 +1122,7 @@ program needs comes from #166/#169's native model step, not from this issue's LS
 exactly the attribution Step 0 called for. A profiling/optimization pass is filed as a follow-up
 rather than guessed at here.
 
-The end-to-end masked-decode step (V9, `monica-generate --lsp-mask`) is gated CI-only on this
+The end-to-end masked-decode step (V9, `gorgon-generate --lsp-mask`) is gated CI-only on this
 host (`swift-engine`, mlx-swift needs a compiled Metal shader library this Command-Line-Tools-only
 Mac cannot produce) — it is a correctness gate (every masked-span token is a member of that
 span's allowed set), not a timing one, so it does not change the attribution above.

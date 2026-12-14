@@ -25,7 +25,7 @@ from .interface import Array, State
 # Availability & Caching
 # --------------------------------------------------------------------------- #
 
-_METAL_FAST_DISABLED = os.environ.get("MONICA_DISABLE_METAL_FAST", "0") in ("1", "true", "True")
+_METAL_FAST_DISABLED = os.environ.get("GORGON_DISABLE_METAL_FAST", "0") in ("1", "true", "True")
 
 _CHUNK_STATE_KERNEL = None
 _CHUNK_OUT_KERNEL = None

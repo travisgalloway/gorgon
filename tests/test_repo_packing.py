@@ -1,8 +1,8 @@
 """Tests for repository DAG context packing with <|repo_name|> and <|file_sep|> (#359).
 
 Verifies:
-* `monica-tokenize train` produces tokenizer with `<|repo_name|>` and `<|file_sep|>` special tokens
-* `monica-tokenize pack` accepts repository manifests and packs files contiguously into large windows
+* `gorgon-tokenize train` produces tokenizer with `<|repo_name|>` and `<|file_sep|>` special tokens
+* `gorgon-tokenize pack` accepts repository manifests and packs files contiguously into large windows
 * Delimiters `<|repo_name|>` and `<|file_sep|>` appear in the packed token stream
 * Boundary resets (.bounds = 1) occur only at repository start, suppressing resets between dependent files
 """
@@ -17,37 +17,37 @@ import pytest
 from src.data.shard import open_shard, read_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = REPO_ROOT / "harness" / "crates" / "monica-tok" / "fixtures" / "parity-corpus.jsonl"
+FIXTURE = REPO_ROOT / "harness" / "crates" / "gorgon-tok" / "fixtures" / "parity-corpus.jsonl"
 
 
-def _find_monica_tokenize() -> Path | None:
-    env = os.environ.get("MONICA_TOKENIZE")
+def _find_gorgon_tokenize() -> Path | None:
+    env = os.environ.get("GORGON_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
+    exe = "gorgon-tokenize.exe" if os.name == "nt" else "gorgon-tokenize"
     for mode in ("release", "debug"):
         cand = REPO_ROOT / "harness" / "target" / mode / exe
         if cand.exists():
             return cand
-    found = shutil.which("monica-tokenize")
+    found = shutil.which("gorgon-tokenize")
     return Path(found) if found else None
 
 
 @pytest.fixture(scope="module")
-def monica_tokenize() -> Path:
-    binary = _find_monica_tokenize()
+def gorgon_tokenize() -> Path:
+    binary = _find_gorgon_tokenize()
     if binary is None:
-        pytest.skip("monica-tokenize not built (cd harness && cargo build -p monica-tok)")
+        pytest.skip("gorgon-tokenize not built (cd harness && cargo build -p gorgon-tok)")
     return binary
 
 
 @pytest.fixture(scope="module")
-def tokenizer_json(monica_tokenize, tmp_path_factory) -> Path:
+def tokenizer_json(gorgon_tokenize, tmp_path_factory) -> Path:
     if not FIXTURE.exists():
         pytest.skip(f"fixture corpus missing: {FIXTURE}")
     out = tmp_path_factory.mktemp("tok") / "tokenizer.json"
     cmd = [
-        str(monica_tokenize),
+        str(gorgon_tokenize),
         "train",
         "--in",
         str(FIXTURE),
@@ -70,7 +70,7 @@ def test_tokenizer_contains_repo_metadata_tokens(tokenizer_json):
     assert specials.index("<|file_sep|>") == 7
 
 
-def test_monica_tokenize_pack_repo_manifest(monica_tokenize, tokenizer_json, tmp_path):
+def test_gorgon_tokenize_pack_repo_manifest(gorgon_tokenize, tokenizer_json, tmp_path):
     repo_manifest = tmp_path / "repo_manifest.jsonl"
     repo_manifest.write_text(
         json.dumps({
@@ -102,7 +102,7 @@ def test_monica_tokenize_pack_repo_manifest(monica_tokenize, tokenizer_json, tmp
     out_dir = tmp_path / "packed_shards"
     # Pack into 1024 seq_len window for test
     cmd = [
-        str(monica_tokenize),
+        str(gorgon_tokenize),
         "pack",
         "--tokenizer",
         str(tokenizer_json),
@@ -143,7 +143,7 @@ def test_monica_tokenize_pack_repo_manifest(monica_tokenize, tokenizer_json, tmp
         assert bounds[pos] == 0, f"boundary at file separator pos {pos} was not suppressed"
 
 
-def test_monica_tokenize_pack_large_32k_window(monica_tokenize, tokenizer_json, tmp_path):
+def test_gorgon_tokenize_pack_large_32k_window(gorgon_tokenize, tokenizer_json, tmp_path):
     repo_manifest = tmp_path / "repo.json"
     repo_manifest.write_text(
         json.dumps({
@@ -157,7 +157,7 @@ def test_monica_tokenize_pack_large_32k_window(monica_tokenize, tokenizer_json, 
 
     out_dir = tmp_path / "packed_32k"
     cmd = [
-        str(monica_tokenize),
+        str(gorgon_tokenize),
         "pack",
         "--tokenizer",
         str(tokenizer_json),

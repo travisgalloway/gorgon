@@ -866,7 +866,7 @@ class GDN2Block(nn.Module):
             _FLA_GDN is not None
             and q.is_cuda
             and seg is None
-            and os.environ.get("MONICA_ENABLE_FLA") == "1"
+            and os.environ.get("GORGON_ENABLE_FLA") == "1"
             and bool((b >= 1e-2).all().item())
         ):
             g_log = torch.log(alpha.clamp(1e-6, 1.0))

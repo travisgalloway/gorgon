@@ -73,9 +73,9 @@ tasks:
       - '{{.PYTHON}} scripts/generate.py --backend {{.BACKEND}} --config {{.POC_CONFIG}} --weights {{.POC_OUT}}/weights.q4.safetensors --prompt "{{.PROMPT}}" --byte-fallback --max-new-tokens {{.MAX_TOKENS}}'
 
   build-tokenizer:
-    desc: 'Build cross-platform Rust monica-tokenize binary'
+    desc: 'Build cross-platform Rust gorgon-tokenize binary'
     cmds:
-      - 'cd harness && cargo build --release -p monica-tok --bin monica-tokenize'
+      - 'cd harness && cargo build --release -p gorgon-tok --bin gorgon-tokenize'
 
   build-swift:
     desc: 'Build Apple-only Swift/MLX inference engine tools (swift/engine)'

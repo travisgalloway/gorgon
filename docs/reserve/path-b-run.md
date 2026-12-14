@@ -2,7 +2,7 @@
 
 > **⛔ Reserve / historical (M10 distillation, superseded 2026-07-19).** This program is no longer
 > active — see [`../design/13-code-model-moe.md`](../design/13-code-model-moe.md) and
-> [issue #198](https://github.com/travisgalloway/monica/issues/198) for the live M12 code-model
+> [issue #198](https://github.com/travisgalloway/gorgon/issues/198) for the live M12 code-model
 > arc. Retained as a design record and as the inventory of R2 assets (corpus + ~566 GB teacher
 > cache) that may still occupy paid storage.
 
@@ -16,8 +16,8 @@
 > **before** Step 4 below. Only fall back to this doc's Step 3 if the append's alignment gate
 > fails (see that runbook's "Why append, not re-precompute").
 
-Self-contained runbook to execute the **real M10 deliverable** ([issue #141](https://github.com/travisgalloway/monica/issues/141),
-parent tracker [#65](https://github.com/travisgalloway/monica/issues/65)): distil a compact ~1B
+Self-contained runbook to execute the **real M10 deliverable** ([issue #141](https://github.com/travisgalloway/gorgon/issues/141),
+parent tracker [#65](https://github.com/travisgalloway/gorgon/issues/65)): distil a compact ~1B
 Mamba-2 hybrid student from the frozen `Qwen/Qwen3-4B-Thinking-2507` teacher, sweep the two attention
 layouts against **one** precomputed teacher signal, post-train the winner, and eval. Written so a
 fresh session (or a clean pod clone) can run it with no prior context.
@@ -43,7 +43,7 @@ loss), [`config/manifests/student-1b-attn-hi.yaml`](../../config/manifests/stude
   (no 8k corpus built yet). Manifest `config/manifests/validation/student-1b-attn-hi-1k.yaml` (PR #140).
   **Note:** Path A predates the teacher switch — it used the prior 7B OpenR1 teacher on the Qwen2.5
   view, so its memory/throughput numbers below are the *7B* envelope; the Qwen3-4B teacher is lighter.
-- **On R2** — `s3://monica-training/`:
+- **On R2** — `s3://gorgon-training/`:
   - `reserve-pretrain/cleaned/` — durable **tokenizer-agnostic JSONL** (3.54 GB). Re-tokenize from
     here cheaply; never re-clean.
   - `reserve-pretrain/tokenized/v1-qwen25-1k/` — the 1.91B-token **seq_len 1024** Qwen2.5 view (built
@@ -52,7 +52,7 @@ loss), [`config/manifests/student-1b-attn-hi.yaml`](../../config/manifests/stude
   - `poc-distill/` — deliberately **empty/clean**, reserved for this run's artifacts.
 - **Manifests** — `student-1b-attn-{hi,lo}.yaml` (the seq_len **8192** sweep, ~1.03B each) point at
   the **same** `poc-distill/corpus/tokenized/qwen3-8k` + `poc-distill/teacher-outputs/topk-logits`.
-- **Pod ops dir** — `~/.claude/monica-runpod-ops/` (holds the prior pod's TERMINATED state).
+- **Pod ops dir** — `~/.claude/gorgon-runpod-ops/` (holds the prior pod's TERMINATED state).
 
 ## Decisions locked
 
@@ -88,7 +88,7 @@ any time before post-training.
 
 ```bash
 # clone main (all Path B code is merged):
-git clone https://github.com/travisgalloway/monica && cd monica
+git clone https://github.com/travisgalloway/gorgon && cd gorgon
 
 # main backend venv (training / precompute / data) — install the cuda-fast extra so the fused Mamba
 # Triton scan + causal-conv1d kernels (#40) are present; without them the SSD scan falls back to
@@ -102,7 +102,7 @@ python3.11 -m venv .venv-dt && .venv-dt/bin/pip install -e ".[dev,data,datatrove
 
 # secrets in the pod env (.env holds R2 creds + HF_TOKEN):
 set -a; . ./.env; set +a
-#   needs: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, R2_BUCKET=monica-training
+#   needs: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, R2_BUCKET=gorgon-training
 #   HF_TOKEN is OPTIONAL here: Qwen3-4B-Thinking-2507 is Apache-2.0 and openly downloadable (unlike
 #   the prior gated 7B teacher). Set it only if anonymous HF downloads hit a rate limit.
 ```
@@ -115,14 +115,14 @@ re-tokenize it to the Qwen3 vocab at seq_len 8192** — no re-clean, no datatrov
 
 ```bash
 # A. (recommended) re-tokenize the existing cleaned JSONL to the 8k Qwen3 view:
-python -m src.data.r2_sync down s3://monica-training/reserve-pretrain/cleaned /vol/cleaned
+python -m src.data.r2_sync down s3://gorgon-training/reserve-pretrain/cleaned /vol/cleaned
 python -m src.data.shard --in /vol/cleaned --out /vol/corpus/qwen3-8k \
     --tokenizer qwen3 --seq-len 8192 --shard-size-mb 512
 python -m src.data.r2_sync up /vol/corpus/qwen3-8k \
-    s3://monica-training/poc-distill/corpus/tokenized/qwen3-8k
+    s3://gorgon-training/poc-distill/corpus/tokenized/qwen3-8k
 
 # B. (only if changing sources per #70/#71) full rebuild from raw, in .venv-dt:
-#   .venv-dt/bin/python scripts/build_corpus.py --source fineweb-edu --out s3://monica-training/poc-distill \
+#   .venv-dt/bin/python scripts/build_corpus.py --source fineweb-edu --out s3://gorgon-training/poc-distill \
 #       --executor slurm --tasks 200 --quality --license-filter --scrub --dedup
 #   then shard the cleaned output exactly as in option A.
 
@@ -151,7 +151,7 @@ python -m src.data.reasoning_sft --sources mot --tokenizer qwen3 \
     --seq-len 8192 --chunk-align 64 --out-root /vol/shared
 #   -> /vol/shared/sft/tokenized/qwen3-8k/{reasoning.jsonl, reasoning-packed/}
 
-python -m src.data.r2_sync up /vol/shared/sft s3://monica-training/shared/sft
+python -m src.data.r2_sync up /vol/shared/sft s3://gorgon-training/shared/sft
 ```
 
 Tool-use SFT (`src/data/tool_sft.py`) does **not** exist yet (#102) — optional, skip for the first
@@ -168,7 +168,7 @@ The 4B forward over the whole corpus. Done **once**; both students reuse it (the
 `teacher_outputs`). **Bench on a small slice first** to size the card and cost before the long run.
 
 ```bash
-python -m src.data.r2_sync down s3://monica-training/poc-distill/corpus/tokenized/qwen3-8k /vol/corpus8k
+python -m src.data.r2_sync down s3://gorgon-training/poc-distill/corpus/tokenized/qwen3-8k /vol/corpus8k
 python -m src.data.split --shards /vol/corpus8k --out /vol/split8k --val-tokens 10000000   # if not already split
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # see gotchas
@@ -176,7 +176,7 @@ python scripts/precompute_teacher.py \
     --manifest config/manifests/student-1b-attn-hi.yaml \
     --data /vol/split8k --splits train,val --backend cuda --k 50 --batch-size 8 \
     --out /vol/teacher-outputs/topk-logits \
-    --push s3://monica-training/poc-distill/teacher-outputs/topk-logits
+    --push s3://gorgon-training/poc-distill/teacher-outputs/topk-logits
 ```
 
 - Footprint ≈ **6·k bytes/token** (k=50 → ~300 B/token). Reused by both layouts (the manifest only
@@ -208,7 +208,7 @@ for M in student-1b-attn-hi student-1b-attn-lo; do
       --batch-size 1 --grad-accum 16 \
       --steps-per-stage 1000 --k 50 --temperature 2.0 --ce-weight 0.1 --kl-weight 0.9 \
       --eval-every 200 --ckpt-every 500       # checkpoint cadence — pods are ephemeral
-  python -m src.data.r2_sync up /vol/runs/$M s3://monica-training/ckpt/$M
+  python -m src.data.r2_sync up /vol/runs/$M s3://gorgon-training/ckpt/$M
 done
 # resume an interrupted run: re-add --resume (resumes the furthest-progressed stage).
 ```

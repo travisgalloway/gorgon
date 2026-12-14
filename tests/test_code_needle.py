@@ -90,7 +90,7 @@ def test_multikey_plants_more_needles_without_changing_the_budget():
     assert single.n_needles == 1 and multi.n_needles == 4
     assert single.tokens.size == multi.tokens.size == 1024
     text = bytes(int(t) for t in multi.tokens).decode("utf-8", "replace")
-    assert text.count("MONICA_NEEDLE_") >= 4 + 1     # 4 planted + the query's reference
+    assert text.count("GORGON_NEEDLE_") >= 4 + 1     # 4 planted + the query's reference
 
 
 def test_a_context_too_small_for_the_needle_yields_no_instance():

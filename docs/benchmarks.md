@@ -1,6 +1,6 @@
 # Benchmark results ledger
 
-The results record for the two bench harnesses (#170): `monica-bench` (Swift/mlx-swift,
+The results record for the two bench harnesses (#170): `gorgon-bench` (Swift/mlx-swift,
 `swift/engine/`) and `scripts/bench_context.py` / `scripts/bench_train_step.py --mode decode`
 (Python/MLX). See `docs/design/14-inference-engine.md`'s "#170 — the benchmark harness" section
 for the design rationale.
@@ -16,11 +16,11 @@ tagged **developer Apple Silicon** is a claim about real hardware performance.
 # Swift engine (requires Xcode's Metal toolchain — default.metallib — not just Command Line
 # Tools; see the host-constraint note below):
 cd swift/engine
-swift run monica-bench --weights Fixtures/toy/weights.safetensors --mode all
-swift run monica-bench --config Benchmarks/configs/poc.config.json --mode all --json bench.json
-swift run monica-bench --config Benchmarks/configs/poc.config.json --quantize 8 --mode decode
-swift run monica-bench --weights Fixtures/toy/weights.safetensors --mode spec --gamma 4
-swift run monica-bench --self-test   # deterministic, hardware-independent — runs anywhere
+swift run gorgon-bench --weights Fixtures/toy/weights.safetensors --mode all
+swift run gorgon-bench --config Benchmarks/configs/poc.config.json --mode all --json bench.json
+swift run gorgon-bench --config Benchmarks/configs/poc.config.json --quantize 8 --mode decode
+swift run gorgon-bench --weights Fixtures/toy/weights.safetensors --mode spec --gamma 4
+swift run gorgon-bench --self-test   # deterministic, hardware-independent — runs anywhere
 
 # Python / MLX (runs on Apple Silicon with the project venv; no Xcode needed):
 .venv/bin/python scripts/bench_context.py --config config/poc-small.yaml --arms ssm \
@@ -28,34 +28,34 @@ swift run monica-bench --self-test   # deterministic, hardware-independent — r
 .venv/bin/python scripts/bench_train_step.py --config config/poc-small.yaml --mode decode
 ```
 
-## Swift engine (`monica-bench`)
+## Swift engine (`gorgon-bench`)
 
 | Mode | Metric | Value | Machine | Provenance |
 |---|---|---|---|---|
-| prefill | sequential | 332.62 ms | GitHub-hosted `macos-latest` runner | **CI runner** (run [31777284815](https://github.com/travisgalloway/monica/actions/runs/31777284815), `Fixtures/toy`, `prompt_len=128 iterations=5`) |
+| prefill | sequential | 332.62 ms | GitHub-hosted `macos-latest` runner | **CI runner** (run [31777284815](https://github.com/travisgalloway/gorgon/actions/runs/31777284815), `Fixtures/toy`, `prompt_len=128 iterations=5`) |
 | prefill | parallel-scan | 6.01 ms | GitHub-hosted `macos-latest` runner | **CI runner** (same run) |
 | prefill | speedup | 55.30x | GitHub-hosted `macos-latest` runner | **CI runner** (same run; argmax agreement `186 == 186`) |
-| prefill | poc-scale (`Benchmarks/configs/poc.config.json`) | — | — | **not yet measured** — needs a developer Mac with Xcode installed (see host constraint below); command: `swift run monica-bench --config Benchmarks/configs/poc.config.json --mode prefill` |
-| decode | poc-scale, fp vs `--quantize 8`/`--quantize 4` | — | — | **not yet measured** — same constraint; command: `swift run monica-bench --config Benchmarks/configs/poc.config.json --mode decode [--quantize 8]` |
-| memory | poc-scale peak/analytic | — | — | **not yet measured** — same constraint; command: `swift run monica-bench --config Benchmarks/configs/poc.config.json --mode memory` |
-| spec (#172) | speculative vs plain greedy tok/s, speedup, accept rate | — | GitHub-hosted `macos-latest` runner | **CI runner, informational** — emitted per run by `swift-engine`'s `monica-bench --mode spec` step (`Fixtures/toy`, `--gamma 4`) into the `monica-bench-records` artifact (`monica-bench-toy-spec.json`); no figure is promoted into this table, because a hosted-runner timing is not a hardware claim. **What that step DOES gate is correctness, not speed:** speculative output byte-identical to plain greedy (`Bench.spec` exits non-zero naming the first differing index) |
-| spec (#172) | speculative decode on developer Apple Silicon | — | — | **no local Apple-Silicon measurement exists, and none can be taken on this host** — see the host constraint below: `SpecDecodeLoop.swift` evaluates `MLXArray`s, so `swift run monica-bench --mode spec` fails here with `Failed to load the default metallib`. A real number needs a developer Mac with Xcode installed; command: `swift run monica-bench --weights Fixtures/toy/weights.safetensors --mode spec --gamma 4` |
+| prefill | poc-scale (`Benchmarks/configs/poc.config.json`) | — | — | **not yet measured** — needs a developer Mac with Xcode installed (see host constraint below); command: `swift run gorgon-bench --config Benchmarks/configs/poc.config.json --mode prefill` |
+| decode | poc-scale, fp vs `--quantize 8`/`--quantize 4` | — | — | **not yet measured** — same constraint; command: `swift run gorgon-bench --config Benchmarks/configs/poc.config.json --mode decode [--quantize 8]` |
+| memory | poc-scale peak/analytic | — | — | **not yet measured** — same constraint; command: `swift run gorgon-bench --config Benchmarks/configs/poc.config.json --mode memory` |
+| spec (#172) | speculative vs plain greedy tok/s, speedup, accept rate | — | GitHub-hosted `macos-latest` runner | **CI runner, informational** — emitted per run by `swift-engine`'s `gorgon-bench --mode spec` step (`Fixtures/toy`, `--gamma 4`) into the `gorgon-bench-records` artifact (`gorgon-bench-toy-spec.json`); no figure is promoted into this table, because a hosted-runner timing is not a hardware claim. **What that step DOES gate is correctness, not speed:** speculative output byte-identical to plain greedy (`Bench.spec` exits non-zero naming the first differing index) |
+| spec (#172) | speculative decode on developer Apple Silicon | — | — | **no local Apple-Silicon measurement exists, and none can be taken on this host** — see the host constraint below: `SpecDecodeLoop.swift` evaluates `MLXArray`s, so `swift run gorgon-bench --mode spec` fails here with `Failed to load the default metallib`. A real number needs a developer Mac with Xcode installed; command: `swift run gorgon-bench --weights Fixtures/toy/weights.safetensors --mode spec --gamma 4` |
 
-The 55.30x row is #169's AC3, carried forward unchanged: `monica-bench`'s prefill mode calls the
-same `Bench.prefill` `monica-generate --bench-prefill` calls, so this figure stays the comparable
+The 55.30x row is #169's AC3, carried forward unchanged: `gorgon-bench`'s prefill mode calls the
+same `Bench.prefill` `gorgon-generate --bench-prefill` calls, so this figure stays the comparable
 baseline as the harness grows rather than being orphaned.
 
 ### Host constraint (why the "not yet measured" rows exist)
 
 This harness was built and reviewed on a Mac with Command Line Tools only, no Xcode.
-`MONICA_ENGINE_CPU=1 swift run monica-bench ...` (and `monica-parity`/`monica-generate` before
+`GORGON_ENGINE_CPU=1 swift run gorgon-bench ...` (and `gorgon-parity`/`gorgon-generate` before
 it) fails with `MLX error: Failed to load the default metallib` — `default.metallib` is an
 Xcode-only build product (see `.github/workflows/ci.yml`'s `swift-engine` job, which works around
 it with `xcodebuild`). This is a pre-existing, documented constraint, not specific to #170.
-`swift build` (plain SwiftPM) DOES succeed for all three executables including `monica-bench`,
-and `monica-bench --self-test` (no MLX array ops — pure Swift arithmetic and Codable) passes on
+`swift build` (plain SwiftPM) DOES succeed for all three executables including `gorgon-bench`,
+and `gorgon-bench --self-test` (no MLX array ops — pure Swift arithmetic and Codable) passes on
 this box. Every genuinely local Swift-engine timing/memory number therefore needs a developer
-machine with Xcode installed to run `swift run monica-bench ...` and fill in the rows above.
+machine with Xcode installed to run `swift run gorgon-bench ...` and fill in the rows above.
 
 ## Python / MLX (`scripts/bench_context.py`, `scripts/bench_train_step.py --mode decode`)
 
@@ -116,7 +116,7 @@ Observations and crossover point:
 
 ### Fused Metal kernel A/B gate (`src/model/metal_kernels.py`, #171 / #443)
 
-Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX `0.32.2`, macOS `27.2.1`) comparing `MONICA_DISABLE_METAL_FAST=0` (fused Metal kernels enabled) against `MONICA_DISABLE_METAL_FAST=1` (standard MLX scan):
+Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX `0.32.2`, macOS `27.2.1`) comparing `GORGON_DISABLE_METAL_FAST=0` (fused Metal kernels enabled) against `GORGON_DISABLE_METAL_FAST=1` (standard MLX scan):
 
 | Config | Protocol / Length | Mode | Prefill (tok/s) | Decode (tok/s) | Peak Memory (GB) | Delta (Decode / Peak RAM) | Provenance |
 |---|---|---|---|---|---|---|---|
@@ -133,7 +133,7 @@ Measured on **developer Apple Silicon** (Apple M1 Pro, 32 GB unified memory, MLX
 
 **Decision (#443): RETAIN `src/model/metal_kernels.py`.**
 - The fused decode kernels (`fused_conv_step` + `fused_ssm_recurrence`) deliver a consistent **+8.9% to +18.8% decode throughput gain** and **4.2%–12.4% lower peak memory** across both `poc-small.yaml` and `code-small-dense.yaml`, exceeding the `≥ 5%` retention threshold with fp32 `~1e-4` parity.
-- Note: the fused chunked prefill kernel (`fused_chunked_ssd_scan`) is currently slower than MLX's native matmul-based einsums on M1 Pro at `L <= 1024` (and includes first-call Metal JIT overhead at `L = 512`), whereas decode and peak memory are clear wins. `MONICA_DISABLE_METAL_FAST=1` remains available for A/B regression checks.
+- Note: the fused chunked prefill kernel (`fused_chunked_ssd_scan`) is currently slower than MLX's native matmul-based einsums on M1 Pro at `L <= 1024` (and includes first-call Metal JIT overhead at `L = 512`), whereas decode and peak memory are clear wins. `GORGON_DISABLE_METAL_FAST=1` remains available for A/B regression checks.
 
 ### Phase-Rotated Trapezoidal GDN-2 (Option C) vs Mamba-2 A/B gate (`#464`)
 
@@ -223,7 +223,7 @@ Training throughput targets and cloud execution modeling for the scale MoE miles
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row
-  (55.30x, run 31777284815) and, going forward, every `swift-engine` CI run's `monica-bench
+  (55.30x, run 31777284815) and, going forward, every `swift-engine` CI run's `gorgon-bench
   --mode all` / `--mode decode` / `--mode spec` JSON artifact (uploaded per-run, not yet promoted into this
   table — informational only, no timing threshold gates CI).
 - **Developer Apple Silicon (MacBookPro18,3 / Apple M1 Pro / 32 GB / macOS 26.5.2)**: every
@@ -231,10 +231,10 @@ Training throughput targets and cloud execution modeling for the scale MoE miles
   "local-hardware win" per CLAUDE.md's POC success criterion.
 - **Not yet measured**: every poc-scale Swift-engine row (prefill/decode/memory, fp and
   quantized), blocked on a developer machine with Xcode installed running `swift run
-  monica-bench --config Benchmarks/configs/poc.config.json ...`.
+  gorgon-bench --config Benchmarks/configs/poc.config.json ...`.
 - **RunPod cloud profiles**: Scale MoE pretraining rows (#222, #223) represent analytical throughput models calibrated against datacenter GPU specifications. They are not local measurements.
 
-`monica-bench --baseline Benchmarks/baselines.json [--tolerance 0.15] [--strict]` is how a future
+`gorgon-bench --baseline Benchmarks/baselines.json [--tolerance 0.15] [--strict]` is how a future
 run flags a regression against a captured baseline (matching on machine id — architecture, hw
 model, memory size, and device; a different machine, including any developer Mac, reads
 `SKIPPED` for that comparison, never a false-green `OK`, until its own baseline row is added).
@@ -242,8 +242,8 @@ model, memory size, and device; a different machine, including any developer Mac
 **`Benchmarks/baselines.json`'s checked-in row is a hand-authored placeholder, not a captured
 measurement** — its `machine` fields (`hwModel: "github-actions-macos-latest"`, `cpuCores: 0`,
 `architecture: "unknown (...)"`, `memorySizeBytes: 0`) are stand-ins and will not equal what
-`monica-bench` actually records via `sysctl hw.model` / core count / `GPU.deviceInfo()` on the
-real GitHub-hosted runner. Until this row is replaced with a real `monica-bench` JSON record
+`gorgon-bench` actually records via `sysctl hw.model` / core count / `GPU.deviceInfo()` on the
+real GitHub-hosted runner. Until this row is replaced with a real `gorgon-bench` JSON record
 captured on that runner, every `--baseline` comparison against it reads `SKIPPED` (never a false
 `OK` — see `Bench.compareToBaseline`), so `--baseline`/`--strict` do not yet gate CI on a real
 regression threshold; they only exercise the comparison machinery end-to-end.

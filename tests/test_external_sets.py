@@ -1,7 +1,7 @@
 """Portable tests for the external-suite loaders/adapters (#221, #304,
 `src/eval/external_sets.py`).
 
-Everything here except the `MONICA_EXTERNAL_LIVE=1` block runs offline against the
+Everything here except the `GORGON_EXTERNAL_LIVE=1` block runs offline against the
 checked-in **synthetic** fixtures and needs no network and no `datasets` install. The
 fail-loud behaviours are the important assertions: an unpinned live pull must raise, a stale
 pin must fail *by name*, and a schema drift — including a column that exists but holds the
@@ -41,8 +41,8 @@ EXPECTED = {"multipl-e-humaneval-ts", "multipl-e-mbpp-ts", "safim", "real-fim-ev
 
 ROW_KEYS = ["answer", "id", "kind", "meta", "prompt", "suffix"]
 
-LIVE = os.environ.get("MONICA_EXTERNAL_LIVE") == "1"
-LIVE_REASON = "live Hugging Face pull; set MONICA_EXTERNAL_LIVE=1 to run (not wired into CI)"
+LIVE = os.environ.get("GORGON_EXTERNAL_LIVE") == "1"
+LIVE_REASON = "live Hugging Face pull; set GORGON_EXTERNAL_LIVE=1 to run (not wired into CI)"
 
 
 def test_all_seven_named_suites_are_present():

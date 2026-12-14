@@ -4,7 +4,7 @@ Synthetic technical specification definitions and unrelated technical prose dist
 
 ## Purpose & Architecture Context
 
-Monica's MHM spine employs a recurrent Mamba-2/SSD backbone with ~12.5% hybrid attention layers. In recurrent state-space models, fixed-width recurrent state representation suffers associative recall decay across long distractor horizons. Factual recall over specifications (RFCs, PEPs, system design, and distributed systems architecture) validates that hybrid attention layers maintain factual precision without state washout.
+Gorgon's MHM spine employs a recurrent Mamba-2/SSD backbone with ~12.5% hybrid attention layers. In recurrent state-space models, fixed-width recurrent state representation suffers associative recall decay across long distractor horizons. Factual recall over specifications (RFCs, PEPs, system design, and distributed systems architecture) validates that hybrid attention layers maintain factual precision without state washout.
 
 ## Schema
 

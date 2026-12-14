@@ -6,7 +6,7 @@ What it measures
 ----------------
 A syntactically valid TS declaration carrying an opaque random value —
 
-    export const MONICA_NEEDLE_<KEY> = "<VALUE>";
+    export const GORGON_NEEDLE_<KEY> = "<VALUE>";
 
 — is planted at a controlled depth inside a haystack of ordinary code, and the value is
 queried at the very end. Scoring is teacher-forced over the value's token span: exact match
@@ -98,12 +98,12 @@ def _draw(rng: np.random.Generator, alphabet: str, n: int) -> str:
 def needle_text(key: str, value: str) -> str:
     """The planted declaration. Valid TS, and shaped like the surrounding code so the model
     cannot find it by format alone."""
-    return f'\nexport const MONICA_NEEDLE_{key} = "{value}";\n'
+    return f'\nexport const GORGON_NEEDLE_{key} = "{value}";\n'
 
 
 def query_text(key: str) -> str:
     """The trailing use site. The scored span is what follows the open quote."""
-    return f'\nconst check = MONICA_NEEDLE_{key};\n// value: "'
+    return f'\nconst check = GORGON_NEEDLE_{key};\n// value: "'
 
 
 def _tile_to(blocks: Sequence[np.ndarray], budget: int) -> np.ndarray:

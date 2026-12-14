@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-This is the **live program** ([issue #198](https://github.com/travisgalloway/monica/issues/198),
+This is the **live program** ([issue #198](https://github.com/travisgalloway/gorgon/issues/198),
 the 2026-07-18 "MHM fold"). It supersedes the M10 distillation program (#65), whose design record
 now lives under [`../reserve/`](../reserve/10-distillation.md). Where the earlier docs describe
 distilling a ~1B student from a frozen Qwen teacher, that path is **reserve**; the active plan is a
@@ -120,13 +120,13 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
   >
   > **Method.** One 49,152 train (2,035 s), with 32,768 / 16,384 derived by **truncating `merges`**
   > — `Trainer.train` is greedy with no lookahead, so a k-vocab merge list is a strict prefix of
-  > any larger run's. That invariant is now guarded by `monica-selfcheck`, not assumed. `tokens`
+  > any larger run's. That invariant is now guarded by `gorgon-selfcheck`, not assumed. `tokens`
   > counts the EOS `pack` appends, so bytes/token is the real packed ratio. Reproduce with
   > `scripts/vocab_sweep.py`.
   >
   > **Invariants that held:** FIM sentinel ids identical across all three sizes; pre-token counts
   > identical (5,884,475 — the pre-tokenizer never sees the merges); `max_token_id` 49,151 < 65,536,
-  > and `monica-tokenize pack` confirmed the uint16 shard path.
+  > and `gorgon-tokenize pack` confirmed the uint16 shard path.
   >
   > **BPB is unaffected by this choice.** BPB is byte-normalized, so a larger vocab does not
   > "cheat" it the way it deflates raw perplexity — the table measures genuine compression, and
@@ -142,7 +142,7 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
   `view_file`, `edit_file`, `grep_search`, `find_files`), system design and architecture patterns
   (`src/data/sft_sources.py`), and thinking-before-coding reasoning traces (`src/data/reasoning_traces.py`).
 - **MHM-P1b — Tokenizer** (#191, **done** — PR #245): own byte-level BPE, shipped as a **native
-  Swift package** (`swift/Sources/MonicaTokenizer` + the `monica-tokenize` CLI) rather than a Python build.
+  Swift package** (`swift/Sources/GorgonTokenizer` + the `gorgon-tokenize` CLI) rather than a Python build.
   Its own **tiktoken-style JSON format**, **raw-byte** BPE (no GPT-2 `bytes_to_unicode` remap), and
   an **o200k-style pretokenizer** (digit runs split ≤3; whitespace/indentation runs grouped so BPE
   learns indentation merges). It **builds and runs on macOS *and* Linux/CUDA with bit-identical
@@ -152,11 +152,11 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
   GPU buys nothing and would threaten the cross-platform bit-exact guarantee; MLX's role stays the
   *model* (#163). The Python code-tokenizer path was retired with this switch
   (`src/data/tokenizer_train.py` deleted; `CodeTokenizer`/`load_code_tokenizer`/`--tokenizer code`
-  removed). New corpus split: **Python cleans → Swift tokenizes+packs.** `monica-tokenize pack`
+  removed). New corpus split: **Python cleans → Swift tokenizes+packs.** `gorgon-tokenize pack`
   emits the exact `src/data/shard.py` shard layout (uint16 `.bin` + `.bounds` + `manifest.json`),
   so the Python training loop reads Swift-produced shards unchanged. Since #247,
-  `monica-tokenize` reads the corpus pipeline's Parquet shards **directly** (a minimal
-  pure-Swift reader, `swift/Sources/MonicaTokenizer/Parquet/` — UNCOMPRESSED/SNAPPY only, no
+  `gorgon-tokenize` reads the corpus pipeline's Parquet shards **directly** (a minimal
+  pure-Swift reader, `swift/Sources/GorgonTokenizer/Parquet/` — UNCOMPRESSED/SNAPPY only, no
   zstd), so a full corpus build no longer round-trips through `cleaned.jsonl`; shards must be
   written `compression="snappy"` (`src/data/corpus.py --compression snappy`) for the Swift
   packer to read them.
@@ -187,7 +187,7 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
   length-curriculum lever.)
 > **Resolved 2026-08-06 (#215) — FIM insertion is in the Swift `pack` path, not a Python
 > collator.** An earlier draft left this open ("*may* live in the Swift pack path"). It is settled:
-> the transform is `swift/Sources/MonicaTokenizer/FIM.swift`, driven by `monica-tokenize pack
+> the transform is `swift/Sources/GorgonTokenizer/FIM.swift`, driven by `gorgon-tokenize pack
 > --fim-rate <0..1> --fim-seed <n>`.
 >
 > *Why.* FIM needs **document boundaries**, and pack time is the only place they still exist as
@@ -197,7 +197,7 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
 > than doing the transform where the documents are still whole.
 >
 > *Trade-offs, accepted.* Changing the FIM rate requires a **re-pack** of the corpus, not a config
-> edit. The transform sits outside the pytest gate because it is Swift — `monica-selfcheck` is its
+> edit. The transform sits outside the pytest gate because it is Swift — `gorgon-selfcheck` is its
 > test runner (the package declares no `.testTarget`), backed by `tests/test_swift_fim.py`, which
 > shells out to the built binary.
 >
@@ -269,14 +269,14 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
 >    and **RepoBench v1.1 is Python/Java only**, so that row measures cross-file recall in Python,
 >    not in M12's target language. The unpinned-pull guard stays and is proven against a synthetic
 >    unpinned entry; a *stale* pin now fails by name rather than as an opaque `datasets` traceback.
->    Live pulls are covered by an **opt-in** test (`MONICA_EXTERNAL_LIVE=1`), deliberately not
+>    Live pulls are covered by an **opt-in** test (`GORGON_EXTERNAL_LIVE=1`), deliberately not
 >    wired into any CI job — CI's contract is the offline fixture path.
 > 2. **Packed shards carry no domain/language field**, so per-domain BPB comes from purpose-built
 >    per-domain val sets (`scripts/build_domain_val_sets.py`, reading the cleaned Parquet where
 >    `source`/`lang`/`meta` still exist) rather than from the training corpus. That is a different
 >    measurement from "BPB per domain over the actual training mix", and the module docstring says
 >    so. **Follow-up:** a `.domains` uint8 sidecar written next to `.bounds` by both
->    `src/data/shard.py` and `swift/Sources/MonicaTokenizer/Packing.swift` would let the number be
+>    `src/data/shard.py` and `swift/Sources/GorgonTokenizer/Packing.swift` would let the number be
 >    read off the training corpus directly — a data-pipeline change requiring a re-pack, out of
 >    scope for an eval issue. `src/data/split.py` writing `n_bytes` (it currently does not, so
 >    `val_bpb` is silently omitted on the shard path) belongs with it.

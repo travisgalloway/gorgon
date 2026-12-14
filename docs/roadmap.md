@@ -41,7 +41,7 @@ flowchart LR
 
 1. **Conformance, Autograd & Scaling Verification Gates ([23-model-verification-strategy.md](design/23-model-verification-strategy.md)):**
    - `pytest tests/test_import_guard.py` (portable seam intact).
-   - `MONICA_REQUIRE_BOTH_BACKENDS=1 pytest tests/test_backend_parity.py` (fp32 `~1e-4` rel across MLX and CPU torch).
+   - `GORGON_REQUIRE_BOTH_BACKENDS=1 pytest tests/test_backend_parity.py` (fp32 `~1e-4` rel across MLX and CPU torch).
    - `scripts/smoke_test.py` (dense + MoE exact checkpoint resume + eval).
    - Engram & Option C `forward == step` and `reset_mask` document-boundary parity tests.
    - **Verification backlog (`#480`–`#484`):** FSDP2 & EP backward/loss parity (`#480`), backward Jacobian causality & `grad_checkpoint` / CUDA↔MLX `p.grad` parity (`#481`, shipped), `jaxtyping` + Hypothesis config/unaligned-`seg_ids`/`uint64` + shared Python↔Swift tolerance schema (`#482`, shipped), step-0 init health + $\mu$P coordinate check + overfit-one-batch gate (`#483`, shipped), and Option C GDN-2 Parity/ModArith/$S_5$ state-tracking + $16\times$-context state-norm & scalar stability audit (`#484`, shipped — see `docs/benchmarks.md` & `scripts/eval_state_tracking.py`).
@@ -92,9 +92,9 @@ flowchart LR
 2. **Phase 4B — Rust `gorgon-tools` + `gorgon-client`:**
    - Built-in native file/search/edit tools, Docker/Podman API + WASI sandbox drivers, SSE streaming + rewind client, and 3-OS CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) with **`cargo kani`** bounded model checking (`#485`).
 3. **Phase 4C — Rust `gorgon-agent` & Cutover (`#427`, `#428`, `#429`):**
-   - Port ReAct loop, compaction, planning, safety gates, and headless benchmark runner; retire `swift/Sources/MonicaLSP/` and Python `src/agent/` + `src/runtime/sandbox.py`.
+   - Port ReAct loop, compaction, planning, safety gates, and headless benchmark runner; retire `swift/Sources/GorgonLSP/` and Python `src/agent/` + `src/runtime/sandbox.py`.
 4. **Phase 4D — Rust `gorgon-tok`:**
-   - Port BPE + FIM/SPM packer to Rust, verify Linux/Windows/macOS byte-identity `cmp` parity, and retire `swift/Sources/MonicaTokenizer/`.
+   - Port BPE + FIM/SPM packer to Rust, verify Linux/Windows/macOS byte-identity `cmp` parity, and retire `swift/Sources/GorgonTokenizer/`.
 
 ---
 

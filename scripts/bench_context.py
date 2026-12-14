@@ -25,14 +25,14 @@ loop, exactly the constant-memory decode path `scripts/bench_train_step.py --mod
 decode` already benchmarks for a single arm; this script generalizes that loop across
 context lengths and a second (attention) arm.
 
-#170 (the Apple-Silicon bench harness, `monica-bench` on the Swift side) extended
+#170 (the Apple-Silicon bench harness, `gorgon-bench` on the Swift side) extended
 prefill here to be apples-to-apples with the Swift engine's default: `--prefill-mode
 {sequential,parallel,both}` selects the old per-token `model.step` loop
 ("sequential" — this script's original behavior, kept as the default), the one-shot
 `model.prefill(tokens_2d, last_only=True)` scan ("parallel" — #165, the Swift default),
 or both (reporting the speedup). `--arms ssm,attn` restricts the sweep so a poc-scale
 ssm-only run (heavy at full 2-arm cost) is possible. `--json <path>` writes the same
-record schema `monica-bench --json` writes (`source: "python-mlx"` vs `"swift-mlx"`),
+record schema `gorgon-bench --json` writes (`source: "python-mlx"` vs `"swift-mlx"`),
 so the two harnesses' output can be diffed directly.
 
 RoPE positions are computed fresh each step from ``mx.arange(t, t+1)`` (no fixed-size
@@ -102,7 +102,7 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--csv", type=Path, default=None, help="optional path to write CSV rows")
     ap.add_argument("--json", type=Path, default=None,
                     help="optional path to write JSON records (source: 'python-mlx'), "
-                         "the same record shape monica-bench --json writes (source: "
+                         "the same record shape gorgon-bench --json writes (source: "
                          "'swift-mlx') so the two harnesses can be diffed directly")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-steps", type=int, default=4,
@@ -327,7 +327,7 @@ def _print_table(rows: list[dict]) -> None:
               f"{r['decode_tok_s']:>13,.1f} {r['peak_gb']:>9.3f} "
               f"{r['state_bytes'] / 2**20:>10.3f}")
         # #170: when --prefill-mode both ran, print the sequential-vs-parallel speedup
-        # alongside the row it belongs to (this script's analogue of monica-bench's
+        # alongside the row it belongs to (this script's analogue of gorgon-bench's
         # prefill speedup line).
         if r.get("prefill_speedup") is not None:
             print(f"       [prefill] sequential={r['sequential_prefill_tok_s']:,.1f} tok/s  "
@@ -381,7 +381,7 @@ def _write_csv(rows: list[dict], path: Path) -> None:
 
 
 def _write_json(rows: list[dict], path: Path, *, config_path: str, mlx_version: str) -> None:
-    """The same record schema `monica-bench --json` writes (`source: "python-mlx"` vs
+    """The same record schema `gorgon-bench --json` writes (`source: "python-mlx"` vs
     `"swift-mlx"`), so the two harnesses' output can be diffed directly (#170)."""
     record = {
         "source": "python-mlx",

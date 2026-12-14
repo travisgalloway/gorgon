@@ -118,7 +118,7 @@ def test_muon_param_taxonomy_for_gdn2():
 # 2. MLX backend conformance (parameter count, parity, reset_mask, seg_ids)
 # --------------------------------------------------------------------------- #
 def _require_mlx_backend():
-    if os.environ.get("MONICA_REQUIRE_BOTH_BACKENDS") == "1":
+    if os.environ.get("GORGON_REQUIRE_BOTH_BACKENDS") == "1":
         return get_backend("mlx")
     pytest.importorskip("mlx")
     return get_backend("mlx")
@@ -289,7 +289,7 @@ def test_mlx_gdn2_portable_checkpoint_roundtrip_and_train_step(tmp_path: Path):
 # 3. CUDA backend & MLX-vs-CUDA cross-backend parity
 # --------------------------------------------------------------------------- #
 def _require_cuda_backend():
-    if os.environ.get("MONICA_REQUIRE_BOTH_BACKENDS") == "1":
+    if os.environ.get("GORGON_REQUIRE_BOTH_BACKENDS") == "1":
         return get_backend("cuda")
     pytest.importorskip("torch")
     return get_backend("cuda")
