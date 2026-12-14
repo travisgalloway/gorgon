@@ -106,6 +106,7 @@ PORTABLE_MODULES = [
     "src.train.poc_sft",
     "src.train.mvp_sft",
     "src.train.poc_rlvr",
+    "src.train.mvp_rlvr",
     "src.train.large_moe_run",
     "src.train.mvp_pretrain",
     "src.train.loop",

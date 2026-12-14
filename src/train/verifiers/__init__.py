@@ -222,6 +222,25 @@ from src.train.verifiers.schema_evolution import (
 )
 
 # --------------------------------------------------------------------------- #
+# #361 / #434 -- Sandboxed Execution, AST Mutation Engine & Composite RLVR Verifier
+# --------------------------------------------------------------------------- #
+from src.train.verifiers.execution import (
+    CompositeRewardBreakdown,
+    MutationExecutionLspVerifier,
+    SandboxedCodeVerifier,
+    analyze_python_static_diagnostics,
+    compute_composite_rlvr_reward,
+    find_python_escape_hatches,
+    resolve_execution_toolchain,
+)
+from src.train.verifiers.mutations import (
+    Mutant,
+    MutationEngine,
+    MutationScoreResult,
+    score_mutation,
+)
+
+# --------------------------------------------------------------------------- #
 # #497 -- RLCSF-Style Diagnostic-Delta Process Rewards (lazy exports; zero
 # eager `src.lsp` top-level imports when importing `src.train.verifiers`).
 # --------------------------------------------------------------------------- #
