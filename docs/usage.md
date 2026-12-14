@@ -342,6 +342,10 @@ For programmatic clients and the cross-platform Rust harness (`gorgon-client`), 
 
 For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1/model/info` discovery, `POST`/`DELETE /v1/sessions`, multi-turn SSE `stream`, `snapshot`/`rewind` branching, and structured JSON error recovery — see [`runbooks/stateful-model-server.md`](runbooks/stateful-model-server.md).
 
+### Cross-Platform Rust Harness Foundation (`harness/`)
+
+For building, linting, and testing the native Rust workspace (`harness/`: `monica-tools` and `monica-client`) across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
+
 ### Embedding it in an app
 
 The CLI is thin glue over portable primitives in [`src/serve/`](../src/serve/) (no MLX/torch).

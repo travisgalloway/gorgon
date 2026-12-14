@@ -58,11 +58,12 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 CI = "ci.yml"
 SCHEDULED = "scheduled-parity.yml"
 
-# The 3 core ubuntu-latest Python/model jobs that gate every pull request and push to main.
+# The 4 PR/push jobs: 3 core ubuntu-latest Python/model jobs + the 3-OS Rust harness matrix (#466).
 PR_PUSH_JOBS = {
     "portable",
     "smoke-linux",
     "cuda-cpu",
+    "rust-harness",
 }
 
 # The 11 dispatch/schedule-only jobs (heavy parity/oracle/probe jobs plus macOS & Swift
@@ -302,9 +303,9 @@ def test_needs_edges_resolve_within_their_workflow(name: str) -> None:
 
 
 def test_every_job_is_accounted_for() -> None:
-    """Anti-BLIND: nothing was lost when #302 moved four jobs between files, or when #298
-    added a fifth heavy job to the same file."""
-    assert len(ALL_JOBS) == 14
+    """Anti-BLIND: nothing was lost when #302 moved four jobs between files, when #298
+    added a fifth heavy job, or when #466 added the 3-OS rust-harness PR gate."""
+    assert len(ALL_JOBS) == 15
     ci_jobs = set(_load(CI)["jobs"])
     scheduled_jobs = set(_load(SCHEDULED)["jobs"])
     assert ci_jobs and scheduled_jobs, "one of the workflows parsed with no jobs"
@@ -313,15 +314,26 @@ def test_every_job_is_accounted_for() -> None:
 
 
 def test_ci_pr_jobs_are_ubuntu_only() -> None:
-    """Every PR/push job in ci.yml runs on ubuntu-latest (core Python/model gates only;
-    macOS/Swift jobs live in scheduled-parity.yml)."""
+    """Every Python/model PR/push job in ci.yml runs on ubuntu-latest (macOS/Swift jobs
+    live in scheduled-parity.yml), while `rust-harness` (#466) declares the exact 3-OS
+    matrix across ubuntu-latest, macos-latest, and windows-latest."""
     jobs = _load(CI)["jobs"]
+    rust_job = jobs.get("rust-harness")
+    assert isinstance(rust_job, dict), "ci.yml is missing the `rust-harness` job (#466)"
+    assert rust_job.get("runs-on") == "${{ matrix.os }}", (
+        f"rust-harness must use matrix runner `${{{{ matrix.os }}}}`, got {rust_job.get('runs-on')!r}"
+    )
+    matrix_os = ((rust_job.get("strategy") or {}).get("matrix") or {}).get("os")
+    assert matrix_os == ["ubuntu-latest", "macos-latest", "windows-latest"], (
+        f"rust-harness must target exact 3-OS matrix, got {matrix_os!r}"
+    )
+
     non_ubuntu = {
         job_id: body.get("runs-on")
         for job_id, body in jobs.items()
-        if body.get("runs-on") != "ubuntu-latest"
+        if job_id != "rust-harness" and body.get("runs-on") != "ubuntu-latest"
     }
-    assert non_ubuntu == {}, f"ci.yml contains non-ubuntu runners on PR/push: {non_ubuntu}"
+    assert non_ubuntu == {}, f"ci.yml contains non-ubuntu Python/model runners on PR/push: {non_ubuntu}"
 
 
 # ── the parser's own guard rails ──────────────────────────────────────────────

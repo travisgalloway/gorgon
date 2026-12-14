@@ -1,0 +1,131 @@
+//! Cross-platform native Rust workspace tools and container/WASI sandbox drivers for Gorgon.
+//!
+//! Hard architectural boundary: this crate intentionally exposes **zero** live LSP tools
+//! (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`). LSP runs
+//! exclusively in Python/Linux RLVR reward verification (`src/lsp/`).
+
+pub mod edit;
+pub mod error;
+pub mod glob;
+pub mod grep;
+pub mod path;
+pub mod read;
+pub mod sandbox;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub use edit::{edit_file, EditRequest, EditResult, LineEnding};
+pub use error::ToolError;
+pub use glob::{glob_files, GlobRequest, GlobResult};
+pub use grep::{grep_files, GrepMatch, GrepRequest, GrepResult};
+pub use path::{normalize_verbatim_prefix, WorkspaceRoot};
+pub use read::{read_file, ReadLine, ReadRequest, ReadResult};
+pub use sandbox::docker::{demux_docker_stream, DockerEndpoint, DockerSandboxClient};
+pub use sandbox::wasi::{WasiExecResult, WasiExecSpec, WasiSandboxRunner};
+pub use sandbox::{ExecResult, ExecSpec, MountMode, MountSpec};
+
+/// JSON Schema descriptor for a native workspace tool exposed to the coding agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDescriptor {
+    /// Tool name invoked by `<tool_call>`.
+    pub name: String,
+    /// Human-readable description for `<tools>` prompt injection.
+    pub description: String,
+    /// JSON Schema describing the tool's `arguments` object.
+    pub parameters: serde_json::Value,
+}
+
+/// Returns the canonical set of native workspace tools registered by `monica-tools`.
+///
+/// Guarantees zero live LSP tools (`lsp_*`, `tsserver`, `tsc`, `diagnostics`).
+pub fn native_tool_descriptors() -> Vec<ToolDescriptor> {
+    vec![
+        ToolDescriptor {
+            name: "read".to_string(),
+            description: "Read a UTF-8 file inside the workspace with optional 1-based offset and limit.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" },
+                    "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to return" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDescriptor {
+            name: "edit".to_string(),
+            description: "Atomically replace exact text in a UTF-8 workspace file while preserving line endings.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" },
+                    "old_text": { "type": "string", "description": "Exact text to replace" },
+                    "new_text": { "type": "string", "description": "Replacement text" },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence when true" }
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+        },
+        ToolDescriptor {
+            name: "glob".to_string(),
+            description: "Find workspace files matching a glob pattern, returning sorted POSIX relative paths.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob pattern (e.g. '**/*.rs')" },
+                    "base_dir": { "type": "string", "description": "Optional workspace-relative directory" },
+                    "max_results": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDescriptor {
+            name: "grep".to_string(),
+            description: "Search UTF-8 workspace files with a regular expression and optional glob filter.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Regular expression pattern" },
+                    "glob": { "type": "string", "description": "Optional glob filter" },
+                    "base_dir": { "type": "string", "description": "Optional workspace-relative directory" },
+                    "max_matches": { "type": "integer", "minimum": 1 },
+                    "case_insensitive": { "type": "boolean" }
+                },
+                "required": ["pattern"]
+            }),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn registry_excludes_all_live_lsp_primitives() {
+        let descriptors = native_tool_descriptors();
+        assert_eq!(descriptors.len(), 4);
+
+        let forbidden_fragments = [
+            "lsp",
+            "tsserver",
+            "tsc",
+            "diagnostic",
+            "vocabtrie",
+            "completionmasker",
+        ];
+        for desc in &descriptors {
+            let lower_name = desc.name.to_ascii_lowercase();
+            let lower_desc = desc.description.to_ascii_lowercase();
+            for forbidden in &forbidden_fragments {
+                assert!(
+                    !lower_name.contains(forbidden) && !lower_desc.contains(forbidden),
+                    "tool `{}` violated zero-LSP boundary (matched `{forbidden}`)",
+                    desc.name
+                );
+            }
+        }
+    }
+}
