@@ -184,3 +184,81 @@ jobs:
       - name: Test optional WASI sandbox feature
         working-directory: harness
         run: cargo test -p monica-tools --features wasi
+
+  # ── Job 5: Formal verification (Quint/Apalache + ITF replay + Kani) (#485) ─
+  # Runs on ubuntu-latest with zero `if:` guards:
+  #   1. Quint typecheck, deterministic unit tests, randomized simulation
+  #      (`quint run` emitting a fresh live ITF trace), and Apalache bounded
+  #      model checking (`quint verify`) for `harness/specs/stateful_serving.qnt`.
+  #   2. Python Quint ITF trace replay (`tests/test_quint_trace_replay.py`)
+  #      against `src/serve/server.py` (checked-in fixtures + live ITF trace).
+  #   3. Bounded Kani model checking (`cargo kani`) for `monica-tools` (path/prefix
+  #      containment guards) and `monica-client` (SSE, RewindTree, tool_call framing).
+  formal-verification:
+    name: formal-verification (Quint + Kani)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: harness -> target
+      - name: Cache Quint / Apalache
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-apalache-${{ runner.os }}-v1
+      - name: Install Quint
+        run: npm install -g @informalsystems/quint
+      - name: Quint typecheck, tests, simulation & live ITF trace
+        run: |
+          quint typecheck harness/specs/stateful_serving.qnt
+          quint test harness/specs/stateful_serving.qnt
+          quint run --max-samples=200 --max-steps=20 --invariant=allInvariants \
+            --out-itf="$RUNNER_TEMP/live_trace.itf.json" \
+            harness/specs/stateful_serving.qnt
+      - name: Apalache bounded model checking (quint verify)
+        run: |
+          quint verify --max-steps=6 --invariant=allInvariants \
+            harness/specs/stateful_serving.qnt
+      - name: Install Python portable test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,data]"
+      - name: Replay Quint ITF traces against src/serve/server.py
+        env:
+          GORGON_QUINT_LIVE_ITF: ${{ runner.temp }}/live_trace.itf.json
+        run: pytest -q -rs tests/test_quint_trace_replay.py
+      - name: Cache Kani verifier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-verifier-${{ runner.os }}-v1
+      - name: Install & setup Kani
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+          fi
+          cargo kani setup
+      - name: Run Kani proofs (monica-tools)
+        working-directory: harness
+        run: cargo kani -p monica-tools
+      - name: Run Kani proofs (monica-client)
+        working-directory: harness
+        run: cargo kani -p monica-client

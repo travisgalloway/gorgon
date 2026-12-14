@@ -58,12 +58,14 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 CI = "ci.yml"
 SCHEDULED = "scheduled-parity.yml"
 
-# The 4 PR/push jobs: 3 core ubuntu-latest Python/model jobs + the 3-OS Rust harness matrix (#466).
+# The 5 PR/push jobs: 3 core ubuntu-latest Python/model jobs + the 3-OS Rust harness
+# matrix (#466) + ubuntu-latest formal-verification (Quint/Apalache + Kani, #485).
 PR_PUSH_JOBS = {
     "portable",
     "smoke-linux",
     "cuda-cpu",
     "rust-harness",
+    "formal-verification",
 }
 
 # The 8 dispatch/schedule-only jobs (heavy parity/oracle/probe jobs plus Apple-only
@@ -302,9 +304,10 @@ def test_needs_edges_resolve_within_their_workflow(name: str) -> None:
 
 def test_every_job_is_accounted_for() -> None:
     """Anti-BLIND: nothing was lost when #302 moved four jobs between files, when #298
-    added a fifth heavy job, when #466 added the 3-OS rust-harness PR gate, or when
-    #468 retired swift-macos/swift-linux/swift-parity."""
-    assert len(ALL_JOBS) == 12
+    added a fifth heavy job, when #466 added the 3-OS rust-harness PR gate, when
+    #468 retired swift-macos/swift-linux/swift-parity, or when #485 added the
+    ubuntu-latest formal-verification (Quint + Kani) PR gate."""
+    assert len(ALL_JOBS) == 13
     ci_jobs = set(_load(CI)["jobs"])
     scheduled_jobs = set(_load(SCHEDULED)["jobs"])
     assert ci_jobs and scheduled_jobs, "one of the workflows parsed with no jobs"

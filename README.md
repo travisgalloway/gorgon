@@ -279,9 +279,11 @@ for the stateful HTTP/SSE model server workflows (`python -m src.serve.server`),
 [`docs/runbooks/rust-agent-cli.md`](docs/runbooks/rust-agent-cli.md) for operating the standalone
 cross-platform Rust coding agent and `monica` CLI (`monica run`, `monica repl`, `monica benchmark`),
 [`docs/runbooks/rust-tokenizer-packer.md`](docs/runbooks/rust-tokenizer-packer.md) for training BPE
-tokenizers and packing `uint16`/FIM/repo-DAG shards with Rust `monica-tokenize`, and
+tokenizers and packing `uint16`/FIM/repo-DAG shards with Rust `monica-tokenize`,
 [`docs/runbooks/rust-harness-foundation.md`](docs/runbooks/rust-harness-foundation.md) for building,
-testing, and integrating the foundation Rust harness crates (`harness/`: `monica-tools` & `monica-client`).
+testing, and integrating the foundation Rust harness crates (`harness/`: `monica-tools` & `monica-client`), and
+[`docs/runbooks/formal-verification.md`](docs/runbooks/formal-verification.md) for running Quint/Apalache
+stateful-protocol verification, Python ITF trace replay, and bounded `cargo kani` Rust proofs.
 
 ### Eval (M6, Tier-2)
 

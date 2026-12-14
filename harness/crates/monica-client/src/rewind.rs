@@ -3,7 +3,7 @@
 //! Supports $O(1)$ turn-boundary branching, LRU eviction with child reparenting so deeper
 //! branches survive the cap, non-eviction of the current node, and relative `rewind_turns(k)`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::error::ClientError;
 
@@ -18,7 +18,7 @@ struct Node<T> {
 #[derive(Debug, Clone)]
 pub struct RewindTree<T> {
     max_depth: usize,
-    nodes: HashMap<u64, Node<T>>,
+    nodes: BTreeMap<u64, Node<T>>,
     lru: VecDeque<u64>,
     next_id: u64,
     current_id: Option<u64>,
@@ -34,7 +34,7 @@ impl<T> RewindTree<T> {
         }
         Ok(Self {
             max_depth,
-            nodes: HashMap::new(),
+            nodes: BTreeMap::new(),
             lru: VecDeque::new(),
             next_id: 0,
             current_id: None,
@@ -196,6 +196,7 @@ impl<T> RewindTree<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn commit_branch_and_rewind_preserve_topology() {
@@ -389,5 +390,122 @@ mod tests {
                 assert_tree_invariants(&tree);
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn assert_kani_tree_invariants(tree: &RewindTree<u8>) {
+        assert!(tree.len() <= tree.max_depth());
+        let retained = tree.retained_ids();
+        assert_eq!(retained.len(), tree.len());
+        assert_eq!(tree.current().is_some(), !tree.is_empty());
+
+        if let Some(cur) = tree.current() {
+            assert!(tree.contains(cur));
+        }
+
+        for &id in &retained {
+            assert!(tree.contains(id));
+            if let Some(pid) = tree.parent(id) {
+                assert!(tree.contains(pid));
+                let p_kids = tree.children(pid).unwrap();
+                assert!(p_kids.contains(&id));
+            }
+            let kids = tree.children(id).unwrap();
+            for &cid in kids {
+                assert!(tree.contains(cid));
+                assert_eq!(tree.parent(cid), Some(id));
+            }
+            // Acyclicity: walking parents terminates within `tree.len()` hops.
+            let mut cursor = Some(id);
+            let mut hops = 0usize;
+            while let Some(nid) = cursor {
+                hops += 1;
+                assert!(hops <= tree.len());
+                cursor = tree.parent(nid);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_rewind_tree_rejects_zero_max_depth() {
+        assert!(matches!(
+            RewindTree::<u8>::new(0),
+            Err(ClientError::InvalidRewind(_))
+        ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn proof_rewind_tree_bounded_transitions_preserve_invariants() {
+        let max_depth: usize = kani::any();
+        kani::assume((1..=2).contains(&max_depth));
+        let mut tree = RewindTree::<u8>::new(max_depth).unwrap();
+        assert_kani_tree_invariants(&tree);
+
+        for _ in 0..4 {
+            let op: u8 = kani::any();
+            kani::assume(op <= 2);
+            let prev_cur = tree.current();
+            match op {
+                0 => {
+                    let payload: u8 = kani::any();
+                    let id = tree.commit(payload);
+                    assert_eq!(tree.current(), Some(id));
+                    assert_eq!(tree.current_payload(), Some(&payload));
+                }
+                1 => {
+                    let target: u64 = kani::any();
+                    kani::assume(target <= 4);
+                    match tree.rewind(target) {
+                        Ok(_) => assert_eq!(tree.current(), Some(target)),
+                        Err(_) => assert_eq!(tree.current(), prev_cur),
+                    }
+                }
+                _ => {
+                    let turns: usize = kani::any();
+                    kani::assume(turns <= 3);
+                    match tree.rewind_turns(turns) {
+                        Ok((landed, _)) => {
+                            assert!(turns >= 1);
+                            assert_eq!(tree.current(), Some(landed));
+                        }
+                        Err(_) => assert_eq!(tree.current(), prev_cur),
+                    }
+                }
+            }
+            assert_kani_tree_invariants(&tree);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn proof_rewind_tree_eviction_reparents_child_preserving_invariants() {
+        let p0: u8 = kani::any();
+        let p1: u8 = kani::any();
+        let p2: u8 = kani::any();
+        let p3: u8 = kani::any();
+
+        let mut tree = RewindTree::<u8>::new(3).unwrap();
+        let n0 = tree.commit(p0);
+        let n1 = tree.commit(p1);
+        let n2 = tree.commit(p2);
+        // Touch n0 so n1 is evicted when n3 is committed, reparenting n2 -> n0.
+        assert_eq!(*tree.rewind(n0).unwrap(), p0);
+        let n3 = tree.commit(p3);
+
+        assert_eq!(tree.len(), 3);
+        assert!(!tree.contains(n1));
+        assert_eq!(tree.parent(n2), Some(n0));
+        assert_eq!(tree.parent(n3), Some(n0));
+        assert_eq!(*tree.rewind(n2).unwrap(), p2);
+        let (landed, payload) = tree.rewind_turns(1).unwrap();
+        assert_eq!(landed, n0);
+        assert_eq!(*payload, p0);
+        assert_kani_tree_invariants(&tree);
     }
 }

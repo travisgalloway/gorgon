@@ -663,3 +663,66 @@ mod tests {
             .any(|e| matches!(e, ToolStreamEvent::ToolCall(c) if c.name == "read")));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn proof_partial_tag_suffix_len_in_bounds() {
+        let buf: [u8; 14] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        for i in 0..len {
+            kani::assume(buf[i] < 128);
+        }
+        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+        let keep = partial_tag_suffix_len(s, OPEN_TAG);
+
+        assert!(keep < OPEN_TAG.len());
+        assert!(keep <= s.len());
+        assert!(s.is_char_boundary(s.len() - keep));
+        assert!(OPEN_TAG.starts_with(&s[s.len() - keep..]));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn proof_find_close_tag_outside_json_string_in_bounds() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        for i in 0..len {
+            kani::assume(buf[i] < 128);
+        }
+        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+        if let Some(idx) = find_close_tag_outside_json_string(s) {
+            assert!(idx + CLOSE_TAG.len() <= s.len());
+            assert!(s.is_char_boundary(idx));
+            assert!(s[idx..].starts_with(CLOSE_TAG));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn proof_incremental_parser_enforces_max_bytes_without_panic() {
+        let max_bytes: usize = kani::any();
+        kani::assume((1..=6).contains(&max_bytes));
+        let buf: [u8; 7] = kani::any();
+        for i in 0..=max_bytes {
+            // Keep ASCII and exclude `<` so the payload cannot close the tag.
+            kani::assume(buf[i] < 128 && buf[i] != b'<');
+        }
+        let payload = std::str::from_utf8(&buf[..=max_bytes]).expect("ASCII is valid UTF-8");
+
+        let mut parser = IncrementalToolCallParser::with_max_tool_call_bytes(max_bytes);
+        let open_res = parser.push(OPEN_TAG);
+        assert!(open_res.is_ok());
+        assert!(parser.in_tool_call);
+
+        let res = parser.push(payload);
+        assert!(matches!(res, Err(ClientError::ToolCallParse(_))));
+        assert!(!parser.in_tool_call);
+        assert!(parser.buffer.is_empty());
+    }
+}

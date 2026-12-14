@@ -10,7 +10,10 @@ use crate::error::ToolError;
 pub fn normalize_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc_rest}"));
+        let mut out = String::with_capacity(2 + unc_rest.len());
+        out.push_str(r"\\");
+        out.push_str(unc_rest);
+        return PathBuf::from(out);
     }
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         return PathBuf::from(rest);
@@ -50,6 +53,31 @@ fn validate_raw_path(raw: &Path) -> Result<(), ToolError> {
         }
     }
     Ok(())
+}
+
+/// Pure lexical containment check for workspace-relative paths.
+///
+/// Rejects root/prefix components and any `..` traversal that would dip below depth 0
+/// (escaping the workspace root). Used alongside filesystem canonicalization and verified
+/// symbolically with Kani.
+pub fn check_lexical_relative_containment(path: &Path) -> bool {
+    let mut depth: usize = 0;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => return false,
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                depth = depth.saturating_add(1);
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+        }
+    }
+    true
 }
 
 /// Canonicalized workspace root enforcing strict path containment for all file operations.
@@ -92,6 +120,13 @@ impl WorkspaceRoot {
     pub fn resolve_existing(&self, requested: impl AsRef<Path>) -> Result<PathBuf, ToolError> {
         let req = requested.as_ref();
         validate_raw_path(req)?;
+
+        if !req.is_absolute() && !check_lexical_relative_containment(req) {
+            return Err(ToolError::PathContainment {
+                path: req.display().to_string(),
+                reason: "relative path escapes workspace root via `..`".to_string(),
+            });
+        }
 
         let candidate = if req.as_os_str().is_empty() || req == Path::new(".") {
             self.canonical_root.clone()
@@ -150,6 +185,13 @@ impl WorkspaceRoot {
             return Err(ToolError::InvalidPath {
                 path: req.display().to_string(),
                 reason: "write target must name a file inside the workspace".to_string(),
+            });
+        }
+
+        if !req.is_absolute() && !check_lexical_relative_containment(req) {
+            return Err(ToolError::PathContainment {
+                path: req.display().to_string(),
+                reason: "relative path escapes workspace root via `..`".to_string(),
             });
         }
 
@@ -691,5 +733,131 @@ mod tests {
                 Err(ToolError::PathContainment { .. })
             ));
         }
+    }
+
+    #[test]
+    fn lexical_relative_containment_rejects_escapes_and_roots() {
+        assert!(check_lexical_relative_containment(Path::new("a/b/c.rs")));
+        assert!(check_lexical_relative_containment(Path::new("a/b/../c.rs")));
+        assert!(check_lexical_relative_containment(Path::new("./a/./b")));
+        assert!(!check_lexical_relative_containment(Path::new("../escape")));
+        assert!(!check_lexical_relative_containment(Path::new(
+            "a/../../escape"
+        )));
+        assert!(!check_lexical_relative_containment(Path::new(
+            "/etc/passwd"
+        )));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_normalize_verbatim_prefix_strips_prefix_without_panic() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        for i in 0..len {
+            kani::assume(buf[i] < 128);
+        }
+        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+        let normalized = normalize_verbatim_prefix(Path::new(s));
+        let norm_str = normalized.to_string_lossy();
+
+        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+            assert!(norm_str.starts_with(r"\\"));
+            assert_eq!(norm_str.len(), 2 + unc_rest.len());
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            assert_eq!(norm_str.as_ref(), rest);
+        } else {
+            assert_eq!(norm_str.as_ref(), s);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn proof_validate_raw_path_rejects_nul_unc_and_drive_prefixes() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut has_nul = false;
+        for i in 0..len {
+            kani::assume(buf[i] < 128);
+            if buf[i] == 0 {
+                has_nul = true;
+            }
+        }
+        let s = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+        let res = validate_raw_path(Path::new(s));
+
+        if has_nul {
+            assert!(matches!(res, Err(ToolError::InvalidPath { .. })));
+            return;
+        }
+
+        #[cfg(not(windows))]
+        {
+            let is_unc = len >= 2 && buf[0] == b'\\' && buf[1] == b'\\';
+            let is_drive = len >= 2
+                && buf[0].is_ascii_alphabetic()
+                && buf[1] == b':'
+                && (len == 2 || buf[2] == b'\\' || buf[2] == b'/');
+            if is_unc || is_drive {
+                assert!(matches!(res, Err(ToolError::PathContainment { .. })));
+            } else {
+                assert!(res.is_ok());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_lexical_containment_rejects_parent_escape() {
+        // 4 symbolic segments drawn from {Normal("a"), CurDir("."), ParentDir(".."), Root("/")}.
+        let segs: [u8; 4] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 4);
+
+        let mut path_str = String::new();
+        let mut expected_depth: isize = 0;
+        let mut expected_ok = true;
+
+        for i in 0..n {
+            let kind = segs[i] % 4;
+            if i > 0 && !path_str.ends_with('/') {
+                path_str.push('/');
+            }
+            match kind {
+                0 => {
+                    path_str.push('a');
+                    expected_depth += 1;
+                }
+                1 => {
+                    path_str.push('.');
+                }
+                2 => {
+                    path_str.push_str("..");
+                    expected_depth -= 1;
+                    if expected_depth < 0 {
+                        expected_ok = false;
+                    }
+                }
+                _ => {
+                    if i == 0 {
+                        path_str.push('/');
+                        expected_ok = false;
+                    } else {
+                        // Mid-path redundant slash is normalized by Path::components().
+                        path_str.push('/');
+                    }
+                }
+            }
+        }
+
+        let got = check_lexical_relative_containment(Path::new(&path_str));
+        assert_eq!(got, expected_ok);
     }
 }

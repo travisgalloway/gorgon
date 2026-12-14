@@ -338,3 +338,56 @@ mod tests {
         assert_eq!(frames[2].data, "three");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn proof_sse_decoder_bounded_bytes_no_panic() {
+        let max_bytes: usize = kani::any();
+        kani::assume((1..=6).contains(&max_bytes));
+        let mut dec = SseDecoder::with_max_frame_bytes(max_bytes);
+
+        let c1: [u8; 4] = kani::any();
+        let l1: usize = kani::any();
+        kani::assume(l1 <= c1.len());
+
+        let c2: [u8; 4] = kani::any();
+        let l2: usize = kani::any();
+        kani::assume(l2 <= c2.len());
+
+        if let Ok(frames) = dec.push(&c1[..l1]) {
+            for frame in &frames {
+                assert!(frame.data.len() <= max_bytes);
+            }
+            if let Ok(frames2) = dec.push(&c2[..l2]) {
+                for frame in &frames2 {
+                    assert!(frame.data.len() <= max_bytes);
+                }
+                if let Ok(tail) = dec.finish() {
+                    for frame in &tail {
+                        assert!(frame.data.len() <= max_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn proof_sse_decoder_rejects_oversized_line() {
+        let max_bytes: usize = kani::any();
+        kani::assume((1..=4).contains(&max_bytes));
+        let buf: [u8; 5] = kani::any();
+        for i in 0..=max_bytes {
+            kani::assume(buf[i] != b'\n' && buf[i] != b'\r');
+        }
+
+        let mut dec = SseDecoder::with_max_frame_bytes(max_bytes);
+        let res = dec.push(&buf[..=max_bytes]);
+        assert!(matches!(res, Err(ClientError::SseProtocol(_))));
+        assert!(dec.raw_buf.is_empty());
+    }
+}
