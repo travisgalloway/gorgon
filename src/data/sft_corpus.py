@@ -53,6 +53,7 @@ FORMS: Dict[str, Tuple[str, str]] = {
     "instruct": ("instruct.jsonl", "manifest.json"),
     "reasoning": ("reasoning.jsonl", "reasoning-manifest.json"),
     "tool": ("tool.jsonl", "tool-manifest.json"),
+    "dual_mode": ("dual_mode.jsonl", "dual_mode-manifest.json"),
 }
 
 #: Pretraining-only forms — named here so the rejection can name them back. Value is the
@@ -140,6 +141,29 @@ def validate_manifest(path: Path, manifest: dict) -> None:
         raise ValueError(
             f"{path}: template mismatch — expected {TEMPLATE!r}, found {tmpl!r}. "
             f"scripts/sft.py trains the Qwen ChatML layout only.")
+
+
+def validate_dual_mode_manifest(path: Path, manifest: dict) -> None:
+    """Enforce dual-mode corpus balance invariants (#424) on top of `validate_manifest`."""
+    if manifest.get("dual_mode") is not True:
+        raise ValueError(
+            f"{path}: dual_mode manifest must set `dual_mode: true` (found {manifest.get('dual_mode')!r}). "
+            f"Rebuild with `python -m src.data.dual_mode_sft`."
+        )
+    mode_counts = manifest.get("mode_counts")
+    if not isinstance(mode_counts, dict):
+        raise ValueError(
+            f"{path}: dual_mode manifest missing `mode_counts` mapping. "
+            f"Rebuild with `python -m src.data.dual_mode_sft`."
+        )
+    n_fim = int(mode_counts.get("direct_fim", 0) or 0)
+    n_reas = int(mode_counts.get("reasoning", 0) or 0)
+    if n_fim <= 0 or n_reas <= 0:
+        raise ValueError(
+            f"{path}: unbalanced dual_mode corpus — requires both `direct_fim > 0` and "
+            f"`reasoning > 0` in `mode_counts`, found {mode_counts!r}. Refusing to train an "
+            f"unbalanced dual-mode corpus."
+        )
 
 
 def _check_mixing(manifests: Dict[str, dict]) -> None:
@@ -252,6 +276,8 @@ def resolve_sft_corpus(data_dir, forms: Optional[Sequence[str]] = None, *,
                 f"verifies them before training — an unaccompanied records file is not trainable.")
         manifest = json.loads(man_path.read_text())
         validate_manifest(man_path, manifest)
+        if name == "dual_mode":
+            validate_dual_mode_manifest(man_path, manifest)
         manifests[name] = manifest
         records.extend(load_sft_records(rec_path))
 

@@ -34,7 +34,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-5 | A person can sync a corpus to and from R2/S3 | done | n/a | n/a | n/a | Shipped | — | infrastructure |
 | DATA-6 | A person can build a scale corpus with datatrove | done | n/a | n/a | n/a | Shipped | #193 | design/08 |
 | DATA-7 | A person can build the TS LSP-clean Stack-v2 corpus | done | n/a | n/a | n/a | In progress | #252, #418, #419, #420 | design/08 |
-| DATA-8 | A person can build an SFT corpus (instruct/reasoning/tool, including MCP naming/deferred discovery, Firecrawl extraction schemas, and `SKILL.md` progressive disclosure) and train on it | done | n/a | n/a | n/a | Shipped | #306, #496 | design/11, design/17 |
+| DATA-8 | A person can build an SFT corpus (instruct/reasoning/tool/dual_mode, including FIM direct + multi-turn code reasoning, MCP naming/deferred discovery, Firecrawl extraction schemas, and `SKILL.md` progressive disclosure) and train on it | done | n/a | n/a | n/a | Shipped | #306, #424, #496 | design/11, design/17 |
 | DATA-9 | A person can build a DPO preference set | done | n/a | n/a | n/a | Shipped | — | design/11 |
 | DATA-10 | A person can build a decontamination blocklist | done | n/a | n/a | n/a | Shipped | — | design/08 |
 | DATA-11 | A person can sweep vocab size against a sample | done | n/a | n/a | n/a | Shipped | #251 | design/08 |
@@ -112,6 +112,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | POST-3 | A person can run GRPO/RLVR against a verifier reward | done | done | done | n/a | Shipped | #230, #339, #340, #341, #342, #343, #344, #345, #346, #347, #348, #361, #439, #497 | design/11 |
 | POST-4 | A person can generate on-policy preference pairs | done | done | n/a | n/a | Shipped | — | design/11 |
 | POST-5 | A person can train RLVR with GSPO (`3e-4 / 4e-4`), SAPO soft gating, Rollout Routing Replay (R3) + FP32 router guard, train-vs-rollout KL telemetry, and DAPO dynamic sampling | done | done | done | n/a | Shipped | #460, #488 | design/21, design/24 |
+| POST-6 | A person can run POC Small MoE dual-mode Instruction & Code SFT (`dual_mode` form via `scripts/sft.py`) with `AdaptiveReasoningGate` `<think>`/`</think>` FIM suppression and automated 100% format-compliance + sub-second FIM latency battery verification (`scripts/poc_sft.py`) ‡ | done | done | done | n/a | Shipped | #424, #362 | design/11, design/16 |
 
 ## Serving
 

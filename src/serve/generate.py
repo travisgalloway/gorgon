@@ -254,7 +254,7 @@ class AdaptiveReasoningGate:
         self.think_close_ids = _to_set(think_close_ids)
 
         self.is_fim = self._detect_fim()
-        if mode is not None:
+        if mode is not None and mode.lower() != "auto":
             self.mode = mode.lower()
         elif self.is_fim:
             self.mode = "direct"
@@ -287,9 +287,9 @@ class AdaptiveReasoningGate:
         row = np.array(logits, copy=True)
         vocab_size = row.size
 
-        # Direct / FIM mode: strictly disallow reasoning tokens (<think>)
+        # Direct / FIM mode: strictly disallow reasoning tokens (<think> and </think>)
         if self.mode == "direct" or self.is_fim:
-            for tid in self.think_token_ids:
+            for tid in self.think_token_ids | self.think_close_ids:
                 if 0 <= tid < vocab_size:
                     row[tid] = -np.inf
             return row
@@ -491,11 +491,19 @@ def generate(
     if sampler_hooks is not None:
         hooks.extend(sampler_hooks)
 
+    def _has_fim_id() -> bool:
+        if fim_prefix_id is None:
+            return False
+        if isinstance(fim_prefix_id, int):
+            return fim_prefix_id in prompt
+        return any(int(fid) in prompt for fid in fim_prefix_id)
+
     gate: AdaptiveReasoningGate | None = None
     if adaptive_reasoning and (
         reasoning_mode is not None
         or think_token_id is not None
-        or (fim_prefix_id is not None and fim_prefix_id in prompt)
+        or think_close_id is not None
+        or _has_fim_id()
     ):
         gate = AdaptiveReasoningGate(
             prompt_ids=prompt,

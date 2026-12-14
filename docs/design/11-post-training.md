@@ -53,6 +53,24 @@ python -m src.data.instruct_sft --sources handauthored code architecture --token
     --init runs/poc/weights.safetensors --out runs/sft-instruct
 ```
 
+### Dual-Mode POC Small MoE SFT (`dual_mode`, #424 / #362)
+
+To fine-tune the Small MoE checkpoint (`config/code-small-moe.yaml`, ~685M params) with both inline FIM completion and multi-turn instruction reasoning under one unified response-masked SFT pass:
+
+- **Builder (`src/data/dual_mode_sft.py`)**: combines `direct_fim` inline completions (`<|fim_prefix|>...<|fim_suffix|>...<|fim_middle|>` with `loss_mask == 1` strictly on the middle completion + `<|im_end|>` and zero `<think>`/`</think>` tokens), `direct_chat` direct codegen turns (`SYSTEM_PROMPT_DIRECT`), and `reasoning` multi-turn refactoring/bugfixing conversations (`SYSTEM_PROMPT_REASONING` with balanced `<think>...</think>` traces + non-empty final answer). Enforces `validate_chatml_text()`, `validate_dual_mode_record()`, `assert_dataset_allowed()`, and default-on canary decontamination, writing `dual_mode.jsonl` + `dual_mode-manifest.json`.
+- **Single SFT Driver (`src/data/sft_corpus.py`, `scripts/sft.py`)**: registers `"dual_mode"` in `FORMS` and verifies `chat_eos == "<|im_end|>"`, `template == "qwen-chatml"`, `dual_mode == True`, and positive `mode_counts` for both `direct_fim` and `reasoning` before training.
+- **Serving Gate & Acceptance Battery (`src/serve/generate.py`, `src/train/poc_sft.py`, `scripts/poc_sft.py`)**: `AdaptiveReasoningGate.filter_logits()` masks both `<think>` (`think_token_ids`) and `</think>` (`think_close_ids`) to `-inf` in direct/FIM mode; `scripts/poc_sft.py` provides `plan`, `build-data`, and `verify --strict` (defaults: `--max-new-tokens 512`, `--max-reasoning-tokens 256`, `--max-fim-latency-ms 1000.0`, `--temperature 0.0`) enforcing 100% ChatML/dual-mode format compliance, zero FIM `<think>`/`</think>` leakage, 100% balanced reasoning activation on complex prompts, and sub-second (`< 1000 ms` p95) FIM latency.
+
+```bash
+python -m src.data.dual_mode_sft --sources handauthored code mot --tokenizer m12 --seq-len 2048 --out-root data/shared
+.venv/bin/python scripts/poc_sft.py plan --config config/code-small-moe.yaml
+.venv/bin/python scripts/sft.py --config config/code-small-moe.yaml \
+    --data data/shared/sft/tokenized/m12-2k --corpus-form dual_mode \
+    --init runs/small_moe_poc/weights.safetensors --out runs/poc_sft_dual_mode
+.venv/bin/python scripts/poc_sft.py verify --config config/code-small-moe.yaml \
+    --weights runs/poc_sft_dual_mode/weights.safetensors --strict
+```
+
 ## Thinking (#96 SFT, #103 GRPO)
 
 **What.** Reason through a long trace before committing to an answer — the headline skill.
@@ -183,8 +201,8 @@ python -m src.data.tool_sft --sources xlam toolace when2call --tokenizer qwen3 -
 ## Running an SFT pass over the shared corpora (#306)
 
 `scripts/sft.py` is the **single** SFT driver for every masked form — instruct (#95), reasoning
-(#96) and tool (#102). There is no per-form trainer, and adding one would be a regression against
-the injected-`train_step` design (`docs/design/01-architecture-seam.md`).
+(#96), tool (#102), and dual_mode (#424). There is no per-form trainer, and adding one would be a
+regression against the injected-`train_step` design (`docs/design/01-architecture-seam.md`).
 
 `--data` accepts either layout:
 
@@ -192,7 +210,7 @@ the injected-`train_step` design (`docs/design/01-architecture-seam.md`).
 |---|---|---|
 | a dir with `train.jsonl` + `val.jsonl` (`src.data.sft_data`) | `auto` / `generic` | passed straight through, unchanged |
 | a `shared/sft/tokenized/<tok>-<k>/` dir | `auto` | every masked form present is mixed |
-| the same | `instruct` / `reasoning` / `tool` (one or several) | those forms, mixed |
+| the same | `instruct` / `reasoning` / `tool` / `dual_mode` (one or several) | those forms, mixed |
 | the same | `reasoning-packed` | **rejected by name**, with recipe (b) above |
 
 The builders write one file per form and no held-out set, so the driver makes the split itself:

@@ -190,7 +190,53 @@ def test_adaptive_reasoning_gate_direct_mode():
     logits = np.array([1.0] * 20, dtype=np.float32)
     filtered = gate.filter_logits(logits, generated=[])
     assert filtered[10] == -np.inf
+    assert filtered[11] == -np.inf
     assert filtered[0] == 1.0
+
+    # Explicit direct mode on a non-FIM prompt must also suppress both <think> and </think>
+    explicit_direct = AdaptiveReasoningGate(
+        prompt_ids=[2, 3],
+        mode="direct",
+        fim_prefix_ids=1,
+        think_token_ids=10,
+        think_close_ids=11,
+    )
+    assert explicit_direct.is_fim is False
+    assert explicit_direct.mode == "direct"
+    orig = np.arange(20, dtype=np.float32)
+    orig_copy = orig.copy()
+    direct_filtered = explicit_direct.filter_logits(orig, generated=[])
+    # Input array must not be mutated; only think/close indices are masked
+    assert np.array_equal(orig, orig_copy)
+    assert direct_filtered[10] == -np.inf
+    assert direct_filtered[11] == -np.inf
+    for idx in range(20):
+        if idx not in (10, 11):
+            assert direct_filtered[idx] == orig_copy[idx]
+
+    # mode="auto" resolves to direct on FIM prompts and reasoning on chat prompts
+    auto_fim = AdaptiveReasoningGate(
+        prompt_ids=[1, 2, 3],
+        mode="auto",
+        fim_prefix_ids=1,
+        think_token_ids=10,
+        think_close_ids=11,
+    )
+    assert auto_fim.mode == "direct"
+    auto_fim_filtered = auto_fim.filter_logits(orig, generated=[])
+    assert auto_fim_filtered[10] == -np.inf
+    assert auto_fim_filtered[11] == -np.inf
+
+    auto_chat = AdaptiveReasoningGate(
+        prompt_ids=[2, 3],
+        mode="auto",
+        fim_prefix_ids=1,
+        think_token_ids=10,
+        think_close_ids=11,
+    )
+    assert auto_chat.mode == "reasoning"
+    auto_chat_filtered = auto_chat.filter_logits(orig, generated=[])
+    assert np.array_equal(auto_chat_filtered, orig_copy)
 
 
 def test_adaptive_reasoning_gate_reasoning_mode_and_call():
@@ -256,8 +302,10 @@ def test_fim_suppresses_think_tokens():
     # Model wanted to emit token 10 (<think>), but in FIM mode it was suppressed
     # and fallback token 20 was chosen instead.
     assert think_token_id not in out
+    assert think_close_id not in out
     assert out[0] == 20
     assert 10 not in out  # Zero <think> tokens produced
+    assert 11 not in out  # Zero </think> tokens produced
 
 
 def test_instruction_permits_reasoning_tokens():

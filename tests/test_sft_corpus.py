@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from src.data import chat_template
+from src.data.dual_mode_sft import build_dual_mode_sft, handauthored_dual_mode_records
 from src.data.instruct_sft import build_instruct_sft
 from src.data.reasoning_sft import build_reasoning_sft
 from src.data.reasoning_traces import handauthored_trace_records
@@ -31,13 +32,15 @@ TOKENIZER = "qwen25"
 
 
 def _build_all(root):
-    """Build all three masked forms + the packed artifact into one `shared/sft` tree."""
+    """Build all masked forms + the packed artifact into one `shared/sft` tree."""
     build_instruct_sft(_instruct_rows(), root, tokenizer=TOKENIZER, byte_fallback=True,
                        seq_len=SEQ_LEN, max_seq_len=SEQ_LEN)
     build_reasoning_sft(handauthored_trace_records(), root, tokenizer=TOKENIZER,
                         byte_fallback=True, seq_len=SEQ_LEN, chunk_align=64)
     build_tool_sft(handauthored_tool_records(), root, tokenizer=TOKENIZER, byte_fallback=True,
                    seq_len=SEQ_LEN, max_seq_len=SEQ_LEN)
+    build_dual_mode_sft(handauthored_dual_mode_records(), root, tokenizer=TOKENIZER,
+                        byte_fallback=True, seq_len=SEQ_LEN, max_seq_len=SEQ_LEN)
     return root / "sft" / "tokenized" / tokenized_dir_name(TOKENIZER, SEQ_LEN)
 
 
@@ -105,9 +108,10 @@ def test_generic_without_val_file_is_split(tmp_path):
 
 def test_autodetect_finds_every_form(corpus_root):
     c = resolve_sft_corpus(corpus_root)
-    assert c.forms == list(FORMS)                  # instruct + reasoning + tool, in FORMS order
+    assert c.forms == list(FORMS)                  # instruct + reasoning + tool + dual_mode, in FORMS order
     assert set(c.manifests) == set(FORMS)
-    assert len(c.train_records) + len(c.val_records) == 3 + 4 + 4
+    n_dual = len(load_sft_records(corpus_root / "dual_mode.jsonl"))
+    assert len(c.train_records) + len(c.val_records) == 3 + 4 + 4 + n_dual
 
 
 @pytest.mark.parametrize("form,n", [("tool", 3), ("reasoning", 4), ("instruct", 4)])
@@ -118,9 +122,35 @@ def test_single_form_resolves(corpus_root, form, n):
     assert all(set(r) >= {"input_ids", "target_ids", "loss_mask"} for r in c.train_records)
 
 
+def test_dual_mode_form_resolves_and_rejects_unbalanced_manifests(mutable_corpus):
+    c = resolve_sft_corpus(mutable_corpus, ["dual_mode"])
+    assert c.forms == ["dual_mode"]
+    assert len(c.train_records) + len(c.val_records) == len(
+        load_sft_records(mutable_corpus / "dual_mode.jsonl")
+    )
+
+    # Zero direct_fim must fail fast
+    _rewrite_manifest(mutable_corpus, "dual_mode", mode_counts={"direct_fim": 0, "reasoning": 6})
+    with pytest.raises(ValueError, match="unbalanced dual_mode corpus"):
+        resolve_sft_corpus(mutable_corpus, ["dual_mode"])
+
+    # Zero reasoning must fail fast
+    _rewrite_manifest(mutable_corpus, "dual_mode", mode_counts={"direct_fim": 8, "reasoning": 0})
+    with pytest.raises(ValueError, match="unbalanced dual_mode corpus"):
+        resolve_sft_corpus(mutable_corpus, ["dual_mode"])
+
+    # Missing dual_mode flag must fail fast
+    _rewrite_manifest(
+        mutable_corpus, "dual_mode", dual_mode=False, mode_counts={"direct_fim": 8, "reasoning": 6}
+    )
+    with pytest.raises(ValueError, match="dual_mode: true"):
+        resolve_sft_corpus(mutable_corpus, ["dual_mode"])
+
+
 def test_autodetect_ignores_absent_forms(mutable_corpus):
     (mutable_corpus / "instruct.jsonl").unlink()
     (mutable_corpus / "reasoning.jsonl").unlink()
+    (mutable_corpus / "dual_mode.jsonl").unlink()
     c = resolve_sft_corpus(mutable_corpus)
     assert c.forms == ["tool"]
 
@@ -156,7 +186,8 @@ def test_split_is_deterministic_disjoint_and_nonempty(corpus_root):
     assert ids(a.val_records) == ids(b.val_records)
     assert set(ids(a.train_records)).isdisjoint(ids(a.val_records))
     assert a.val_records and a.train_records
-    assert len(a.train_records) + len(a.val_records) == 11
+    n_total = sum(len(load_sft_records(corpus_root / rec_file)) for rec_file, _ in FORMS.values())
+    assert len(a.train_records) + len(a.val_records) == n_total
     assert ids(a.val_records) != ids(c.val_records)              # a different seed moves it
 
 
