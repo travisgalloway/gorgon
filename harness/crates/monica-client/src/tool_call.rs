@@ -727,23 +727,32 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(18)]
     fn proof_find_close_tag_outside_json_string_in_bounds() {
-        // Representative 12-byte ASCII alphabet covering CLOSE_TAG, JSON quotes/escapes, and text.
-        const ALPHABET: [u8; 12] = [
-            b'<', b'/', b't', b'o', b'l', b'_', b'c', b'a', b'>', b'"', b'\\', b'x',
-        ];
-        let idxs: [u8; 14] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= idxs.len());
-        let mut buf = [0u8; 14];
-        for i in 0..14 {
-            let idx = (idxs[i] & 0x0f) as usize;
-            kani::assume(idx < ALPHABET.len());
-            buf[i] = ALPHABET[idx];
-        }
-        let slice = &buf[..len];
+        // 4-byte state-machine alphabet covering JSON quotes, backslash escapes, tag start,
+        // and ordinary payload bytes, followed by an optional full/truncated `</tool_call>`.
+        const ALPHABET: [u8; 4] = [b'"', b'\\', b'<', b'a'];
+        let prefix_idxs: [u8; 4] = kani::any();
+        let prefix_len: usize = kani::any();
+        kani::assume(prefix_len <= prefix_idxs.len());
+
         let close = CLOSE_TAG.as_bytes();
+        let suffix_len: usize = kani::any();
+        kani::assume(suffix_len <= close.len());
+
+        let mut buf = [0u8; 16];
+        let mut i = 0;
+        while i < prefix_len {
+            buf[i] = ALPHABET[(prefix_idxs[i] & 0x03) as usize];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < suffix_len {
+            buf[prefix_len + j] = close[j];
+            j += 1;
+        }
+
+        let slice = &buf[..prefix_len + suffix_len];
         if let Some(idx) = find_close_tag_outside_json_string_bytes(slice) {
             assert!(idx + close.len() <= slice.len());
             assert!(slice[idx..].starts_with(close));

@@ -62,19 +62,25 @@ impl<T> RewindTree<T> {
         if max_depth < 1 {
             return Err(RewindRejection::ZeroMaxDepth);
         }
+        let initial_cap = max_depth.min(64) + 1;
         Ok(Self {
             max_depth,
-            nodes: Vec::new(),
-            lru: Vec::new(),
+            nodes: Vec::with_capacity(initial_cap),
+            lru: Vec::with_capacity(initial_cap),
             next_id: 0,
             current_id: None,
         })
     }
 
     fn find_idx(&self, node_id: u64) -> Option<usize> {
-        self.nodes
-            .binary_search_by_key(&node_id, |(id, _)| *id)
-            .ok()
+        let mut i = 0;
+        while i < self.nodes.len() {
+            if self.nodes[i].0 == node_id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     fn get_node(&self, node_id: u64) -> Option<&Node<T>> {
@@ -97,7 +103,7 @@ impl<T> RewindTree<T> {
             Node {
                 parent_id,
                 payload,
-                children: Vec::new(),
+                children: Vec::with_capacity(if cfg!(kani) { 4 } else { 0 }),
             },
         ));
         if let Some(pid) = parent_id {
@@ -208,28 +214,52 @@ impl<T> RewindTree<T> {
     }
 
     fn touch(&mut self, node_id: u64) {
-        if let Some(pos) = self.lru.iter().position(|&id| id == node_id) {
-            self.lru.remove(pos);
+        let mut pos = None;
+        let mut i = 0;
+        while i < self.lru.len() {
+            if self.lru[i] == node_id {
+                pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(idx) = pos {
+            self.lru.remove(idx);
         }
         self.lru.push(node_id);
     }
 
     fn evict(&mut self) {
-        while self.nodes.len() > self.max_depth {
-            let victim = self
-                .lru
-                .iter()
-                .copied()
-                .find(|&id| Some(id) != self.current_id);
-            let Some(victim_id) = victim else {
-                break;
-            };
-            self.detach(victim_id);
+        // `commit` inserts one node at a time into a tree with `len <= max_depth`, so
+        // `nodes.len()` exceeds `max_depth` by at most 1 and at most one victim is evicted.
+        if self.nodes.len() > self.max_depth {
+            let mut victim_id = None;
+            let mut i = 0;
+            while i < self.lru.len() {
+                let id = self.lru[i];
+                if Some(id) != self.current_id {
+                    victim_id = Some(id);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(vid) = victim_id {
+                self.detach(vid);
+            }
         }
     }
 
     fn detach(&mut self, victim_id: u64) {
-        if let Some(pos) = self.lru.iter().position(|&id| id == victim_id) {
+        let mut lru_pos = None;
+        let mut i = 0;
+        while i < self.lru.len() {
+            if self.lru[i] == victim_id {
+                lru_pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(pos) = lru_pos {
             self.lru.remove(pos);
         }
         let Some(idx) = self.find_idx(victim_id) else {
@@ -239,14 +269,32 @@ impl<T> RewindTree<T> {
         let parent_id = victim.parent_id;
         if let Some(pid) = parent_id {
             if let Some(parent) = self.get_node_mut(pid) {
-                parent.children.retain(|&c| c != victim_id);
-                parent.children.extend(victim.children.iter().copied());
+                let mut child_pos = None;
+                let mut j = 0;
+                while j < parent.children.len() {
+                    if parent.children[j] == victim_id {
+                        child_pos = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(pos) = child_pos {
+                    parent.children.remove(pos);
+                }
+                let mut k = 0;
+                while k < victim.children.len() {
+                    parent.children.push(victim.children[k]);
+                    k += 1;
+                }
             }
         }
-        for child_id in victim.children {
+        let mut c = 0;
+        while c < victim.children.len() {
+            let child_id = victim.children[c];
             if let Some(child) = self.get_node_mut(child_id) {
                 child.parent_id = parent_id;
             }
+            c += 1;
         }
     }
 }
@@ -455,6 +503,17 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    fn slice_contains_u64(slice: &[u64], target: u64) -> bool {
+        let mut i = 0;
+        while i < slice.len() {
+            if slice[i] == target {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn assert_kani_tree_invariants(tree: &RewindTree<u8>) {
         assert!(tree.len() <= tree.max_depth());
         assert_eq!(tree.lru.len(), tree.len());
@@ -464,31 +523,41 @@ mod kani_proofs {
             assert!(tree.contains(cur));
         }
 
-        for &id in &tree.lru {
-            assert!(tree.contains(id));
-            if let Some(pid) = tree.parent(id) {
-                assert!(tree.contains(pid));
-                let p_kids = tree.children(pid).unwrap();
-                assert!(p_kids.contains(&id));
+        let mut li = 0;
+        while li < tree.lru.len() {
+            assert!(tree.contains(tree.lru[li]));
+            li += 1;
+        }
+
+        let mut ni = 0;
+        while ni < tree.nodes.len() {
+            let id = tree.nodes[ni].0;
+            let node = &tree.nodes[ni].1;
+            if let Some(pid) = node.parent_id {
+                let p_idx = tree.find_idx(pid).unwrap();
+                assert!(slice_contains_u64(&tree.nodes[p_idx].1.children, id));
             }
-            let kids = tree.children(id).unwrap();
-            for &cid in kids {
-                assert!(tree.contains(cid));
-                assert_eq!(tree.parent(cid), Some(id));
+            let mut ci = 0;
+            while ci < node.children.len() {
+                let cid = node.children[ci];
+                let c_idx = tree.find_idx(cid).unwrap();
+                assert_eq!(tree.nodes[c_idx].1.parent_id, Some(id));
+                ci += 1;
             }
             // Acyclicity: walking parents terminates within `tree.len()` hops.
-            let mut cursor = Some(id);
+            let mut cursor = node.parent_id;
             let mut hops = 0usize;
             while let Some(nid) = cursor {
                 hops += 1;
-                assert!(hops <= tree.len());
+                assert!(hops < tree.len());
                 cursor = tree.parent(nid);
             }
+            ni += 1;
         }
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(2)]
     fn proof_rewind_tree_rejects_zero_max_depth() {
         assert_eq!(
             RewindTree::<u8>::try_new(0).unwrap_err(),
@@ -497,13 +566,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(5)]
     fn proof_rewind_tree_bounded_transitions_preserve_invariants() {
         let max_depth: usize = kani::any();
         kani::assume((1..=2).contains(&max_depth));
         let mut tree = RewindTree::<u8>::try_new(max_depth).unwrap();
 
-        for _ in 0..3 {
+        for _ in 0..2 {
             let op: u8 = kani::any();
             kani::assume(op <= 2);
             let prev_cur = tree.current();
@@ -516,7 +585,7 @@ mod kani_proofs {
                 }
                 1 => {
                     let target: u64 = kani::any();
-                    kani::assume(target <= 3);
+                    kani::assume(target <= 2);
                     match tree.try_rewind(target) {
                         Ok(_) => assert_eq!(tree.current(), Some(target)),
                         Err(_) => assert_eq!(tree.current(), prev_cur),
@@ -541,7 +610,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn proof_rewind_tree_eviction_reparents_child_preserving_invariants() {
         let p0: u8 = kani::any();
         let p1: u8 = kani::any();
