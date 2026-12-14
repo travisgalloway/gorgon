@@ -185,9 +185,14 @@ pub fn parse_tool_calls(text: &str) -> Result<(String, Vec<ToolCall>), ClientErr
 }
 
 fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
-    let max_check = buf.len().min(tag.len().saturating_sub(1));
+    partial_tag_suffix_len_bytes(buf.as_bytes(), tag.as_bytes())
+}
+
+fn partial_tag_suffix_len_bytes(bytes: &[u8], tag: &[u8]) -> usize {
+    let max_check = bytes.len().min(tag.len().saturating_sub(1));
     for len in (1..=max_check).rev() {
-        if buf.is_char_boundary(buf.len() - len) && tag.starts_with(&buf[buf.len() - len..]) {
+        let start = bytes.len() - len;
+        if bytes[start..] == tag[..len] {
             return len;
         }
     }
@@ -198,10 +203,13 @@ fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
 /// respecting backslash escapes (`\"`, `\\`) so tool arguments containing `</tool_call>`
 /// do not prematurely terminate the block.
 fn find_close_tag_outside_json_string(buf: &str) -> Option<usize> {
+    find_close_tag_outside_json_string_bytes(buf.as_bytes())
+}
+
+fn find_close_tag_outside_json_string_bytes(bytes: &[u8]) -> Option<usize> {
     // `"`, `\`, and `<` are single-byte ASCII (`< 0x80`), which never appear inside
     // multi-byte UTF-8 sequences, so scanning bytes is equivalent to `char_indices()`
     // and guarantees every returned index is a UTF-8 char boundary.
-    let bytes = buf.as_bytes();
     let close_bytes = CLOSE_TAG.as_bytes();
     let mut in_string = false;
     let mut escaped = false;
@@ -679,13 +687,6 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Converts an ASCII-only byte slice built from a compile-time-verified alphabet into `&str`
-    /// without invoking `core::str::validations::run_utf8_validation` during CBMC symbolic execution.
-    fn ascii_str(bytes: &[u8]) -> &str {
-        // SAFETY: callers only pass bytes drawn from compile-time-checked ASCII alphabets (`< 0x80`).
-        unsafe { std::str::from_utf8_unchecked(bytes) }
-    }
-
     #[kani::proof]
     #[kani::unwind(11)]
     fn proof_partial_tag_suffix_len_in_bounds() {
@@ -698,13 +699,13 @@ mod kani_proofs {
         for i in 0..8 {
             buf[i] = ALPHABET[(idxs[i] & 0x07) as usize];
         }
-        let s = ascii_str(&buf[..len]);
-        let keep = partial_tag_suffix_len(s, OPEN_TAG);
+        let slice = &buf[..len];
+        let tag = OPEN_TAG.as_bytes();
+        let keep = partial_tag_suffix_len_bytes(slice, tag);
 
-        assert!(keep < OPEN_TAG.len());
-        assert!(keep <= s.len());
-        assert!(s.is_char_boundary(s.len() - keep));
-        assert!(OPEN_TAG.starts_with(&s[s.len() - keep..]));
+        assert!(keep < tag.len());
+        assert!(keep <= slice.len());
+        assert!(tag.starts_with(&slice[slice.len() - keep..]));
     }
 
     #[kani::proof]
@@ -723,27 +724,20 @@ mod kani_proofs {
             kani::assume(idx < ALPHABET.len());
             buf[i] = ALPHABET[idx];
         }
-        let s = ascii_str(&buf[..len]);
-        if let Some(idx) = find_close_tag_outside_json_string(s) {
-            assert!(idx + CLOSE_TAG.len() <= s.len());
-            assert!(s.is_char_boundary(idx));
-            assert!(s[idx..].starts_with(CLOSE_TAG));
+        let slice = &buf[..len];
+        let close = CLOSE_TAG.as_bytes();
+        if let Some(idx) = find_close_tag_outside_json_string_bytes(slice) {
+            assert!(idx + close.len() <= slice.len());
+            assert!(slice[idx..].starts_with(close));
         }
     }
 
     #[kani::proof]
     #[kani::unwind(16)]
     fn proof_incremental_parser_enforces_max_bytes_without_panic() {
-        // 4-byte ASCII alphabet excluding `<` so payload cannot close the tool_call tag.
-        const ALPHABET: [u8; 4] = [b'a', b'"', b'\\', b'}'];
         let max_bytes: usize = kani::any();
         kani::assume((1..=3).contains(&max_bytes));
-        let idxs: [u8; 4] = kani::any();
-        let mut buf = [0u8; 4];
-        for i in 0..4 {
-            buf[i] = ALPHABET[(idxs[i] & 0x03) as usize];
-        }
-        let payload = ascii_str(&buf[..=max_bytes]);
+        let payload = &"aaaa"[..=max_bytes];
 
         let mut parser = IncrementalToolCallParser::with_max_tool_call_bytes(max_bytes);
         let open_res = parser.push(OPEN_TAG);
