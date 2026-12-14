@@ -31,6 +31,7 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "rtx4090": {
         "name": "rtx4090",
         "gpu": "NVIDIA GeForce RTX 4090",
+        "gpu_count": 1,
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "cuda_version": "12.4.1",
         "disk_gb": 50,
@@ -42,6 +43,7 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "a40": {
         "name": "a40",
         "gpu": "NVIDIA A40",
+        "gpu_count": 1,
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "cuda_version": "12.4.1",
         "disk_gb": 50,
@@ -53,6 +55,7 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "a100-pcie": {
         "name": "a100-pcie",
         "gpu": "NVIDIA A100-PCIE-80GB",
+        "gpu_count": 1,
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "cuda_version": "12.4.1",
         "disk_gb": 100,
@@ -64,6 +67,7 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "a100-sxm4": {
         "name": "a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
+        "gpu_count": 1,
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "cuda_version": "12.4.1",
         "disk_gb": 100,
@@ -75,6 +79,7 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "h100-sxm": {
         "name": "h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 1,
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "cuda_version": "12.4.1",
         "disk_gb": 100,
@@ -82,6 +87,66 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "cloud_type": "SECURE",
         "approx_hourly_cost": 3.89,
         "description": "Hopper architecture tier for FP8 expert GEMM verification (#240)",
+    },
+    "4x-a40": {
+        "name": "4x-a40",
+        "gpu": "NVIDIA A40",
+        "gpu_count": 4,
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "cuda_version": "12.4.1",
+        "disk_gb": 150,
+        "volume_gb": 0,
+        "cloud_type": "COMMUNITY",
+        "approx_hourly_cost": 1.60,
+        "description": "4x A40 budget multi-GPU node (192GB total VRAM) for FSDP2 + EP pretraining (#430)",
+    },
+    "4x-a100-sxm4": {
+        "name": "4x-a100-sxm4",
+        "gpu": "NVIDIA A100-SXM4-80GB",
+        "gpu_count": 4,
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "cuda_version": "12.4.1",
+        "disk_gb": 200,
+        "volume_gb": 0,
+        "cloud_type": "SECURE",
+        "approx_hourly_cost": 9.96,
+        "description": "4x A100-SXM4 NVLink node (320GB VRAM) for 50B-70B MVP pretraining (#430)",
+    },
+    "8x-a100-sxm4": {
+        "name": "8x-a100-sxm4",
+        "gpu": "NVIDIA A100-SXM4-80GB",
+        "gpu_count": 8,
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "cuda_version": "12.4.1",
+        "disk_gb": 400,
+        "volume_gb": 0,
+        "cloud_type": "SECURE",
+        "approx_hourly_cost": 19.92,
+        "description": "8x A100-SXM4 NVLink node (640GB VRAM) for high-throughput MVP pretraining (#430)",
+    },
+    "4x-h100-sxm": {
+        "name": "4x-h100-sxm",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 4,
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "cuda_version": "12.4.1",
+        "disk_gb": 200,
+        "volume_gb": 0,
+        "cloud_type": "SECURE",
+        "approx_hourly_cost": 15.56,
+        "description": "4x H100-SXM NVLink node (320GB HBM3) for fast 50B-70B MVP pretraining (#430)",
+    },
+    "8x-h100-sxm": {
+        "name": "8x-h100-sxm",
+        "gpu": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "cuda_version": "12.4.1",
+        "disk_gb": 400,
+        "volume_gb": 0,
+        "cloud_type": "SECURE",
+        "approx_hourly_cost": 31.12,
+        "description": "8x H100-SXM NVLink node (640GB HBM3) for peak-throughput MVP pretraining (#430)",
     },
 }
 
@@ -149,6 +214,7 @@ class LifecycleTracker:
         pod_id: str,
         name: str = "",
         gpu: str = "",
+        gpu_count: int | None = None,
         cost_per_hr: float = 0.0,
         max_runtime_seconds: float = 0.0,
         max_budget_usd: float = 0.0,
@@ -157,11 +223,17 @@ class LifecycleTracker:
     ) -> dict[str, Any]:
         now = time.time()
         record = self.records.get(pod_id, {})
+        resolved_gpu_count = (
+            int(gpu_count)
+            if (gpu_count is not None and int(gpu_count) >= 1)
+            else int(record.get("gpu_count", 1))
+        )
         record.update(
             {
                 "pod_id": pod_id,
                 "name": name or record.get("name", ""),
                 "gpu": gpu or record.get("gpu", ""),
+                "gpu_count": resolved_gpu_count,
                 "cost_per_hr": cost_per_hr if cost_per_hr > 0 else record.get("cost_per_hr", 0.0),
                 "created_at": record.get("created_at", now),
                 "started_at": record.get("started_at", now),
@@ -491,52 +563,74 @@ class RunPodClient:
         name: str,
         image_name: str,
         gpu_type_id: str,
+        gpu_count: int = 1,
         cloud_type: str = "ALL",
         volume_in_gb: int = 0,
         container_disk_in_gb: int = 50,
         ports: str = "22/tcp",
         env: dict[str, str] | None = None,
+        network_volume_id: str | None = None,
     ) -> dict[str, Any]:
+        if isinstance(gpu_count, bool) or int(gpu_count) < 1:
+            raise ValueError(f"gpu_count must be >= 1, got {gpu_count}")
+        gpu_count = int(gpu_count)
+        clean_network_volume_id = (
+            network_volume_id.strip()
+            if isinstance(network_volume_id, str) and network_volume_id.strip()
+            else None
+        )
+
+        # Normalize env without mutating caller input; ensure NCCL stability for multi-GPU pods.
+        env_dict: dict[str, str] = {}
+        if isinstance(env, dict):
+            env_dict = {str(k): str(v) for k, v in env.items()}
+        elif isinstance(env, list):
+            for item in env:
+                if isinstance(item, dict) and item.get("key") is not None:
+                    env_dict[str(item["key"])] = str(item.get("value", ""))
+        if gpu_count > 1:
+            env_dict.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+
         if self.api_mode == "sdk":
             try:
                 import runpod
 
                 runpod.api_key = self.api_key
-                return runpod.create_pod(
-                    name=name,
-                    image_name=image_name,
-                    gpu_type_id=gpu_type_id,
-                    cloud_type=cloud_type,
-                    volume_in_gb=volume_in_gb,
-                    container_disk_in_gb=container_disk_in_gb,
-                    start_ssh=True,
-                    ports=ports,
-                    env=env or {},
-                )
+                sdk_kwargs: dict[str, Any] = {
+                    "name": name,
+                    "image_name": image_name,
+                    "gpu_type_id": gpu_type_id,
+                    "gpu_count": gpu_count,
+                    "cloud_type": cloud_type,
+                    "volume_in_gb": volume_in_gb,
+                    "container_disk_in_gb": container_disk_in_gb,
+                    "start_ssh": True,
+                    "ports": ports,
+                    "env": env_dict,
+                }
+                if clean_network_volume_id:
+                    sdk_kwargs["network_volume_id"] = clean_network_volume_id
+                return runpod.create_pod(**sdk_kwargs)
             except ImportError:
                 pass
 
         if self.api_mode == "rest":
-            body = {
+            body: dict[str, Any] = {
                 "name": name,
                 "imageName": image_name,
                 "gpuTypeId": gpu_type_id,
+                "gpuCount": gpu_count,
                 "cloudType": cloud_type,
                 "volumeInGb": volume_in_gb,
                 "containerDiskInGb": container_disk_in_gb,
                 "ports": ports,
-                "env": env or {},
+                "env": env_dict,
             }
+            if clean_network_volume_id:
+                body["networkVolumeId"] = clean_network_volume_id
             return self.execute_rest("v1/pods", method="POST", body=body)
 
-        env_list: list[dict[str, str]] = []
-        if isinstance(env, dict):
-            for k, v in env.items():
-                env_list.append({"key": str(k), "value": str(v)})
-        elif isinstance(env, list):
-            for item in env:
-                if isinstance(item, dict):
-                    env_list.append({"key": str(item.get("key", "")), "value": str(item.get("value", ""))})
+        env_list: list[dict[str, str]] = [{"key": k, "value": v} for k, v in env_dict.items()]
 
         mutation = """
         mutation CreatePod($input: PodFindAndDeployOnDemandInput!) {
@@ -548,20 +642,21 @@ class RunPodClient:
             }
         }
         """
-        variables = {
-            "input": {
-                "name": name,
-                "imageName": image_name,
-                "gpuTypeId": gpu_type_id,
-                "gpuCount": 1,
-                "cloudType": cloud_type,
-                "volumeInGb": volume_in_gb,
-                "containerDiskInGb": container_disk_in_gb,
-                "startSsh": True,
-                "ports": ports,
-                "env": env_list,
-            }
+        input_vars: dict[str, Any] = {
+            "name": name,
+            "imageName": image_name,
+            "gpuTypeId": gpu_type_id,
+            "gpuCount": gpu_count,
+            "cloudType": cloud_type,
+            "volumeInGb": volume_in_gb,
+            "containerDiskInGb": container_disk_in_gb,
+            "startSsh": True,
+            "ports": ports,
+            "env": env_list,
         }
+        if clean_network_volume_id:
+            input_vars["networkVolumeId"] = clean_network_volume_id
+        variables = {"input": input_vars}
         res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
 
@@ -709,6 +804,8 @@ def main() -> None:
     p_launch.add_argument("--template", choices=list(POD_TEMPLATES.keys()), help="Hardware template preset")
     p_launch.add_argument("--name", help="Pod name (default from RUNPOD_POD_NAME or 'gorgon-cuda-poc')")
     p_launch.add_argument("--gpu", help="GPU type ID (default from RUNPOD_GPU_TYPE or template)")
+    p_launch.add_argument("--gpu-count", type=int, help="Number of GPUs per pod (default from template or 1)")
+    p_launch.add_argument("--network-volume-id", help="Optional RunPod network volume ID to attach")
     p_launch.add_argument("--image", help="Docker image (default from RUNPOD_IMAGE_NAME or template)")
     p_launch.add_argument("--volume-gb", type=int, help="Volume size in GB (0 = standalone, default 0)")
     p_launch.add_argument("--disk-gb", type=int, help="Container disk in GB (default from template or 50)")
@@ -800,13 +897,14 @@ def main() -> None:
         if args.json:
             print(json.dumps(POD_TEMPLATES, indent=2))
             return
-        print(f"{'Template':<12} {'GPU':<28} {'Disk/Vol':<10} {'CUDA':<8} {'Cost/hr':<9} {'Description'}")
-        print("-" * 105)
+        print(f"{'Template':<14} {'GPUs':<5} {'GPU':<28} {'Disk/Vol':<10} {'CUDA':<8} {'Cost/hr':<9} {'Description'}")
+        print("-" * 114)
         for key, tmpl in POD_TEMPLATES.items():
             disk_str = f"{tmpl['disk_gb']}/{tmpl['volume_gb']}GB"
             cost_str = f"${tmpl['approx_hourly_cost']:.2f}"
+            gpus_str = f"{tmpl.get('gpu_count', 1)}x"
             print(
-                f"{key:<12} {tmpl['gpu']:<28} "
+                f"{key:<14} {gpus_str:<5} {tmpl['gpu']:<28} "
                 f"{disk_str:<10} "
                 f"{tmpl['cuda_version']:<8} "
                 f"{cost_str:<9} "
@@ -924,6 +1022,21 @@ def main() -> None:
 
         name = args.name or env.get("RUNPOD_POD_NAME") or env.get("RUNPOD_DEFAULT_NAME") or "gorgon-cuda-poc"
         gpu = args.gpu or env.get("RUNPOD_GPU_TYPE") or tmpl.get("gpu") or "NVIDIA GeForce RTX 4090"
+        gpu_count = (
+            args.gpu_count
+            if args.gpu_count is not None
+            else int(env.get("RUNPOD_GPU_COUNT") or tmpl.get("gpu_count", 1))
+        )
+        if gpu_count < 1:
+            ap.error(f"--gpu-count must be >= 1, got {gpu_count}")
+        network_volume_id = args.network_volume_id or env.get("RUNPOD_NETWORK_VOLUME_ID") or None
+        tmpl_gpu_count = int(tmpl.get("gpu_count", 1)) if tmpl else 1
+        tmpl_cost = float(tmpl.get("approx_hourly_cost", 0.44)) if tmpl else 0.44
+        estimated_hourly_rate = (
+            tmpl_cost
+            if gpu_count == tmpl_gpu_count
+            else round((tmpl_cost / max(1, tmpl_gpu_count)) * gpu_count, 4)
+        )
         image = (
             args.image
             or env.get("RUNPOD_IMAGE_NAME")
@@ -967,13 +1080,14 @@ def main() -> None:
             rate = float(
                 pod.get("costPerHr")
                 or (pod.get("machine") or {}).get("costPerHr")
-                or tmpl.get("approx_hourly_cost", 0.44)
+                or estimated_hourly_rate
             )
             if tracker.get_pod(pod_id) is None:
                 tracker.track_pod(
                     pod_id=pod_id,
                     name=name,
                     gpu=gpu,
+                    gpu_count=gpu_count,
                     cost_per_hr=rate,
                     max_runtime_seconds=max_runtime_hours * 3600.0,
                     max_budget_usd=max_budget,
@@ -995,27 +1109,35 @@ def main() -> None:
                 "AWS_DEFAULT_REGION": "auto",
                 "R2_BUCKET": env.get("R2_BUCKET", "gorgon-training"),
             }
+            if gpu_count > 1:
+                pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
 
-            print(f"Launching pod '{name}' with GPU '{gpu}' (template: {tmpl_key or 'custom'})...")
+            print(
+                f"Launching pod '{name}' with {gpu_count}x GPU '{gpu}' "
+                f"(template: {tmpl_key or 'custom'})..."
+            )
             pod = client.create_pod(
                 name=name,
                 image_name=image,
                 gpu_type_id=gpu,
+                gpu_count=gpu_count,
                 cloud_type=cloud_type,
                 volume_in_gb=volume_gb,
                 container_disk_in_gb=disk_gb,
                 ports="22/tcp",
                 env=pod_env,
+                network_volume_id=network_volume_id,
             )
             pod_id = pod.get("id")
             if not pod_id:
                 sys.exit(f"Failed to create pod: {pod}")
 
-            rate = float(pod.get("costPerHr") or tmpl.get("approx_hourly_cost", 0.44))
+            rate = float(pod.get("costPerHr") or estimated_hourly_rate)
             tracker.track_pod(
                 pod_id=pod_id,
                 name=name,
                 gpu=gpu,
+                gpu_count=gpu_count,
                 cost_per_hr=rate,
                 max_runtime_seconds=max_runtime_hours * 3600.0,
                 max_budget_usd=max_budget,

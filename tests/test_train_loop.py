@@ -464,3 +464,124 @@ def _itertools_take(it, n):
         if len(out) == n:
             break
     return out
+
+
+def test_dp_size_scales_global_tokens_per_step_and_tokens():
+    """#430: dp_size scales tokens_per_step, cumulative tokens, and tokens_per_sec globally."""
+    loader = FakeLoader(n_batches=100, batch_size=2, seq_len=16)
+    cfg = TrainConfig(
+        total_steps=3,
+        grad_accum=2,
+        dp_size=4,
+        warmup_steps=0,
+        log_every=1,
+        eval_every=100,
+        ckpt_every=100,
+    )
+    logs = []
+    res = train(None, loader, cfg, lambda m, mb, lr: {"loss": 1.5, "grad_norm": 0.4}, logger=logs.append)
+
+    assert [p["tokens_per_step"] for p in logs] == [256, 256, 256]
+    assert [p["tokens"] for p in logs] == [256, 512, 768]
+    assert all(p["tokens_per_sec"] > 0.0 for p in logs)
+    assert res["tokens_seen"] == 768
+
+
+def test_byte_aware_loader_emits_exact_train_bpb_and_logger_echo(tmp_path, capsys):
+    """#430: byte-aware loader emits exact train_bpb and JsonlLogger echoes throughput/BPB/LFB."""
+    import math
+    from src.train.logging import JsonlLogger
+
+    loader = FakeLoader(n_batches=100, batch_size=2, seq_len=8)
+    loader.n_bytes = 4000
+    loader.n_tokens = 1000  # 4.0 bytes/token
+
+    metrics_file = tmp_path / "metrics.jsonl"
+    jlog = JsonlLogger(str(metrics_file), echo=True)
+    captured_payloads = []
+
+    def dual_log(payload):
+        captured_payloads.append(payload)
+        jlog(payload)
+
+    cfg = TrainConfig(
+        total_steps=2,
+        grad_accum=1,
+        warmup_steps=0,
+        log_every=1,
+        eval_every=1,
+        ckpt_every=100,
+    )
+    train(
+        None,
+        loader,
+        cfg,
+        lambda m, mb, lr: {"loss": 2.0, "grad_norm": 0.5, "moe_max_vio": 0.08},
+        val_eval=lambda m: {"val_loss": 1.8, "val_bpb": 0.65},
+        logger=dual_log,
+    )
+    jlog.close()
+
+    expected_bpb = 2.0 / (math.log(2.0) * 4.0)
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0]["train_bpb"] == pytest.approx(expected_bpb)
+
+    out = capsys.readouterr().out
+    assert "tokens_per_sec=" in out
+    assert "train_bpb=" in out
+    assert "val_bpb=" in out
+    assert "moe_max_vio=" in out
+
+
+def test_dp_size_scales_resume_and_curriculum_stage_events(tmp_path):
+    """#430: dp_size scales tokens_seen on resume and stage-event tokens_per_step."""
+    curriculum, factory = _two_stage_setup(tmp_path, steps_a=3, steps_b=3, grad_accum=2)
+    cfg = TrainConfig(
+        total_steps=curriculum.total_steps,
+        grad_accum=2,
+        dp_size=4,
+        warmup_steps=0,
+        log_every=1,
+        eval_every=100,
+        ckpt_every=100,
+    )
+    logs = []
+    res = train(
+        None,
+        None,
+        cfg,
+        lambda m, mb, lr: {"loss": 1.2},
+        logger=logs.append,
+        curriculum=curriculum,
+        loader_factory=factory,
+        start_step=3,
+    )
+    # Prior 3 steps * (8*4*2) * dp_size(4) = 768; remaining 3 steps * (16*2*2) * 4 = 768 -> 1536
+    assert res["tokens_seen"] == 1536
+    stage_events = [p for p in logs if p.get("event") == "stage"]
+    assert len(stage_events) == 1
+    assert stage_events[0]["tokens_per_step"] == 16 * 2 * 2 * 4
+
+
+@pytest.mark.parametrize(
+    ("n_bytes", "n_tokens", "loss"),
+    [
+        (0, 1000, 1.5),
+        (4000, 0, 1.5),
+        (float("inf"), 1000, 1.5),
+        (4000, 1000, float("nan")),
+        (4000, 1000, float("inf")),
+        (4000, 1000, None),
+    ],
+)
+def test_train_bpb_omitted_on_invalid_byte_token_or_non_finite_loss(n_bytes, n_tokens, loss):
+    """#430: train_bpb is cleanly omitted when n_bytes/n_tokens <= 0 or non-finite or loss is non-finite/None."""
+    loader = FakeLoader(n_batches=20, batch_size=2, seq_len=8)
+    loader.n_bytes = n_bytes
+    loader.n_tokens = n_tokens
+
+    cfg = TrainConfig(total_steps=1, grad_accum=1, warmup_steps=0, log_every=1, eval_every=100, ckpt_every=100)
+    logs = []
+    train(None, loader, cfg, lambda m, mb, lr: {"loss": loss}, logger=logs.append)
+    assert len(logs) == 1
+    assert "train_bpb" not in logs[0]

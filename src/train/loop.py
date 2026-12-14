@@ -16,6 +16,7 @@ Required "robust run" features (wired on the Mac):
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from itertools import islice
@@ -40,6 +41,7 @@ class TrainConfig:
     ckpt_every: int = 100
     out_dir: str = "runs/toy"
     seed: int = 0
+    dp_size: int = 1  # #430: data-parallel replica count for global cluster token/sec accounting
     lr_schedule: str = "cosine"
     decay_frac: float = 0.2
     decay_shape: str = "sqrt"  # #432: "sqrt" (WSD default) or "cosine"
@@ -159,8 +161,9 @@ def train(
     else:
         stream.seek_step(start_step)
 
-    tokens_seen = curriculum.tokens_before(start_step)
-    total_tokens = curriculum.tokens_before(cfg.total_steps)
+    dp_scale = max(1, int(cfg.dp_size))
+    tokens_seen = curriculum.tokens_before(start_step) * dp_scale
+    total_tokens = curriculum.tokens_before(cfg.total_steps) * dp_scale
     t0 = time.perf_counter()
     tokens_since_log = 0
     last_stage = None
@@ -177,7 +180,7 @@ def train(
             # extra payload would be noise in every existing pretrain/SFT/DPO log.
             log({"event": "stage", "step": step, "stage": stage.index,
                  "seq_len": stage.seq_len, "batch_size": stage.batch_size,
-                 "tokens_per_step": stage.tokens_per_step(cfg.grad_accum)})
+                 "tokens_per_step": stage.tokens_per_step(cfg.grad_accum) * dp_scale})
         last_stage = stage.index
 
         if balancer is not None:
@@ -198,7 +201,7 @@ def train(
             break
         lr = schedule.lr_at(step)
         metrics = train_step(model, micro, lr)            # backend: fwd+bwd+opt
-        tokens_per_step = stage.tokens_per_step(cfg.grad_accum)
+        tokens_per_step = stage.tokens_per_step(cfg.grad_accum) * dp_scale
         tokens_since_log += tokens_per_step
         tokens_seen += tokens_per_step
 
@@ -210,6 +213,30 @@ def train(
                        "seq_len": stage.seq_len, "batch_size": stage.batch_size,
                        "stage": stage.index, "tokens_per_step": tokens_per_step,
                        "tokens": tokens_seen}
+            active_loader = stream._loaders.get(stage.index, train_loader)
+            ldr_bytes = getattr(active_loader, "n_bytes", None)
+            ldr_tokens = getattr(active_loader, "n_tokens", None)
+            raw_loss = metrics.get("loss")
+            if (
+                isinstance(ldr_bytes, (int, float))
+                and not isinstance(ldr_bytes, bool)
+                and isinstance(ldr_tokens, (int, float))
+                and not isinstance(ldr_tokens, bool)
+                and isinstance(raw_loss, (int, float))
+                and not isinstance(raw_loss, bool)
+            ):
+                b_val = float(ldr_bytes)
+                t_val = float(ldr_tokens)
+                loss_val = float(raw_loss)
+                if (
+                    math.isfinite(b_val)
+                    and math.isfinite(t_val)
+                    and b_val > 0.0
+                    and t_val > 0.0
+                    and math.isfinite(loss_val)
+                ):
+                    bpt = b_val / t_val
+                    payload["train_bpb"] = loss_val / (math.log(2.0) * bpt)
             if hasattr(schedule, "phase_at"):
                 payload["phase"] = schedule.phase_at(step)
             if cfg.decay_replay_ratio > 0 and replay_loader_factory is not None:
