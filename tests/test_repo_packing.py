@@ -9,6 +9,7 @@ Verifies:
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 import pytest
@@ -16,26 +17,27 @@ import pytest
 from src.data.shard import open_shard, read_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = REPO_ROOT / "swift" / "Fixtures" / "parity-corpus.jsonl"
+FIXTURE = REPO_ROOT / "harness" / "crates" / "monica-tok" / "fixtures" / "parity-corpus.jsonl"
 
 
 def _find_monica_tokenize() -> Path | None:
     env = os.environ.get("MONICA_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    swift_dir = REPO_ROOT / "swift"
+    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
     for mode in ("release", "debug"):
-        cand = swift_dir / ".build" / mode / "monica-tokenize"
+        cand = REPO_ROOT / "harness" / "target" / mode / exe
         if cand.exists():
             return cand
-    return None
+    found = shutil.which("monica-tokenize")
+    return Path(found) if found else None
 
 
 @pytest.fixture(scope="module")
 def monica_tokenize() -> Path:
     binary = _find_monica_tokenize()
     if binary is None:
-        pytest.skip("monica-tokenize not built (cd swift && swift build)")
+        pytest.skip("monica-tokenize not built (cd harness && cargo build -p monica-tok)")
     return binary
 
 

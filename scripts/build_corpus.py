@@ -26,6 +26,7 @@ import glob
 import gzip
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -37,23 +38,20 @@ sys.path.insert(0, str(REPO_ROOT))
 
 
 def find_monica_tokenize(explicit: str | Path | None = None) -> Path | None:
-    """Locate the monica-tokenize binary across known build directories."""
+    """Locate the Rust `monica-tokenize` binary across known build directories and PATH."""
     if explicit:
         p = Path(explicit)
         return p if p.exists() else None
     env = os.environ.get("MONICA_TOKENIZE")
     if env and Path(env).exists():
         return Path(env)
-    for root in (REPO_ROOT, Path("/Users/travisgalloway/github/monica")):
-        swift_dir = root / "swift"
-        for mode in ("release", "debug"):
-            for cand in (
-                swift_dir / ".build" / mode / "monica-tokenize",
-                swift_dir / ".build" / "arm64-apple-macosx" / mode / "monica-tokenize",
-            ):
-                if cand.exists():
-                    return cand
-    return None
+    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
+    for mode in ("release", "debug"):
+        cand = REPO_ROOT / "harness" / "target" / mode / exe
+        if cand.exists():
+            return cand
+    found = shutil.which("monica-tokenize")
+    return Path(found) if found else None
 
 
 def find_default_tokenizer(explicit: str | Path | None = None) -> Path | None:

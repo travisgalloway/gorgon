@@ -11,7 +11,7 @@ bytes/token table (overall + per language) + the sanity checks.
 
 **Why one train and truncate.** `Trainer.train` is greedy with no lookahead, so a k-vocab
 run's merge list is exactly the first k-262 merges of any larger run (262 = 6 specials + 256
-base bytes) — verified empirically on a 2.46 MB corpus and now guarded by `monica-selfcheck`.
+base bytes) — verified empirically on a 2.46 MB corpus and guarded by `monica-tok` unit tests.
 Training once is ~2.5x cheaper than three independent runs on the dominant cost.
 `--no-truncate` trains each size independently and is kept as the audit path.
 
@@ -46,15 +46,22 @@ def log(msg: str) -> None:
 
 
 def resolve_tokenize_bin(explicit: str | None) -> Path:
-    """The **release** binary — every timing this sweep is budgeted against was measured with
-    it, and the debug build is several times slower. Built on demand if absent."""
+    """The **release** Rust `monica-tokenize` binary — built on demand if absent."""
     if explicit:
         return Path(explicit)
-    swift_dir = REPO_ROOT / "swift"
-    binary = swift_dir / ".build" / "release" / "monica-tokenize"
+    env = os.environ.get("MONICA_TOKENIZE")
+    if env and Path(env).exists():
+        return Path(env)
+    exe = "monica-tokenize.exe" if os.name == "nt" else "monica-tokenize"
+    harness_dir = REPO_ROOT / "harness"
+    binary = harness_dir / "target" / "release" / exe
     if not binary.exists():
         log("building monica-tokenize (release)...")
-        subprocess.run(["swift", "build", "-c", "release"], cwd=swift_dir, check=True)
+        subprocess.run(
+            ["cargo", "build", "--release", "-p", "monica-tok", "--bin", "monica-tokenize"],
+            cwd=harness_dir,
+            check=True,
+        )
     if not binary.exists():
         raise SystemExit(f"monica-tokenize not found at {binary}")
     return binary

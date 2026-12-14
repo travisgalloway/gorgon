@@ -1,18 +1,17 @@
 // monica-generate — native completion/chat CLI over the Swift/MLX engine (#167).
 //
 // Mirrors `scripts/generate.py`'s flag surface so the two are directly comparable. Wires:
-// `swift/MonicaTokenizer` (encode/decode) -> `Generator.generate` (the port of
+// Rust `monica-tokenize` (encode/decode) -> `Generator.generate` (the port of
 // `src/serve/generate.py`) -> `Sampler` (the port of `src/serve/sampling.py`), streaming
 // tokens to stdout.
 //
 //   monica-generate --weights <w.safetensors> --prompt "..." [--temperature 0.8] [...]
 //   monica-generate --weights <w.safetensors> --prompt-ids 1,2,3   # tokenizer-free debug path
 //   monica-generate --weights <w.safetensors> --tokenizer <t.json> --chat
-//   monica-generate --self-test [--tokenizer <t.json>]
+//   monica-generate --self-test [--tokenizer <t.json>] [--tokenizer-bin <monica-tokenize>]
 //
-// Style follows `monica-parity`/`monica-selfcheck`: hand-rolled arg parsing (no
-// swift-argument-parser dependency — see Package.swift's header comment on why the tokenizer
-// edge is executable-only), a `failures` array for --self-test, `exit(1)` on failure.
+// Style follows `monica-parity`: hand-rolled arg parsing (no swift-argument-parser
+// dependency), a `failures` array for --self-test, `exit(1)` on failure.
 //
 // `MONICA_ENGINE_CPU=1` (honored exactly like `monica-parity`) is mandatory on a Command-
 // Line-Tools-only Mac: mlx-swift's Metal path needs a compiled `default.metallib`, which
@@ -21,7 +20,121 @@
 import Foundation
 import MLX
 import MonicaEngine
-import MonicaTokenizer
+
+// MARK: - external Rust tokenizer bridge (#468)
+
+enum ExternalTokenizerError: Error, CustomStringConvertible {
+    case invalidFormat(String)
+    case processFailed(String)
+
+    var description: String {
+        switch self {
+        case .invalidFormat(let m): return "invalid tokenizer format: \(m)"
+        case .processFailed(let m): return "monica-tokenize failed: \(m)"
+        }
+    }
+}
+
+struct TokenizerFormatHeader: Decodable {
+    let version: Int
+    let digit_group: Int
+    let special_tokens: [String]
+    let merges: [[Int]]
+}
+
+final class ExternalTokenizer {
+    let tokenizerPath: String
+    let binaryPath: String?
+    let vocabSize: Int
+    let eosTokenId: Int = 0
+
+    init(contentsOf url: URL, binaryPath explicitBin: String? = nil) throws {
+        let data = try Data(contentsOf: url)
+        let header = try JSONDecoder().decode(TokenizerFormatHeader.self, from: data)
+        guard header.version == 1 else {
+            throw ExternalTokenizerError.invalidFormat("unsupported version \(header.version)")
+        }
+        guard header.digit_group > 0 else {
+            throw ExternalTokenizerError.invalidFormat("digit_group must be positive, got \(header.digit_group)")
+        }
+        guard header.special_tokens.first == "<|endoftext|>" else {
+            throw ExternalTokenizerError.invalidFormat("special_tokens[0] must be \"<|endoftext|>\"")
+        }
+        self.tokenizerPath = url.path
+        self.vocabSize = header.special_tokens.count + 256 + header.merges.count
+        self.binaryPath = try ExternalTokenizer.resolveBinary(explicit: explicitBin)
+    }
+
+    static func resolveBinary(explicit: String?) throws -> String? {
+        let fm = FileManager.default
+        if let e = explicit, !e.isEmpty {
+            guard fm.isExecutableFile(atPath: e) else {
+                throw ExternalTokenizerError.processFailed("explicit --tokenizer-bin is not executable: \(e)")
+            }
+            return e
+        }
+        if let env = ProcessInfo.processInfo.environment["MONICA_TOKENIZE"],
+           !env.isEmpty, fm.isExecutableFile(atPath: env) {
+            return env
+        }
+        let candidates = [
+            "harness/target/release/monica-tokenize",
+            "harness/target/debug/monica-tokenize",
+            "../../harness/target/release/monica-tokenize",
+            "../../harness/target/debug/monica-tokenize",
+        ]
+        for c in candidates where fm.isExecutableFile(atPath: c) { return c }
+        return nil
+    }
+
+    private func runTool(args: [String], stdin: String) throws -> String {
+        let proc = Process()
+        if let bin = binaryPath {
+            proc.executableURL = URL(fileURLWithPath: bin)
+            proc.arguments = args
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            proc.arguments = ["monica-tokenize"] + args
+        }
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        inPipe.fileHandleForWriting.write(Data(stdin.utf8))
+        try inPipe.fileHandleForWriting.close()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ExternalTokenizerError.processFailed("exit \(proc.terminationStatus): \(errText)")
+        }
+        return String(decoding: outData, as: UTF8.self)
+    }
+
+    func encode(_ text: String) -> [Int] {
+        do {
+            let out = try runTool(args: ["encode", "--tokenizer", tokenizerPath, "--json"], stdin: text)
+            let ids = try JSONDecoder().decode([Int].self, from: Data(out.utf8))
+            return ids
+        } catch {
+            fail("encode failed: \(error)")
+        }
+    }
+
+    func decode(_ ids: [Int]) -> String {
+        if ids.isEmpty { return "" }
+        let input = ids.map(String.init).joined(separator: " ")
+        do {
+            return try runTool(args: ["decode", "--tokenizer", tokenizerPath], stdin: input)
+        } catch {
+            fail("decode failed: \(error)")
+        }
+    }
+}
 
 // MARK: - arg parsing (hand-rolled; mirrors monica-tokenize's parseFlags)
 
@@ -107,7 +220,7 @@ func render(_ turns: [ChatTurn]) -> String {
 
 // MARK: - self-test (no weights needed; --self-test)
 
-func runSelfTest(tokenizerPath: String?) -> Never {
+func runSelfTest(tokenizerPath: String?, tokenizerBin: String?) -> Never {
     var failures: [String] = []
     func check(_ cond: Bool, _ msg: String) { if !cond { failures.append(msg) } }
     func eq<T: Equatable>(_ a: T, _ b: T, _ msg: String) {
@@ -245,7 +358,7 @@ func runSelfTest(tokenizerPath: String?) -> Never {
     // --- optional tokenizer round-trip ---
     if let path = tokenizerPath {
         do {
-            let tok = try Tokenizer(contentsOf: URL(fileURLWithPath: path))
+            let tok = try ExternalTokenizer(contentsOf: URL(fileURLWithPath: path), binaryPath: tokenizerBin)
             for s in ["function add(a, b) { return a + b; }", "", "hello world"] {
                 eq(tok.decode(tok.encode(s)), s, "tokenizer round-trip: '\(s)'")
             }
@@ -294,7 +407,7 @@ func runBenchPrefill(model: MonicaModel, promptLen: Int, iterations: Int) {
 /// only the new suffix), because a byte-level BPE id can be a partial UTF-8 sequence and
 /// per-token decoding would emit replacement characters mid-multibyte. A real improvement
 /// over `scripts/generate.py`'s per-token `tok.decode([t])`.
-func streamCompletion(model: MonicaModel, tok: Tokenizer?, promptIds: [Int], sampler: Sampler,
+func streamCompletion(model: MonicaModel, tok: ExternalTokenizer?, promptIds: [Int], sampler: Sampler,
                       maxNewTokens: Int, eosId: Int?, usePrefill: Bool = true,
                       allowedIdsFor: (([Int]) -> [Int]?)? = nil) throws {
     var generatedIds: [Int] = []
@@ -323,7 +436,7 @@ func streamCompletion(model: MonicaModel, tok: Tokenizer?, promptIds: [Int], sam
 /// exist, so streaming would leak it to stdout before it could be truncated) — same trade
 /// `scripts/generate.py` documents. The M12 code model has no instruction SFT yet, so this is
 /// a shell mirroring the Python CLI's shape, not a claim about the model's actual format.
-func runChat(model: MonicaModel, tok: Tokenizer, sampler: Sampler, maxNewTokens: Int,
+func runChat(model: MonicaModel, tok: ExternalTokenizer, sampler: Sampler, maxNewTokens: Int,
             eosId: Int?, usePrefill: Bool = true) {
     print("chat mode — type a message (Ctrl-D to exit).", to: &standardError)
     var history: [ChatTurn] = []
@@ -434,10 +547,10 @@ func runMain(_ flags: [String: String]) {
     // and the AC1 A/B reference); default is the new one-shot parallel-scan prefill.
     let usePrefill = flags["no-prefill"] == nil
 
-    var tokenizer: Tokenizer? = nil
+    var tokenizer: ExternalTokenizer? = nil
     if let tp = flags["tokenizer"] {
         do {
-            let t = try Tokenizer(contentsOf: URL(fileURLWithPath: tp))
+            let t = try ExternalTokenizer(contentsOf: URL(fileURLWithPath: tp), binaryPath: flags["tokenizer-bin"])
             if t.vocabSize > model.config.vocabSize {
                 fail("tokenizer vocab \(t.vocabSize) exceeds model vocab \(model.config.vocabSize) "
                     + "(\(weightsPath)) — use a tokenizer trained for this checkpoint")
@@ -495,7 +608,7 @@ let argv = Array(CommandLine.arguments.dropFirst())
 let flags = parseFlags(argv)
 
 if flags["self-test"] != nil {
-    runSelfTest(tokenizerPath: flags["tokenizer"])
+    runSelfTest(tokenizerPath: flags["tokenizer"], tokenizerBin: flags["tokenizer-bin"])
 }
 
 // `MONICA_ENGINE_CPU=1` runs generation on the MLX CPU device — mandatory on a Command-Line-

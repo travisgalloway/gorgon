@@ -454,8 +454,8 @@ def make_swift_encoder(tokenizer_json, binary: str = "monica-tokenize"):
         except FileNotFoundError as e:
             raise FileNotFoundError(
                 f"{binary!r} not found on PATH — build it with "
-                "`swift build -c release --package-path swift` and add "
-                "`swift/.build/release` to PATH, or use the byte encoder for offline "
+                "`cargo build --release --manifest-path harness/Cargo.toml -p monica-tok --bin monica-tokenize` "
+                "and add `harness/target/release` to PATH, or use the byte encoder for offline "
                 "fixture runs") from e
         return list(json.loads(proc.stdout))
 

@@ -72,10 +72,15 @@ tasks:
     cmds:
       - '{{.PYTHON}} scripts/generate.py --backend {{.BACKEND}} --config {{.POC_CONFIG}} --weights {{.POC_OUT}}/weights.q4.safetensors --prompt "{{.PROMPT}}" --byte-fallback --max-new-tokens {{.MAX_TOKENS}}'
 
-  build-swift:
-    desc: 'Build native Swift tokenizer and engine tools'
+  build-tokenizer:
+    desc: 'Build cross-platform Rust monica-tokenize binary'
     cmds:
-      - 'cd swift && swift build -c release --build-system native'
+      - 'cd harness && cargo build --release -p monica-tok --bin monica-tokenize'
+
+  build-swift:
+    desc: 'Build Apple-only Swift/MLX inference engine tools (swift/engine)'
+    cmds:
+      - 'cd swift/engine && swift build -c release'
 
   eval-ar:
     desc: 'Run AR harness ablation across 4 cells on TypeScript error injection eval set'

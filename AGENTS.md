@@ -1,8 +1,8 @@
 # AGENTS.md
 
 **Gorgon** is a from-scratch **SSM / Transformer Mixture-of-Experts (MoE) hybrid** code model
-(Python training/RLVR behind one hardware seam supporting CUDA and MLX) paired with a planned
-cross-platform **Rust agent harness** (`harness/` — Linux, Windows, macOS).
+(Python training/RLVR behind one hardware seam supporting CUDA and MLX) paired with a
+cross-platform **Rust agent harness & BPE tokenizer** (`harness/` — Linux, Windows, macOS).
 
 ## Commands
 
@@ -13,6 +13,7 @@ cross-platform **Rust agent harness** (`harness/` — Linux, Windows, macOS).
 - **Cross-backend parity (requires both backends):** `MONICA_REQUIRE_BOTH_BACKENDS=1 .venv/bin/python -m pytest tests/test_backend_parity.py`
 - **M4 smoke gate (resume exactness + eval):** `.venv/bin/python scripts/smoke_test.py --data data/split`
 - **Full test suite (run before finishing):** `.venv/bin/python -m pytest -q -rs`
+- **Rust harness & tokenizer gates:** `(cd harness && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace)`
 
 ## Hard Boundaries
 

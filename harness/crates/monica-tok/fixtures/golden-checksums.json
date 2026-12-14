@@ -1,0 +1,31 @@
+{
+  "corpus": "parity-corpus.jsonl",
+  "fim_rate": "0.5",
+  "fim_seed": 1234,
+  "packs": {
+    "joint": {
+      "manifest.json": "2d2fcc06936800e35745c31fee11aa52570261959a3e39be7ad70f4bae3e8a11",
+      "part-00000.bin": "51bce290f3fd89632a7208b8be6794e2252a137f196a8110f409f9aa6454ff0e",
+      "part-00000.bounds": "e3d7ccfb811d03777629c0f290f7807e3e10971efdfda14e86ab8e75d2cdca26"
+    },
+    "off": {
+      "manifest.json": "2029809c1a8177be57ccb1ab33267f01361ab167af674e89c2b06afe7b7caedf",
+      "part-00000.bin": "ec642776378f24652a24d28e83781df5e9bcd7289660bb8ca35de76649c1dfba",
+      "part-00000.bounds": "a3c1b363ec333aa32ec551b3d85473e8b4c349d6940984b07e24b9559f012414"
+    },
+    "psm": {
+      "manifest.json": "2d2fcc06936800e35745c31fee11aa52570261959a3e39be7ad70f4bae3e8a11",
+      "part-00000.bin": "e3551168a8eced956b5d587e3b6177fe55afceafb85d947685d42888d704b89b",
+      "part-00000.bounds": "e3d7ccfb811d03777629c0f290f7807e3e10971efdfda14e86ab8e75d2cdca26"
+    },
+    "spm": {
+      "manifest.json": "2d2fcc06936800e35745c31fee11aa52570261959a3e39be7ad70f4bae3e8a11",
+      "part-00000.bin": "57b9bbd14c2b19a1f022a3e3599d947d6664a5f6071ae75bef0951c6dab0f2ab",
+      "part-00000.bounds": "e3d7ccfb811d03777629c0f290f7807e3e10971efdfda14e86ab8e75d2cdca26"
+    }
+  },
+  "seq_len": 64,
+  "shard_size_mb": 1,
+  "tokenizer_json_sha256": "d6d78af54c293aa78f00c5f594caf6c14dbb1d3b4e86192c3782d32d55e976b0",
+  "vocab_size": 2000
+}

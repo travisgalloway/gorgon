@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def monica_tokenize():
     tok = find_monica_tokenize()
     if tok is None:
-        pytest.skip("monica-tokenize binary not found (cd swift && swift build)")
+        pytest.skip("monica-tokenize binary not found (cd harness && cargo build -p monica-tok)")
     return tok
 
 
