@@ -34,6 +34,10 @@ def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, default=Path("config/poc.yaml"))
+    ap.add_argument("--seq-len", type=int, default=None,
+                    help="override model config seq_len (e.g. 32768 for long-context DPO)")
+    ap.add_argument("--rope-base", type=float, default=None,
+                    help="override model config rope_base (e.g. 1000000.0 for long-context DPO)")
     ap.add_argument("--data", type=Path, required=True,
                     help="dir with train.jsonl / val.jsonl (from src.data.dpo_data)")
     ap.add_argument("--out", type=Path, default=Path("runs/dpo"))
@@ -74,9 +78,14 @@ def main() -> None:
     from src.train.logging import JsonlLogger
     from src.train.checkpoint import CheckpointStore, check_weight_keys, load_weights_dict
     from src.train.dpo_math import evaluate_dpo
+    from src.train.mvp_dpo import apply_dpo_config_overrides
 
+    cfg = apply_dpo_config_overrides(
+        load_config(str(args.config)),
+        seq_len=args.seq_len,
+        rope_base=args.rope_base,
+    )
     backend = get_backend(args.backend)
-    cfg = load_config(str(args.config))
 
     train_loader = DPOLoader(args.data / "train.jsonl", cfg.seq_len, args.batch_size,
                              shuffle=True, seed=args.seed, vocab_size=cfg.vocab_size)
