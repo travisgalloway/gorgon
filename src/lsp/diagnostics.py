@@ -124,6 +124,29 @@ MODULE_RESOLUTION_CODES = frozenset({
     "TS2792",   # cannot find module — did you mean to set moduleResolution?
 })
 
+# Canonical TypeScript RLVR diagnostic taxonomy (#425).
+# Kept distinct from MODULE_RESOLUTION_CODES so #201/#230 callers remain unchanged
+# while RLVR runs with `--no-lsp-ignore-module-resolution` can weight hallucinated
+# imports and unresolved symbols explicitly. TS6133 (unused local) is intentionally
+# excluded from HALLUCINATED_IMPORT_CODES.
+HALLUCINATED_IMPORT_CODES = frozenset({
+    "TS2307",   # cannot find module '...' or its corresponding type declarations
+    "TS2305",   # module '...' has no exported member '...'
+    "TS2614",   # module '...' has no exported member (default vs named import mismatch)
+    "TS2792",   # cannot find module (moduleResolution)
+    "TS2306",   # file is not a module
+})
+
+SYMBOL_RESOLUTION_CODES = frozenset({
+    "TS2304",   # cannot find name '...'
+    "TS2552",   # cannot find name '...'. Did you mean '...'?
+    "TS2339",   # property '...' does not exist on type '...'
+    "TS2503",   # cannot find namespace '...'
+    "TS2551",   # property '...' does not exist on type '...'. Did you mean '...'?
+    "TS2693",   # '...' only refers to a type, but is being used as a value here
+    "TS2749",   # '...' refers to a value, but is being used as a type here
+})
+
 
 def drop_codes(diagnose: Callable[[str], List["Diagnostic"]],
                codes) -> Callable[[str], List["Diagnostic"]]:
@@ -257,6 +280,69 @@ def parse_tsc_output(output: str, source: str) -> List[Diagnostic]:
 def is_incomplete(code: str) -> bool:
     """True for the TS1xxx family (syntax-incompleteness codes)."""
     return bool(_TS1XXX_RE.match(code))
+
+
+def _normalize_ts_code(code: object, source: object = "ts") -> Optional[str]:
+    """Normalize a TypeScript diagnostic code (`'TS1005'`, `'ts1005'`, `1005`, `'1005'`)
+    to canonical `'TS<digits>'`, returning `None` for non-TS sources or non-numeric codes."""
+    if source is not None:
+        src = str(source).strip().lower()
+        if src and src not in ("ts", "typescript", "tsc"):
+            return None
+    if code is None or isinstance(code, bool):
+        return None
+    if isinstance(code, int):
+        return f"TS{code}" if code >= 0 else None
+    raw = str(code).strip().upper()
+    if not raw:
+        return None
+    if raw.startswith("TS") and raw[2:].isdigit():
+        return raw
+    if raw.isdigit():
+        return f"TS{raw}"
+    return None
+
+
+def _is_error_severity(severity: object) -> bool:
+    """True when LSP severity represents an error (`1` or `'error'`), False for warnings/info/hints."""
+    if isinstance(severity, bool):
+        return False
+    if isinstance(severity, int):
+        return severity == 1
+    if isinstance(severity, str):
+        return severity.strip().lower() in ("error", "1")
+    return False
+
+
+def is_syntax_diagnostic(d: Diagnostic) -> bool:
+    """True when `d` is a TypeScript TS1xxx syntax error diagnostic (#425)."""
+    if not _is_error_severity(d.severity):
+        return False
+    norm = _normalize_ts_code(d.code, d.source)
+    return bool(norm and _TS1XXX_RE.match(norm))
+
+
+def classify_ts_diagnostic(d: Diagnostic) -> str:
+    """Classify a TypeScript `Diagnostic` into a canonical RLVR category (#425).
+
+    Returns one of:
+      - `"syntax"`: TS1xxx syntax errors
+      - `"hallucinated_import"`: unresolved module / missing export (`HALLUCINATED_IMPORT_CODES`)
+      - `"symbol_resolution"`: undefined identifier / property / namespace (`SYMBOL_RESOLUTION_CODES`)
+      - `"type_or_other"`: general type mismatches, warnings/info/hints, non-TS diagnostics, and other codes
+    """
+    if not _is_error_severity(d.severity):
+        return "type_or_other"
+    norm = _normalize_ts_code(d.code, d.source)
+    if norm is None:
+        return "type_or_other"
+    if _TS1XXX_RE.match(norm):
+        return "syntax"
+    if norm in HALLUCINATED_IMPORT_CODES:
+        return "hallucinated_import"
+    if norm in SYMBOL_RESOLUTION_CODES:
+        return "symbol_resolution"
+    return "type_or_other"
 
 
 def is_source_balanced(source: str) -> bool:

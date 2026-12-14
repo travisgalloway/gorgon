@@ -113,6 +113,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | POST-4 | A person can generate on-policy preference pairs | done | done | n/a | n/a | Shipped | — | design/11 |
 | POST-5 | A person can train RLVR with GSPO (`3e-4 / 4e-4`), SAPO soft gating, Rollout Routing Replay (R3) + FP32 router guard, train-vs-rollout KL telemetry, and DAPO dynamic sampling | done | done | done | n/a | Shipped | #460, #488 | design/21, design/24 |
 | POST-6 | A person can run POC Small MoE dual-mode Instruction & Code SFT (`dual_mode` form via `scripts/sft.py`) with `AdaptiveReasoningGate` `<think>`/`</think>` FIM suppression and automated 100% format-compliance + sub-second FIM latency battery verification (`scripts/poc_sft.py`) ‡ | done | done | done | n/a | Shipped | #424, #362 | design/11, design/16 |
+| POST-7 | A person can run compiler-guided POC TypeScript LSP RLVR/GRPO (`scripts/rlvr.py --reward lsp --no-lsp-ignore-module-resolution --lsp-reward-mode hybrid`, cross-backend MLX/CUDA + M12 tokenizer) with syntax/hallucinated-import/symbol-resolution penalties, KL-stability telemetry, and statistical held-out diagnostic-reduction + anti-reward-hacking verification (`scripts/poc_rlvr.py`) ‡ | done | done | done | n/a | Shipped | #425, #230 | design/11, design/12 |
 
 ## Serving
 

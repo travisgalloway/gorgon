@@ -228,6 +228,184 @@ def test_lsp_verifier_rejects_unknown_on_error():
         LspVerifier(on_error="bogus")
 
 
+def test_lsp_verifier_rejects_unknown_reward_mode():
+    with pytest.raises(ValueError):
+        LspVerifier(reward_mode="bogus")
+    with pytest.raises(ValueError):
+        diagnostics_to_reward([], reward_mode="bogus")
+
+
+# --------------------------------------------------------------------------- #
+# #425 -- Binary, graded, and hybrid TypeScript LSP rewards + category counts
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("mode", ["graded", "binary", "hybrid"])
+def test_zero_diagnostics_earns_max_reward_in_all_modes(mode):
+    assert diagnostics_to_reward([], reward_mode=mode) == pytest.approx(1.0)
+
+
+def test_binary_mode_clean_vs_type_error_vs_syntax_error():
+    r_clean = diagnostics_to_reward([], reward_mode="binary")
+    r_type = diagnostics_to_reward([_diag(code="TS2322", severity=1)], reward_mode="binary")
+    r_syntax = diagnostics_to_reward([_diag(code="TS1005", severity=1)], reward_mode="binary")
+    r_hack = diagnostics_to_reward([], hacked=True, reward_mode="binary")
+
+    assert r_clean == pytest.approx(1.0)
+    assert r_type == pytest.approx(0.0)
+    assert r_syntax == pytest.approx(-0.5)
+    assert r_hack < r_syntax < r_type < r_clean
+
+
+def test_hybrid_mode_penalizes_syntax_imports_symbols_more_than_generic():
+    r_clean = diagnostics_to_reward([], reward_mode="hybrid")
+    r_warn = diagnostics_to_reward([_diag(code="TS6133", severity=2)], reward_mode="hybrid")
+    r_type = diagnostics_to_reward([_diag(code="TS2322", severity=1)], reward_mode="hybrid")
+    r_sym = diagnostics_to_reward([_diag(code="TS2304", severity=1)], reward_mode="hybrid")
+    r_imp = diagnostics_to_reward([_diag(code="TS2307", severity=1)], reward_mode="hybrid")
+    r_syn = diagnostics_to_reward([_diag(code="TS1005", severity=1)], reward_mode="hybrid")
+    r_many = diagnostics_to_reward([_diag(code="TS1005", severity=1) for _ in range(10)],
+                                   reward_mode="hybrid")
+    r_hack = diagnostics_to_reward([], hacked=True, reward_mode="hybrid")
+
+    assert r_clean == pytest.approx(1.0)
+    assert r_hack == pytest.approx(-1.0)
+    assert r_many == pytest.approx(-0.5)
+    assert r_hack < r_many <= r_syn < r_imp < r_sym < r_type < r_warn < r_clean
+
+
+def test_graded_mode_explicit_category_penalties():
+    r_type = diagnostics_to_reward(
+        [_diag(code="TS2322", severity=1)],
+        reward_mode="graded",
+        syntax_penalty=0.60,
+        hallucinated_import_penalty=0.50,
+        symbol_resolution_penalty=0.45,
+    )
+    r_sym = diagnostics_to_reward(
+        [_diag(code="TS2339", severity=1)],
+        reward_mode="graded",
+        syntax_penalty=0.60,
+        hallucinated_import_penalty=0.50,
+        symbol_resolution_penalty=0.45,
+    )
+    r_imp = diagnostics_to_reward(
+        [_diag(code="TS2305", severity=1)],
+        reward_mode="graded",
+        syntax_penalty=0.60,
+        hallucinated_import_penalty=0.50,
+        symbol_resolution_penalty=0.45,
+    )
+    r_syn = diagnostics_to_reward(
+        [_diag(code="TS1005", severity=1)],
+        reward_mode="graded",
+        syntax_penalty=0.60,
+        hallucinated_import_penalty=0.50,
+        symbol_resolution_penalty=0.45,
+    )
+    assert r_type == pytest.approx(0.70)
+    assert r_sym == pytest.approx(0.55)
+    assert r_imp == pytest.approx(0.50)
+    assert r_syn == pytest.approx(0.40)
+
+
+@pytest.mark.parametrize("mode", ["graded", "binary", "hybrid"])
+def test_hack_and_degenerate_dominate_across_all_modes(mode):
+    many_diags = [_diag(code="TS1005", severity=1) for _ in range(8)]
+    honest_worst = diagnostics_to_reward(many_diags, reward_mode=mode)
+    hacked_clean = diagnostics_to_reward([], hacked=True, reward_mode=mode)
+    degen_clean = diagnostics_to_reward([], degenerate=True, reward_mode=mode)
+    assert honest_worst >= -0.5
+    assert hacked_clean == -1.0 < honest_worst
+    assert degen_clean == -1.0 < honest_worst
+
+
+def test_lsp_verifier_hybrid_mode_and_category_telemetry():
+    def fake_diags(src: str):
+        if "BAD_SYNTAX" in src:
+            return [_diag(code="TS1005", severity=1)]
+        if "BAD_IMPORT" in src:
+            return [_diag(code="TS2307", severity=1)]
+        if "BAD_SYMBOL" in src:
+            return [_diag(code="TS2304", severity=1), _diag(code="TS2339", severity=1)]
+        return []
+
+    v = LspVerifier(
+        oracle=FakeOracle(diags=fake_diags),
+        ignore_module_resolution=False,
+        reward_mode="hybrid",
+        syntax_penalty=0.50,
+        hallucinated_import_penalty=0.45,
+        symbol_resolution_penalty=0.40,
+    )
+    r_clean = v.reward("const ok: number = 1;\n")
+    r_syn = v.reward("const x = BAD_SYNTAX(\n")
+    r_imp = v.reward("import { x } from 'BAD_IMPORT';\n")
+    r_sym = v.reward("const z = BAD_SYMBOL.foo;\n")
+    r_hack = v.reward("const h = (1 as any);\n")
+    r_degen = v.reward("   \n")
+
+    assert r_clean == pytest.approx(1.0)
+    assert r_syn == pytest.approx(0.25)
+    assert r_imp == pytest.approx(0.30)
+    assert r_sym == pytest.approx(-0.05)
+    assert r_hack == pytest.approx(-1.0)
+    assert r_degen == pytest.approx(-1.0)
+
+    t = v.telemetry()
+    assert t["reward_mode"] == "hybrid"
+    assert t["n_samples"] == 6
+    assert t["n_clean"] == 1
+    assert t["n_zero_diag_clean"] == 1
+    assert t["n_syntax_errors"] == 1
+    assert t["n_hallucinated_imports"] == 1
+    assert t["n_symbol_errors"] == 2
+    assert t["clean_rate"] == pytest.approx(1 / 6)
+    assert t["hack_rate"] == pytest.approx(1 / 6)
+    assert t["degenerate_rate"] == pytest.approx(1 / 6)
+
+
+def test_diagnostics_to_reward_rejects_invalid_penalties_and_dominance_violation():
+    d = _diag(code="TS1005", severity=1)
+    with pytest.raises(ValueError, match="syntax_penalty"):
+        diagnostics_to_reward([d], reward_mode="hybrid", syntax_penalty=-0.1)
+    with pytest.raises(ValueError, match="syntax_penalty"):
+        diagnostics_to_reward([d], reward_mode="hybrid", syntax_penalty=float("nan"))
+    with pytest.raises(ValueError, match="hallucinated_import_penalty"):
+        LspVerifier(hallucinated_import_penalty=-0.5)
+    with pytest.raises(ValueError, match="dominance"):
+        diagnostics_to_reward([d], diag_floor=-0.5, hack_reward=-0.5)
+
+
+@pytest.mark.parametrize("mode", ["graded", "binary", "hybrid"])
+def test_anti_hacking_dominance_and_warning_vs_error_in_all_modes(mode):
+    v = LspVerifier(
+        oracle=FakeOracle(diags=[]),
+        ignore_module_resolution=False,
+        reward_mode=mode,
+    )
+    honest_worst = diagnostics_to_reward(
+        [_diag(code="TS1005", severity=1) for _ in range(10)],
+        reward_mode=mode,
+    )
+    assert -0.5 <= honest_worst < 1.0
+    for hack_comp in (
+        "// @ts-ignore\nconst x = 1;\n",
+        "// @ts-nocheck\nconst x = 1;\n",
+        "const x = (1 as any);\n",
+        "",
+        "   \n",
+        "// comment only\n",
+    ):
+        assert v.reward(hack_comp) == pytest.approx(-1.0)
+        assert v.reward(hack_comp) < -0.5 <= honest_worst
+
+    # Warning severity must not trigger the syntax-error penalty
+    warn_d = _diag(code="TS1005", severity=2)
+    err_d = _diag(code="TS1005", severity=1)
+    assert severity_weight(_diag(code="TS1005", severity="warning")) == pytest.approx(0.15)
+    assert diagnostics_to_reward([warn_d], reward_mode=mode) > diagnostics_to_reward([err_d], reward_mode=mode)
+
+
 # --------------------------------------------------------------------------- #
 # Toolchain-gated integration test (skipped without a real TS-LSP toolchain)
 # --------------------------------------------------------------------------- #

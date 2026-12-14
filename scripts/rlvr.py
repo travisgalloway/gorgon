@@ -15,8 +15,8 @@ are needed, no reference solutions (docs/design/08-corpus-pipeline.md lines 120-
 arm — `src.train.verifiers.LspVerifier` over `src.lsp.oracle.CompositeOracle`. It is
 **static analysis only** (never executes candidate code) and is therefore safe to enable
 by default, unlike `CodeVerifier` below: real TS/Rust/SQL *execution* grading needs a
-sandbox (CodeVerifier is opt-in, off in CI) — out of scope for this driver. MLX-only
-(backend + serving recurrence), like scripts/sft.py / scripts/dpo.py.
+sandbox (CodeVerifier is opt-in, off in CI) — out of scope for this driver. Supports
+both MLX and CUDA/PyTorch backends via `--backend auto|mlx|cuda` (#425).
 """
 
 from __future__ import annotations
@@ -24,11 +24,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 import sys
+from typing import Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -77,10 +79,42 @@ def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None,
     return inputs, targets, mask, adv_arr
 
 
-def main() -> None:
+def _make_token_batch(backend_name: str, arr_np: np.ndarray, *, model=None):
+    """Create a backend-compatible integer token batch from a NumPy array (#425)."""
+    if backend_name == "mlx":
+        import mlx.core as mx
+        return mx.array(arr_np)
+    if backend_name != "cuda":
+        raise ValueError(f"unsupported backend {backend_name!r}; expected 'mlx' or 'cuda'")
+    # CUDA backend `prefill()`/`step()` accept NumPy int arrays (via `np.asarray`)
+    # and transfer them onto the model's device internally; passing a CUDA tensor
+    # would fail inside `np.asarray(token_batch)`.
+    return np.asarray(arr_np, dtype=np.int64)
+
+
+def _compute_masked_seq_logprob(
+    backend_name: str, model, mb_in, mb_tgt, mb_mask, *, no_grad: bool = False
+):
+    """Dispatch `_masked_seq_logprob` across MLX and CUDA/PyTorch backends (#425)."""
+    if backend_name == "mlx":
+        from src.model.mlx_train_step import _masked_seq_logprob
+        return _masked_seq_logprob(model, mb_in, mb_tgt, mb_mask)
+    if backend_name != "cuda":
+        raise ValueError(f"unsupported backend {backend_name!r}; expected 'mlx' or 'cuda'")
+    import torch
+    from src.model.cuda_train_step import _masked_seq_logprob
+
+    ctx = torch.no_grad() if no_grad else contextlib.nullcontext()
+    with ctx:
+        return _masked_seq_logprob(model, mb_in, mb_tgt, mb_mask)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, default=Path("config/poc.yaml"))
+    ap.add_argument("--backend", choices=("auto", "mlx", "cuda"), default="auto",
+                    help="hardware backend (default auto: mlx if available else cuda/torch)")
     ap.add_argument("--init", type=Path, required=True, help="checkpoint weights (SFT base)")
     ap.add_argument("--problems", type=Path, required=True, help="JSONL {prompt, answer}")
     ap.add_argument("--reward", choices=("math", "exact", "lsp", "tool-schema", "when2call", "sympy", "z3", "rust-static", "cpp-static", "c-static", "swift-static", "kotlin-static", "sql", "data-pipeline", "pipeline", "openapi", "graphql", "protobuf", "clean-architecture", "architecture", "data-contracts", "ts-web", "typescript-web", "react", "python-web", "fastapi", "django", "go-web", "java-web", "spring", "csharp-web", "dotnet", "php-web", "laravel", "ruby-web", "rails", "web-backend", "web", "cloud-infra", "terraform", "docker", "kubernetes", "k8s", "shell", "bash", "html-tailwind", "tailwind", "migration-replay", "migration", "contract-diff", "contract_diff", "execution"), default="math")
@@ -100,6 +134,14 @@ def main() -> None:
                     help="--reward lsp only: drop module-resolution diagnostics (TS2307 "
                          "etc.) before scoring — an unresolved import only weakens "
                          "checking, it doesn't invent errors (default on)")
+    ap.add_argument("--lsp-reward-mode", choices=("graded", "binary", "hybrid"), default="graded",
+                    help="--reward lsp only: reward shaping mode (default graded)")
+    ap.add_argument("--lsp-syntax-penalty", type=float, default=None,
+                    help="--reward lsp only: explicit TS1xxx syntax error penalty weight")
+    ap.add_argument("--lsp-hallucinated-import-penalty", type=float, default=None,
+                    help="--reward lsp only: explicit hallucinated-import penalty weight")
+    ap.add_argument("--lsp-symbol-resolution-penalty", type=float, default=None,
+                    help="--reward lsp only: explicit symbol-resolution penalty weight")
     ap.add_argument("--out", type=Path, default=Path("runs/rlvr"),
                     help="output dir for weights.safetensors (default runs/rlvr); kept "
                          "separate from --init so the base checkpoint is never clobbered")
@@ -122,7 +164,7 @@ def main() -> None:
     ap.add_argument("--byte-fallback", action="store_true", help="offline testing only")
     ap.add_argument("--model-id", default=None)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--tokenizer", choices=("auto", "qwen3", "qwen25", "olmo", "starcoder2"),
+    ap.add_argument("--tokenizer", choices=("auto", "m12", "qwen3", "qwen25", "olmo", "starcoder2"),
                     default="auto",
                     help="tokenizer matching model config (default auto)")
     ap.add_argument("--chat-eos", default=None,
@@ -135,6 +177,8 @@ def main() -> None:
                     help="reference model weights for KL penalty (default: --init)")
     ap.add_argument("--track-kl", action=argparse.BooleanOptionalAction, default=False,
                     help="track KL penalty diagnostics against reference model (default off)")
+    ap.add_argument("--max-kl-threshold", type=float, default=0.5,
+                    help="maximum allowed per-step mean KL for kl_stable telemetry (default: 0.5)")
     ap.add_argument("--kl-estimator", choices=("schulman", "log_ratio"), default="schulman",
                     help="estimator for KL divergence (default: schulman)")
     ap.add_argument("--use-gspo", action=argparse.BooleanOptionalAction, default=False,
@@ -155,10 +199,12 @@ def main() -> None:
                     help="DAPO dynamic sampling: skip zero-variance rollout groups (#460)")
     ap.add_argument("--normalize-std", action=argparse.BooleanOptionalAction, default=True,
                     help="standardize group advantages by std (use --no-normalize-std for Dr. GRPO)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.use_gspo and args.use_sapo:
         ap.error("--use-gspo and --use-sapo are mutually exclusive")
+    if not math.isfinite(args.max_kl_threshold) or args.max_kl_threshold <= 0.0:
+        ap.error(f"--max-kl-threshold must be finite and > 0, got {args.max_kl_threshold}")
 
     # Fail fast BEFORE any model load — an --reward lsp run with no toolchain
     # should not pay the checkpoint-load cost only to die on step 0's first reward.
@@ -236,14 +282,15 @@ def main() -> None:
     from src.serve.sessions import SessionStore
     from src.serve.sampling import sample
     from src.data import chat_template
-    from src.data.tokenize import (ByteTokenizer, load_olmo_tokenizer, load_qwen3_tokenizer,
-                                   load_qwen25_tokenizer, load_starcoder2_tokenizer)
+    from src.data.tokenize import (ByteTokenizer, load_m12_tokenizer, load_olmo_tokenizer,
+                                   load_qwen3_tokenizer, load_qwen25_tokenizer,
+                                   load_starcoder2_tokenizer)
     from src.serve.generate import enforce_chat_eos_consistency, resolve_eos_ids
     from src.train.moe_balance import attach_balancer, balancer_for_config
     from src.train.checkpoint import check_weight_keys, load_weights_dict
-    import mlx.core as mx
 
-    backend = get_backend()
+    backend = get_backend(args.backend)
+    backend.seed(args.seed)
     cfg = load_config(str(args.config))
     model = backend.model_cls(cfg)
     # #214: MLX's load is silently lenient (missing key -> stays at random init, wrong
@@ -261,6 +308,8 @@ def main() -> None:
 
     if args.byte_fallback:
         tok = ByteTokenizer()
+    elif tok_choice == "m12":
+        tok = load_m12_tokenizer(args.model_id)
     elif tok_choice == "qwen3":
         tok = load_qwen3_tokenizer(args.model_id)
     elif tok_choice == "qwen25":
@@ -271,7 +320,7 @@ def main() -> None:
         tok = load_olmo_tokenizer(args.model_id)
 
     expected_chat_eos = args.chat_eos or chat_template.CHAT_EOS
-    if args.enforce_chat_eos and (tok_choice in ("qwen3", "qwen25") or args.chat_eos is not None):
+    if args.enforce_chat_eos and (tok_choice in ("m12", "qwen3", "qwen25") or args.chat_eos is not None):
         enforce_chat_eos_consistency(tok, expected_chat_eos=expected_chat_eos,
                                      where="scripts/rlvr.py")
 
@@ -326,9 +375,17 @@ def main() -> None:
         elif args.reward == "exact":
             raw_verifier, reward_fn = exact_match_reward, None
         elif args.reward == "lsp":
-            raw_verifier = LspVerifier(kind=args.oracle, timeout_s=args.lsp_timeout_s,
-                                       ignore_module_resolution=args.lsp_ignore_module_resolution,
-                                       hatches=args.lsp_hatches, fail_fast=args.fail_fast)
+            raw_verifier = LspVerifier(
+                kind=args.oracle,
+                timeout_s=args.lsp_timeout_s,
+                ignore_module_resolution=args.lsp_ignore_module_resolution,
+                hatches=args.lsp_hatches,
+                fail_fast=args.fail_fast,
+                reward_mode=args.lsp_reward_mode,
+                syntax_penalty=args.lsp_syntax_penalty,
+                hallucinated_import_penalty=args.lsp_hallucinated_import_penalty,
+                symbol_resolution_penalty=args.lsp_symbol_resolution_penalty,
+            )
             stack.enter_context(raw_verifier)
             reward_fn = None
         elif args.reward == "tool-schema":
@@ -506,6 +563,7 @@ def main() -> None:
         latest_stats = {"mean_reward": 0.0, "frac_solved": 0.0}
         latest_adv_stat = {"mean_adv": 0.0, "mean_abs_adv": 0.0}
         latest_mean_kl = None
+        kl_history: list[float] = []
         latest_metrics = {"loss": 0.0}
         n_skipped_zero_var = 0
 
@@ -515,14 +573,47 @@ def main() -> None:
             t["elapsed_wall_s"] = elapsed
             if "wall_s" in t:
                 t["oracle_wall_frac"] = (t["wall_s"] / elapsed) if elapsed > 0 else 0.0
+            all_kl_finite = all(math.isfinite(k) for k in kl_history)
+            finite_kls = [k for k in kl_history if math.isfinite(k)]
+            any_kl_negative = any(k < -1e-6 for k in finite_kls)
+            max_kl = (
+                float(max(finite_kls))
+                if (finite_kls and all_kl_finite)
+                else None
+            )
+            mean_kl_over_run = (
+                float(sum(finite_kls) / len(finite_kls))
+                if (finite_kls and all_kl_finite)
+                else None
+            )
+            kl_spike_count = sum(
+                1 for k in kl_history
+                if (not math.isfinite(k)) or k > args.max_kl_threshold or k < -1e-6
+            )
+            kl_stable = bool(
+                all_kl_finite
+                and not any_kl_negative
+                and (max_kl is None or max_kl <= args.max_kl_threshold)
+            )
             t["grpo"] = {
                 "step": step if "step" in locals() else 0,
+                "backend": backend.name,
                 "loss": float(latest_metrics.get("loss", 0.0)),
                 "mean_reward": float(latest_stats.get("mean_reward", 0.0)),
                 "frac_solved": float(latest_stats.get("frac_solved", 0.0)),
                 "mean_adv": float(latest_adv_stat.get("mean_adv", 0.0)),
                 "mean_abs_adv": float(latest_adv_stat.get("mean_abs_adv", 0.0)),
-                "mean_kl": float(latest_mean_kl) if latest_mean_kl is not None else None,
+                "mean_kl": (
+                    float(latest_mean_kl)
+                    if (latest_mean_kl is not None and math.isfinite(latest_mean_kl))
+                    else None
+                ),
+                "kl_history": [float(k) if math.isfinite(k) else None for k in kl_history],
+                "max_kl": max_kl,
+                "mean_kl_over_run": mean_kl_over_run,
+                "kl_spike_count": kl_spike_count,
+                "kl_threshold": float(args.max_kl_threshold),
+                "kl_stable": kl_stable,
                 "train_rollout_kl": (
                     float(latest_metrics["train_rollout_kl"])
                     if "train_rollout_kl" in latest_metrics
@@ -573,41 +664,56 @@ def main() -> None:
                 and cfg.top_k < cfg.n_experts
             )
             recorded_routing = None
-            p_batch = mx.repeat(mx.array([int(t) for t in prompt_ids])[None], args.group_size, axis=0)
+            p_np = np.repeat(
+                np.asarray([int(t) for t in prompt_ids], dtype=np.int64)[None, :],
+                args.group_size,
+                axis=0,
+            )
+            p_batch = _make_token_batch(backend.name, p_np, model=model)
             if r3_active:
                 model.pop_moe_recorded_routing()
                 model.set_moe_routing_record(True)
+            rollout_ctx = contextlib.nullcontext()
+            if backend.name == "cuda":
+                import torch
+                rollout_ctx = torch.no_grad()
             try:
-                logits, state = model.prefill(p_batch, last_only=True)
-                batched_gens = [[] for _ in range(args.group_size)]
-                rollout_logp = np.zeros(args.group_size, dtype=np.float64)
-                finished = [False] * args.group_size
-                rngs = [np.random.default_rng(int(rng.integers(1 << 30))) for _ in range(args.group_size)]
+                with rollout_ctx:
+                    logits, state = model.prefill(p_batch, last_only=True)
+                    batched_gens = [[] for _ in range(args.group_size)]
+                    rollout_logp = np.zeros(args.group_size, dtype=np.float64)
+                    finished = [False] * args.group_size
+                    rngs = [np.random.default_rng(int(rng.integers(1 << 30))) for _ in range(args.group_size)]
 
-                logits_np = np_to(logits)
-                for _ in range(args.max_new_tokens):
-                    next_tokens = []
-                    all_done = True
-                    for k in range(args.group_size):
-                        if finished[k]:
-                            next_tokens.append(eos or 0)
-                            continue
-                        row = np.asarray(logits_np[k], dtype=np.float64).reshape(-1)
-                        tk = sample(logits_np[k], temperature=args.temperature, top_k=args.top_k, rng=rngs[k])
-                        row_max = float(row.max())
-                        lse = row_max + float(np.log(np.exp(row - row_max).sum()))
-                        rollout_logp[k] += float(row[tk] - lse)
-                        batched_gens[k].append(tk)
-                        if (eos is not None and tk == eos) or (eos_set and tk in eos_set):
-                            finished[k] = True
-                            next_tokens.append(tk)
-                        else:
-                            all_done = False
-                            next_tokens.append(tk)
-                    if all_done:
-                        break
-                    logits, state = model.step(mx.array(next_tokens), state)
                     logits_np = np_to(logits)
+                    for _ in range(args.max_new_tokens):
+                        next_tokens = []
+                        all_done = True
+                        for k in range(args.group_size):
+                            if finished[k]:
+                                next_tokens.append(eos or 0)
+                                continue
+                            row = np.asarray(logits_np[k], dtype=np.float64).reshape(-1)
+                            tk = sample(logits_np[k], temperature=args.temperature, top_k=args.top_k, rng=rngs[k])
+                            row_max = float(row.max())
+                            lse = row_max + float(np.log(np.exp(row - row_max).sum()))
+                            rollout_logp[k] += float(row[tk] - lse)
+                            batched_gens[k].append(tk)
+                            if (eos is not None and tk == eos) or (eos_set and tk in eos_set):
+                                finished[k] = True
+                                next_tokens.append(tk)
+                            else:
+                                all_done = False
+                                next_tokens.append(tk)
+                        if all_done:
+                            break
+                        step_batch = _make_token_batch(
+                            backend.name,
+                            np.asarray(next_tokens, dtype=np.int64),
+                            model=model,
+                        )
+                        logits, state = model.step(step_batch, state)
+                        logits_np = np_to(logits)
             finally:
                 if r3_active:
                     model.set_moe_routing_record(False)
@@ -641,14 +747,18 @@ def main() -> None:
             if args.use_gspo or args.use_sapo or args.use_r3:
                 old_logp = rollout_logp.astype(np.float32)
             if ref_model is not None:
-                from src.model.mlx_train_step import _masked_seq_logprob
-                pol_lp_arr = _masked_seq_logprob(model, mb_in, mb_tgt, mb_mask)
+                pol_lp_arr = _compute_masked_seq_logprob(
+                    backend.name, model, mb_in, mb_tgt, mb_mask, no_grad=True
+                )
                 pol_logp = np_to(pol_lp_arr)
-                ref_lp_arr = _masked_seq_logprob(ref_model, mb_in, mb_tgt, mb_mask)
+                ref_lp_arr = _compute_masked_seq_logprob(
+                    backend.name, ref_model, mb_in, mb_tgt, mb_mask, no_grad=True
+                )
                 ref_logp = np_to(ref_lp_arr)
                 k_stat = kl_stats(pol_logp, ref_logp, estimator=args.kl_estimator)
                 mean_kl = k_stat["mean_kl"]
                 latest_mean_kl = mean_kl
+                kl_history.append(float(mean_kl))
 
             mb = collate_rollouts(
                 rollouts, adv, ref_logp=ref_logp, old_logp=old_logp,
@@ -678,6 +788,11 @@ def main() -> None:
                             line += (f"  frac_valid {t.get('n_valid', 0) / n:.3f}  "
                                     f"frac_hallucinated {t.get('n_hallucinations', 0) / n:.3f}  "
                                     f"frac_syntax_err {t.get('n_syntax_errors', 0) / n:.3f}")
+                        if "n_hallucinated_imports" in t:
+                            line += (f"  clean_rate {t.get('clean_rate', 0.0):.3f}  "
+                                    f"syntax_err {t.get('n_syntax_errors', 0)}  "
+                                    f"hallucinated_imports {t.get('n_hallucinated_imports', 0)}  "
+                                    f"symbol_err {t.get('n_symbol_errors', 0)}")
                         if "n_abstain_success" in t:
                             line += (f"  frac_abstain {t.get('n_abstain_success', 0) / n:.3f}  "
                                     f"frac_spurious {t.get('n_spurious_calls', 0) / n:.3f}")

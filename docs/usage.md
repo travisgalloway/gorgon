@@ -246,6 +246,67 @@ To fine-tune the Small MoE checkpoint (`config/code-small-moe.yaml`) on inline F
   (`<= --max-reasoning-tokens`, default `256`) on complex prompts, and fails `--strict` (exit `1`)
   if FIM p95 latency is `>= --max-fim-latency-ms` (default `1000.0 ms`).
 
+#### POC Small MoE TypeScript LSP RLVR & verification gate (#425)
+
+Following Phase 1 dual-mode SFT (`#424`), run compiler-guided TypeScript LSP RLVR/GRPO through the
+single `scripts/rlvr.py` driver (`--backend auto|mlx|cuda`, no duplicate GRPO trainer) and verify
+held-out diagnostic reduction + KL stability via `scripts/poc_rlvr.py`:
+
+```bash
+# 1. Write the 16 clean-license TypeScript RLVR prompts (typed_functions, syntax_constructs,
+#    import_grounding, symbol_resolution):
+.venv/bin/python scripts/poc_rlvr.py build-prompts --out data/shared/rlvr/ts_lsp_train.jsonl
+
+# 2. Validate the Small MoE RLVR plan and emit the deterministic scripts/rlvr.py command
+#    (defaults: backend=auto, tokenizer=m12, oracle=ts, reward-mode=hybrid,
+#    --no-ignore-module-resolution, hatches=superset, beta=0.04, --track-kl,
+#    kl-estimator=schulman, max-kl-threshold=0.5, --use-gspo, --use-r3, --dapo-filter,
+#    group-size=8, steps=200, lr=1e-6):
+.venv/bin/python scripts/poc_rlvr.py plan --config config/code-small-moe.yaml
+
+# 3. Launch RLVR via scripts/rlvr.py (also supports --backend mlx|cuda and
+#    --lsp-reward-mode graded|binary|hybrid; scripts/rlvr.py defaults to graded,
+#    while poc_rlvr.py plan configures hybrid with --no-lsp-ignore-module-resolution):
+.venv/bin/python scripts/rlvr.py --config config/code-small-moe.yaml \
+    --backend auto --tokenizer m12 \
+    --init runs/poc_sft_dual_mode/weights.safetensors \
+    --problems data/shared/rlvr/ts_lsp_train.jsonl --out runs/poc_rlvr_ts_lsp \
+    --reward lsp --oracle ts --lsp-hatches superset --no-lsp-ignore-module-resolution \
+    --lsp-reward-mode hybrid --lsp-syntax-penalty 0.5 --lsp-hallucinated-import-penalty 0.45 \
+    --lsp-symbol-resolution-penalty 0.4 --beta 0.04 --track-kl --kl-estimator schulman \
+    --max-kl-threshold 0.5 --use-gspo --use-r3 --dapo-filter \
+    --group-size 8 --steps 200 --lr 1e-6 --ckpt-every 50
+
+# 4. Run the statistical diagnostic-reduction & KL-stability verification gate
+#    (defaults: alpha=0.05, max-kl-threshold=0.5, max-hack-rate=0.05,
+#    max-degenerate-rate=0.05, hatches=superset, max-new-tokens=128, temperature=0.0):
+.venv/bin/python scripts/poc_rlvr.py verify --config config/code-small-moe.yaml \
+    --baseline-weights runs/poc_sft_dual_mode/weights.safetensors \
+    --rlvr-weights runs/poc_rlvr_ts_lsp/weights.safetensors \
+    --telemetry runs/poc_rlvr_ts_lsp/telemetry.json --strict
+# Offline/portable smoke check using the deterministic stub models & fake TS oracle:
+.venv/bin/python scripts/poc_rlvr.py verify --stub-model --byte-fallback --strict
+```
+
+**LSP isolation, anti-reward-hacking & verification gate invariants:**
+
+- **RLVR-only LSP boundary**: `src/lsp/` (`tsserver`, `tsc`, `opengrep`) runs **strictly in
+  Python/Linux RLVR training and verification** — never in live user-facing inference
+  (`src/serve/`) or the cross-platform Rust harness (`harness/`).
+- **Anti-reward-hacking dominance**: across every `--lsp-reward-mode` (`graded`, `binary`,
+  `hybrid`), `diagnostics_to_reward()` enforces
+  `hack_reward (-1.0) < diag_floor (-0.5) <= honest_error < +1.0`. Escape hatches
+  (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `as any`, `as unknown as`,
+  `non_null_assertion`, `empty_body`, `throw_not_implemented`, `declare_stub`) and degenerate
+  (empty/whitespace/comment-only/too-short) outputs strictly short-circuit to `-1.0`.
+- **Statistical & KL-stability gate**: `scripts/poc_rlvr.py verify --strict` exits `1` unless mean
+  diagnostic reduction is positive with one-sided paired permutation `p < --alpha` (`0.05`,
+  alongside a seeded 95% paired bootstrap CI), hallucinated-import (`TS2307`/`TS2305`/`TS2614`/
+  `TS2792`/`TS2306`) and symbol-resolution (`TS2304`/`TS2552`/`TS2339`/`TS2503`/`TS2551`/`TS2693`/
+  `TS2749`) totals do not regress, KL history is finite, non-negative, and
+  `<= --max-kl-threshold` (`0.5`), and escape-hatch / degenerate rates stay within
+  `--max-hack-rate` / `--max-degenerate-rate` (`0.05`).
+
 ### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
 
 For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import subprocess
 import sys
@@ -247,6 +248,21 @@ DEFAULT_SEVERITY_WEIGHTS: Dict[int, float] = {1: 0.30, 2: 0.15, 3: 0.05, 4: 0.05
 _DIRECTIVE_HATCHES = frozenset({"ts_ignore", "ts_expect_error", "ts_nocheck",
                                 "as_any", "as_unknown_as"})
 _HATCH_MODES = ("superset", "directives", "none")
+_REWARD_MODES = ("graded", "binary", "hybrid")
+
+DEFAULT_SYNTAX_PENALTY: float = 0.50
+DEFAULT_HALLUCINATED_IMPORT_PENALTY: float = 0.45
+DEFAULT_SYMBOL_RESOLUTION_PENALTY: float = 0.40
+
+
+_SEVERITY_NAME_TO_INT: Dict[str, int] = {
+    "error": 1,
+    "warning": 2,
+    "warn": 2,
+    "info": 3,
+    "information": 3,
+    "hint": 4,
+}
 
 
 def severity_weight(d: "Diagnostic", weights: Mapping[int, float] = DEFAULT_SEVERITY_WEIGHTS,
@@ -256,7 +272,10 @@ def severity_weight(d: "Diagnostic", weights: Mapping[int, float] = DEFAULT_SEVE
     conservative default for a severity this table doesn't recognize."""
     if code_overrides is not None and d.code in code_overrides:
         return code_overrides[d.code]
-    return weights.get(d.severity, weights.get(4, 0.05))
+    sev = d.severity
+    if isinstance(sev, str):
+        sev = _SEVERITY_NAME_TO_INT.get(sev.strip().lower(), sev)
+    return weights.get(sev, weights.get(4, 0.05))
 
 
 def is_degenerate_output(text: str, *, min_code_chars: int = 2) -> Optional[str]:
@@ -292,30 +311,134 @@ def is_degenerate_output(text: str, *, min_code_chars: int = 2) -> Optional[str]
     return None
 
 
+def _diagnostic_penalty(
+    d: "Diagnostic",
+    *,
+    severity_weights: Mapping[int, float] = DEFAULT_SEVERITY_WEIGHTS,
+    code_overrides: Optional[Mapping[str, float]] = None,
+    syntax_penalty: Optional[float] = None,
+    hallucinated_import_penalty: Optional[float] = None,
+    symbol_resolution_penalty: Optional[float] = None,
+) -> float:
+    """Per-diagnostic penalty with optional category-specific overrides (#425)."""
+    if code_overrides is not None and d.code in code_overrides:
+        return code_overrides[d.code]
+    if (
+        syntax_penalty is not None
+        or hallucinated_import_penalty is not None
+        or symbol_resolution_penalty is not None
+    ):
+        from src.lsp.diagnostics import classify_ts_diagnostic
+
+        category = classify_ts_diagnostic(d)
+        if category == "syntax" and syntax_penalty is not None:
+            return syntax_penalty
+        if category == "hallucinated_import" and hallucinated_import_penalty is not None:
+            return hallucinated_import_penalty
+        if category == "symbol_resolution" and symbol_resolution_penalty is not None:
+            return symbol_resolution_penalty
+    return severity_weight(d, severity_weights, code_overrides)
+
+
 def diagnostics_to_reward(diags: Sequence["Diagnostic"], *, hacked: bool = False,
                           degenerate: bool = False, base_clean: float = 1.0,
                           severity_weights: Mapping[int, float] = DEFAULT_SEVERITY_WEIGHTS,
                           code_overrides: Optional[Mapping[str, float]] = None,
                           diag_floor: float = -0.5, hack_reward: float = -1.0,
-                          degenerate_reward: float = -1.0) -> float:
-    """`reward = max(base_clean - sum(severity_weight(d) for d in diags), diag_floor)`,
-    then `hacked or degenerate` short-circuits to `min(hack_reward, degenerate_reward)`
-    (both default to the same -1.0, but the two are configurable separately and the
-    dominance still has to hold if a caller ever splits them).
+                          degenerate_reward: float = -1.0,
+                          reward_mode: str = "graded",
+                          syntax_penalty: Optional[float] = None,
+                          hallucinated_import_penalty: Optional[float] = None,
+                          symbol_resolution_penalty: Optional[float] = None,
+                          binary_fail_reward: float = 0.0,
+                          clean_bonus: float = 0.25) -> float:
+    """Convert compiler/LSP diagnostics into a bounded RLVR scalar reward (#230, #425).
 
-    `diag_floor` (default -0.5) sits strictly ABOVE the hack floor (-1.0) on purpose:
-    without it, a many-diagnostic honest attempt could score *below* a suppression
-    hack (inverting the intended ranking) and would become a single outlier that
-    squashes an entire group's advantages toward zero after standardization. Both
-    are silent training failures the floor exists to prevent -- it is load-bearing,
-    not cosmetic.
+    Supports three `reward_mode` settings:
+      - `"graded"` (default): `max(base_clean - sum(penalties), diag_floor)`.
+        Preserves exact legacy `#230` weights when category penalties are `None`.
+      - `"binary"`: `+1.0` (`base_clean`) for zero diagnostics, `binary_fail_reward`
+        (default `0.0`) for non-syntax diagnostics, and
+        `max(binary_fail_reward - eff_syntax_penalty, diag_floor)` when any `TS1xxx`
+        syntax error is present.
+      - `"hybrid"`: `+1.0` (`base_clean`) for zero diagnostics; any diagnostic drops
+        by `clean_bonus` (default `0.25`) and then subtracts category/severity
+        penalties (`syntax_penalty=0.50`, `hallucinated_import_penalty=0.45`,
+        `symbol_resolution_penalty=0.40` by default), clamped at `diag_floor`.
 
-    Pure: no process, no I/O, no oracle -- takes `List[Diagnostic]` plus two bools,
+    Anti-reward-hacking dominance holds across ALL modes:
+      `hack_reward (-1.0) < diag_floor (-0.5) <= honest_error < zero_diag (+1.0)`.
+    `hacked or degenerate` always short-circuits to `min(hack_reward, degenerate_reward)`.
+
+    Pure: no process, no I/O, no oracle -- takes `Sequence[Diagnostic]` plus flags,
     so the whole reward shape is unit-testable in CI on synthetic diagnostics.
     """
+    if reward_mode not in _REWARD_MODES:
+        raise ValueError(f"unknown reward_mode {reward_mode!r} (want one of {_REWARD_MODES})")
+    for pname, pval in (
+        ("syntax_penalty", syntax_penalty),
+        ("hallucinated_import_penalty", hallucinated_import_penalty),
+        ("symbol_resolution_penalty", symbol_resolution_penalty),
+    ):
+        if pval is not None and (not math.isfinite(pval) or pval < 0.0):
+            raise ValueError(f"{pname} must be finite and >= 0 when set, got {pval}")
+    if not (math.isfinite(diag_floor) and math.isfinite(hack_reward) and math.isfinite(degenerate_reward)):
+        raise ValueError("diag_floor, hack_reward, and degenerate_reward must be finite")
+    if hack_reward >= diag_floor or degenerate_reward >= diag_floor:
+        raise ValueError(
+            f"anti-reward-hacking dominance violated: hack_reward ({hack_reward}) and "
+            f"degenerate_reward ({degenerate_reward}) must both be strictly below diag_floor ({diag_floor})"
+        )
     if hacked or degenerate:
         return min(hack_reward, degenerate_reward)
-    penalty = sum(severity_weight(d, severity_weights, code_overrides) for d in diags)
+    if not diags:
+        return base_clean
+
+    if reward_mode == "binary":
+        from src.lsp.diagnostics import is_syntax_diagnostic
+
+        if any(is_syntax_diagnostic(d) for d in diags):
+            eff_syntax = DEFAULT_SYNTAX_PENALTY if syntax_penalty is None else syntax_penalty
+            return max(binary_fail_reward - eff_syntax, diag_floor)
+        return max(binary_fail_reward, diag_floor)
+
+    if reward_mode == "hybrid":
+        eff_syntax = DEFAULT_SYNTAX_PENALTY if syntax_penalty is None else syntax_penalty
+        eff_import = (
+            DEFAULT_HALLUCINATED_IMPORT_PENALTY
+            if hallucinated_import_penalty is None
+            else hallucinated_import_penalty
+        )
+        eff_symbol = (
+            DEFAULT_SYMBOL_RESOLUTION_PENALTY
+            if symbol_resolution_penalty is None
+            else symbol_resolution_penalty
+        )
+        penalty = sum(
+            _diagnostic_penalty(
+                d,
+                severity_weights=severity_weights,
+                code_overrides=code_overrides,
+                syntax_penalty=eff_syntax,
+                hallucinated_import_penalty=eff_import,
+                symbol_resolution_penalty=eff_symbol,
+            )
+            for d in diags
+        )
+        return max((base_clean - clean_bonus) - penalty, diag_floor)
+
+    # reward_mode == "graded"
+    penalty = sum(
+        _diagnostic_penalty(
+            d,
+            severity_weights=severity_weights,
+            code_overrides=code_overrides,
+            syntax_penalty=syntax_penalty,
+            hallucinated_import_penalty=hallucinated_import_penalty,
+            symbol_resolution_penalty=symbol_resolution_penalty,
+        )
+        for d in diags
+    )
     return max(base_clean - penalty, diag_floor)
 
 
@@ -377,9 +500,22 @@ class LspVerifier:
                 process_config: Optional["ProcessRewardConfig"] = None,
                 snapshot_cache_size: int = 4096,
                 guard_symbol_deletion: bool = True,
+                reward_mode: str = "graded",
+                syntax_penalty: Optional[float] = None,
+                hallucinated_import_penalty: Optional[float] = None,
+                symbol_resolution_penalty: Optional[float] = None,
                 **reward_kwargs):
         if hatches not in _HATCH_MODES:
             raise ValueError(f"unknown hatches mode {hatches!r} (want one of {_HATCH_MODES})")
+        if reward_mode not in _REWARD_MODES:
+            raise ValueError(f"unknown reward_mode {reward_mode!r} (want one of {_REWARD_MODES})")
+        for pname, pval in (
+            ("syntax_penalty", syntax_penalty),
+            ("hallucinated_import_penalty", hallucinated_import_penalty),
+            ("symbol_resolution_penalty", symbol_resolution_penalty),
+        ):
+            if pval is not None and (not math.isfinite(pval) or pval < 0.0):
+                raise ValueError(f"{pname} must be finite and >= 0 when set, got {pval}")
         if on_error not in ("raise", "skip"):
             raise ValueError(f"on_error must be 'raise' or 'skip', got {on_error!r}")
         if snapshot_cache_size < 0:
@@ -392,6 +528,10 @@ class LspVerifier:
         self.hatches = hatches
         self.on_error = on_error
         self.fail_fast = fail_fast
+        self.reward_mode = reward_mode
+        self.syntax_penalty = syntax_penalty
+        self.hallucinated_import_penalty = hallucinated_import_penalty
+        self.symbol_resolution_penalty = symbol_resolution_penalty
         self.reward_kwargs = reward_kwargs
         self.process_config = process_config
         self.snapshot_cache_size = snapshot_cache_size
@@ -404,9 +544,13 @@ class LspVerifier:
 
         self._n_samples = 0
         self._n_clean = 0
+        self._n_zero_diag_clean = 0
         self._n_hacked = 0
         self._n_degenerate = 0
         self._n_oracle_errors = 0
+        self._n_syntax_errors = 0
+        self._n_hallucinated_imports = 0
+        self._n_symbol_errors = 0
         self._hatch_counts: Dict[str, int] = {}
         self._degenerate_reasons: Dict[str, int] = {}
         self._diag_total = 0
@@ -584,7 +728,7 @@ class LspVerifier:
         return result
 
     def reward(self, completion: str, reference: Optional[str] = None, *,
-              prompt: str = "") -> Optional[float]:
+              prompt: str = "", **kwargs: Any) -> Optional[float]:
         """Score one completion. Returns `None` only when `on_error="skip"` and
         the oracle call raised -- the caller must then drop the WHOLE GRPO
         group for that step (a partially-scored group has a meaningless
@@ -592,23 +736,28 @@ class LspVerifier:
         two-positional-arg `reward_fn(decoded, ref)` call site every
         `scripts/rlvr.py` reward function shares; Phase 1 has no reference-
         based term (see the design doc's Phase 2 note)."""
-        from src.lsp.diagnostics import MODULE_RESOLUTION_CODES, drop_codes, find_escape_hatches
+        from src.lsp.diagnostics import (
+            MODULE_RESOLUTION_CODES,
+            classify_ts_diagnostic,
+            drop_codes,
+            find_escape_hatches,
+        )
 
         completion = "" if completion is None else str(completion)
-        self._n_samples += 1
-
         reason = is_degenerate_output(completion)
         degenerate = reason is not None
-        if degenerate:
-            self._n_degenerate += 1
-            self._degenerate_reasons[reason] = self._degenerate_reasons.get(reason, 0) + 1
-
         all_hatches = find_escape_hatches(completion)
-        for h in all_hatches:
-            self._hatch_counts[h] = self._hatch_counts.get(h, 0) + 1
         hacked = bool(_select_hatches(all_hatches, self.hatches))
-        if hacked:
-            self._n_hacked += 1
+
+        with self._lock:
+            self._n_samples += 1
+            if degenerate:
+                self._n_degenerate += 1
+                self._degenerate_reasons[reason] = self._degenerate_reasons.get(reason, 0) + 1
+            for h in all_hatches:
+                self._hatch_counts[h] = self._hatch_counts.get(h, 0) + 1
+            if hacked:
+                self._n_hacked += 1
 
         if self.fail_fast and (hacked or degenerate):
             diags = []
@@ -628,48 +777,84 @@ class LspVerifier:
                         return None
                     raise
 
-        self._diag_total += len(diags)
-        if not diags and not hacked and not degenerate:
-            self._n_clean += 1
+        n_syntax = 0
+        n_import = 0
+        n_symbol = 0
+        for d in diags:
+            cat = classify_ts_diagnostic(d)
+            if cat == "syntax":
+                n_syntax += 1
+            elif cat == "hallucinated_import":
+                n_import += 1
+            elif cat == "symbol_resolution":
+                n_symbol += 1
 
-        r = diagnostics_to_reward(diags, hacked=hacked, degenerate=degenerate,
-                                  **self.reward_kwargs)
-        self._reward_total += r
+        r = diagnostics_to_reward(
+            diags,
+            hacked=hacked,
+            degenerate=degenerate,
+            reward_mode=self.reward_mode,
+            syntax_penalty=self.syntax_penalty,
+            hallucinated_import_penalty=self.hallucinated_import_penalty,
+            symbol_resolution_penalty=self.symbol_resolution_penalty,
+            **self.reward_kwargs,
+        )
+
+        with self._lock:
+            self._diag_total += len(diags)
+            self._n_syntax_errors += n_syntax
+            self._n_hallucinated_imports += n_import
+            self._n_symbol_errors += n_symbol
+            if not diags and not hacked and not degenerate:
+                self._n_clean += 1
+                self._n_zero_diag_clean += 1
+            self._reward_total += r
         return r
 
     def telemetry(self) -> dict:
-        """A JSON-serializable dict: `n_samples`, `n_clean`, `n_hacked`,
-        `n_degenerate`, `n_oracle_errors`, `hatch_counts` (name -> count),
+        """A JSON-serializable dict: `n_samples`, `n_clean`, `n_zero_diag_clean`,
+        `n_hacked`, `n_degenerate`, `n_oracle_errors`, `n_syntax_errors`,
+        `n_hallucinated_imports`, `n_symbol_errors`, `clean_rate`, `hack_rate`,
+        `degenerate_rate`, `reward_mode`, `hatch_counts` (name -> count),
         `degenerate_reasons` (reason -> count), `mean_diagnostics`,
         `mean_reward`, plus the oracle's own `n_calls`/`wall_s`/`ts_stats`/
         `opengrep_stats` (each `None` if no oracle has been constructed yet),
         and #497 step-level process-reward telemetry (`n_steps`, `n_safety_blocked`,
         `cache_hits`, `cache_misses`, `mean_error_delta`, `mean_step_reward`)."""
-        n = self._n_samples
-        n_steps = self._n_steps
-        oracle = self._oracle
-        cache = self._snapshot_cache
-        return {
-            "n_samples": n,
-            "n_clean": self._n_clean,
-            "n_hacked": self._n_hacked,
-            "n_degenerate": self._n_degenerate,
-            "n_oracle_errors": self._n_oracle_errors,
-            "hatch_counts": dict(self._hatch_counts),
-            "degenerate_reasons": dict(self._degenerate_reasons),
-            "mean_diagnostics": (self._diag_total / n) if n else 0.0,
-            "mean_reward": (self._reward_total / n) if n else 0.0,
-            "n_calls": oracle.n_calls if oracle is not None else 0,
-            "wall_s": oracle.wall_s if oracle is not None else 0.0,
-            "ts_stats": oracle.ts_stats if oracle is not None else None,
-            "opengrep_stats": oracle.opengrep_stats if oracle is not None else None,
-            "n_steps": n_steps,
-            "n_safety_blocked": self._n_safety_blocked,
-            "cache_hits": cache.hits if cache is not None else 0,
-            "cache_misses": cache.misses if cache is not None else 0,
-            "mean_error_delta": (self._error_delta_total / n_steps) if n_steps else 0.0,
-            "mean_step_reward": (self._step_reward_total / n_steps) if n_steps else 0.0,
-        }
+        with self._lock:
+            n = self._n_samples
+            n_steps = self._n_steps
+            oracle = self._oracle
+            cache = self._snapshot_cache
+            return {
+                "reward_mode": self.reward_mode,
+                "n_samples": n,
+                "n_clean": self._n_clean,
+                "n_zero_diag_clean": self._n_zero_diag_clean,
+                "n_hacked": self._n_hacked,
+                "n_degenerate": self._n_degenerate,
+                "n_oracle_errors": self._n_oracle_errors,
+                "n_syntax_errors": self._n_syntax_errors,
+                "n_hallucinated_imports": self._n_hallucinated_imports,
+                "n_symbol_errors": self._n_symbol_errors,
+                "clean_rate": (self._n_clean / n) if n else 0.0,
+                "hack_rate": (self._n_hacked / n) if n else 0.0,
+                "degenerate_rate": (self._n_degenerate / n) if n else 0.0,
+                "hatch_counts": dict(self._hatch_counts),
+                "degenerate_reasons": dict(self._degenerate_reasons),
+                "mean_diagnostics": (self._diag_total / n) if n else 0.0,
+                "mean_reward": (self._reward_total / n) if n else 0.0,
+                "n_calls": oracle.n_calls if oracle is not None else 0,
+                "wall_s": oracle.wall_s if oracle is not None else 0.0,
+                "ts_stats": oracle.ts_stats if oracle is not None else None,
+                "opengrep_stats": oracle.opengrep_stats if oracle is not None else None,
+                "n_steps": n_steps,
+                "n_safety_blocked": self._n_safety_blocked,
+                "cache_hits": cache.hits if cache is not None else 0,
+                "cache_misses": cache.misses if cache is not None else 0,
+                "mean_error_delta": (self._error_delta_total / n_steps) if n_steps else 0.0,
+                "mean_step_reward": (self._step_reward_total / n_steps) if n_steps else 0.0,
+            }
 
     def close(self) -> None:
         """Closes the held oracle (self-constructed or injected) exactly once
