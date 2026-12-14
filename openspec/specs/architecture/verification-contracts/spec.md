@@ -62,7 +62,7 @@ Core model interface methods (`forward`, `step`, `prefill`, `forward_hidden`) MU
 Numerical parity tolerance constants (`PARITY_TOLERANCES`, `LOWP_MEAN_KL_MAX`, `LOWP_TOP1_MIN`, and `QUANT_THRESHOLDS`) MUST be defined in a single checked-in JSON contract consumed by both Python conformance modules and the Swift parity runner, and verified in CI against drift.
 
 #### Scenario: Python and Swift runners load tolerances from the shared contract
-- **WHEN** Python conformance modules or the Swift `monica-parity` runner initialize
+- **WHEN** Python conformance modules or the Swift `gorgon-parity` runner initialize
 - **THEN** both decode the exact same elementwise `(rtol, atol)`, low-precision mean-KL/top-1 thresholds, and quantization thresholds from the shared JSON contract file
 
 #### Scenario: Missing or malformed shared tolerance contract fails loudly

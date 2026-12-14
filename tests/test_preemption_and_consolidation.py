@@ -294,7 +294,7 @@ def test_train_dist_cli_parses_mvp_orchestration_flags(monkeypatch, tmp_path):
             "train_dist.py",
             "--config", "config/code-large-a.yaml",
             "--data", str(tmp_path / "shards"),
-            "--data-uri", "s3://monica-training/data/shards/",
+            "--data-uri", "s3://gorgon-training/data/shards/",
             "--verify-manifest",
             "--total-tokens", "50000000000",
             "--ep-size", "4",
@@ -303,18 +303,18 @@ def test_train_dist_cli_parses_mvp_orchestration_flags(monkeypatch, tmp_path):
             "--decay-shape", "cosine",
             "--freeze-router-bias-at-decay",
             "--init", str(tmp_path / "upcycled.safetensors"),
-            "--r2-ckpt-uri", "s3://monica-training/ckpt/mvp/",
+            "--r2-ckpt-uri", "s3://gorgon-training/ckpt/mvp/",
             "--max-budget-usd", "250.0",
             "--hourly-rate-usd", "9.96",
         ],
     )
     args = train_dist._parse_args()
-    assert args.data_uri == "s3://monica-training/data/shards/"
+    assert args.data_uri == "s3://gorgon-training/data/shards/"
     assert args.verify_manifest is True
     assert args.lr_schedule == "wsd"
     assert args.decay_shape == "cosine"
     assert args.freeze_router_bias_at_decay is True
-    assert args.r2_ckpt_uri == "s3://monica-training/ckpt/mvp/"
+    assert args.r2_ckpt_uri == "s3://gorgon-training/ckpt/mvp/"
     assert args.max_budget_usd == pytest.approx(250.0)
     assert args.hourly_rate_usd == pytest.approx(9.96)
     # _resolve_train_data_path picks shard dir when train.bin is absent, or train.bin when present

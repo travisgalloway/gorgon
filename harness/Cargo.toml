@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/monica-tools",
-    "crates/monica-client",
-    "crates/monica-agent",
-    "crates/monica-cli",
-    "crates/monica-tok",
+    "crates/gorgon-tools",
+    "crates/gorgon-client",
+    "crates/gorgon-agent",
+    "crates/gorgon-cli",
+    "crates/gorgon-tok",
 ]
 
 [workspace.package]

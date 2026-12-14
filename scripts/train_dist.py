@@ -6,7 +6,7 @@ of `scripts/train.py`, for production multi-GPU distributed pretraining.
         --out runs/mvp --total-tokens 50_000_000_000 \\
         --lr-schedule wsd --decay-frac 0.2 --decay-shape cosine \\
         --freeze-router-bias-at-decay \\
-        --r2-ckpt-uri s3://monica-training/ckpt/mvp
+        --r2-ckpt-uri s3://gorgon-training/ckpt/mvp
 
 `N` ranks split into `dp_size = N // ep_size` data-parallel FSDP2 replicas, each an
 `ep_size`-way expert-parallel shard (`ParallelConfig`, `src/train/parallel.py`).

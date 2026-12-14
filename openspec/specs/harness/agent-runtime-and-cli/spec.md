@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the cross-platform Rust coding-agent runtime (`harness/crates/monica-agent`) and CLI (`harness/crates/monica-cli`), covering the multi-turn ReAct loop with anti-spin circuit breakers, staged context compaction, capability-adaptive planning, deterministic safety gates, turn-boundary rewind-on-failure, headless benchmark parity against the stateful model server, and zero live LSP coupling across Linux, macOS, and Windows.
+Defines the cross-platform Rust coding-agent runtime (`harness/crates/gorgon-agent`) and CLI (`harness/crates/gorgon-cli`), covering the multi-turn ReAct loop with anti-spin circuit breakers, staged context compaction, capability-adaptive planning, deterministic safety gates, turn-boundary rewind-on-failure, headless benchmark parity against the stateful model server, and zero live LSP coupling across Linux, macOS, and Windows.
 
 ## Requirements
 
@@ -44,7 +44,7 @@ The agent runtime SHALL support capability-adaptive planning policies (`sub_fron
 - **THEN** the runtime renders the updated `{PLAN}` block without accumulating stale planning turns in history and terminates cleanly upon checklist completion
 
 ### Requirement: Deterministic Safety Gates and Workspace Containment
-The agent runtime SHALL enforce workspace-root path and symlink containment via `monica-tools` on every file operation and SHALL require read-before-write verification tracked by a session-scoped SHA-256 `FileReadRegistry` before allowing edits to existing files.
+The agent runtime SHALL enforce workspace-root path and symlink containment via `gorgon-tools` on every file operation and SHALL require read-before-write verification tracked by a session-scoped SHA-256 `FileReadRegistry` before allowing edits to existing files.
 
 #### Scenario: Editing an unread existing file is rejected
 - **WHEN** the model invokes `edit` on an existing workspace file that has not yet been read in the active session
@@ -52,14 +52,14 @@ The agent runtime SHALL enforce workspace-root path and symlink containment via 
 
 #### Scenario: Reading a file unlocks editing and updates its SHA-256 hash
 - **WHEN** the model reads a workspace file and subsequently invokes `edit` on that file with valid arguments
-- **THEN** the safety gate permits the edit, applies the atomic update via `monica-tools`, and updates the file's recorded SHA-256 digest in `FileReadRegistry`
+- **THEN** the safety gate permits the edit, applies the atomic update via `gorgon-tools`, and updates the file's recorded SHA-256 digest in `FileReadRegistry`
 
 #### Scenario: Path traversal or escaped symlink is blocked
 - **WHEN** the model attempts to read or edit a path escaping the workspace root via `..`, external absolute path, or external symlink
 - **THEN** the safety gate returns a structured containment error without accessing external filesystem paths
 
 ### Requirement: Turn-Boundary Rewind-on-Failure and Pluggable Model Backends
-The agent runtime SHALL checkpoint turn boundaries using `monica-client`'s `RewindTree` and support automatic or explicit rewind-on-failure against both `StatefulModelClient` (`POST /v1/sessions/{id}/snapshot` and `/rewind`) and `OpenAiCompatClient` (client-side history prefix truncation).
+The agent runtime SHALL checkpoint turn boundaries using `gorgon-client`'s `RewindTree` and support automatic or explicit rewind-on-failure against both `StatefulModelClient` (`POST /v1/sessions/{id}/snapshot` and `/rewind`) and `OpenAiCompatClient` (client-side history prefix truncation).
 
 #### Scenario: Stateful backend rewinds SSM/KV session snapshot on failed edit retry
 - **WHEN** the agent snapshots before a turn on a stateful model server, encounters a recoverable turn failure configured for rollback, and rewinds to the prior turn boundary
@@ -70,14 +70,14 @@ The agent runtime SHALL checkpoint turn boundaries using `monica-client`'s `Rewi
 - **THEN** the runtime restores the saved message prefix from `RewindTree` without issuing stateful snapshot/rewind HTTP requests
 
 ### Requirement: Headless Benchmark Runner, CLI Binary, and Zero Live LSP Coupling
-The workspace SHALL provide a headless benchmark runner (covering POC stress checks and MVP coding tasks with pass@k, token, trajectory, and latency summaries plus JSON/JSONL outputs) and a cross-platform `monica` CLI binary (`monica-cli`), with zero live LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`) registered anywhere in `harness/`.
+The workspace SHALL provide a headless benchmark runner (covering POC stress checks and MVP coding tasks with pass@k, token, trajectory, and latency summaries plus JSON/JSONL outputs) and a cross-platform `gorgon` CLI binary (`gorgon-cli`), with zero live LSP tools (`tsserver`, `tsc`, `lsp_*`, `diagnostics`, `VocabTrie`, `CompletionMasker`) registered anywhere in `harness/`.
 
 #### Scenario: Headless benchmark parity passes against loopback stateful model server
 - **WHEN** the benchmark runner executes POC stress validation and MVP synthetic coding tasks against a loopback HTTP/SSE stateful model server implementing `src/serve/server.py`'s wire contract on Linux, macOS, or Windows
 - **THEN** all POC stress invariants (anti-spin, compaction, read-before-write safety, planning) and MVP tasks pass with deterministic JSON summary and JSONL trajectory outputs
 
 #### Scenario: CLI supports one-shot, benchmark, and backend-selection flags
-- **WHEN** a user invokes `monica-cli` with `--server <url>` (stateful) or `--openai-url <url>` (stateless fallback), `--workspace <dir>`, and either a one-shot prompt or the `benchmark` subcommand
+- **WHEN** a user invokes `gorgon-cli` with `--server <url>` (stateful) or `--openai-url <url>` (stateless fallback), `--workspace <dir>`, and either a one-shot prompt or the `benchmark` subcommand
 - **THEN** the CLI validates arguments, executes against the selected backend, and exits with status 0 on success or non-zero with a clear diagnostic on failure
 
 #### Scenario: Agent tool registry enforces zero live LSP primitives

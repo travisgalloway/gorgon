@@ -6,7 +6,7 @@ serve/chat → eval**. For *why* the project is built this way, see
 (R2 + RunPod), see [`infrastructure.md`](infrastructure.md).
 
 > **Status note (2026-07-19).** The **live program is M12** — a from-scratch TypeScript-first
-> Mamba-2 hybrid **MoE** code model ([issue #198](https://github.com/travisgalloway/monica/issues/198),
+> Mamba-2 hybrid **MoE** code model ([issue #198](https://github.com/travisgalloway/gorgon/issues/198),
 > design: [`design/13-code-model-moe.md`](design/13-code-model-moe.md)). For the active M12
 > operational runbook across POC (~100M Mac, ~1B CUDA) and MVP (~4B CUDA) runs with Native FP16/BF16
 > and Mixed Precision W4 + KV8, see [`runbooks/e2e-training-eval-serving.md`](runbooks/e2e-training-eval-serving.md).
@@ -145,7 +145,7 @@ tail -f runs/poc/metrics.jsonl     # {step, lr, loss, grad_norm, val_perplexity,
 **POC success = a smoothly decreasing `val_perplexity`** with stable `grad_norm`. (A reference
 ~127M-param OLMo run on ~100M tokens reached val-perplexity ~77; the active POC run is ~205M via
 `config/poc-qwen.yaml` — Qwen2.5 vocab, embedding-dominated — trained on the ~1.9B-token corpus
-at `s3://monica-training/reserve-pretrain`.)
+at `s3://gorgon-training/reserve-pretrain`.)
 
 The smaller `config/toy.yaml` (vocab 256, fp32) backs the exact-resume smoke gate:
 
@@ -160,8 +160,8 @@ from-scratch tokens — so several architecture layouts can be swept cheaply. Th
 program (issue #65), **dropped 2026-07-19** in favor of M12
 ([`design/13-code-model-moe.md`](design/13-code-model-moe.md)) before its end-to-end run driver
 and cloud plumbing were fully wired up
-([#80](https://github.com/travisgalloway/monica/issues/80),
-[#81](https://github.com/travisgalloway/monica/issues/81)). Its code was **removed from the tree**
+([#80](https://github.com/travisgalloway/gorgon/issues/80),
+[#81](https://github.com/travisgalloway/gorgon/issues/81)). Its code was **removed from the tree**
 (#189): the conversion teacher, student-init (Mamba-in-the-Llama / MOHAWK), staged loss
 (mixing-match → hidden-align → logit-distill), manifest parser, and sweep table are gone —
 recoverable from git history. The design record + full rationale are preserved under
@@ -342,12 +342,12 @@ For programmatic clients and the cross-platform Rust harness (`gorgon-client`), 
 
 For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1/model/info` discovery, `POST`/`DELETE /v1/sessions`, multi-turn SSE `stream`, `snapshot`/`rewind` branching, and structured JSON error recovery — see [`runbooks/stateful-model-server.md`](runbooks/stateful-model-server.md).
 
-### Cross-Platform Rust Harness & `monica` CLI (`harness/`)
+### Cross-Platform Rust Harness & `gorgon` CLI (`harness/`)
 
-- **Coding Agent & `monica` CLI (`monica-agent`, `monica-cli`):** For running one-shot coding tasks (`monica run`), interactive sessions (`monica repl`), and headless POC/MVP benchmarks (`monica benchmark --stage poc|mvp|all`) against `src/serve/server.py` or `--openai-url`, plus SHA-256 read-before-write, anti-spin, compaction, planning, rewind-on-failure, and the legacy `src/agent/` + `MonicaLSP` retirement note, see [`runbooks/rust-agent-cli.md`](runbooks/rust-agent-cli.md).
-- **BPE Tokenizer & Shard Packer (`monica-tok` / `monica-tokenize`):** For building `monica-tokenize`, training byte-level BPE vocabularies (`train`), encoding/decoding (`encode`/`decode`), measuring corpus stats (`stats`), packing `uint16` shards with FIM (`off`/`psm`/`spm`/`joint`) or repo-DAG manifests (`--repo-manifest`) from JSONL/text/Snappy Parquet, running the 3-OS golden SHA-256 parity gate, and the `MonicaTokenizer` retirement note, see [`runbooks/rust-tokenizer-packer.md`](runbooks/rust-tokenizer-packer.md).
-- **Foundation Crates (`monica-tools`, `monica-client`):** For building, linting, and testing the native Rust workspace across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
-- **Formal Protocol Verification & Kani Proofs (`CONF-9`):** For running Quint/Apalache bounded model checking on `harness/specs/stateful_serving.qnt`, replaying checked-in and live ITF traces against `src/serve/server.py` (`tests/test_quint_trace_replay.py`), running `cargo kani` on `monica-tools` and `monica-client`, and troubleshooting the `formal-verification` CI gate, see [`runbooks/formal-verification.md`](runbooks/formal-verification.md).
+- **Coding Agent & `gorgon` CLI (`gorgon-agent`, `gorgon-cli`):** For running one-shot coding tasks (`gorgon run`), interactive sessions (`gorgon repl`), and headless POC/MVP benchmarks (`gorgon benchmark --stage poc|mvp|all`) against `src/serve/server.py` or `--openai-url`, plus SHA-256 read-before-write, anti-spin, compaction, planning, rewind-on-failure, and the legacy `src/agent/` + `GorgonLSP` retirement note, see [`runbooks/rust-agent-cli.md`](runbooks/rust-agent-cli.md).
+- **BPE Tokenizer & Shard Packer (`gorgon-tok` / `gorgon-tokenize`):** For building `gorgon-tokenize`, training byte-level BPE vocabularies (`train`), encoding/decoding (`encode`/`decode`), measuring corpus stats (`stats`), packing `uint16` shards with FIM (`off`/`psm`/`spm`/`joint`) or repo-DAG manifests (`--repo-manifest`) from JSONL/text/Snappy Parquet, running the 3-OS golden SHA-256 parity gate, and the `GorgonTokenizer` retirement note, see [`runbooks/rust-tokenizer-packer.md`](runbooks/rust-tokenizer-packer.md).
+- **Foundation Crates (`gorgon-tools`, `gorgon-client`):** For building, linting, and testing the native Rust workspace across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
+- **Formal Protocol Verification & Kani Proofs (`CONF-9`):** For running Quint/Apalache bounded model checking on `harness/specs/stateful_serving.qnt`, replaying checked-in and live ITF traces against `src/serve/server.py` (`tests/test_quint_trace_replay.py`), running `cargo kani` on `gorgon-tools` and `gorgon-client`, and troubleshooting the `formal-verification` CI gate, see [`runbooks/formal-verification.md`](runbooks/formal-verification.md).
 
 ### Embedding it in an app
 

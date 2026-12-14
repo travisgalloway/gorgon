@@ -366,14 +366,14 @@ def test_t6_missing_or_malformed_tolerance_contract_fails_loudly(tmp_path: Path)
 
 
 def test_t6_swift_parity_runner_decodes_shared_json_without_hardcoded_tables():
-    """Portable static guard: Swift `monica-parity` decodes `parity_tolerances.json`
+    """Portable static guard: Swift `gorgon-parity` decodes `parity_tolerances.json`
     via `JSONDecoder` and carries no hand-mirrored tolerance literals."""
-    swift_main = REPO_ROOT / "swift" / "engine" / "Sources" / "monica-parity" / "main.swift"
+    swift_main = REPO_ROOT / "swift" / "engine" / "Sources" / "gorgon-parity" / "main.swift"
     assert swift_main.is_file(), f"missing {swift_main}"
     src = swift_main.read_text(encoding="utf-8")
 
     assert "parity_tolerances.json" in src
-    assert "MONICA_PARITY_TOLERANCES" in src
+    assert "GORGON_PARITY_TOLERANCES" in src
     assert "JSONDecoder().decode(ParityToleranceContract.self" in src
 
     # Ensure hand-mirrored dictionary/float literals were removed

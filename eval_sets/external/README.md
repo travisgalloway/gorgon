@@ -97,10 +97,10 @@ number and must not be reported as one.
     print(len(load_external('safim', fixture_only=False)))"
 
 # The opt-in test over all seven:
-MONICA_EXTERNAL_LIVE=1 .venv/bin/python -m pytest tests/test_external_sets.py -q -k live
+GORGON_EXTERNAL_LIVE=1 .venv/bin/python -m pytest tests/test_external_sets.py -q -k live
 ```
 
-`MONICA_EXTERNAL_LIVE` is **not** wired into any CI job, deliberately. The macOS job runs
+`GORGON_EXTERNAL_LIVE` is **not** wired into any CI job, deliberately. The macOS job runs
 37m48s against a 45-minute cap (#315), a network-dependent job is flaky by construction, and
 caching benchmark rows onto a runner cuts against the contamination rule at the top of this
 file. **CI's contract is the offline fixture path**; the live path is an operator command.

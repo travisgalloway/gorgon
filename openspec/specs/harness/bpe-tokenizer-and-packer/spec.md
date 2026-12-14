@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Provide a cross-platform Rust byte-level BPE tokenizer, pure-Rust Parquet reader, deterministic SplitMix64 FIM/SPM/joint document transformer, uint16 binary shard and repository-DAG packer, and `monica-tokenize` CLI (`train`, `encode`, `decode`, `pack`, `stats`) in `harness/crates/monica-tok` with bit-identical output across macOS, Linux, and Windows.
+Provide a cross-platform Rust byte-level BPE tokenizer, pure-Rust Parquet reader, deterministic SplitMix64 FIM/SPM/joint document transformer, uint16 binary shard and repository-DAG packer, and `gorgon-tokenize` CLI (`train`, `encode`, `decode`, `pack`, `stats`) in `harness/crates/gorgon-tok` with bit-identical output across macOS, Linux, and Windows.
 
 ## Requirements
 
@@ -81,9 +81,9 @@ The packer SHALL write `part-NNNNN.bin` (little-endian `u16`), `part-NNNNN.bound
 - **WHEN** packing a multi-file repository manifest
 - **THEN** the packed stream SHALL begin with `<|repo_name|>` at index 0 with `bounds[0] == 1`, contain `<|file_sep|>` for every file, and have `bounds[pos] == 0` at every internal token including every `<|file_sep|>` position
 
-### Requirement: `monica-tokenize` CLI subcommands and cross-platform determinism
-The `monica-tokenize` binary SHALL implement `train`, `encode`, `decode`, `pack`, and `stats` with flags and stdout/stderr output compatible with existing Python callers. Generated JSON files (`tokenizer.json`, `manifest.json`) SHALL use sorted keys and LF (`\n`) line endings on all OSes, and directory traversal SHALL sort POSIX-normalized paths deterministically with Parquet-wins precedence.
+### Requirement: `gorgon-tokenize` CLI subcommands and cross-platform determinism
+The `gorgon-tokenize` binary SHALL implement `train`, `encode`, `decode`, `pack`, and `stats` with flags and stdout/stderr output compatible with existing Python callers. Generated JSON files (`tokenizer.json`, `manifest.json`) SHALL use sorted keys and LF (`\n`) line endings on all OSes, and directory traversal SHALL sort POSIX-normalized paths deterministically with Parquet-wins precedence.
 
 #### Scenario: Cross-OS bit-identical train and pack outputs
-- **WHEN** `monica-tokenize train` and `monica-tokenize pack` (both FIM off and `--fim-rate 0.5 --fim-seed 1234` across `psm`, `spm`, `joint`) run on `fixtures/parity-corpus.jsonl` on macOS, Linux, and Windows
+- **WHEN** `gorgon-tokenize train` and `gorgon-tokenize pack` (both FIM off and `--fim-rate 0.5 --fim-seed 1234` across `psm`, `spm`, `joint`) run on `fixtures/parity-corpus.jsonl` on macOS, Linux, and Windows
 - **THEN** the resulting `tokenizer.json`, `manifest.json`, `part-*.bin`, and `part-*.bounds` files SHALL be bit-identical across all three operating systems

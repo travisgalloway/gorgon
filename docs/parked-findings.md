@@ -46,7 +46,7 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   pass C. Severity: structural, non-blocking.
 
 - [2026-08-18] `docs/benchmarks.md` is a hand-maintained ledger; nothing automatically checks it
-  stays in sync with the `monica-bench` output CI produces. Found during `/closure-audit` pass C.
+  stays in sync with the `gorgon-bench` output CI produces. Found during `/closure-audit` pass C.
   Severity: process, low.
 
 - [2026-08-18] `docs/reserve/{10-distillation,path-b-run}.md` and
@@ -104,7 +104,7 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   pytest marker in this repo to gate it behind. Found while adding the gate. Severity: test
   runtime, non-blocking.
 
-- [2026-08-19] `swift/engine/Sources/MonicaEngine/Sampler.swift:146-148`, the Swift port's
+- [2026-08-19] `swift/engine/Sources/GorgonEngine/Sampler.swift:146-148`, the Swift port's
   all-non-finite fallback carries the same duplicate bias #285 fixed on the Python side, and
   rebuilds the in-range `ids` array a second time rather than reusing the one built for the mask.
   Found while fixing #285. Severity: cosmetic, non-blocking (sampled draws are not a
@@ -137,7 +137,7 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   runtime-cost decision. Found while closing #298. Severity: coverage, non-blocking.
 
 - [2026-08-19] `CLAUDE.md` and `.claude/plans/issue-298.md`'s V8 both give the Swift gate as
-  `cd swift/engine && swift run monica-parity`, which cannot work: mlx-swift's `default.metallib`
+  `cd swift/engine && swift run gorgon-parity`, which cannot work: mlx-swift's `default.metallib`
   is an Xcode-only build product, so `swift run` builds fine and then dies with "Failed to load
   the default metallib". `.github/workflows/ci.yml:446-487` documents this and uses `xcodebuild`
   + the product binary instead. On a host with only Command Line Tools installed the gate is not
@@ -223,7 +223,7 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   now also consumes the budget guard's headroom on a rerun. Found while splitting the macOS job
   for #315. Severity: CI reliability, non-blocking.
 
-- [2026-08-21] `docs/test-plan.md:100`, `MONICA_EXTERNAL_LIVE=1` is still wired into no CI job; the
+- [2026-08-21] `docs/test-plan.md:100`, `GORGON_EXTERNAL_LIVE=1` is still wired into no CI job; the
   row defers this citing #315, which did not take it on. Found while auditing the test-plan rows
   that name CI jobs for #315. Severity: missing coverage, non-blocking.
 
@@ -267,10 +267,10 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   elsewhere in `CLAUDE.md` and `docs/design/03-conformance.md` were not swept. Found while building
   #298's post-#303 CI run inventory. Severity: docs accuracy, non-blocking.
 
-- [2026-08-22] `swift/engine/Sources/MonicaEngine/Generator.swift:100` and
-  `swift/engine/Sources/MonicaEngine/Bench.swift:220` each carry a private/public copy of
+- [2026-08-22] `swift/engine/Sources/GorgonEngine/Generator.swift:100` and
+  `swift/engine/Sources/GorgonEngine/Bench.swift:220` each carry a private/public copy of
   `evalTargets(_ s: LayerState)`, which #264's `LayerState.arrays`
-  (`swift/engine/Sources/MonicaEngine/LayerState.swift:22`) already provides — three spellings of
+  (`swift/engine/Sources/GorgonEngine/LayerState.swift:22`) already provides — three spellings of
   one switch. #172's `SpecDecodeLoop.swift` uses `.arrays` directly; the two older copies were
   left alone. Found while porting speculative decoding. Severity: duplication, non-blocking.
 
@@ -314,12 +314,12 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   tokenizer is loaded only by four test files and appears in no script, Makefile, CI target, or
   doc. Found during /audit closure pass A (A-04). Severity: reachability, non-blocking.
 
-- [2026-09-23] `src/model/metal_kernels.py:28`, the `MONICA_DISABLE_METAL_FAST` escape hatch is
+- [2026-09-23] `src/model/metal_kernels.py:28`, the `GORGON_DISABLE_METAL_FAST` escape hatch is
   read but never set or documented anywhere outside its own source line. Found during /audit
   closure pass A (A-05). Severity: doc hygiene, low.
 
-- [2026-09-23] `scripts/build_corpus.py:44`, the `MONICA_TOKENIZE` override for the
-  `monica-tokenize` binary path is read but never set or documented anywhere outside its own
+- [2026-09-23] `scripts/build_corpus.py:44`, the `GORGON_TOKENIZE` override for the
+  `gorgon-tokenize` binary path is read but never set or documented anywhere outside its own
   source line. Found during /audit closure pass A (A-06). Severity: doc hygiene, low.
 
 - [2026-09-23] `scripts/cloud_pod.py:110`, the `RUNPOD_SSH_KEY` override for `get_ssh_key()` is
@@ -424,7 +424,7 @@ Format: date, `file:line`, what was seen, what task surfaced it, rough severity.
   `sample()`/`generate()` loop under grammar constraints. Found during /audit requirements pass R1
   (REQ-7bd2e6ac). Severity: criterion-untested, medium.
 
-- [2026-09-23] `swift/Sources/MonicaTokenizer/Pretokenizer.swift` (issue #357), the claimed 5%
+- [2026-09-23] `swift/Sources/GorgonTokenizer/Pretokenizer.swift` (issue #357), the claimed 5%
   tokenization compression-ratio improvement on indentation-heavy TypeScript files has no recorded
   before/after measurement anywhere in `swift/`, `docs/`, or `results/`. Found during /audit
   requirements pass R1 (REQ-f465e57b). Severity: criterion-untested, medium.

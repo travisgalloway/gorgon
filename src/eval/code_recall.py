@@ -41,9 +41,9 @@ claim it was.
 Tokenization
 ------------
 Python has no code tokenizer any more (retired with #245; the tokenizer is the native
-Swift `swift/MonicaTokenizer` package), so this module takes an **injected**
+Swift `swift/gorgon-tok` package), so this module takes an **injected**
 `encode: Callable[[str], Sequence[int]]`. `src.data.tokenize.ByteTokenizer().encode` is the
-offline fixture encoder; `monica-tokenize encode --json` is the real one.
+offline fixture encoder; `gorgon-tokenize encode --json` is the real one.
 
 Context segments are encoded **separately** and concatenated, so the scored identifier span
 is exactly the candidate's own tokens. Under a byte-level tokenizer that is identical to

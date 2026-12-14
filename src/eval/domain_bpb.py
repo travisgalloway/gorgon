@@ -17,7 +17,7 @@ What this measurement is NOT
 Packed shards carry no domain/language field. `src/data/shard.py` writes
 `manifest.json = {seq_len, dtype, tokenizer, n_documents, n_sequences, n_tokens, shards}`
 with `.bin` + `.bounds` sidecars only, and the Swift packer
-(`swift/Sources/MonicaTokenizer/Packing.swift`) writes the identical shape; the per-record
+(`swift/Sources/gorgon-tok/Packing.swift`) writes the identical shape; the per-record
 `source`/`lang`/`meta` that exist at the cleaned-Parquet stage are dropped by the time
 tokens are packed. `src/data/split.py` additionally writes no `n_bytes`, so `val_bpb` is
 *silently omitted* on the shard path today.

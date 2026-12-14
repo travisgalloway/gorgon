@@ -409,7 +409,7 @@ class TsServerDirect:
                          "--suppressDiagnosticEvents"],
             cwd=str(self.scratch_dir), on_event=self._on_event)
         self._endpoint.request("configure", {
-            "hostInfo": "monica-ts-server-direct",
+            "hostInfo": "gorgon-ts-server-direct",
             "preferences": {},
         }, timeout=self.timeout_s)
 

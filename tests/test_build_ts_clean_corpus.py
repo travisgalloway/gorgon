@@ -6,7 +6,7 @@ prettier off -- no network, no SWH/AWS credentials, no local prettier/tsc toolch
 what makes #193's acceptance ("pipeline runs end-to-end on a sample" + "manifest records the
 LSP-clean filter rate") verifiable in CI.
 
-Tokenize + pack moved to the native Swift `monica-tokenize` toolchain (swift/, #191/M13);
+Tokenize + pack moved to the native Swift `gorgon-tokenize` toolchain (swift/, #191/M13);
 this stage now stops at `cleaned.jsonl`, which the Swift packer consumes. The uint16 packing
 is verified over in the Swift package (its self-check + the Python-reads-Swift-shards smoke).
 """
@@ -65,7 +65,7 @@ def test_run_pipeline_end_to_end_offline(tmp_path):
     # Stage 5 emits cleaned JSONL, not packed shards (packing is the Swift step now).
     assert manifest["cleaned_jsonl"] == "cleaned.jsonl"
     assert manifest["n_cleaned_docs"] == manifest["stage_counts"]["n_after_clean"]
-    assert "pack_note" in manifest and "monica-tokenize" in manifest["pack_note"]
+    assert "pack_note" in manifest and "gorgon-tokenize" in manifest["pack_note"]
 
     # The cleaned.jsonl on disk matches the manifest's doc count.
     cleaned = _read_cleaned(out_dir)

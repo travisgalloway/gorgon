@@ -11,7 +11,7 @@ outcome; that is the most expensive failure shape there is.
 
 #303 fixes it by giving a macOS job both backends (`.[dev,data,mlx,cuda]` — the macOS
 arm64 torch wheel is CPU-only, which is exactly the surface the CUDA backend is compared
-on) and a dedicated step carrying ``MONICA_REQUIRE_BOTH_BACKENDS=1``, under which
+on) and a dedicated step carrying ``GORGON_REQUIRE_BOTH_BACKENDS=1``, under which
 ``requires_both_backends`` attaches no marker and a missing backend errors.
 
 #315 moved that step off `full-macos` onto its own `parity-macos` job. The reason is this
@@ -55,7 +55,7 @@ CI = "scheduled-parity.yml"
 
 # The one job designated to carry both backends. Literal on purpose (see above).
 DESIGNATED_JOB = "parity-macos"
-FLAG = "MONICA_REQUIRE_BOTH_BACKENDS"
+FLAG = "GORGON_REQUIRE_BOTH_BACKENDS"
 
 # The extras that job's install step must request. `mlx` brings the MLX backend; `cuda`
 # brings torch — pyproject's own comment says the cuda extra "also runs CPU-only for

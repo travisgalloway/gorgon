@@ -6,7 +6,7 @@ Usage:
         --source runs/mvp/resume \
         --out runs/mvp/baseline \
         --verify-backends auto \
-        --publish-uri s3://monica-training/baselines/mvp/
+        --publish-uri s3://gorgon-training/baselines/mvp/
 """
 
 from __future__ import annotations

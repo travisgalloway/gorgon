@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the cross-platform Rust native file tools (`read`, `edit`, `glob`, `grep`), workspace-root path/symlink containment, direct Docker/Podman Engine API sandbox transport (Unix socket / Windows named pipe), optional WASI (`wasmtime`) runner, zero-live-LSP invariant, and 3-OS CI gate for `harness/crates/monica-tools`.
+Defines the cross-platform Rust native file tools (`read`, `edit`, `glob`, `grep`), workspace-root path/symlink containment, direct Docker/Podman Engine API sandbox transport (Unix socket / Windows named pipe), optional WASI (`wasmtime`) runner, zero-live-LSP invariant, and 3-OS CI gate for `harness/crates/gorgon-tools`.
 
 ## Requirements
 
@@ -64,10 +64,10 @@ The tools crate SHALL provide a WASI sandbox driver gated behind an optional Car
 
 #### Scenario: Default build excludes WASI runtime overhead
 - **WHEN** the workspace is built or tested with default Cargo features
-- **THEN** `monica-tools` compiles and passes all non-WASI tests without pulling in `wasmtime`, and attempting to construct a WASI runner reports feature-disabled cleanly if exposed
+- **THEN** `gorgon-tools` compiles and passes all non-WASI tests without pulling in `wasmtime`, and attempting to construct a WASI runner reports feature-disabled cleanly if exposed
 
 #### Scenario: WASI feature executes a sandboxed module and captures output
-- **WHEN** `monica-tools` is built with `--features wasi` and executes a valid WASI module writing to stdout with optional preopened workspace directory and fuel limit
+- **WHEN** `gorgon-tools` is built with `--features wasi` and executes a valid WASI module writing to stdout with optional preopened workspace directory and fuel limit
 - **THEN** the runner returns the exit code and captured stdout/stderr bytes, and terminates modules that exceed the configured fuel budget with a timeout/fuel-exhausted error
 
 ### Requirement: Zero Live LSP Integration in the Rust Harness

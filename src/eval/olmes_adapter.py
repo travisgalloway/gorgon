@@ -217,7 +217,7 @@ def make_lm_eval_adapter(
 
     seq_limit = max_length or model.config.seq_len
 
-    class _MonicaLM(TemplateLM):
+    class _GorgonLM(TemplateLM):
         @property
         def eot_token_id(self) -> int:
             eos = getattr(tokenizer, "eos_token_id", None)
@@ -259,4 +259,4 @@ def make_lm_eval_adapter(
             return generate_until_texts(
                 model, tokenizer, pairs, max_length=seq_limit, to_numpy=to_numpy)
 
-    return _MonicaLM()
+    return _GorgonLM()

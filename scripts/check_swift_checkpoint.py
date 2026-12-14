@@ -1,17 +1,17 @@
 """Swift -> Python checkpoint round-trip gate (#196).
 
-`monica-parity`'s round-trip section (#196) proves the Swift WRITER produces a
+`gorgon-parity`'s round-trip section (#196) proves the Swift WRITER produces a
 checkpoint that Swift itself can read back byte-for-byte — but that claim, made
 entirely inside a Swift binary, does not discharge the issue's other acceptance
 direction: "a checkpoint written by Swift loads and runs in Python." Only a Python
 process can prove that. This script closes it.
 
     python scripts/check_swift_checkpoint.py \\
-        --roundtrip-dir <dir written by `monica-parity --roundtrip-out`> \\
+        --roundtrip-dir <dir written by `gorgon-parity --roundtrip-out`> \\
         --fixtures swift/engine/Fixtures
 
 For each fixture subdirectory found under `--roundtrip-dir` (one per checked-in
-fixture, written by `monica-parity`'s round-trip section (a)):
+fixture, written by `gorgon-parity`'s round-trip section (a)):
 
 1. `load_config_sidecar` the Swift-written weights and the fixture's own weights;
    assert the two `MambaConfig`s are equal FIELD-FOR-FIELD (`dataclasses.asdict`
@@ -32,7 +32,7 @@ fixture, written by `monica-parity`'s round-trip section (a)):
    `nn.QuantizedLinear`/`nn.QuantizedEmbedding`, so there is no loader reachable from a
    plain `MLXMambaModel` + `_load_portable` that can consume packed
    `.weight`/`.scales`/`.biases` tensors. The packed-tensor bit-identity and the
-   quant-block re-decode ARE gated — on the Swift side, by `monica-parity`'s round
+   quant-block re-decode ARE gated — on the Swift side, by `gorgon-parity`'s round
    trip (a) (exact tensor comparison, which covers packed tensors like any other) and
    (d) (`QuantSpec` re-decode). This script prints an explicit SKIP line rather than
    silently doing nothing, per the standing rule that a checker which cannot observe
@@ -57,9 +57,9 @@ from pathlib import Path
 
 import numpy as np
 
-# The repo-wide fp32 parity gate's constants (`swift/engine/Sources/monica-parity/
+# The repo-wide fp32 parity gate's constants (`swift/engine/Sources/gorgon-parity/
 # main.swift`'s `rtol`/`atol`), used as the fallback when a fixture's `meta.json`
-# carries no override — matching monica-parity's own `meta.rtol ?? rtol` behavior.
+# carries no override — matching gorgon-parity's own `meta.rtol ?? rtol` behavior.
 _DEFAULT_RTOL = 1e-4
 _DEFAULT_ATOL = 1e-5
 
@@ -71,7 +71,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--roundtrip-dir", required=True, type=Path,
                    help="directory of Swift-written checkpoints, one subdirectory per "
                         "fixture: <dir>/<fixture>/weights.safetensors[.config.json] "
-                        "(written by `monica-parity --roundtrip-out <dir>`)")
+                        "(written by `gorgon-parity --roundtrip-out <dir>`)")
     p.add_argument("--fixtures", required=True, type=Path,
                    help="the checked-in fixtures directory, e.g. swift/engine/Fixtures")
     return p.parse_args()
@@ -126,7 +126,7 @@ def _check_one(name: str, rt_weights: Path, fixture_dir: Path) -> tuple[str, str
             "QuantizedLinear/QuantizedEmbedding loader reachable from a plain "
             "MLXMambaModel; sidecar fidelity (checks 1-2 above) still gates this "
             "fixture, and the packed-tensor / quant-block round trip is gated on the "
-            "Swift side (monica-parity round trip (a)/(d))")
+            "Swift side (gorgon-parity round trip (a)/(d))")
 
     # --- 3. build + load the round-tripped fp checkpoint, compare against the oracle -
     model = MLXMambaModel(rt_cfg)
@@ -168,7 +168,7 @@ def main() -> None:
         # round-trip dir means the Swift emit step didn't run (or wrote somewhere this
         # script can't see), not that every fixture silently passed.
         print(f"FAIL: {args.roundtrip_dir} contains no fixture subdirectories — the "
-              "Swift emit step (`monica-parity --roundtrip-out`) did not run, or wrote "
+              "Swift emit step (`gorgon-parity --roundtrip-out`) did not run, or wrote "
               "somewhere this script isn't looking")
         sys.exit(1)
 

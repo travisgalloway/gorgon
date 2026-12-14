@@ -4,7 +4,7 @@
 This is the tagging step that does not otherwise exist. Packed shards carry **no**
 domain/language field: `src/data/shard.py` writes `manifest.json = {seq_len, dtype,
 tokenizer, n_documents, n_sequences, n_tokens, shards}` with `.bin` + `.bounds` sidecars
-only, and `swift/Sources/MonicaTokenizer/Packing.swift` writes the identical shape. The
+only, and `swift/Sources/gorgon-tok/Packing.swift` writes the identical shape. The
 per-record `source` / `lang` / `meta` survive only as far as the **cleaned Parquet** stage
 (`src/data/corpus.py`), which is what this script reads. `src/data/split.py` additionally
 records no `n_bytes`, so `val_bpb` is silently omitted on the shard path — hence purpose-
@@ -178,7 +178,7 @@ def main() -> int:
                          "RECORDED in domains.json, never silently discarded")
     ap.add_argument("--tokenizer", choices=("byte", "swift"), default="byte")
     ap.add_argument("--tokenizer-json", default=None, help="required for --tokenizer swift")
-    ap.add_argument("--tokenizer-bin", default="monica-tokenize")
+    ap.add_argument("--tokenizer-bin", default="gorgon-tokenize")
     ap.add_argument("--eos-id", type=int, default=None,
                     help="token id appended after each document (the Swift packer's "
                          "convention). Omitted by default — the byte tokenizer's 256-id "

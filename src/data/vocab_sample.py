@@ -444,7 +444,7 @@ def build_sample(work_dir: Path, *, mixture: Sequence[SliceSpec] = tuple(DEFAULT
                 if s3_client is None:
                     raise RuntimeError(
                         "a Software Heritage S3 client is required for stack_v2 slices — "
-                        "run with AWS_PROFILE=monica-swh, or pass s3_client=")
+                        "run with AWS_PROFILE=gorgon-swh, or pass s3_client=")
                 texts = fetch_contents(iter_stack_v2_metadata(spec.source), spec.target_bytes,
                                        s3_client=s3_client, threads=threads, stats=stats)
             else:

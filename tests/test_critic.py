@@ -5,7 +5,7 @@ Validates:
   2. Mathematical correctness of forward passes (RMSNorm + MLP + GELU).
   3. Proper scoring rules: Brier score strictly penalizes overconfident wrong predictions.
   4. Calibration mechanics: Expected Calibration Error (ECE) calculation and temperature scaling.
-  5. Go/No-Go Gate: Full architectural gate assessment for inclusion in Monica (latency,
+  5. Go/No-Go Gate: Full architectural gate assessment for inclusion in Gorgon (latency,
      parameter overhead, calibration repair, discrimination gain, and seam invariance).
 """
 
@@ -25,7 +25,7 @@ from src.model.critic import (
 
 
 def test_critic_config_and_param_budget():
-    """Verify head parameter footprint at Monica's small/large d_model=768."""
+    """Verify head parameter footprint at Gorgon's small/large d_model=768."""
     d_model = 768
     cfg = CriticConfig(d_model=d_model, hidden_dim=192, primitive="noul")
     head = DecisionCriticHead(cfg)
@@ -149,7 +149,7 @@ def test_ece_and_temperature_calibration():
 
 
 def test_go_no_go_architectural_gate():
-    """Evaluate the 5 architectural gates for inclusion in Monica."""
+    """Evaluate the 5 architectural gates for inclusion in Gorgon."""
     result = evaluate_critic_gate(
         d_model=768,
         backbone_active_params=120_000_000,

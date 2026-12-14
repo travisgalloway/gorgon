@@ -6,10 +6,10 @@ Why the scale-up model is a **Mamba-2 *hybrid*** — mostly SSD blocks with a sm
 of attention layers — and how it is sized. This hybrid rationale is **foundation** that the live
 M12 code model builds on (its MoE spine + sizing are in
 [13-code-model-moe.md](13-code-model-moe.md), tracker
-[issue #198](https://github.com/travisgalloway/monica/issues/198)); the SSD block itself is in
+[issue #198](https://github.com/travisgalloway/gorgon/issues/198)); the SSD block itself is in
 [model: the Mamba block](02-model-ssm.md). The single-~1B-model sizing discussed below was the
 **reserve M10** target (arch children #66–#68, epic
-[#65](https://github.com/travisgalloway/monica/issues/65), dropped 2026-07-19) — read it for the
+[#65](https://github.com/travisgalloway/gorgon/issues/65), dropped 2026-07-19) — read it for the
 attention-fraction reasoning, which carries over to the M12 MoE model.
 
 ## Why a hybrid, not pure SSD

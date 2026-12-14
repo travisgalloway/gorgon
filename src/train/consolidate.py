@@ -182,7 +182,7 @@ def consolidate_checkpoint(
             backends; pass `()` to skip backend smoke loading; pass `("cuda",)` or
             `("mlx",)` to require specific backends).
         expected_shapes: Optional precomputed `{key: shape}` table for strict `check_weight_keys`.
-        publish_uri: Optional remote URI (e.g. `s3://monica-training/baselines/mvp/`) to
+        publish_uri: Optional remote URI (e.g. `s3://gorgon-training/baselines/mvp/`) to
             publish the verified consolidated directory to after all checks pass.
     """
     out_root = Path(out_dir)

@@ -245,7 +245,7 @@ def get_cloud_run_spec(
         "approx_hourly_rate_usd": hourly,
         "runpod_launch_command": (
             f"python scripts/cloud_pod.py launch --template {hardware} "
-            f"--name monica-small-moe-poc --max-budget {math.ceil(max_cost * 2.0 + 1.0)} "
+            f"--name gorgon-small-moe-poc --max-budget {math.ceil(max_cost * 2.0 + 1.0)} "
             f"--idle-timeout 30"
         ),
     }

@@ -298,7 +298,7 @@ def test_the_split_survived() -> None:
     )
     assert "--ignore=tests/test_backend_parity.py" in suite_script, (
         f"{CI}: {SUITE_JOB} no longer ignores tests/test_backend_parity.py. Un-ignoring "
-        f"it runs the file a second time WITHOUT MONICA_REQUIRE_BOTH_BACKENDS — a run "
+        f"it runs the file a second time WITHOUT GORGON_REQUIRE_BOTH_BACKENDS — a run "
         f"that looks like coverage while five comparisons skip (#303)"
     )
 

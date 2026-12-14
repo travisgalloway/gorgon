@@ -121,9 +121,9 @@ def write_shards(records: Iterable[Record], out_uri, shard_size_mb: int = 128,
     Class-A-ops constraint). Returns the shard paths written, in order.
 
     `compression`: `zstd` (default) is the storage/R2 default — smallest on disk, best for
-    the durable corpus artifact. Shards destined for the native Swift `monica-tokenize pack`
+    the durable corpus artifact. Shards destined for the native Swift `gorgon-tokenize pack`
     path (#247) must be written `compression="snappy"` (or `"none"`): the pure-Swift Parquet
-    reader deliberately implements no zstd decoder (see `swift/Sources/MonicaTokenizer/Parquet/`),
+    reader deliberately implements no zstd decoder (see `swift/Sources/gorgon-tok/Parquet/`),
     so a zstd shard handed to it fails with a named error rather than a silent misread.
     """
     import fsspec
@@ -296,7 +296,7 @@ def main() -> None:
                     help="roll a new shard past this size (few large shards)")
     ap.add_argument("--compression", choices=("zstd", "snappy", "none"), default="zstd",
                     help="Parquet codec (default zstd, the storage/R2 default). `snappy` is "
-                         "required for shards the native Swift `monica-tokenize pack` will "
+                         "required for shards the native Swift `gorgon-tokenize pack` will "
                          "read directly (#247) — its pure-Swift reader has no zstd decoder.")
     args = ap.parse_args()
 

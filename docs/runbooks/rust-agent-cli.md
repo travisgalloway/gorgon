@@ -1,15 +1,15 @@
-# Rust Coding Agent & `monica` CLI (`monica-agent`, `monica-cli`) — Operator & Developer Workflows
+# Rust Coding Agent & `gorgon` CLI (`gorgon-agent`, `gorgon-cli`) — Operator & Developer Workflows
 
 [← Usage Guide](../usage.md) | [Rust Harness Foundation](rust-harness-foundation.md) | [Stateful Model Server Runbook](stateful-model-server.md) | [Design Spec](../design/20-cross-platform-harness.md) | [Feature Matrix](../feature-matrix.md) | [Test Plan](../test-plan.md)
 
-This runbook documents operator and developer workflows for Gorgon's standalone cross-platform Rust coding-agent runtime (`harness/crates/monica-agent`) and `monica` CLI binary (`harness/crates/monica-cli`). Both crates compile and run identically on **Linux**, **macOS**, and **Windows** with `#![forbid(unsafe_code)]` enforced workspace-wide.
+This runbook documents operator and developer workflows for Gorgon's standalone cross-platform Rust coding-agent runtime (`harness/crates/gorgon-agent`) and `gorgon` CLI binary (`harness/crates/gorgon-cli`). Both crates compile and run identically on **Linux**, **macOS**, and **Windows** with `#![forbid(unsafe_code)]` enforced workspace-wide.
 
 ```mermaid
 flowchart LR
-    CLI["monica CLI (monica-cli)\nrun · repl · benchmark"]
-    Agent["monica-agent\nAgentRuntime · AntiSpinCircuitBreaker\nContextCompactor · PlanManager · FileReadRegistry"]
-    Tools["monica-tools\nWorkspaceRoot · read/edit/glob/grep"]
-    Client["monica-client\nStatefulModelClient · OpenAiCompatClient\nIncrementalToolCallParser · RewindTree"]
+    CLI["gorgon CLI (gorgon-cli)\nrun · repl · benchmark"]
+    Agent["gorgon-agent\nAgentRuntime · AntiSpinCircuitBreaker\nContextCompactor · PlanManager · FileReadRegistry"]
+    Tools["gorgon-tools\nWorkspaceRoot · read/edit/glob/grep"]
+    Client["gorgon-client\nStatefulModelClient · OpenAiCompatClient\nIncrementalToolCallParser · RewindTree"]
     Server["Python Model Server\nsrc/serve/server.py\n(/v1/sessions · SSE · snapshot/rewind)"]
     OpenAI["OpenAI-Compatible Server\n(/v1/chat/completions)"]
 
@@ -20,29 +20,29 @@ flowchart LR
     Client -->|"--openai-url (fallback)"| OpenAI
 ```
 
-> **Zero Live LSP Boundary:** `monica_agent::agent_tool_descriptors()` registers exactly **5 tools**: `read`, `edit`, `glob`, `grep`, and `update_plan`. Zero live LSP primitives (`lsp_*`, `tsserver`, `tsc`, `diagnostics`, `VocabTrie`, `CompletionMasker`) exist anywhere in `harness/`. Invoking an unregistered tool returns `unknown tool \`<name>\` (live LSP tools are intentionally excluded)`.
+> **Zero Live LSP Boundary:** `gorgon_agent::agent_tool_descriptors()` registers exactly **5 tools**: `read`, `edit`, `glob`, `grep`, and `update_plan`. Zero live LSP primitives (`lsp_*`, `tsserver`, `tsc`, `diagnostics`, `VocabTrie`, `CompletionMasker`) exist anywhere in `harness/`. Invoking an unregistered tool returns `unknown tool \`<name>\` (live LSP tools are intentionally excluded)`.
 
 ---
 
-## Building the `monica` Binary
+## Building the `gorgon` Binary
 
 From the `harness/` directory (identical on macOS, Linux, and Windows):
 
 ```bash
 cd harness
-cargo build --release -p monica-cli
-# Binary path: target/release/monica (or target\release\monica.exe on Windows)
+cargo build --release -p gorgon-cli
+# Binary path: target/release/gorgon (or target\release\gorgon.exe on Windows)
 ```
 
 During local iteration you can invoke it directly via Cargo:
 
 ```bash
-cargo run -p monica-cli -- --help
+cargo run -p gorgon-cli -- --help
 ```
 
 ---
 
-## Workflow 1: One-Shot Agent Execution (`monica run`)
+## Workflow 1: One-Shot Agent Execution (`gorgon run`)
 
 ### Goal / When to use
 Solve a single coding task autonomously inside a local workspace directory, streaming turns against either Gorgon's stateful Python model server (`src/serve/server.py`) or a stateless OpenAI-compatible `/v1/chat/completions` server.
@@ -61,7 +61,7 @@ Run a one-shot task (defaults to `--server http://127.0.0.1:8080` when neither `
 
 ```bash
 cd harness
-cargo run -p monica-cli -- run \
+cargo run -p gorgon-cli -- run \
   --prompt "Inspect src/lib.rs and fix the off-by-one bug in total_pages." \
   --workspace /path/to/repo \
   --server http://127.0.0.1:8080 \
@@ -78,7 +78,7 @@ cargo run -p monica-cli -- run \
 ```bash
 export OPENAI_API_KEY="sk-..."
 cd harness
-cargo run -p monica-cli -- run \
+cargo run -p gorgon-cli -- run \
   --prompt "Refactor compute_sum to sum_values across calc.py." \
   --workspace /path/to/repo \
   --openai-url http://127.0.0.1:8000 \
@@ -89,7 +89,7 @@ cargo run -p monica-cli -- run \
 
 To disable automatic turn-boundary rewind on tool failure, pass `--no-rewind`.
 
-### `monica run` Flags & Defaults
+### `gorgon run` Flags & Defaults
 
 | Flag | Default | Notes |
 |---|---|---|
@@ -97,7 +97,7 @@ To disable automatic turn-boundary rewind on tool failure, pass `--no-rewind`.
 | `--workspace <DIR>` | `.` | Workspace root directory (canonicalized via `WorkspaceRoot`) |
 | `--server <URL>` | `http://127.0.0.1:8080` (implicit if neither backend flag is set) | Stateful Gorgon model server base URL (`http://` or `https://`); conflicts with `--openai-url` |
 | `--openai-url <URL>` | none | Stateless OpenAI-compatible `/v1/chat/completions` base URL; conflicts with `--server` |
-| `--model <NAME>` | `monica-local` | Model identifier sent to `--openai-url` and used for `adaptive` planning resolution |
+| `--model <NAME>` | `gorgon-local` | Model identifier sent to `--openai-url` and used for `adaptive` planning resolution |
 | `--api-key <KEY>` | `OPENAI_API_KEY` env var | Optional Bearer token for `--openai-url` |
 | `--rewind-depth <N>` | `16` | Maximum rewind snapshot depth (clamped to `>= 1`) |
 | `--max-turns <N>` | `20` | Maximum ReAct turns (`>= 1`; `0` fails with `--max-turns must be >= 1`) |
@@ -112,7 +112,7 @@ To disable automatic turn-boundary rewind on tool failure, pass `--no-rewind`.
 
 ---
 
-## Workflow 2: Interactive REPL (`monica repl`)
+## Workflow 2: Interactive REPL (`gorgon repl`)
 
 ### Goal / When to use
 Drive multiple sequential coding prompts interactively against the same workspace and model backend from stdin/stdout.
@@ -121,7 +121,7 @@ Drive multiple sequential coding prompts interactively against the same workspac
 
 ```bash
 cd harness
-cargo run -p monica-cli -- repl \
+cargo run -p gorgon-cli -- repl \
   --workspace /path/to/repo \
   --server http://127.0.0.1:8080 \
   --max-turns 20 \
@@ -132,7 +132,7 @@ Or with an OpenAI-compatible backend:
 
 ```bash
 cd harness
-cargo run -p monica-cli -- repl \
+cargo run -p gorgon-cli -- repl \
   --workspace /path/to/repo \
   --openai-url http://127.0.0.1:8000 \
   --model gorgon-code
@@ -140,14 +140,14 @@ cargo run -p monica-cli -- repl \
 
 ### Session Behavior
 - On startup, prints:
-  `Monica interactive REPL (backend=<stateful|openai>, type 'exit' or 'quit' to leave)`
+  `Gorgon interactive REPL (backend=<stateful|openai>, type 'exit' or 'quit' to leave)`
 - Reads one prompt per line from stdin, runs `AgentRuntime::run` against the workspace, and prints `result.final_response` to stdout.
 - Blank lines are skipped. Typing `exit`, `quit`, `:q`, or sending EOF (`Ctrl-D` / `Ctrl-Z`) exits cleanly with status `0`.
-- Supports `--workspace`, `--server` / `--openai-url`, `--model`, `--api-key`, `--rewind-depth`, `--max-turns`, and `--planning` with the same defaults as `monica run`.
+- Supports `--workspace`, `--server` / `--openai-url`, `--model`, `--api-key`, `--rewind-depth`, `--max-turns`, and `--planning` with the same defaults as `gorgon run`.
 
 ---
 
-## Workflow 3: Headless Benchmark Execution (`monica benchmark`)
+## Workflow 3: Headless Benchmark Execution (`gorgon benchmark`)
 
 ### Goal / When to use
 Run Gorgon's headless POC stress checks and/or built-in synthetic MVP coding suites (`swe-bench-lite`, `humaneval`, `refactoring`) with pass@k aggregation, token/latency telemetry, JSON summary output, and per-task JSONL transcripts.
@@ -158,7 +158,7 @@ Validates the full runtime, safety gates, compaction, planning, anti-spin, and b
 
 ```bash
 cd harness
-cargo run -p monica-cli -- benchmark \
+cargo run -p gorgon-cli -- benchmark \
   --stage all \
   --dry-run \
   --output runs/bench-summary.json \
@@ -172,10 +172,10 @@ Run POC stress checks and/or MVP tasks against a live stateful model server (or 
 ```bash
 cd harness
 # Run only POC stress checks
-cargo run -p monica-cli -- benchmark --stage poc
+cargo run -p gorgon-cli -- benchmark --stage poc
 
 # Run specific MVP suites against the stateful model server
-cargo run -p monica-cli -- benchmark \
+cargo run -p gorgon-cli -- benchmark \
   --stage mvp \
   --suite swe-bench-lite,humaneval \
   --limit 2 \
@@ -185,7 +185,7 @@ cargo run -p monica-cli -- benchmark \
   --transcript runs/mvp-tasks.jsonl
 ```
 
-### `monica benchmark` Flags & Defaults
+### `gorgon benchmark` Flags & Defaults
 
 | Flag | Default | Notes |
 |---|---|---|
@@ -214,10 +214,10 @@ cargo run -p monica-cli -- benchmark \
 
 ---
 
-## Workflow 4: Safety & Reliability Guarantees (`monica-agent`)
+## Workflow 4: Safety & Reliability Guarantees (`gorgon-agent`)
 
 ### 1. Workspace Containment & SHA-256 Read-Before-Write (`safety.rs`)
-- **Containment:** Every `read` and `edit` call resolves paths through `monica_tools::WorkspaceRoot` (`resolve_contained_existing` / `resolve_contained_for_write`), rejecting `..` traversal, external absolute paths, Windows drive/UNC prefixes, and symlinks escaping the workspace root.
+- **Containment:** Every `read` and `edit` call resolves paths through `gorgon_tools::WorkspaceRoot` (`resolve_contained_existing` / `resolve_contained_for_write`), rejecting `..` traversal, external absolute paths, Windows drive/UNC prefixes, and symlinks escaping the workspace root.
 - **Read-before-write (`FileReadRegistry`):** Tracks every read file in the active session by normalized workspace-relative POSIX path (`\` and `./` segments normalized) and lowercase hex SHA-256 content digest.
   - Editing an existing file not yet read in the session is rejected with `error_code: "read_before_write_required"` (`read-before-write violation: file \`<path>\` must be read in this session before editing`).
   - Before applying `edit`, the dispatcher re-reads the file from disk and calls `verify_read_and_unchanged`. If the file changed externally since the last read/write, the edit is rejected with `error_code: "stale_file_hash"` (`stale file hash: \`<path>\` was modified externally since last read (expected sha256 ..., found ...); re-read before editing`).
@@ -245,8 +245,8 @@ Runs before each model turn using `CompactionConfig` defaults (`max_context_toke
 - **Out-of-history `{PLAN}` injection:** `PlanManager::inject_plan` clones the message list and substitutes `{PLAN}` before each model call so stale checklist states never accumulate in conversation history.
 
 ### 5. Turn-Boundary Rewind-on-Failure (`RewindTree`)
-- Enabled by default in `AgentConfig` (`rewind_on_failure: true`, `max_rewinds: 2`; disable in `monica run` via `--no-rewind`).
-- Before each turn, the runtime snapshots the backend and records a `TurnCheckpoint { backend_snapshot_id, message_len }` in `monica_client::RewindTree`.
+- Enabled by default in `AgentConfig` (`rewind_on_failure: true`, `max_rewinds: 2`; disable in `gorgon run` via `--no-rewind`).
+- Before each turn, the runtime snapshots the backend and records a `TurnCheckpoint { backend_snapshot_id, message_len }` in `gorgon_client::RewindTree`.
 - If a turn produces a tool error or `malformed_tool_call` (and has not triggered circuit-breaker termination or exceeded `max_rewinds`):
   - **`StatefulBackend`:** invokes `POST /v1/sessions/{id}/rewind` with the saved `snapshot_id` to restore server-side SSM/KV state in $O(1)$ and truncates local `messages`.
   - **`OpenAiBackend`:** restores the saved message prefix in `OpenAiCompatClient`'s internal `RewindTree` with zero stateful server HTTP calls.
@@ -259,11 +259,11 @@ As of Phase 3 (`#467`), the coding-agent runtime and live LSP cutover is complet
 
 - **Retired:**
   - Python `src/agent/` and `scripts/run_agent_benchmark.py` have been removed from the repository.
-  - Swift `swift/Sources/MonicaLSP/`, `swift/Sources/monica-lsp/`, and `--lsp-mask` wiring in `swift/engine/` have been removed.
+  - Swift `swift/Sources/GorgonLSP/`, `swift/Sources/gorgon-lsp/`, and `--lsp-mask` wiring in `swift/engine/` have been removed.
 - **Retained exclusively for Python/Linux RLVR:**
   - `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) and `src/runtime/sandbox.py` remain active strictly for Python RLVR reward verifiers. `tests/test_import_guard.py` (`LSP_ISOLATED_MODULES`) verifies zero `src.lsp` imports in `src/serve/` or `src/runtime/`.
 - **Retained for Phase 4 (`#468`):**
-  - `swift/Sources/MonicaTokenizer/`, `monica-tokenize`, and `monica-selfcheck` remain intact with zero external dependencies.
+  - `swift/Sources/GorgonTokenizer/`, `gorgon-tokenize`, and `gorgon-selfcheck` remain intact with zero external dependencies.
 
 ---
 

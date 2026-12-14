@@ -126,7 +126,7 @@ nvcc --version
 ```
 
 ### 3.2 Step 2.2: Install Swift Toolchain on Linux
-Monica's native tokenizer (`monica-tokenize`), LSP server (`monica-lsp`), and engine (`monica-engine`) require the Swift 5.10 or 6.0 Linux toolchain:
+Gorgon's native tokenizer (`gorgon-tokenize`), LSP server (`gorgon-lsp`), and engine (`gorgon-engine`) require the Swift 5.10 or 6.0 Linux toolchain:
 ```bash
 # Download official Swift Linux toolchain (Ubuntu 22.04 x86_64)
 SWIFT_VERSION=swift-5.10.1-RELEASE
@@ -144,8 +144,8 @@ swift --version
 ### 3.3 Step 2.3: Clone Repository & Virtual Environment
 ```bash
 # Clone repository and checkout feature branch
-git clone https://github.com/travisgalloway/monica.git /workspace/monica
-cd /workspace/monica
+git clone https://github.com/travisgalloway/gorgon.git /workspace/gorgon
+cd /workspace/gorgon
 git checkout feat/mac-poc-run
 
 # Create virtualenv with Python 3.11
@@ -182,7 +182,7 @@ cat << 'EOF' > .env
 AWS_ENDPOINT_URL_S3="https://<account_id>.r2.cloudflarestorage.com"
 AWS_ACCESS_KEY_ID="<r2_access_key>"
 AWS_SECRET_ACCESS_KEY="<r2_secret_key>"
-R2_BUCKET="monica-training"
+R2_BUCKET="gorgon-training"
 EOF
 
 set -a; source .env; set +a
@@ -226,7 +226,7 @@ python scripts/smoke_test.py \
 
 ### 4.3 Gate 3.3: Native Swift Selfcheck
 ```bash
-swift/.build/release/monica-selfcheck
+swift/.build/release/gorgon-selfcheck
 ```
 
 ### 4.4 Gate 3.4: Train-Step Benchmark & Checkpoint Cadence Sizing
@@ -258,7 +258,7 @@ python scripts/build_decontam_blocklist.py \
 ### 5.2 Step 4.2: Swift Tokenization & Packing
 ```bash
 # Ingest and pack training corpus using native Swift BPE tokenizer
-swift/.build/release/monica-tokenize pack \
+swift/.build/release/gorgon-tokenize pack \
     --vocab configs/tokenizer/vocab.json \
     --merges configs/tokenizer/merges.txt \
     --input data/raw/corpus.jsonl \
@@ -333,7 +333,7 @@ While training runs, synchronize committed checkpoints to Cloudflare R2:
 nohup bash -c '
 while true; do
     if [ -d "runs/cuda-poc/resume" ]; then
-        python -m src.data.r2_sync up runs/cuda-poc/resume s3://monica-training/ckpt/cuda-poc/resume
+        python -m src.data.r2_sync up runs/cuda-poc/resume s3://gorgon-training/ckpt/cuda-poc/resume
     fi
     sleep 600
 done
@@ -368,7 +368,7 @@ python scripts/eval_diagnostic_supervision.py \
 
 ### 7.3 Evaluation 3: Native Swift LSP Benchmark
 ```bash
-swift/.build/release/monica-lsp \
+swift/.build/release/gorgon-lsp \
     --bench \
     --eval-set-dir eval_sets/ts_error_injection
 ```
@@ -409,7 +409,7 @@ python scripts/generate.py \
 
 ### 8.3 High-Throughput Swift Prefill Benchmark
 ```bash
-swift/.build/release/monica-engine bench-prefill \
+swift/.build/release/gorgon-engine bench-prefill \
     --model runs/cuda-poc/weights.q4.safetensors \
     --prompt-len 2048 \
     --iterations 10
@@ -418,8 +418,8 @@ swift/.build/release/monica-engine bench-prefill \
 ### 8.4 Final Sync to Cloudflare R2 & VM Teardown
 ```bash
 # Push full run output, weights, quantized weights, and eval metrics to R2
-python -m src.data.r2_sync up runs/cuda-poc s3://monica-training/runs/cuda-poc
-python -m src.data.r2_sync up results s3://monica-training/results
+python -m src.data.r2_sync up runs/cuda-poc s3://gorgon-training/runs/cuda-poc
+python -m src.data.r2_sync up results s3://gorgon-training/results
 
 # Verify tracker status and terminate instance to cease all billing
 python scripts/cloud_pod.py status <pod_id>
@@ -479,5 +479,5 @@ python scripts/cloud_pod.py terminate <pod_id>
 - **Generation**: Verified streaming generation via `scripts/generate.py --backend cuda` on both native FP32 weights (`runs/cuda-poc/weights.safetensors`) and quantized W4+KV8 weights (`runs/cuda-poc/weights.q4.safetensors`).
 
 ### 10.6 Durable Storage & Infrastructure Teardown
-- **R2 Sync**: Synchronized all 15 checkpoint/training artifacts to `s3://monica-training/runs/cuda-poc/` and 33 evaluation artifacts to `s3://monica-training/results/cuda-poc/`.
+- **R2 Sync**: Synchronized all 15 checkpoint/training artifacts to `s3://gorgon-training/runs/cuda-poc/` and 33 evaluation artifacts to `s3://gorgon-training/results/cuda-poc/`.
 - **Pod Termination**: Pod `8rqjtpijck62eb` terminated cleanly via `cloud_pod.py terminate`. Zero active cloud spend.

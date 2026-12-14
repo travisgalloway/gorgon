@@ -389,7 +389,7 @@ class SessionHistory:
 class SessionStoreLMAdapter:
     """Implements `LMAdapter` and `SnapshotCapable` on `SessionStore` (#201).
 
-    Bridges Monica's native recurrent serving stack to the LSP harness, supporting:
+    Bridges Gorgon's native recurrent serving stack to the LSP harness, supporting:
     - `reset(context)`: prefill prompt via `store.prefill`
     - `step(token_id)`: advance via `store.step`
     - `rollback(n_tokens)`: roll back state via `RewindTree` state snapshot restoration

@@ -1,11 +1,11 @@
 """Export a Swift/MLX logit-parity fixture (#166 / #167).
 
-Writes a self-contained fixture directory that `swift/engine`'s `monica-parity` runner
+Writes a self-contained fixture directory that `swift/engine`'s `gorgon-parity` runner
 consumes: the portable weights, the exact token batch, and the Python MLX backend's
 reference logits for BOTH code paths (`forward` and stacked per-token `step`), plus each
 layer's output so a Swift mismatch can be localized to a single block instead of a
 whole-model logit diff. Also writes `generation.safetensors` (#167 AC1): a greedy-decode id
-oracle (`prompt_ids`, `greedy_ids`, `margins`) that `monica-parity` compares its own greedy
+oracle (`prompt_ids`, `greedy_ids`, `margins`) that `gorgon-parity` compares its own greedy
 decode against, exactly.
 
     python scripts/export_parity_fixture.py --config config/toy.yaml \\
@@ -14,7 +14,7 @@ decode against, exactly.
 
 `--train-steps K` (#195) additionally writes `train.safetensors`: a K-step Swift/MLX
 `train_step` trajectory oracle (per-step loss, grad-norm, the full gradient tree, and
-post-step weights) that `monica-train` gates against. Only `toy`/`toy-hybrid`/`toy-moe`
+post-step weights) that `gorgon-train` gates against. Only `toy`/`toy-hybrid`/`toy-moe`
 carry one — see `swift/engine/Fixtures/README.md`'s "Which fixtures get a train oracle".
 
 The checked-in fixtures under `swift/engine/Fixtures/` ARE the Swift contract, so this
@@ -140,7 +140,7 @@ def _tree_scale(a, factor):
 
 def _export_train_oracle(cfg, weights_path: str, tokens, *, out: "Path",
                          train_steps: int, seed: int) -> dict:
-    """#195: write `train.safetensors` — a K-step trajectory oracle for `monica-train`.
+    """#195: write `train.safetensors` — a K-step trajectory oracle for `gorgon-train`.
 
     Reuses the REAL production `make_train_step` (`src/model/mlx_train_step.py`) for the
     loss/grad_norm/skipped/weight-update trajectory a Swift port must reproduce. The only
@@ -458,7 +458,7 @@ def build_fixture(config_path: str, out_dir: str, *, batch: int, seq: int,
         if vocab_size is not None:
             # Alongside --precision: override BEFORE `model.save` so the sidecar stays
             # self-describing and the Swift loader needs no override of its own. `toy-gen`
-            # (#167) uses this — a `monica-tokenize`-trained tokenizer's vocab (256 base bytes +
+            # (#167) uses this — a `gorgon-tokenize`-trained tokenizer's vocab (256 base bytes +
             # specials) cannot fit `toy.yaml`'s 256-wide model, so the fixture widens the model
             # instead of shrinking the tokenizer.
             cfg.vocab_size = vocab_size
@@ -808,7 +808,7 @@ def build_fixture(config_path: str, out_dir: str, *, batch: int, seq: int,
         # --- generation.safetensors: the greedy-id parity oracle (#167 AC1) --------------------
         # `prompt_ids` is the first `min(8, L)` ids of the token batch's first row; `greedy_ids`
         # are `gen_steps` ids produced by driving `model.step` token-by-token (the same shape
-        # `monica-parity` reproduces in Swift) with temperature=0 (argmax, first-max-on-tie).
+        # `gorgon-parity` reproduces in Swift) with temperature=0 (argmax, first-max-on-tie).
         # #266: derived from the precision band (2x it — the `greedy_margin_floor`
         # doubling in src/conformance/tolerances.py), not hardcoded fp32 constants — a
         # fp16/bf16 fixture needs a wider margin for the SAME reason a quantized one does
@@ -907,7 +907,7 @@ def build_fixture(config_path: str, out_dir: str, *, batch: int, seq: int,
             # would reopen the "measure, then widen until green" loop #266 must not create).
             meta["lowp_self_mean_kl"] = lowp_self_mean_kl
         if packed_meta_doc_lengths is not None:
-            # Human-readable only (#68/#263) — monica-parity's P6 section reads the shapes it
+            # Human-readable only (#68/#263) — gorgon-parity's P6 section reads the shapes it
             # needs (doc_lengths, chunk_size) straight out of packed.safetensors/the loaded
             # model config, not from here.
             meta["packed_doc_lengths"] = packed_meta_doc_lengths
@@ -916,7 +916,7 @@ def build_fixture(config_path: str, out_dir: str, *, batch: int, seq: int,
             q = check_quant_parity(fp_forward_logits, forward_logits, bits=quant_bits)
             # A quantized fixture carries its OWN rtol/atol (#168's minimal #266 hook) —
             # deliberately looser than the fp32 gate's 1e-4/1e-5, and never applied to a
-            # fixture that omits them (monica-parity defaults absent rtol/atol to the fp32
+            # fixture that omits them (gorgon-parity defaults absent rtol/atol to the fp32
             # constants unchanged).
             meta["rtol"] = 2e-2
             meta["atol"] = 2e-2
@@ -1103,7 +1103,7 @@ def main() -> None:
                    help="override the config's precision (the harness gates fp32)")
     p.add_argument("--vocab-size", type=int, default=None,
                    help="override the config's vocab_size (#167's toy-gen: a "
-                        "monica-tokenize-trained tokenizer's vocab needs a wider model than "
+                        "gorgon-tokenize-trained tokenizer's vocab needs a wider model than "
                         "toy.yaml's default 256)")
     p.add_argument("--gen-steps", type=int, default=16,
                    help="greedy-decode steps written to generation.safetensors (#167 AC1)")
@@ -1125,7 +1125,7 @@ def main() -> None:
                         "trajectory oracle (loss/grad_norm/grad-tree/post-step-weights). "
                         "0 (default) writes no training oracle, unchanged from before #195")
     p.add_argument("--packed-doc-lengths", default=None,
-                   help="#68/#263: write packed.safetensors (the Swift monica-parity P6 "
+                   help="#68/#263: write packed.safetensors (the Swift gorgon-parity P6 "
                         "packing-aware seg_ids oracle) with these comma-separated, "
                         "chunk-length-relative doc lengths, e.g. 'Q,2*Q,5' — 'Q' resolves "
                         "to the config's chunk_size (default 64). Ignored for quantized "

@@ -1,5 +1,5 @@
 # ~205M POC config — config/poc.yaml retargeted to the Qwen2.5 tokenizer so it trains on the
-# distillation corpus (s3://monica-training/reserve-pretrain, ~1.9B Qwen2.5 tokens, #80).
+# distillation corpus (s3://gorgon-training/reserve-pretrain, ~1.9B Qwen2.5 tokens, #80).
 #
 # SIZE NOTE: identical layers to poc.yaml (~88M), but Qwen2.5's vocab makes the tied embedding
 # (151646 x 768 ~= 116M) the dominant term -> ~205M total, ~57% of it the embedding/softmax.
@@ -36,7 +36,7 @@ dt_init_floor: 0.0001
 #
 # 1. Pull the Qwen2.5 corpus from R2 and make a train/val split (NO re-tokenize):
 #      python -m src.data.r2_sync down \
-#          s3://monica-training/reserve-pretrain/tokenized/v1-qwen25-1k /vol/corpus
+#          s3://gorgon-training/reserve-pretrain/tokenized/v1-qwen25-1k /vol/corpus
 #      python -m src.data.split --shards /vol/corpus --out /vol/split --val-tokens 10000000
 #
 # 2. CUDA smoke gate + train-step bench BEFORE the long run (catch config/throughput issues):
@@ -47,6 +47,6 @@ dt_init_floor: 0.0001
 #      python scripts/train.py --backend cuda --config config/poc-qwen.yaml --data /vol/split \
 #          --out /vol/runs/poc-qwen --total-tokens 1900000000 --batch-size 32 --grad-accum 4 \
 #          --eval-every 200 --ckpt-every 500
-#      python -m src.data.r2_sync up /vol/runs/poc-qwen s3://monica-training/ckpt/poc-qwen
+#      python -m src.data.r2_sync up /vol/runs/poc-qwen s3://gorgon-training/ckpt/poc-qwen
 #
 # Success = a smoothly decreasing val_perplexity in metrics.jsonl with stable grad_norm.

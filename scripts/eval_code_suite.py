@@ -72,7 +72,7 @@ def _parse_args() -> argparse.Namespace:
                     help="encode with ByteTokenizer (vocab 256, offline fixture encoder)")
     ap.add_argument("--tokenizer-json", type=Path, default=None,
                     help="tokenizer.json for the native Swift tokenizer (the real encoder)")
-    ap.add_argument("--tokenizer-bin", default="monica-tokenize")
+    ap.add_argument("--tokenizer-bin", default="gorgon-tokenize")
 
     ap.add_argument("--fixture-repo", type=Path,
                     default=REPO_ROOT / "eval_sets/code_recall/fixture_repo.jsonl")

@@ -825,6 +825,98 @@ dependencies = [
 ]
 
 [[package]]
+name = "gorgon-agent"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "gorgon-client",
+ "gorgon-tools",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "gorgon-cli"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "gorgon-agent",
+ "gorgon-client",
+ "gorgon-tools",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "gorgon-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "gorgon-tok"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unicode-general-category",
+ "walkdir",
+]
+
+[[package]]
+name = "gorgon-tools"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "globset",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "walkdir",
+ "wasmtime",
+ "wasmtime-wasi",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1249,98 +1341,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "monica-agent"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "monica-client",
- "monica-tools",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "monica-cli"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "monica-agent",
- "monica-client",
- "monica-tools",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "monica-client"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "monica-tok"
-version = "0.1.0"
-dependencies = [
- "rayon",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "unicode-general-category",
- "walkdir",
-]
-
-[[package]]
-name = "monica-tools"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "globset",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "walkdir",
- "wasmtime",
- "wasmtime-wasi",
 ]
 
 [[package]]

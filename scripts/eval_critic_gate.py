@@ -25,7 +25,7 @@ from src.model.critic import evaluate_critic_gate
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate Go/No-Go gate for auxiliary critic heads in Monica")
+    parser = argparse.ArgumentParser(description="Evaluate Go/No-Go gate for auxiliary critic heads in Gorgon")
     parser.add_argument("--d-model", type=int, default=768, help="Backbone model dimension (default: 768)")
     parser.add_argument("--active-params", type=int, default=120_000_000, help="Active parameter count (default: 120M)")
     parser.add_argument("--samples", type=int, default=1000, help="Number of validation samples (default: 1000)")
@@ -33,7 +33,7 @@ def main():
     args = parser.parse_args()
 
     print("=" * 72)
-    print("MONICA ARCHITECTURE GATE: AUXILIARY DECISION CRITIC HEAD")
+    print("GORGON ARCHITECTURE GATE: AUXILIARY DECISION CRITIC HEAD")
     print("=" * 72)
 
     res = evaluate_critic_gate(

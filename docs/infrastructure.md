@@ -17,8 +17,8 @@ the live M12 plan, see [`design/13-code-model-moe.md`](design/13-code-model-moe.
 > ([`src/data/storage.py`](../src/data/storage.py)); the same path strings are valid local
 > directories *and* object-store prefixes. The **R2/RunPod readers/writers and the M10 cloud run
 > harness** described below were **never finished** — they were mid-build
-> ([#80](https://github.com/travisgalloway/monica/issues/80),
-> [#81](https://github.com/travisgalloway/monica/issues/81)) when M10 was dropped 2026-07-19 —
+> ([#80](https://github.com/travisgalloway/gorgon/issues/80),
+> [#81](https://github.com/travisgalloway/gorgon/issues/81)) when M10 was dropped 2026-07-19 —
 > treat those pieces as reserve, not a live build target. What follows is the **M10-era intended**
 > flow, kept for its generic R2/RunPod topology; build and unit-test locally first, then rent a
 > pod for the few stages that need one.
@@ -37,10 +37,10 @@ Rent a pod only for the handful of stages that genuinely need one (M10-era examp
 
 | Paid stage | Why it needs a pod | Issue |
 |---|---|---|
-| Teacher top-k logit precompute (corpus scale) | the dominant compute cost; runs the Qwen3-4B teacher over the whole corpus | [#94](https://github.com/travisgalloway/monica/issues/94) |
-| R2 + storage plumbing | wiring the `s3fs` readers/writers + secrets | [#80](https://github.com/travisgalloway/monica/issues/80) |
-| Cloud distill smoke run | full flow dress-rehearsal on a cheap GPU | [#81](https://github.com/travisgalloway/monica/issues/81) |
-| ≥1B distill / pretrain runs | throughput needs the card; relies on the `state-spaces/mamba` CUDA kernels | [#75](https://github.com/travisgalloway/monica/issues/75) |
+| Teacher top-k logit precompute (corpus scale) | the dominant compute cost; runs the Qwen3-4B teacher over the whole corpus | [#94](https://github.com/travisgalloway/gorgon/issues/94) |
+| R2 + storage plumbing | wiring the `s3fs` readers/writers + secrets | [#80](https://github.com/travisgalloway/gorgon/issues/80) |
+| Cloud distill smoke run | full flow dress-rehearsal on a cheap GPU | [#81](https://github.com/travisgalloway/gorgon/issues/81) |
+| ≥1B distill / pretrain runs | throughput needs the card; relies on the `state-spaces/mamba` CUDA kernels | [#75](https://github.com/travisgalloway/gorgon/issues/75) |
 
 **Training** runs on CUDA (where the fused Mamba kernels live); the **inference** target stays
 Apple Silicon / MLX. No pod stands idle — bring it up, run the stage, sync results to durable
@@ -149,13 +149,13 @@ existing `src/data/shard.py` tokenizes them to the Qwen2.5 uint32 trainer shards
 
 > **M12 code corpus differs.** The reserve build above tokenizes in Python (`src/data/shard.py`,
 > Qwen2.5). The **M12 code path** (`scripts/build_ts_clean_corpus.py`) instead stops at cleaned
-> text (`cleaned.jsonl`); the native Swift `monica-tokenize pack` (`swift/`, #191/#245) tokenizes
+> text (`cleaned.jsonl`); the native Swift `gorgon-tokenize pack` (`swift/`, #191/#245) tokenizes
 > + packs it into the same uint16 shard layout. So for M12: **Python cleans → Swift
 > tokenizes+packs** — `src/data/shard.py`'s `--tokenizer code` path no longer exists.
 > `scripts/build_ts_clean_corpus.py` itself is unchanged by #247 (still emits `cleaned.jsonl`
 > directly, no Parquet stage). Separately, `src/data/corpus.py`'s `build_corpus`/`write_shards`
 > Parquet shards (the general pipeline used above) are now **directly** readable by
-> `monica-tokenize` (a minimal pure-Swift Parquet reader, #247) — no `cleaned.jsonl` round trip
+> `gorgon-tokenize` (a minimal pure-Swift Parquet reader, #247) — no `cleaned.jsonl` round trip
 > needed for that path either, as long as the shards are written `compression="snappy"`
 > (`--compression snappy`; the pure-Swift reader has no zstd decoder).
 
@@ -168,7 +168,7 @@ python3.11 -m venv .venv-dt && .venv-dt/bin/pip install -e ".[dev,data,datatrove
 set -a; . ./.env; set +a
 # CPU pod: clean + cross-source MinHash dedup straight to R2 (cleaned/ and dedup/deduplicated/):
 .venv-dt/bin/python scripts/build_corpus.py --source fineweb-edu \
-    --out s3://monica-training/reserve-pretrain --executor slurm --tasks 200 \
+    --out s3://gorgon-training/reserve-pretrain --executor slurm --tasks 200 \
     --quality --license-filter --scrub --dedup
 # then tokenize the cleaned shards (trainer format unchanged):
 .venv-dt/bin/python -m src.data.shard --in <out>/dedup/deduplicated \
@@ -209,7 +209,7 @@ the H100-capacity region is chosen, but subordinate to it.
 The pod-role split above says *which stage* runs where; this is *which tier*. Every CPU-bound
 stage — datatrove clean/dedup (`scripts/build_corpus.py`), the M12 TS corpus build
 (`scripts/build_ts_clean_corpus.py`), and BPE train/encode/pack via the native Swift
-`monica-tokenize` CLI (`swift/`, #191/#245) — is integer/CPU work with **no CUDA path at all** (no
+`gorgon-tokenize` CLI (`swift/`, #191/#245) — is integer/CPU work with **no CUDA path at all** (no
 MLX either — BPE is CPU/integer work). Run these on an **A40/4090-class** pod, or a plain CPU pod;
 an H100 there buys nothing and burns the most expensive hour on the menu.
 
@@ -293,7 +293,7 @@ every implicit input is byte-identical** across the kill —
 Change any one of these — resize the batch to fit a different card, repack the corpus, resume
 against a different split — and the resumed run silently reads a **different** data order,
 re-reading seen data and corrupting epoch accounting. **Nothing detects this.** That is precisely
-the gap [#216](https://github.com/travisgalloway/monica/issues/216) is open to close
+the gap [#216](https://github.com/travisgalloway/gorgon/issues/216) is open to close
 ("interruptible pods need explicit dataloader state saved alongside model/optimizer"); until it
 lands, the invariance is an **operator discipline**, enforced by the checklist below.
 

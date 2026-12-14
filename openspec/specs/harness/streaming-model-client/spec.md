@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the cross-platform Rust streaming model client (`harness/crates/monica-client`) including wire compatibility with `src/serve/server.py`, bounded SSE decoding, incremental `<tool_call>` parsing and schema validation, generic LRU `RewindTree<T>`, and OpenAI-compatible fallback.
+Defines the cross-platform Rust streaming model client (`harness/crates/gorgon-client`) including wire compatibility with `src/serve/server.py`, bounded SSE decoding, incremental `<tool_call>` parsing and schema validation, generic LRU `RewindTree<T>`, and OpenAI-compatible fallback.
 
 ## Requirements
 

@@ -229,7 +229,7 @@ def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bo
                    compression: str | None = "gzip") -> list:
     """Stages 2–5 as a datatrove pipeline: reader -> enabled filters/scrub/prettier/decontam -> cleaned JSONL shards
     under `<out_uri>/cleaned`. `out_uri` is a `storage.py` class root (`file://` local,
-    `s3://monica-training/...` on a pod). Benchmark canary decontamination is enforced by default
+    `s3://gorgon-training/...` on a pod). Benchmark canary decontamination is enforced by default
     (`enforce_canaries=True`) even when `decontaminator is None`, mirroring `corpus.build_corpus`."""
     from datatrove.pipeline.writers import JsonlWriter
 
@@ -844,7 +844,7 @@ def generate_extraction_manifest(out_uri: str) -> dict:
 
 
 def run_raw_extraction(
-    out_uri: str = "s3://monica-training/data/raw",
+    out_uri: str = "s3://gorgon-training/data/raw",
     *,
     stack_v2_limit: int = 1000,
     essential_web_limit: int = 1000,
@@ -865,7 +865,7 @@ def run_raw_extraction(
     import os
     import time
 
-    logging_dir = str(logging_dir or f"/tmp/monica_raw_extraction_logs_{int(time.time())}")
+    logging_dir = str(logging_dir or f"/tmp/gorgon_raw_extraction_logs_{int(time.time())}")
     os.makedirs(logging_dir, exist_ok=True)
 
     if stack_v2_limit != 0:
@@ -1407,7 +1407,7 @@ def generate_tokenization_manifest(
 
 def run_tokenization_packing(
     cleaned_uri: str | Path | None = None,
-    shards_out_uri: str | Path = "s3://monica-training/data/shards",
+    shards_out_uri: str | Path = "s3://gorgon-training/data/shards",
     *,
     tokenizer_path: str | Path | None = None,
     tokenize_bin: str | Path | None = None,
@@ -1430,7 +1430,7 @@ def run_tokenization_packing(
     """Run native Swift at-scale tokenization and uint16 binary shard packing (#420).
 
     1. Resolves cleaned corpus text files / JSONL.
-    2. Invokes native Swift `monica-tokenize pack` with indentation splitting (#357)
+    2. Invokes native Swift `gorgon-tokenize pack` with indentation splitting (#357)
        and joint FIM mode (#358).
     3. Emits standardized `part-*.bin`, `part-*.bounds`, and `manifest.json`.
     4. Documents total token count (>50B tokens) in manifest.
@@ -1453,7 +1453,7 @@ def run_tokenization_packing(
         staging_dir = Path(local_scratch_dir)
         staging_dir.mkdir(parents=True, exist_ok=True)
     elif is_remote_dest:
-        tmp_obj = tempfile.TemporaryDirectory(prefix="monica_shards_")
+        tmp_obj = tempfile.TemporaryDirectory(prefix="gorgon_shards_")
         staging_dir = Path(tmp_obj.name)
     else:
         staging_dir = Path(shards_out_str)
@@ -1527,13 +1527,13 @@ def run_tokenization_packing(
                 pass
 
     # 2. Resolve tokenizer and binary
-    from scripts.build_corpus import find_monica_tokenize, find_default_tokenizer
-    tok_bin = Path(tokenize_bin) if tokenize_bin else find_monica_tokenize()
+    from scripts.build_corpus import find_gorgon_tokenize, find_default_tokenizer
+    tok_bin = Path(tokenize_bin) if tokenize_bin else find_gorgon_tokenize()
     tok_json = Path(tokenizer_path) if tokenizer_path else find_default_tokenizer()
 
     # 3. Extract per-document text + domain tags in a single pass from `local_cleaned_file` (#469)
     # Skipping blank lines and empty-text rows consistently keeps `.domains` aligned 1:1 with
-    # `.bounds` across both Swift `monica-tokenize` and the Python fallback packer (and avoids
+    # `.bounds` across both Swift `gorgon-tokenize` and the Python fallback packer (and avoids
     # re-iterating single-pass `docs` generators).
     from src.data.corpus_registry import domain_id_for
     from src.data.shard import emit_domains_from_bounds, pack_sequences
@@ -1598,11 +1598,11 @@ def run_tokenization_packing(
             format_mode=fim_format_mode,
         )
         docs_list = [str(r["text"]) for r in transformed_records]
-        # Pass --fim-mode off to monica-tokenize so FIM is never double-applied.
+        # Pass --fim-mode off to gorgon-tokenize so FIM is never double-applied.
         cli_fim_mode = "off"
         cli_fim_rate = "0.0"
 
-    # 3b. Execute monica-tokenize pack
+    # 3b. Execute gorgon-tokenize pack
     if tok_bin is not None and tok_bin.exists() and tok_json is not None and tok_json.exists():
         with tempfile.TemporaryDirectory(prefix="gorgon_ast_fim_") as ast_tmp_dir:
             if transformed_records is not None:
@@ -1630,7 +1630,7 @@ def run_tokenization_packing(
 
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0:
-                raise RuntimeError(f"monica-tokenize pack failed: {res.stderr} " + str(res.stdout))
+                raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} " + str(res.stdout))
         emit_domains_from_bounds(staging_dir, doc_domains)
     else:
         # Fallback to python pack_sequences if binary is unavailable

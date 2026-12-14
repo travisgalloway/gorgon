@@ -2,7 +2,7 @@
 
 Mirrors `tests/test_parity_fixture_export.py` exactly, extended to `train.safetensors`: a
 future change to `src/model/mlx_train_step.py`'s math (or `mlx_backend.py`'s, which the
-train step forwards through) would otherwise leave `monica-train`'s fixture gate happily
+train step forwards through) would otherwise leave `gorgon-train`'s fixture gate happily
 green against a K-step trajectory oracle that no longer describes this repo's train step.
 
 `toy` only, like the forward/step staleness guard — cheapest fixture, shares every code
@@ -42,7 +42,7 @@ def test_checked_in_toy_train_fixture_matches_todays_train_step(tmp_path):
     assert FIXTURE.is_dir(), f"missing checked-in fixture {FIXTURE}"
     ref = load_file(str(FIXTURE / "train.safetensors"))
     # The training gate's own tolerance, read from the checked-in fixture's own
-    # `meta.json` (the same `train_rtol`/`train_atol` `monica-train` gates against) rather
+    # `meta.json` (the same `train_rtol`/`train_atol` `gorgon-train` gates against) rather
     # than duplicated here as constants — deliberately NOT the fp32 `rtol=1e-4/atol=1e-5`
     # forward/step gate's constants. A training step is not a pure forward quantity:
     # gradients accumulate error through the whole backward graph and AdamW moments
@@ -62,5 +62,5 @@ def test_checked_in_toy_train_fixture_matches_todays_train_step(tmp_path):
             f"train.safetensors[{key!r}] drifted from the checked-in Swift training-parity "
             f"oracle (max|d| = {np.abs(fresh[key] - ref[key]).max():.3e}). If the "
             "mlx_train_step.py/mlx_backend.py change is intended, regenerate the fixtures "
-            "— see swift/engine/Fixtures/README.md — and re-run `swift run monica-train`." + REGEN_ADVICE
+            "— see swift/engine/Fixtures/README.md — and re-run `swift run gorgon-train`." + REGEN_ADVICE
         )

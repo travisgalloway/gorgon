@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Maintains Monica's single hardware seam invariant, acyclic Python package imports, and benchmark-backed retention of optional hardware-specific kernels.
+Maintains Gorgon's single hardware seam invariant, acyclic Python package imports, and benchmark-backed retention of optional hardware-specific kernels.
 
 ## Requirements
 

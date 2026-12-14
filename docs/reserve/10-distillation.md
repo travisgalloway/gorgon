@@ -2,7 +2,7 @@
 
 > **⛔ Reserve / historical (M10 distillation, superseded 2026-07-19; code removed #189).** This
 > program is no longer active — see [`../design/13-code-model-moe.md`](../design/13-code-model-moe.md)
-> and [issue #198](https://github.com/travisgalloway/monica/issues/198) for the live M12 code-model
+> and [issue #198](https://github.com/travisgalloway/gorgon/issues/198) for the live M12 code-model
 > arc. The **implementation was removed from the tree** with #189 (teacher/student/distill modules,
 > `scripts/distill.py`/`precompute_teacher.py`/`sweep.py`, the corpus builder, manifests) — this
 > document is the retained **design record**; the code is recoverable from git history. Also kept as
@@ -12,7 +12,7 @@
 
 Why the POC **distills** a compact Mamba-2 hybrid from a frozen transformer teacher instead of
 pretraining from scratch, and how that makes an architecture search cheap. The tracker is
-[issue #65](https://github.com/travisgalloway/monica/issues/65); the corpus + teacher-output
+[issue #65](https://github.com/travisgalloway/gorgon/issues/65); the corpus + teacher-output
 storage is in [corpus pipeline](../design/08-corpus-pipeline.md); the model is in
 [hybrid architectures](../design/09-hybrid-architectures.md).
 

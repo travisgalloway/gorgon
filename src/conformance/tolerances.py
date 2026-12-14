@@ -3,7 +3,7 @@ fp16/bf16 than the fp32 one, derived from measurement rather than picked to make
 go green.
 
 Portable — numpy-only, no backend import (see `tests/test_import_guard.py`'s
-`PORTABLE_MODULES`). `swift/engine/Sources/monica-parity/main.swift`'s `precisionBands`
+`PORTABLE_MODULES`). `swift/engine/Sources/gorgon-parity/main.swift`'s `precisionBands`
 mirrors this table by hand (Swift cannot import Python); `tests/test_lowp_parity_band.py`
 T5 walks every checked-in fixture and asserts the RESOLVED band for the 8 pre-#266
 fixtures is unchanged, which is the structural guard against the two tables drifting
@@ -133,7 +133,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 # Single source of truth shared between Python (`tolerances.py`, `quant_parity.py`)
-# and Swift (`swift/engine/Sources/monica-parity/main.swift`) (#482).
+# and Swift (`swift/engine/Sources/gorgon-parity/main.swift`) (#482).
 PARITY_TOLERANCES_PATH: Path = (
     Path(__file__).resolve().parents[2] / "config" / "parity_tolerances.json"
 )
@@ -153,8 +153,8 @@ def load_tolerance_contract(path: Optional[Union[str, Path]] = None) -> dict[str
     """
     if path is not None:
         contract_path = Path(path)
-    elif os.environ.get("MONICA_PARITY_TOLERANCES"):
-        contract_path = Path(os.environ["MONICA_PARITY_TOLERANCES"])
+    elif os.environ.get("GORGON_PARITY_TOLERANCES"):
+        contract_path = Path(os.environ["GORGON_PARITY_TOLERANCES"])
     else:
         contract_path = PARITY_TOLERANCES_PATH
 

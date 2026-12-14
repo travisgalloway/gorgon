@@ -377,7 +377,7 @@ class ContainerSandbox(SandboxProvider):
         if self._is_running and self.container_id:
             return self.container_id
 
-        container_name = f"monica_sb_{uuid.uuid4().hex[:12]}"
+        container_name = f"gorgon_sb_{uuid.uuid4().hex[:12]}"
         args = [self.engine, "run", "-d", "--name", container_name]
         if self.config.cpu_limit is not None:
             args.extend(["--cpus", str(self.config.cpu_limit)])
@@ -503,7 +503,7 @@ class ContainerSandbox(SandboxProvider):
                     error=str(e),
                 )
         else:
-            container_name = f"monica_sb_{uuid.uuid4().hex[:12]}"
+            container_name = f"gorgon_sb_{uuid.uuid4().hex[:12]}"
             run_args = self.build_run_args(
                 cmd_list,
                 container_name=container_name,
@@ -581,12 +581,12 @@ def create_sandbox(
       - "docker": Container execution using Docker CLI.
       - "podman": Container execution using Podman CLI.
       - "container": Container execution, auto-detecting docker/podman.
-      - "auto": Checks MONICA_SANDBOX_BACKEND env var; if unset, auto-detects
+      - "auto": Checks GORGON_SANDBOX_BACKEND env var; if unset, auto-detects
         container engine, falling back to local.
     """
     mode = backend.lower().strip()
     if mode == "auto":
-        env_backend = os.environ.get("MONICA_SANDBOX_BACKEND", "").lower().strip()
+        env_backend = os.environ.get("GORGON_SANDBOX_BACKEND", "").lower().strip()
         if env_backend:
             mode = env_backend
         elif shutil.which("docker") or shutil.which("podman"):

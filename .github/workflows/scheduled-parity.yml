@@ -355,7 +355,7 @@ jobs:
       - name: Build (xcodebuild, so mlx-swift's Metal kernels actually get compiled)
         working-directory: swift/engine
         run: |
-          xcodebuild build -scheme MonicaEngine-Package -destination 'platform=macOS' \
+          xcodebuild build -scheme GorgonEngine-Package -destination 'platform=macOS' \
             -derivedDataPath .build-xcode -skipPackagePluginValidation
       - uses: actions/setup-python@v5
         with:
@@ -382,7 +382,7 @@ jobs:
           name: poc-fixture-manifest
           path: oracle
       - name: "#298 guard — two fresh processes on two runners must agree byte-for-byte"
-        # This MUST run, and pass, BEFORE monica-parity below ever reads poc-fixture — an
+        # This MUST run, and pass, BEFORE gorgon-parity below ever reads poc-fixture — an
         # oracle that disagrees with its own independent regeneration is not a valid
         # oracle regardless of what the Swift side says about it.
         run: |
@@ -401,16 +401,16 @@ jobs:
         # NOT a threshold check — src/conformance/tolerances.py's fp32 band (rtol=1e-4/
         # atol=1e-5, reused unmodified — see #267's scope) is enforced by the exporter
         # itself (it refuses to write a fixture that fails its own forward/step parity
-        # check) and by monica-parity's gate step below. This just makes the measured
+        # check) and by gorgon-parity's gate step below. This just makes the measured
         # numbers a standing CI observation instead of a one-off in a plan file.
         run: |
           python3 -c "import json;m=json.load(open('$RUNNER_TEMP/poc-fixture/meta.json'));print('forward_step_max_abs_diff=%s greedy_margin_min=%s prefill_decode_max_abs_diff=%s' % (m['forward_step_max_abs_diff'], m['greedy_margin_min'], m['prefill_decode_max_abs_diff']))"
       - name: Swift logit + greedy-id parity at poc scale (GATE)
         working-directory: swift/engine
         run: |
-          BIN=$(find .build-xcode/Build/Products -type f -name monica-parity -perm -u+x -print -quit)
+          BIN=$(find .build-xcode/Build/Products -type f -name gorgon-parity -perm -u+x -print -quit)
           if [ -z "$BIN" ]; then
-            echo "monica-parity binary not found under .build-xcode/Build/Products" >&2
+            echo "gorgon-parity binary not found under .build-xcode/Build/Products" >&2
             find .build-xcode/Build/Products -maxdepth 3 >&2 || true
             exit 1
           fi
@@ -616,11 +616,11 @@ jobs:
           # macos-arm64 wheels, and the default PyPI macOS wheel is already CPU-only.
           pip install -e ".[dev,data,mlx,cuda]"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build Rust monica-tokenize (for Parquet/FIM/repo-packing parity tests)
+      - name: Build Rust gorgon-tokenize (for Parquet/FIM/repo-packing parity tests)
         working-directory: harness
-        run: cargo build -p monica-tok --bin monica-tokenize
+        run: cargo build -p gorgon-tok --bin gorgon-tokenize
       - name: pytest (budgeted — #315, trimmed — #322)
-        # No MONICA_REQUIRE_BOTH_BACKENDS here on purpose: the rest of the suite keeps
+        # No GORGON_REQUIRE_BOTH_BACKENDS here on purpose: the rest of the suite keeps
         # its normal skip semantics.
         #
         # THE TWO --ignore FLAGS HAVE DIFFERENT JUSTIFICATIONS. Conflating them is how a
@@ -682,7 +682,7 @@ jobs:
   # ── Job 4b: cross-backend parity + smoke gate (macOS) — #315 ──────────────
   # Split out of `full-macos` so the 14 seconds of gate this repo's core invariant rests
   # on is not hostage to a 35-minute test suite. Same environment as Job 4 (macos-latest,
-  # `.[dev,data,mlx,cuda]`) — it MUST install both extras or MONICA_REQUIRE_BOTH_BACKENDS
+  # `.[dev,data,mlx,cuda]`) — it MUST install both extras or GORGON_REQUIRE_BOTH_BACKENDS
   # makes every run error instead of gating.
   #
   # This is the ONLY job carrying both backends (#303). The plain-PyPI torch wheel for
@@ -715,12 +715,12 @@ jobs:
       - name: Cross-backend parity — MLX vs CUDA/torch-CPU must RUN here (#303)
         # The whole point of this job carrying BOTH backends, run as its own step so the
         # evidence is legible in the log rather than buried in a 1600-test summary.
-        # MONICA_REQUIRE_BOTH_BACKENDS=1 removes the skipif markers (see
+        # GORGON_REQUIRE_BOTH_BACKENDS=1 removes the skipif markers (see
         # tests/test_backend_parity.py's `requires_both_backends`), so a missing backend
         # ERRORS instead of skipping; pytest's exit code 5 ("no tests collected") catches
         # the file being deleted or renamed away. Expect `8 passed`, 0 skipped.
         env:
-          MONICA_REQUIRE_BOTH_BACKENDS: "1"
+          GORGON_REQUIRE_BOTH_BACKENDS: "1"
         run: pytest -q -rs tests/test_backend_parity.py
       - name: Build a fresh toy split
         run: |
@@ -743,7 +743,7 @@ jobs:
   # would still clone mlx-swift's vendored C++ tree on Linux). Jobs 4/5/6 are
   # untouched by design. See docs/design/14-inference-engine.md.
   #
-  # `swift run monica-parity` compares the Swift model's forward AND stacked-step
+  # `swift run gorgon-parity` compares the Swift model's forward AND stacked-step
   # logits against checked-in Python/MLX references at fp32 rtol=1e-4/atol=1e-5.
   swift-engine:
     name: swift model parity (macOS, mlx-swift)
@@ -773,7 +773,7 @@ jobs:
       # is an Xcode-only build product (see ml-explore/mlx-swift Package.swift's
       # "PrepareMetalShaders" comment, and ml-explore/mlx-swift#345, which
       # documents the same gap for downstream SPM consumers). Confirmed by
-      # trial: `swift build` succeeds and `swift run monica-parity` still fails
+      # trial: `swift build` succeeds and `swift run gorgon-parity` still fails
       # with "Failed to load the default metallib. library not found" even
       # with the MetalToolchain component present — no `.metal` compile step
       # ever appears in `swift build`'s log. The fix is to build with
@@ -799,77 +799,77 @@ jobs:
           # documented non-interactive-CI bypass (there is no prompt to answer
           # in a headless runner, so without it xcodebuild hard-fails on
           # "Validate plug-in \"CudaBuild\" in package \"mlx-swift\"").
-          xcodebuild build -scheme MonicaEngine-Package -destination 'platform=macOS' \
+          xcodebuild build -scheme GorgonEngine-Package -destination 'platform=macOS' \
             -derivedDataPath .build-xcode -skipPackagePluginValidation
       - name: Logit + greedy-id parity vs the Python MLX oracle
-        # As of #167, monica-parity also gates AC1: greedy-decode ids exactly match
+        # As of #167, gorgon-parity also gates AC1: greedy-decode ids exactly match
         # generation.safetensors (exported alongside the logit reference) for every fixture.
         working-directory: swift/engine
         run: |
-          BIN=$(find .build-xcode/Build/Products -type f -name monica-parity -perm -u+x -print -quit)
+          BIN=$(find .build-xcode/Build/Products -type f -name gorgon-parity -perm -u+x -print -quit)
           if [ -z "$BIN" ]; then
-            echo "monica-parity binary not found under .build-xcode/Build/Products" >&2
+            echo "gorgon-parity binary not found under .build-xcode/Build/Products" >&2
             find .build-xcode/Build/Products -maxdepth 3 >&2 || true
             exit 1
           fi
           "$BIN"
-      # ── #195: monica-train — the training-step + optimizer parity gate ──
-      - name: monica-train --self-test (DynamicLossScaler policy, no MLX math needed)
+      # ── #195: gorgon-train — the training-step + optimizer parity gate ──
+      - name: gorgon-train --self-test (DynamicLossScaler policy, no MLX math needed)
         working-directory: swift/engine
         run: |
-          BIN=$(find .build-xcode/Build/Products -type f -name monica-train -perm -u+x -print -quit)
+          BIN=$(find .build-xcode/Build/Products -type f -name gorgon-train -perm -u+x -print -quit)
           if [ -z "$BIN" ]; then
-            echo "monica-train binary not found under .build-xcode/Build/Products" >&2
+            echo "gorgon-train binary not found under .build-xcode/Build/Products" >&2
             find .build-xcode/Build/Products -maxdepth 3 >&2 || true
             exit 1
           fi
-          echo "MONICA_TRAIN_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "GORGON_TRAIN_BIN=$BIN" >> "$GITHUB_ENV"
           "$BIN" --self-test
-      - name: monica-train fixture gate (loss / grad-norm / grad-tree / post-step-weights)
+      - name: gorgon-train fixture gate (loss / grad-norm / grad-tree / post-step-weights)
         # The tolerance-calibration round trip: this is the FIRST execution of mlx-swift's
         # autodiff against the Swift engine (mlx-swift cannot run on the CLT-only dev
         # host at all, see docs/design/14-inference-engine.md's #195 entry) — achieved
         # max|d| per surface is printed even on success, so a first-run failure here is
         # expected to be diagnosed via that output, not treated as a flake.
         working-directory: swift/engine
-        run: "$MONICA_TRAIN_BIN"
-      - name: monica-train --overflow-check (fp16 skip branch, end to end)
+        run: "$GORGON_TRAIN_BIN"
+      - name: gorgon-train --overflow-check (fp16 skip branch, end to end)
         working-directory: swift/engine
-        run: "$MONICA_TRAIN_BIN --overflow-check toy"
-      - name: monica-train --train (free-running, the issue's literal decreasing-loss AC)
+        run: "$GORGON_TRAIN_BIN --overflow-check toy"
+      - name: gorgon-train --train (free-running, the issue's literal decreasing-loss AC)
         working-directory: swift/engine
-        run: "$MONICA_TRAIN_BIN --train Fixtures/toy --steps 20 --lr 1e-3"
+        run: "$GORGON_TRAIN_BIN --train Fixtures/toy --steps 20 --lr 1e-3"
       # ── #167: the generation CLI, self-test + tokenizer-free + native-tokenizer paths ──
-      - name: monica-generate self-test (sampler semantics, no weights/MLX needed)
+      - name: gorgon-generate self-test (sampler semantics, no weights/MLX needed)
         working-directory: swift/engine
         run: |
-          BIN=$(find .build-xcode/Build/Products -type f -name monica-generate -perm -u+x -print -quit)
+          BIN=$(find .build-xcode/Build/Products -type f -name gorgon-generate -perm -u+x -print -quit)
           if [ -z "$BIN" ]; then
-            echo "monica-generate binary not found under .build-xcode/Build/Products" >&2
+            echo "gorgon-generate binary not found under .build-xcode/Build/Products" >&2
             find .build-xcode/Build/Products -maxdepth 3 >&2 || true
             exit 1
           fi
-          echo "MONICA_GENERATE_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "GORGON_GENERATE_BIN=$BIN" >> "$GITHUB_ENV"
           "$BIN" --self-test
-      - name: monica-generate AC2 — tokenizer-free debug path (--prompt-ids)
+      - name: gorgon-generate AC2 — tokenizer-free debug path (--prompt-ids)
         working-directory: swift/engine
         run: |
-          OUT=$("$MONICA_GENERATE_BIN" --weights Fixtures/toy/weights.safetensors \
+          OUT=$("$GORGON_GENERATE_BIN" --weights Fixtures/toy/weights.safetensors \
             --prompt-ids 3,1,4,1,5 --temperature 0 --max-new-tokens 8)
           echo "$OUT"
           # A check that cannot observe its target must never read green: assert non-empty
           # output, not just a zero exit code.
           [ -n "$OUT" ]
       - uses: dtolnay/rust-toolchain@stable
-      - name: monica-generate AC2 — Rust monica-tokenize end to end (#468)
-        # Verifies monica-generate's ExternalTokenizer bridge against Rust monica-tokenize.
+      - name: gorgon-generate AC2 — Rust gorgon-tokenize end to end (#468)
+        # Verifies gorgon-generate's ExternalTokenizer bridge against Rust gorgon-tokenize.
         run: |
-          cargo build --manifest-path harness/Cargo.toml -p monica-tok --bin monica-tokenize
-          TOK_BIN="$GITHUB_WORKSPACE/harness/target/debug/monica-tokenize"
-          "$TOK_BIN" train --in harness/crates/monica-tok/fixtures/parity-corpus.jsonl \
+          cargo build --manifest-path harness/Cargo.toml -p gorgon-tok --bin gorgon-tokenize
+          TOK_BIN="$GITHUB_WORKSPACE/harness/target/debug/gorgon-tokenize"
+          "$TOK_BIN" train --in harness/crates/gorgon-tok/fixtures/parity-corpus.jsonl \
             --out "$RUNNER_TEMP/gen-tokenizer.json" --vocab-size 512
           cd swift/engine
-          OUT=$("$MONICA_GENERATE_BIN" --weights Fixtures/toy-gen/weights.safetensors \
+          OUT=$("$GORGON_GENERATE_BIN" --weights Fixtures/toy-gen/weights.safetensors \
             --tokenizer "$RUNNER_TEMP/gen-tokenizer.json" --tokenizer-bin "$TOK_BIN" \
             --prompt 'function ' --temperature 0 --max-new-tokens 8)
           echo "$OUT"
@@ -877,7 +877,7 @@ jobs:
       # ── #197: end-to-end native masked decode (V9) — the one item that is CI-only on
       # this host (mlx-swift needs Metal, which needs Xcode's compiled metallib; this job
       # gets that via the xcodebuild step above, unlike a plain `swift build`).
-      - name: monica-generate AC3 — prefill bench (#169, informational)
+      - name: gorgon-generate AC3 — prefill bench (#169, informational)
         # NOT a gate: hosted-runner timing is noisy, so no threshold assertion. It DOES
         # assert the two prefill paths' argmax id AGREES (a correctness property, not a
         # timing one) and that the output is non-empty — a bench that cannot observe its
@@ -885,37 +885,37 @@ jobs:
         # docs/design/14-inference-engine.md and a comment on #169.
         working-directory: swift/engine
         run: |
-          OUT=$("$MONICA_GENERATE_BIN" --weights Fixtures/toy/weights.safetensors \
+          OUT=$("$GORGON_GENERATE_BIN" --weights Fixtures/toy/weights.safetensors \
             --bench-prefill --bench-prompt-len 128 --bench-iterations 5)
           echo "$OUT"
           [ -n "$OUT" ]
-      # ── #170: monica-bench — the benchmark harness ──
-      - name: monica-bench --self-test (deterministic, hardware-independent — GATE)
+      # ── #170: gorgon-bench — the benchmark harness ──
+      - name: gorgon-bench --self-test (deterministic, hardware-independent — GATE)
         # Unlike the timing steps below, this one DOES gate: analytic byte arithmetic,
         # the quant target-selection filter, and baseline-comparison logic are all
         # pure/deterministic, so there is no noisy-hosted-runner excuse for this to fail.
         working-directory: swift/engine
         run: |
-          BIN=$(find .build-xcode/Build/Products -type f -name monica-bench -perm -u+x -print -quit)
+          BIN=$(find .build-xcode/Build/Products -type f -name gorgon-bench -perm -u+x -print -quit)
           if [ -z "$BIN" ]; then
-            echo "monica-bench binary not found under .build-xcode/Build/Products" >&2
+            echo "gorgon-bench binary not found under .build-xcode/Build/Products" >&2
             find .build-xcode/Build/Products -maxdepth 3 >&2 || true
             exit 1
           fi
-          echo "MONICA_BENCH_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "GORGON_BENCH_BIN=$BIN" >> "$GITHUB_ENV"
           "$BIN" --self-test
-      - name: monica-bench --mode all on Fixtures/toy (informational timing, gated correctness)
+      - name: gorgon-bench --mode all on Fixtures/toy (informational timing, gated correctness)
         # NOT a timing gate — hosted-runner numbers are noisy (see docs/benchmarks.md).
         # It DOES gate the prefill argmax-agreement assertion (Bench.prefill fails loud
         # on disagreement) and non-empty/finite output — a bench that cannot observe its
         # target must not read green.
         working-directory: swift/engine
         run: |
-          OUT=$("$MONICA_BENCH_BIN" --weights Fixtures/toy/weights.safetensors --mode all \
-            --json "$RUNNER_TEMP/monica-bench-toy.json")
+          OUT=$("$GORGON_BENCH_BIN" --weights Fixtures/toy/weights.safetensors --mode all \
+            --json "$RUNNER_TEMP/gorgon-bench-toy.json")
           echo "$OUT"
           [ -n "$OUT" ]
-      - name: monica-bench --mode spec on Fixtures/toy (byte-identity GATE, informational timing)
+      - name: gorgon-bench --mode spec on Fixtures/toy (byte-identity GATE, informational timing)
         # #172. This step IS the byte-identity gate: `Bench.spec` runs speculative decode
         # and plain greedy decode over the same prompt and model instance and fails loud
         # (naming the first differing index) if the two id arrays differ, so a
@@ -923,42 +923,42 @@ jobs:
         #
         # It has to be a CI step and cannot be a local one: evaluating any MLXArray needs
         # mlx-swift's `default.metallib`, an Xcode-only build product (see the "Ensure
-        # Metal toolchain" step above), so `swift run monica-bench --mode spec` fails on a
+        # Metal toolchain" step above), so `swift run gorgon-bench --mode spec` fails on a
         # Command-Line-Tools-only dev host with "Failed to load the default metallib".
         # The pure-Swift halves (the drafter and the accept rule) ARE locally provable and
         # are covered by the `--self-test` step above.
         #
         # The printed speedup/accept-rate are INFORMATIONAL, matching every other
-        # monica-bench CI step — no threshold is asserted (hosted-runner timing is noisy;
+        # gorgon-bench CI step — no threshold is asserted (hosted-runner timing is noisy;
         # see docs/benchmarks.md).
         working-directory: swift/engine
         run: |
-          OUT=$("$MONICA_BENCH_BIN" --weights Fixtures/toy/weights.safetensors --mode spec \
-            --gamma 4 --json "$RUNNER_TEMP/monica-bench-toy-spec.json")
+          OUT=$("$GORGON_BENCH_BIN" --weights Fixtures/toy/weights.safetensors --mode spec \
+            --gamma 4 --json "$RUNNER_TEMP/gorgon-bench-toy-spec.json")
           echo "$OUT"
           # A gate that cannot observe its target must not read green: assert non-empty
           # output, not just a zero exit code.
           [ -n "$OUT" ]
-      - name: monica-bench --mode decode on Fixtures/toy-moe-int8 (quantized path, informational)
+      - name: gorgon-bench --mode decode on Fixtures/toy-moe-int8 (quantized path, informational)
         # Exercises the quantized checkpoint path (Checkpoint.load applies the `quant`
         # sidecar automatically) — informational for the same reason as the step above.
         working-directory: swift/engine
         run: |
-          OUT=$("$MONICA_BENCH_BIN" --weights Fixtures/toy-moe-int8/weights.safetensors \
-            --mode decode --json "$RUNNER_TEMP/monica-bench-toy-moe-int8.json")
+          OUT=$("$GORGON_BENCH_BIN" --weights Fixtures/toy-moe-int8/weights.safetensors \
+            --mode decode --json "$RUNNER_TEMP/gorgon-bench-toy-moe-int8.json")
           echo "$OUT"
           [ -n "$OUT" ]
-      - name: Upload monica-bench JSON records
+      - name: Upload gorgon-bench JSON records
         uses: actions/upload-artifact@v4
         with:
-          name: monica-bench-records
+          name: gorgon-bench-records
           path: |
-            ${{ runner.temp }}/monica-bench-toy.json
-            ${{ runner.temp }}/monica-bench-toy-spec.json
-            ${{ runner.temp }}/monica-bench-toy-moe-int8.json
+            ${{ runner.temp }}/gorgon-bench-toy.json
+            ${{ runner.temp }}/gorgon-bench-toy-spec.json
+            ${{ runner.temp }}/gorgon-bench-toy-moe-int8.json
           retention-days: 90
       # ── #196: checkpoint I/O — the Swift WRITER round-trips into Python ──
-      # `monica-parity`'s own round-trip section (Checkpoint.swift's `save`, gated
+      # `gorgon-parity`'s own round-trip section (Checkpoint.swift's `save`, gated
       # above as part of "Logit + greedy-id parity") only proves Swift can read back
       # what Swift wrote. The issue's other acceptance direction — "a checkpoint
       # written by Swift loads and runs in Python" — can only be proven by a Python
@@ -968,9 +968,9 @@ jobs:
         # same binary rather than adding a second executable/target.
         working-directory: swift/engine
         run: |
-          BIN=$(find .build-xcode/Build/Products -type f -name monica-parity -perm -u+x -print -quit)
+          BIN=$(find .build-xcode/Build/Products -type f -name gorgon-parity -perm -u+x -print -quit)
           if [ -z "$BIN" ]; then
-            echo "monica-parity binary not found under .build-xcode/Build/Products" >&2
+            echo "gorgon-parity binary not found under .build-xcode/Build/Products" >&2
             exit 1
           fi
           "$BIN" --roundtrip-out "$RUNNER_TEMP/swift-ckpt"
@@ -984,7 +984,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,mlx]"
       - name: Swift -> Python checkpoint round trip (GATE)
-        # Closes the direction `monica-parity`'s own round trip cannot: sidecar
+        # Closes the direction `gorgon-parity`'s own round trip cannot: sidecar
         # dict equality, quant-block equality, key-set equality, and forward logits
         # vs reference.safetensors, for every checkpoint the step above emitted. An
         # empty --roundtrip-dir is a FAILURE in this script, not a silent pass — see

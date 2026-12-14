@@ -388,7 +388,7 @@ def main() -> None:
     ap.add_argument("--tokenizer", choices=("qwen3", "qwen25", "starcoder2", "olmo"),
                     default="qwen3",
                     help="(The code tokenizer #191 is now native Swift — see "
-                    "swift/monica-tokenize, which emits shards in this same format.)")
+                    "swift/gorgon-tokenize, which emits shards in this same format.)")
     ap.add_argument("--model-id", default=None)
     args = ap.parse_args()
 

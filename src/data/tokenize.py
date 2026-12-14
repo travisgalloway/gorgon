@@ -14,7 +14,7 @@ The packed token dtype follows the tokenizer vocab (`pack.packing_dtype_for`):
   pick, now superseded by Qwen2.5).
 
 The **code tokenizer (#191) is now native Swift** — trained/encoded/packed by the
-`swift/` `monica-tokenize` toolchain (own format, cross-platform), which emits the same
+`swift/` `gorgon-tokenize` toolchain (own format, cross-platform), which emits the same
 `shard.py` `.bin`/`.bounds`/`manifest.json` shards this pipeline's training loop reads.
 It is no longer loadable here; the Python `code` path was retired with the Swift port.
 
@@ -46,7 +46,7 @@ M12_VOCAB_SIZE = 49152
 M12_TOKENIZER_CANDIDATES = (
     Path("data/tokenizer/vocab-49152.json"),
     Path("configs/tokenizer/vocab-49152.json"),
-    Path.home() / "monica-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
+    Path.home() / "gorgon-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
 )
 
 #: Largest vocab we can pack (uint32 ceiling). uint16 vs uint32 is chosen per-vocab.
@@ -349,7 +349,7 @@ def main() -> None:
     ap.add_argument("--tokenizer", choices=("olmo", "qwen3", "qwen25", "starcoder2"),
                     default="olmo",
                     help="HF tokenizer; the packed dtype is uint16/uint32 per its vocab. "
-                    "(The code tokenizer #191 is now native Swift — see swift/monica-tokenize.)")
+                    "(The code tokenizer #191 is now native Swift — see swift/gorgon-tokenize.)")
     ap.add_argument("--model-id", default=None)
     ap.add_argument("--max-tokens", type=int, default=None,
                     help="stop after this many tokens (caps the scale run)")
