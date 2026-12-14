@@ -446,6 +446,81 @@ stability via `scripts/mvp_rlvr.py`:
   `<= --max-kl-threshold` (`0.5`), and hack/degenerate rates stay within `--max-hack-rate` /
   `--max-degenerate-rate` (`0.0`).
 
+#### MVP post-train DPO & rejection fine-tuning (#435)
+
+Following Phase 4 MVP composite RLVR (`#434`), align the MVP backbone (`config/code-large-v2.yaml`,
+with optional `--seq-len` / `--rope-base` overrides) to reduce generation verbosity/redundancy and
+eliminate circular reasoning loops while preserving 100% functional test pass rate through the
+existing single RFT (`scripts/sft.py --corpus-form generic`) and DPO (`scripts/dpo.py`) drivers:
+
+```bash
+# 1. Build clean-license ChatML response-masked DPO preference pairs & RFT datasets
+#    (uses --in-trajectories JSONL or the 14 built-in CC0 tasks: 8 Python + 2 TypeScript coding
+#    tasks with >= 5 assertions each + 4 multi-turn agent dialogues; defaults: tokenizer=m12,
+#    max-seq-len=2048, val-frac=0.2, min-score-margin=0.05, min-quality-score=1.2, max-per-prompt=1):
+.venv/bin/python scripts/mvp_dpo.py build-data \
+    --dpo-out data/shared/dpo/mvp_verified \
+    --rft-out data/shared/rft/mvp_verified
+# Offline byte-tokenizer smoke build:
+.venv/bin/python scripts/mvp_dpo.py build-data \
+    --dpo-out data/shared/dpo/mvp_verified \
+    --rft-out data/shared/rft/mvp_verified --byte-fallback
+
+# 2. Validate the MVP RFT + DPO plan and emit deterministic scripts/sft.py + scripts/dpo.py commands
+#    (defaults: config=config/code-large-v2.yaml, init=runs/mvp_rlvr_mutation_exec/weights.safetensors,
+#    backend=auto, --chain-from-rft, RFT rft-epochs=1 rft-batch-size=2 rft-grad-accum=8
+#    rft-base-lr=5e-6, DPO epochs=1 batch-size=2 grad-accum=8 beta=0.1 base-lr=5e-7, grad-clip=1.0;
+#    pass --seq-len 32768 --rope-base 1000000.0 when matching a 32k checkpoint, or --no-chain-from-rft
+#    to initialize DPO directly from --init):
+.venv/bin/python scripts/mvp_dpo.py plan --config config/code-large-v2.yaml
+
+# 3. Launch RFT (scripts/sft.py --corpus-form generic) then DPO (scripts/dpo.py):
+.venv/bin/python scripts/sft.py --config config/code-large-v2.yaml \
+    --seq-len 32768 --rope-base 1000000.0 \
+    --data data/shared/rft/mvp_verified --corpus-form generic \
+    --init runs/mvp_rlvr_mutation_exec/weights.safetensors --out runs/mvp_rft_aligned \
+    --backend auto --epochs 1 --batch-size 2 --grad-accum 8 --base-lr 5e-6 --grad-clip 1.0 --seed 0
+.venv/bin/python scripts/dpo.py --config config/code-large-v2.yaml \
+    --seq-len 32768 --rope-base 1000000.0 \
+    --data data/shared/dpo/mvp_verified \
+    --init runs/mvp_rft_aligned/weights.safetensors --out runs/mvp_dpo_aligned \
+    --backend auto --epochs 1 --batch-size 2 --grad-accum 8 --beta 0.1 --base-lr 5e-7 \
+    --grad-clip 1.0 --seed 0
+
+# 4. Run the statistical preference win-rate, verbosity, test-pass & zero-loop verification gate
+#    (defaults: alpha=0.05, min-verbosity-reduction-pct=10.0, max-new-tokens=768, temperature=0.0,
+#    exec-timeout-s=2.0, exec-memory-mb=256, seed=0):
+.venv/bin/python scripts/mvp_dpo.py verify --config config/code-large-v2.yaml \
+    --baseline-weights runs/mvp_rlvr_mutation_exec/weights.safetensors \
+    --aligned-weights runs/mvp_dpo_aligned/weights.safetensors --strict
+# Offline/hermetic smoke check using deterministic stub models & in-process sandbox:
+.venv/bin/python scripts/mvp_dpo.py verify --stub-model --byte-fallback --strict
+# Same stub check executing Python tasks in real sandboxed pytest subprocesses:
+.venv/bin/python scripts/mvp_dpo.py verify --stub-model --byte-fallback --real-python-exec --strict
+```
+
+**MVP DPO/RFT & verification gate invariants:**
+
+- **Clean-license provenance**: `build_dpo_preference_pairs()` and
+  `filter_rejection_sampling_trajectories()` (`src/data/dpo_trajectories.py`) call
+  `assert_dataset_allowed()` on both `--source` and every trajectory record's `source`, rejecting
+  Claude-generated or license-restricted data before pairing or filtering.
+- **Circular reasoning loop detection**: `detect_circular_reasoning_loop()` deterministically flags
+  four loop mechanisms across `<think>...</think>` (including unclosed `<think>`) and multi-turn
+  dialogues: repeated normalized sentences (`>= 4` words, `>= 2` occurrences), repeated 6-word
+  n-gram cycles (`>= 3` occurrences), oscillating reconsideration markers (`>= 2` hits), and
+  duplicate canonicalized `<tool_call>...</tool_call>` payloads (`>= 2` occurrences).
+- **Non-empty clean chosen trajectories & ChatML `response_spans`**: empty/whitespace-only
+  (`char_count == 0`), test-failing, syntax-invalid, or looping trajectories are rejected from RFT
+  and DPO `chosen` selection. `write_mvp_dpo_and_rft_datasets()` renders `train.jsonl` / `val.jsonl`
+  via `src/data/chat_template.py::response_spans` (`loss_mask == 1` strictly on assistant tokens
+  plus trailing `CHAT_EOS = "<|im_end|>"`), dropping over-length records rather than truncating.
+- **Five-check statistical alignment gate**: `scripts/mvp_dpo.py verify --strict` exits `1` unless
+  `preference_win_rate > 0.5` with paired permutation `p_value < --alpha` (`0.05`, alongside seeded
+  95% paired bootstrap CI), mean token and char counts both decrease with
+  `verbosity_reduction_pct >= --min-verbosity-reduction-pct` (`10.0%`), `aligned_test_pass_rate ==
+  1.0`, `aligned_circular_loop_count == 0`, and `aligned_syntax_errors == 0`.
+
 #### Compiler-grounded blast-radius RLVR (`--reward blast-radius`, #439)
 
 To run GRPO/RLVR against repository-scale compiler blast-radius predictions (`BlastRadiusVerifier`,

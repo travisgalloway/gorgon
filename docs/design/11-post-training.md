@@ -295,6 +295,40 @@ Since #306 and #101 this is **enforced end-to-end across SFT, RLVR, and serving*
    EOS sets (`eos_id: int | Sequence[int] | set[int]`), and `scripts/generate.py --chat` defaults to
    ChatML template with `<|im_end|>` stop token and prompt isolation.
 
+## MVP Post-Train Direct Preference Optimization (DPO) and Rejection Fine-Tuning (#435)
+
+Following MVP 32k SFT (`#433`) and MVP large-scale RLVR with mutation testing & execution rewards (`#434`), Phase 6 (`#435`) closes the post-training alignment loop by reducing generation verbosity/redundancy and eliminating circular reasoning loops in multi-turn agent dialogues while preserving 100% functional test pass rate.
+
+### Architecture
+
+All new logic lives strictly above Gorgon's single hardware seam (`src/model/interface.py`) and reuses the existing single SFT (`scripts/sft.py`) and DPO (`scripts/dpo.py`) drivers without duplicating trainers or YAML configs:
+
+1. **Loop Detection, Quality Scoring & Dataset Construction (`src/data/dpo_trajectories.py`)**:
+   - `detect_circular_reasoning_loop()` deterministically detects repeated reasoning sentences, repeated n-gram cycles, oscillating reconsideration clauses, and canonicalized duplicate `<tool_call>` invocations across `<think>...</think>` blocks and multi-turn dialogues.
+   - `score_code_trajectory()` ranks candidates across functional pass, syntactic cleanliness (Python `ast.parse` + pure-stdlib TypeScript structural check), typing quality (penalizing `Any`, `as any`, `# type: ignore`, `@ts-ignore`), conciseness, and loop-freedom.
+   - `filter_rejection_sampling_trajectories()` and `build_dpo_preference_pairs()` enforce clean-license provenance (`assert_dataset_allowed()`), require non-empty verified loop-free syntax-clean `chosen` trajectories (`char_count > 0`), and emit ChatML response-masked (`chat_template.response_spans`, `CHAT_EOS = "<|im_end|>"`, dropping over-length records rather than truncating) train/val JSONL directly consumable by `SFTLoader` and `DPOLoader`.
+2. **Single-Driver Long-Context Overrides (`scripts/dpo.py`)**:
+   - Optional `--seq-len` and `--rope-base` flags scale `MambaConfig` via `apply_dpo_config_overrides()` fail-fast before backend or weight initialization.
+3. **Orchestrator & Statistical Verification Gate (`src/train/mvp_dpo.py`, `scripts/mvp_dpo.py`)**:
+   - `MVPDPOPlan` validates `config/code-large-v2.yaml` hyperparameters and emits deterministic `scripts/sft.py --corpus-form generic` (RFT) and `scripts/dpo.py` (DPO) launch commands.
+   - `evaluate_mvp_dpo_gate()` compares an unaligned baseline against an aligned policy across 14 clean-license CC0 coding (`>= 5` assertions/task) and multi-turn dialogue tasks (default `--max-new-tokens 768`, `--alpha 0.05`, `--min-verbosity-reduction-pct 10.0`), gating statistically significant preference win-rate (`p < alpha`, 95% bootstrap CI), verbosity reduction (tokens & chars), 100% test pass rate, zero circular loops, and zero syntax errors.
+
+### CLI Recipes
+
+```bash
+# 1. Validate plan and print deterministic RFT + DPO commands targeting config/code-large-v2.yaml
+.venv/bin/python scripts/mvp_dpo.py plan --config config/code-large-v2.yaml
+
+# 2. Build clean-license ChatML response-masked RFT and DPO train/val JSONL datasets
+.venv/bin/python scripts/mvp_dpo.py build-data \
+    --dpo-out data/shared/dpo/mvp_verified \
+    --rft-out data/shared/rft/mvp_verified
+
+# 3. Verify alignment gate (hermetic stub mode, --real-python-exec, or real --baseline-weights / --aligned-weights)
+.venv/bin/python scripts/mvp_dpo.py verify --stub-model --byte-fallback --strict
+.venv/bin/python scripts/mvp_dpo.py verify --stub-model --byte-fallback --real-python-exec --strict
+```
+
 ## Shared with production
 
 These corpora and RL sets are **class-shared**: both the POC student and the eventual production
