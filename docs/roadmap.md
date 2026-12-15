@@ -29,9 +29,11 @@ flowchart LR
    - **Paired `[Mixer + MoE]` v2 Backbone (`d_model=1536`, `28L`, `d_state=128`, `32 top-4`) + SDPA Output Gating & QK-Norm (`#489`)** across MLX and CUDA.
    - **GSPO (`3e-4–4e-4` clip) / SAPO + Rollout Routing Replay (R3) + FP32 Routers + DAPO + Read-Only Test Mounts (`#488`)** in `src/train/grpo.py` and `src/runtime/sandbox.py`.
    - **Tree-sitter AST-FIM + 3-Stage WSD Mid-Training & Annealing Checkpoint Soup (`#490`)** in corpus packing & training scripts.
-3. **P1 Architecture Upgrades:**
+3. **P1 Architecture, Kernel & Ecosystem Upgrades ([25-training-and-serving-frameworks-audit.md](design/25-training-and-serving-frameworks-audit.md)):**
    - **Engram Conditional Memory** (`use_engram: false` default) in `blocks.py`, `mlx_backend.py`, `cuda_backend.py` ([19-engram-conditional-memory.md](design/19-engram-conditional-memory.md)).
    - **Soft-MTP** KL gradient recovery for sequential MTP heads.
+   - **CUDA & MLX Kernel Adoptions (`#531`, `#535`):** Adopt `fla-org/flash-linear-attention` Triton GDN/Mamba-2 + `cu_seqlens` kernels behind `src/model/cuda_backend.py` (`#531`), and adopt `mlx-lm` `SwitchGLU` / GDN Metal kernel patterns in `src/model/mlx_backend.py` (`#535`).
+   - **Experiment Tracking & Spot Failover (`#534`):** Add local-first `Trackio` SQLite/Parquet tracking in `src/train/logging.py` and an optional `SkyPilot` Managed Jobs spot failover recipe for R2 + RunPod.
 
 ---
 
@@ -62,9 +64,10 @@ flowchart LR
 2. **POC Dense + Small MoE Real GPU Run (1× A40 / A100):**
    - Train `config/code-small-dense.yaml` (2B-token tranche) → Drop-Upcycle → train `config/code-small-moe.yaml` on real CUDA hardware.
    - Verify real routing specialization, Smooth BPB curves, and exact kill-and-resume recovery (`#431`).
-3. **MVP Large A Multi-GPU Pretraining (`#430`, `#431`, `#432`):**
-   - 4×–8× A100/H100 (FSDP2 + EP + Polar Express Muon + MuonClip + Global-Batch Quantile Balancing + WSD schedule) on `config/code-large-a.yaml` (3.88B total / 710M active + Engram).
-   - Run long-context length curriculum (2k → 8k → 32k → 64k+) and verify Hopper FP8 (`#240`) equivalence on real sm_90 hardware.
+3. **MVP Large A / v2 Multi-GPU Pretraining (`#430`, `#431`, `#432`, `#532`):**
+   - Benchmark `SonicMoE` vs. `torch._grouped_mm` + `torchao` Hopper FP8 and validate resident-EP (`EP=4`/`EP=8`, no FSDP2 expert all-gather) on real A100/H100 hardware (`#532`).
+   - 4×–8× A100/H100 (FSDP2 + resident EP + Polar Express Muon + MuonClip + Global-Batch / ID Balancing + WSD schedule) on `config/code-large-v2.yaml` (`32 top-4 + 1 shared`, `d_model=1536`, `28L`, `d_state=128` + Engram).
+   - Run long-context length curriculum (2k → 8k → 32k → 64k+) and verify Hopper FP8 (`#240`, `#532`) equivalence on real sm_90 hardware.
    - Consolidate final portable `safetensors` weights (`#432`).
 
 ---
@@ -75,8 +78,8 @@ flowchart LR
 
 1. **Multi-Turn Instruction & Repository Reasoning SFT (`#424`, `#433`):**
    - Chat-template adherence, tool-call schemas, FIM, and multi-file editing traces.
-2. **Compiler & LSP-Guided GSPO RLVR (`#425`, `#434`, `#439`):**
-   - Run `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) + unit tests + mutation testing + blast-radius verifiers inside isolated containers (`src/runtime/sandbox.py`) strictly as **RLVR reward signals**.
+2. **Compiler & LSP-Guided GSPO RLVR (`#425`, `#434`, `#439`, `#533`):**
+   - Run `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) + unit tests + mutation testing + blast-radius verifiers inside isolated containers (`src/runtime/sandbox.py`) strictly as **RLVR reward signals**, overlapped with GPU policy updates via a bounded async rollout/verifier queue + TIS and router-drift telemetry (`#533`).
    - Use **GSPO** + DAPO dynamic sampling with execution-gated static rewards.
 3. **DPO / Rejection Fine-Tuning (`#435`):**
    - On-policy preference pairs for concise, accurate tool-use and safe abstention.
@@ -106,7 +109,8 @@ flowchart LR
    - Apply **MambaQuant KLT + Smooth-Fused** or **Quamba2** offline rotations (forbidding plain Hadamard on Mamba-2) + expert-balanced MoE calibration for **W4+KV8** (keeping `dt`, `A_log`, `D`, `conv1d`, `h` in FP16/FP32) and verify `≤ 2%` BPB degradation + 32k–128k `code_needle.py` state-drift parity vs. FP16.
    - Measure real **Soft-MTP** speculative acceptance rate and speedup on code benchmarks (`#446`).
 2. **Full Benchmark Battery (`#426`, `#428`, `#436`, `#437`):**
-   - **Code quality:** HumanEval-TS, RepoBench, FIM, `code_recall.py`, `code_needle.py` (64k–256k), and autonomous multi-turn agent harness tasks.
+   - **Code quality:** EvalPlus (`HumanEval+`/`MBPP+`), HumanEval-TS, `Multi-SWE-bench` (TS subset via `Inspect AI` / `Harbor`), RepoBench, FIM, `code_recall.py`, `code_needle.py` (64k–256k), and autonomous multi-turn agent harness tasks.
    - **Local hardware win (`docs/benchmarks.md`):** Measure real tok/s, TTFT, and peak RAM across Linux CUDA, Windows CUDA/CPU, and MLX backends under both FP16/BF16 and W4+KV8.
-3. **Cross-Platform Release Gate:**
+3. **Cross-Platform Release Gate & Post-MVP Distribution (`#536`):**
    - Rust `gorgon` binary passes E2E agent smoke tests against the live stateful server on Linux, Windows, and macOS.
+   - Evaluate post-MVP `llama.cpp` (GGUF with `--ctx-checkpoints`) and `vLLM v1` out-of-tree plugin paths for zero-Python local and high-concurrency CUDA serving (`#536`).

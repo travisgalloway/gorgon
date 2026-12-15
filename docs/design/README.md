@@ -101,6 +101,12 @@ Every claim here is sourced from a docstring or config comment in the code, with
     evaluate paired `[Mixer + MoE]` v2 (`d_model=1536`, `28L`, `d_state=128`, `32 top-4`, SDPA Output
     Gating + QK-Norm, Engram `[2, 14]`), adopt Tree-sitter AST-FIM + 3-stage WSD annealing soup, and
     forbid plain Hadamard rotations on Mamba-2 W4+KV8.
+25. [2025–2026 training, RLVR & serving frameworks audit](25-training-and-serving-frameworks-audit.md) —
+    build-vs-buy ecosystem audit (`#531`–`#536`, `#436`): keep Gorgon's core loop, RLVR trainer, and
+    single hardware seam; adopt `flash-linear-attention` (FLA), `torchao`, benchmark-gated `SonicMoE`,
+    `Trackio`, `Inspect AI` / `EvalPlus` / `Multi-SWE-bench`, and optional `SkyPilot`; borrow async
+    RLVR queue + TIS/R3 patterns and `mlx-lm` GDN/SwitchGLU kernels; defer `llama.cpp` / `vLLM v1`
+    export plugins to post-MVP.
 
 > **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/gorgon/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a
