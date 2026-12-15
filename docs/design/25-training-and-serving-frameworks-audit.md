@@ -1,0 +1,55 @@
+# 2025–2026 Training, RLVR & Serving Frameworks Audit
+
+[← Index](README.md)
+
+**Status:** Adopted ecosystem audit & build-vs-buy plan (`#531`–`#536`, `#436`).
+
+This document records the 2025–2026 audit of open-source pretraining, kernel, RLVR/post-training, Apple Silicon MLX, stateful serving, quantization, data, evaluation, and cloud orchestration frameworks against Gorgon's from-scratch hybrid SSM/Transformer MoE architecture (`Mamba-2` / `GDN-2` + `Gated GQA` + `MoE` + `Engram` + `Soft-MTP`) and single hardware seam (`src/model/interface.py`).
+
+**Core finding:** No monolithic 2025–2026 training or RLVR framework natively supports Gorgon's custom non-HuggingFace hybrid architecture, Polar Express MuonClip, explicit $O(1)$ SSM `snapshot`/`rewind`, and dual CUDA/MLX parity. Gorgon should **keep its custom core loop, RLVR trainer, and hardware seam**, while **adopting targeted leaf libraries** (`FLA`, `torchao`, benchmark-gated `SonicMoE`, `Trackio`, `Inspect AI` / `EvalPlus`, optional `SkyPilot`) and **borrowing proven systems patterns** (`TorchTitan`, `OLMo-core`, `verl`, `slime`, `vLLM v1`, `llama.cpp`).
+
+```mermaid
+flowchart LR
+    G["Gorgon Core (Keep Custom)<br/>ModelInterface + Loop + MuonClip<br/>GSPO/DAPO RLVR + Stateful Server"]
+    K["CUDA Kernels (#531, #532)<br/>FLA Triton + FSDP2/grouped_mm<br/>torchao FP8 + SonicMoE"]
+    R["RLVR Patterns (#533)<br/>Async LSP Queue + TIS<br/>Router Drift + verifiers/Harbor"]
+    M["MLX & Serving (#535, #536)<br/>mlx-lm GDN/SwitchGLU<br/>Post-MVP llama.cpp / vLLM v1"]
+    O["Ops & Evals (#534, #436)<br/>DataTrove + Trackio + SkyPilot<br/>Inspect AI + EvalPlus + Multi-SWE-bench"]
+
+    K --> G
+    R --> G
+    M --> G
+    O --> G
+```
+
+---
+
+## 1. Build-vs-Buy Decision Matrix
+
+| Layer | **Adopt / Evaluate** | **Borrow Patterns Only** | **Keep Custom in Gorgon** | **Skip** |
+| :--- | :--- | :--- | :--- | :--- |
+| **CUDA Kernels & Pretraining** | [`fla-org/flash-linear-attention`](https://github.com/fla-org/flash-linear-attention) (`#531`), PyTorch native **FSDP2 + `torch._grouped_mm` + DCP**, [`torchao`](https://github.com/pytorch/ao) (`float8_training`), benchmark [`SonicMoE`](https://github.com/Dao-AILab/sonic-moe) (`#532`) | [`TorchTitan`](https://github.com/pytorch/torchtitan) (`DeviceMesh` FSDP2+EP + `AllToAllTokenDispatcher`), [`OLMo-core`](https://github.com/allenai/OLMo-core) (resident EP experts, no FSDP gather), [`microsoft/dion`](https://github.com/microsoft/dion) (sharded Muon comm) | `src/model/cuda_muon.py`, `src/model/interface.py`, Engram, Soft-MTP, `src/train/loop.py` | `Megatron-Core`, `Nanotron`, `LLM-Foundry`, `LitGPT`, `MegaBlocks` |
+| **Post-Training & RLVR** | Trainer-agnostic task/sandbox libs: [`PrimeIntellect-ai/verifiers`](https://github.com/PrimeIntellect-ai/verifiers), [`harbor-framework/harbor`](https://github.com/harbor-framework/harbor), procedural [`SWE-smith`](https://github.com/SWE-bench/SWE-smith) tooling (clean-license repos only; `#533`) | [`verl`](https://github.com/volcengine/verl) / [`slime`](https://github.com/THUDM/slime) (**R3** router replay + **RDC** + **TIS**), [`AReaL`](https://github.com/inclusionAI/AReaL) / [`prime-rl`](https://github.com/PrimeIntellect-ai/prime-rl) (decoupled async rollout/LSP queue; `#533`) | `src/train/grpo.py`, `src/train/mvp_rlvr.py`, `src/train/mvp_dpo.py`, `src/lsp/` | `verl`, `prime-rl`, `OpenRLHF`, `SkyRL`, `AReaL`, `slime`, `TRL`, `Tinker`, `Gradiated/grad` (as core trainer) |
+| **MLX, Serving & Quantization** | [`mlx-lm`](https://github.com/ml-explore/mlx-lm) (`SwitchGLU`, GDN Metal kernel patterns; `#535`), [`llm-compressor`](https://github.com/vllm-project/llm-compressor) / `AutoRound` / `torchao` for baseline W4A16/FP8 with SSM layer skipping | [`vLLM v1`](https://github.com/vllm-project/vllm) (`--mamba-cache-mode align`, shared-prefix SSM checkpoints), [`SGLang`](https://github.com/sgl-project/sglang) (fused GDN + RadixAttention), [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`--ctx-checkpoints`; `#536`) | `src/model/mlx_backend.py`, `src/serve/server.py` (explicit `snapshot`/`rewind`), [`Quamba2`](https://github.com/enyac-group/Quamba) / MambaQuant offline rotations (`#462`, `#438`) | Rewriting Gorgon into `vLLM`/`SGLang`/`mistral.rs` before Stage 3/4 weights exist |
+| **Data, Cloud, Eval & Tracking** | [`DataTrove`](https://github.com/huggingface/datatrove) (keep), [`Trackio`](https://github.com/gradio-app/trackio) (`#534`), [`Inspect AI`](https://github.com/UKGovernmentBEIS/inspect_ai) + [`EvalPlus`](https://github.com/evalplus/evalplus) + `Multi-SWE-bench` TS subset (`#436`), optional [`SkyPilot`](https://github.com/skypilot-org/skypilot) (`#534`) | MosaicML [`Streaming`](https://github.com/mosaicml/streaming) / [`LitData`](https://github.com/Lightning-AI/litData) (elastic shard-cursor resume semantics without `torch` in `src/data/`), `Dolma` Rust Bloom filter if exact dedup bottlenecks | Portable `uint16` FIM/SPM R2 shard loader, custom FIM/RepoBench/`code_needle`/`code_recall` probes, Rust `harness/` | `NeMo Curator`, `Ray Data`, `Daft`, `Megatron-Energon`, `torchft`, `dstack`, `Aim`, `SwanLab` |
+
+---
+
+## 2. Tracked Backlog Decisions (`#531`–`#536`, `#436`)
+
+1. **`#531` — FLA Triton Kernels behind `cuda_backend.py` (P1):** Wire `fla-org/flash-linear-attention` (`chunk_gated_delta_rule`, `fused_recurrent_gated_delta_rule`, Mamba-2, and native `cu_seqlens` varlen doc boundaries) as an auto-detected accelerator behind `src/model/cuda_backend.py`, keeping `mamba-ssm`/`causal-conv1d` optional and preserving fp32 `~1e-4` parity + portable seam isolation.
+2. **`#532` — `SonicMoE` vs. `torch._grouped_mm` & `torchao` SM90 FP8 Benchmark (P1, CUDA host):** Benchmark fine-grained MoE kernels on `code-large-v2` (`32 top-4`, `d_model=1536`, `moe_d_ff=1024`), validate `torchao` Hopper dense FP8 vs. Transformer Engine, and verify resident-EP sharding (`EP=4`/`EP=8`, no FSDP2 gathering of sparse experts per microbatch).
+3. **`#533` — Decoupled Async Rollout/LSP Verifier Queue + TIS & Router-Drift Telemetry (P1):** Overlap CPU/IO-bound Docker + `src/lsp/` verification with GPU policy updates in `src/train/mvp_rlvr.py` / `src/train/grpo.py` using bounded staleness + Truncated Importance Sampling, log rollout-vs-train top-$k$ MoE router agreement %, and evaluate clean-license reuse of `verifiers`/`Harbor`/`SWE-smith` procedural tooling.
+4. **`#534` — `Trackio` Local SQLite Tracker & Optional `SkyPilot` Spot Failover (P2):** Add local-first `Trackio` (`import trackio as wandb`) with preemption-safe Parquet/SQLite snapshot sync to R2 in `src/train/logging.py`, and document an optional `SkyPilot` Managed Jobs YAML for RunPod/multi-cloud spot recovery into R2.
+5. **`#535` — `mlx-lm` GDN Metal Kernel & `SwitchGLU` Patterns (P2):** Adopt `mlx-lm`'s fused `SwitchGLU` and Qwen3-Next/Qwen3.5 GDN Metal forward kernel patterns inside `src/model/mlx_backend.py` to accelerate local Apple Silicon MoE and v2.1 `paired_gdn2` decode.
+6. **`#536` — Post-MVP `llama.cpp` (GGUF) & `vLLM v1` Distribution Evaluation (P2):** Once Stage 3/4 weights exist, evaluate GGUF export (using `llama.cpp`'s native GDN+MoE kernels and `--ctx-checkpoints`) for zero-Python local serving alongside `harness/`, and an out-of-tree `vLLM v1` plugin for high-concurrency CUDA serving.
+7. **`#436` (updated) — Standardized External Benchmarks:** Pair Gorgon's custom diagnostic probes (`code_recall`, `code_needle`, FIM, RepoBench) with `Inspect AI` / `Harbor` sandboxed agent evals, `EvalPlus` (`HumanEval+`/`MBPP+`), and `Multi-SWE-bench` (TypeScript subset).
+
+---
+
+## 3. Open Technical Spikes
+
+- **Option C Phase-Rotated GDN-2 in FLA (`#531`):** FLA's `chunk_gated_delta_rule` is real-valued; verify whether Gorgon's phase rotation ([22-gdn2-phase-hybrid.md](22-gdn2-phase-hybrid.md)) factors cleanly as pre/post RoPE rotation around FLA or requires a minimal Triton kernel fork.
+- **SM90 FP8 Grouped GEMM Maturity (`#532`):** `torchao`'s most mature MoE FP8 path targets Blackwell MXFP8 (`_to_mxfp8_then_scaled_grouped_mm`); verify SM90 grouped-GEMM backward readiness vs. BF16 MoE experts (`SonicMoE` / `torch._grouped_mm`) + H100 FP8 dense projections.
+- **`mlx-lm` Cache Snapshot API (`#535`):** Confirm whether `MambaCache`/`ArraysCache` exposes a clean deep-copy/snapshot primitive usable by `src/serve/rewind.py`.
+- **Clean-License Boundary on External SWE Harnesses (`#533`, `#436`):** Only procedural repo-to-Docker tooling may be used on permissively licensed repositories; never ingest Claude-generated problem statements, patches, or trajectories into SFT, DPO, or RLVR corpora.
