@@ -210,6 +210,48 @@ Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/pyt
 | `gdn2_l2_norm` (`_safe_l2_norm`) | 3 | `1.74e-07` | **PASS** | At `\|x\| = 1e20`, naive `x/sqrt(sum(x^2)+eps)` overflows `x^2` (`norm_err = 1.00`); hardened `_safe_l2_norm` stays finite (`norm_err = 6.63e-08`), exact `0 -> 0`, and bit-identical for `max(\|x\|) <= 1.0` |
 | `rmsnorm` | 2 | `1.61e-07` | **PASS** | fp32 safe `<= 1e4`; at `\|x\| = 300`, raw fp16 overflows (`x^2 > 65504`) while fp32-upcast `RMSNorm` stays finite (`rel_err = 4.85e-04`) |
 
+## CUDA FLA Triton Kernels vs. `mamba-ssm` vs. Pure PyTorch (`#531`)
+
+Comparison ledger for `flash-linear-attention` (`fla`) Triton kernels wired behind `src/model/cuda_backend.py` (`pip install -e ".[dev,data,cuda-fla]"`). Use `GORGON_DISABLE_FLA=1` (also accepts `true`/`yes`, case-insensitive) to toggle FLA off on the same CUDA host for apples-to-apples A/B timing.
+
+Reproducible CUDA host benchmark command (run on an NVIDIA GPU host with `cuda-fla` and optionally `cuda-fast` installed):
+
+```bash
+# 1) Verify real-FLA fp32 conformance (chunkwise prefill, recurrent decode, cu_seqlens varlen)
+.venv/bin/python -m pytest tests/test_cuda_fla.py tests/test_cuda_parity.py -rs
+
+# 2) Measure GDN-2 & Mamba-2 prefill/decode throughput + peak VRAM (FLA vs. disabled)
+for mode in 0 1; do
+  GORGON_DISABLE_FLA=$mode .venv/bin/python -c "
+import time, torch
+from src.model.blocks import load_config
+from src.model.cuda_backend import CUDAMambaModel, fla_status, fast_path_status
+print('GORGON_DISABLE_FLA=', '$mode', 'fla=', fla_status(), 'fast=', fast_path_status())
+cfg = load_config('config/code-small-dense.yaml')
+cfg.recurrent_mixer = 'gdn2'
+m = CUDAMambaModel(cfg, device='cuda').eval()
+x = torch.randint(0, cfg.vocab_size, (2, 2048), device='cuda')
+torch.cuda.reset_peak_memory_stats()
+with torch.no_grad():
+    for _ in range(3): m.forward(x)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(10): m.forward(x)
+    torch.cuda.synchronize()
+    dt = (time.perf_counter() - t0) / 10
+print(f'prefill tok/s={x.numel()/dt:,.0f}, peak_vram_mb={torch.cuda.max_memory_allocated()/1e6:,.1f}')
+"
+done
+```
+
+| Mixer | Kernel Path | Env / Extra | Prefill tok/s (`B=2, L=2048`) | Decode tok/s (`B=1`) | Peak VRAM (MB) | Provenance |
+|---|---|---|---|---|---|---|
+| `gdn2` (Option C) | FLA Triton (`chunk_gated_delta_rule` + `fused_recurrent_gated_delta_rule`, `cu_seqlens`) | `.[cuda-fla]` (default active) | *Pending CUDA host measurement* | *Pending CUDA host measurement* | *Pending CUDA host measurement* | Hardware-pending — hermetic CPU conformance verified in `tests/test_cuda_fla.py`; awaiting NVIDIA CUDA host run (`#531`) |
+| `gdn2` (Option C) | Pure PyTorch WY chunkwise scan / 1-step recurrence | `GORGON_DISABLE_FLA=1` | *Pending CUDA host measurement* | *Pending CUDA host measurement* | *Pending CUDA host measurement* | Hardware-pending — baseline control on same CUDA host |
+| `mamba2` | FLA Triton Mamba-2 (when exported) | `.[cuda-fla]` | *Pending CUDA host measurement* | *Pending CUDA host measurement* | *Pending CUDA host measurement* | Hardware-pending — optional path ahead of `mamba-ssm` |
+| `mamba2` | `mamba-ssm` (`mamba_chunk_scan_combined`) + `causal-conv1d` | `.[cuda-fast]`, `GORGON_DISABLE_FLA=1` | *Pending CUDA host measurement* | *Pending CUDA host measurement* | *Pending CUDA host measurement* | Hardware-pending — existing `#40` CUDA fast path |
+| `mamba2` | Pure PyTorch SSD chunked scan | `.[cuda]`, `GORGON_DISABLE_FLA=1` | *Pending CUDA host measurement* | *Pending CUDA host measurement* | *Pending CUDA host measurement* | Hardware-pending — reference fallback |
+
 ## Scale MoE pretraining runs (M12: #222 small MoE, #223 Large A)
 
 Training throughput targets and cloud execution modeling for the scale MoE milestones.

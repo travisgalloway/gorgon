@@ -38,8 +38,12 @@ paths are relative to the repo root.
 pip install -e ".[dev,data,mlx]"     # the mlx extra installs only on Apple Silicon
 
 # Linux / CUDA host (training backend; also runs CPU-only for conformance on a Mac):
-pip install -e ".[dev,data,cuda]"        # base CUDA backend (pure-PyTorch)
-pip install -e ".[dev,data,cuda-fast]"   # + mamba-ssm Triton scan + causal-conv1d fast paths
+pip install -e ".[dev,data,cuda]"                 # base CUDA backend (pure-PyTorch)
+pip install -e ".[dev,data,cuda-fast]"            # + mamba-ssm Triton scan + causal-conv1d fast paths
+pip install -e ".[dev,data,cuda-fast,cuda-fla]"   # + flash-linear-attention (FLA) Triton kernels (GDN-2 & Mamba-2)
+
+# Verify active CUDA kernel dispatch (FLA auto-enables on GPU; disable with GORGON_DISABLE_FLA=1|true|yes):
+.venv/bin/python -c "from src.model.cuda_backend import fast_path_status, fla_status; print('fast=', fast_path_status(), 'fla=', fla_status())"
 
 # Optional, for the Tier-2 benchmark harness:
 pip install -e ".[eval]"             # pulls lm-eval (and transitively torch)
@@ -829,7 +833,7 @@ Transformer once a student layout validates.
 
 - **`mlx not found`** — you're not on Apple Silicon, or not using the venv interpreter. Use
   `.venv/bin/python` (the `[mlx]` extra installs only on Apple Silicon). On a CUDA host use
-  `--backend cuda` with the `[cuda]`/`[cuda-fast]` extras.
+  `--backend cuda` with the `[cuda]`/`[cuda-fast]`/`[cuda-fla]` extras.
 - **Empty / immediate-EOS generation** — ensure prompts are encoded with
   `add_special_tokens=False` (the CLI does this); appending EOS makes the model stop at once.
 - **Swapping / slow steps near the RAM ceiling** — drop to `--batch-size 8 --grad-accum 16` (or

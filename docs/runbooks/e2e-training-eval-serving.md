@@ -47,11 +47,11 @@ Requires Ubuntu 22.04+, NVIDIA Driver 550+, CUDA 12.4+, PyTorch 2.4+.
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Install with CUDA and Triton fast-paths
-pip install -e ".[dev,data,cuda,cuda-fast,eval]"
+# Install with CUDA, mamba-ssm, and FLA Triton fast-paths
+pip install -e ".[dev,data,cuda,cuda-fast,cuda-fla,eval]"
 
-# Verify GPU visibility and Triton kernels
-python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}, Devices: {torch.cuda.device_count()}')"
+# Verify GPU visibility and active Triton kernels (opt out of FLA via GORGON_DISABLE_FLA=1|true|yes)
+python -c "import torch; from src.model.cuda_backend import fast_path_status, fla_status; print(f'CUDA available: {torch.cuda.is_available()}, Devices: {torch.cuda.device_count()}, fast={fast_path_status()}, fla={fla_status()}')"
 ```
 
 ---

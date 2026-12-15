@@ -77,9 +77,17 @@ attn_output_gate: true           # SDPA output gate sigmoid(Q W_g) + QK-Norm to 
 
 | Backend | Implementation Path | Notes |
 |---|---|---|
-| **CUDA (`cuda_backend.py`)** | Reference pure-PyTorch chunkwise WY scan (CPU parity) + **`flash-linear-attention` (`fla`)** Triton kernels on GPU | `fla` ships production-tested chunkwise + recurrent Gated DeltaNet kernels; native cuDNN/vLLM support is also emerging. |
+| **CUDA (`cuda_backend.py`)** | Reference pure-PyTorch chunkwise WY scan (CPU parity) + **`flash-linear-attention` (`fla`)** Triton kernels on GPU (`pip install -e ".[dev,data,cuda-fla]"`, `#531`) | Lazy auto-detection via `_fla_chunk_gdn()` / `_fla_recurrent_gdn()` (`fla_status()` inspection; `GORGON_DISABLE_FLA=1`/`true`/`yes` kill-switch) with native `cu_seqlens` varlen document-boundary packing (`_seg_ids_to_cu_seqlens`). |
 | **MLX (`mlx_backend.py`)** | Reference MLX chunkwise scan + optional custom `mx.fast.metal_kernel` (following `fla-mlx` block-parallel pattern) | Preserves fp32 `~1e-4` `forward == step` and MLX-vs-CUDA conformance gates. |
 | **Quantization (W4+KV8)** | Keep recurrent state `S_t`, decay `alpha_t`, erase/write gates `b_t, w_t`, and `conv1d` in FP16/FP32; apply W4 + outlier rotations to `in_proj` / `out_proj` | Mirrors Quamba2/MambaQuant sensitivity rules in [21-p0-p1-training-and-quantization-upgrades.md](21-p0-p1-training-and-quantization-upgrades.md). |
+
+### Option C Phase-Rotation Factoring in FLA (`#531` Spike Conclusion)
+
+FLA's `chunk_gated_delta_rule` and `fused_recurrent_gated_delta_rule` are real-valued kernels, and **no custom Triton kernel fork is required** to run Option C Phase-Rotated Trapezoidal GDN-2 through them (also recorded in [25-training-and-serving-frameworks-audit.md](25-training-and-serving-frameworks-audit.md) §3):
+
+1. **Pre-scan RoPE phase rotation:** Applying $R(\theta_t) \in SO(d_k)$ to L2-normalized $q_t, k_t$ is an $O(B L d)$ real-valued elementwise transform that preserves $\|\tilde{q}_t\|_2 = \|\tilde{k}_t\|_2 = 1$ (with per-document position resets when `seg_ids` is present).
+2. **Pre-scan trapezoidal write blend:** $\bar{v}_t = (1 - \gamma_t) v_t + \gamma_t v_{t-1}$ (zeroed across document boundaries and `reset_mask`) produces a real-valued $\bar{v}_t \in \mathbb{R}^{d_v}$.
+3. **Algebraic equivalence with FLA's gated delta rule:** Passing $g_t = \log(\alpha_t)$, $\beta_t = b_t$, and $v^{\text{fla}}_t = (w_t / b_t)\,\bar{v}_t$ reproduces Gorgon's decoupled erase/write update $S_t = \alpha_t S_{t-1}(I - b_t \tilde{k}_t \tilde{k}_t^\top) + w_t \tilde{k}_t \bar{v}_t^\top$ exactly in fp32 (`rtol=1e-4, atol=1e-5`). When $\min(b) < 10^{-2}$, `GDN2Block` automatically falls back to the exact pure-PyTorch WY scan / 1-step recurrence to avoid `w / b` division amplification.
 
 ---
 

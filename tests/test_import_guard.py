@@ -183,7 +183,7 @@ PORTABLE_MODULES = [
     "src.serve.grammar",
 ]
 
-FORBIDDEN_ROOTS = ("mlx", "torch", "bitsandbytes")
+FORBIDDEN_ROOTS = ("mlx", "torch", "bitsandbytes", "fla", "triton")
 
 
 def _run_guard(modules):
