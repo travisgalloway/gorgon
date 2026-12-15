@@ -449,3 +449,171 @@ def test_gspo_moe_multi_step_rlvr_stability():
     # Router biases remain finite and bounded (no collapse/explosion)
     for layer_bias in model.moe_biases():
         assert all(np.isfinite(b) and abs(b) < 5.0 for b in layer_bias)
+
+
+@pytest.mark.parametrize("mode", ["grpo", "gspo", "sapo"])
+def test_tis_loss_matches_reference_and_emits_diagnostics(mode):
+    from src.train.grpo import tis_weighted_loss_from_logprobs
+
+    cfg = load_config(TOY_CFG)
+    torch.manual_seed(19)
+    model = CUDAMambaModel(cfg)
+    inp, tgt, mask, _ = _grpo_batch(cfg, B=4, L=16, seed=19)
+    adv = np.array([1.0, -0.5, 0.75, -1.25], dtype=np.float32)
+
+    with torch.no_grad():
+        logp = _masked_seq_logprob(model, inp, tgt, mask).cpu().numpy()
+    seq_lens = np.maximum(mask.sum(axis=-1), 1.0)
+    target_ratios = np.array([0.6, 1.0, 2.5, 4.0], dtype=np.float32)
+    old_logp = (logp - seq_lens * np.log(target_ratios)).astype(np.float32)
+    ref_logp = (logp + 0.05).astype(np.float32)
+    beta = 0.02
+
+    ref_loss, ref_stats = tis_weighted_loss_from_logprobs(
+        logp, old_logp, adv, seq_lens, tis_cap=2.0, mode=mode, ref_logp=ref_logp, beta=beta
+    )
+
+    step = make_grpo_train_step(
+        model,
+        _adamw(model, 1e-3),
+        beta=beta,
+        use_gspo=(mode == "gspo"),
+        use_sapo=(mode == "sapo"),
+        use_tis=True,
+        tis_cap=2.0,
+    )
+    out = step(model, [(inp, tgt, mask, adv, ref_logp, old_logp)], 1e-3)
+
+    assert np.isfinite(out["loss"])
+    assert np.isclose(out["loss"], ref_loss, rtol=1e-4, atol=1e-4)
+    assert np.isclose(out["tis_mean_weight"], ref_stats["tis_mean_weight"], rtol=1e-4, atol=1e-4)
+    assert out["tis_max_weight"] <= 2.0 + 1e-5
+    assert np.isclose(out["tis_trunc_frac"], 0.5, atol=1e-6)
+    assert np.isclose(out["tis_ess"], ref_stats["tis_ess"], rtol=1e-4, atol=1e-4)
+
+    with pytest.raises(ValueError, match="tis_cap"):
+        make_grpo_train_step(model, _adamw(model, 1e-3), use_tis=True, tis_cap=0.0)
+
+
+@pytest.mark.parametrize("moe_impl", ["dense", "gather"])
+def test_live_router_agreement_under_r3_replay_is_non_vacuous(moe_impl):
+    from src.model.blocks import MambaConfig
+
+    cfg = MambaConfig(
+        d_model=16, n_layers=2, head_dim=8, d_state=8, vocab_size=32,
+        seq_len=8, precision="fp32", moe_every=1, n_experts=4, top_k=2,
+        moe_d_ff=16, moe_impl=moe_impl,
+    )
+    torch.manual_seed(23)
+    model = CUDAMambaModel(cfg)
+    inp, tgt, mask, adv = _grpo_batch(cfg, B=2, L=8, seed=23)
+
+    model.set_moe_routing_record(True)
+    with torch.no_grad():
+        _ = model.forward(inp)
+    model.set_moe_routing_record(False)
+    live_routing = [layer_recs[0] for layer_recs in model.pop_moe_recorded_routing()]
+
+    disjoint_replay = []
+    for layer_ids in live_routing:
+        comp = np.zeros_like(layer_ids)
+        for b in range(layer_ids.shape[0]):
+            for t in range(layer_ids.shape[1]):
+                chosen = set(int(x) for x in layer_ids[b, t])
+                comp[b, t] = sorted(e for e in range(cfg.n_experts) if e not in chosen)
+        disjoint_replay.append(comp)
+
+    with torch.no_grad():
+        old_lp = _masked_seq_logprob(model, inp, tgt, mask).cpu().numpy()
+    step = make_grpo_train_step(model, _adamw(model, 0.0, wd=0.0), use_gspo=True, track_router_drift=True)
+
+    out_div = step(model, [(inp, tgt, mask, adv, None, old_lp, disjoint_replay)], 0.0)
+    assert out_div["router_agreement_per_layer"][0] == pytest.approx(0.0, abs=1e-6)
+    assert out_div["router_agreement_pct"] < 50.0
+    assert out_div["router_exact_match_pct"] < 50.0
+    assert len(out_div["router_agreement_per_layer"]) == 2
+    assert all(blk._record_routing is False and blk._replay_topk_ids is None for blk in model.moe_blocks())
+
+    out_same = step(model, [(inp, tgt, mask, adv, None, old_lp, live_routing)], 0.0)
+    assert out_same["router_agreement_pct"] == pytest.approx(100.0, abs=1e-6)
+    assert out_same["router_exact_match_pct"] == pytest.approx(100.0, abs=1e-6)
+
+    out_no_r3 = step(model, [(inp, tgt, mask, adv, None, old_lp, None, disjoint_replay)], 0.0)
+    assert out_no_r3["router_agreement_pct"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_tis_weights_are_detached_from_policy_gradient():
+    """Verify TIS weights min(ratio, tis_cap) are strictly detached (no gradient through ratio)."""
+    from src.train.grpo import tis_importance_weights
+
+    cfg = load_config(TOY_CFG)
+    torch.manual_seed(41)
+    model_tis = CUDAMambaModel(cfg)
+    model_ref = CUDAMambaModel(cfg)
+    model_ref._load_portable(model_tis._portable_state_dict())
+
+    inp, tgt, mask, _ = _grpo_batch(cfg, B=4, L=12, seed=41)
+    adv = np.array([1.2, -0.8, 0.5, -1.5], dtype=np.float32)
+
+    with torch.no_grad():
+        logp = _masked_seq_logprob(model_tis, inp, tgt, mask).cpu().numpy()
+    seq_lens = np.maximum(mask.sum(axis=-1), 1.0)
+    # Choose ratios strictly below tis_cap=4.0 so min(ratio, tis_cap) == ratio;
+    # if .detach() were missing, d(ratio)/d(theta) would contaminate the gradient.
+    target_ratios = np.array([0.7, 1.4, 2.1, 3.0], dtype=np.float32)
+    old_logp = (logp - seq_lens * np.log(target_ratios)).astype(np.float32)
+    const_tis_w = tis_importance_weights(logp, old_logp, seq_lens, tis_cap=4.0).astype(np.float32)
+
+    lr = 1e-2
+    step_tis = make_grpo_train_step(
+        model_tis, torch.optim.SGD(model_tis.parameters(), lr=lr), grad_clip=100.0, use_tis=True, tis_cap=4.0
+    )
+    step_ref = make_grpo_train_step(
+        model_ref, torch.optim.SGD(model_ref.parameters(), lr=lr), grad_clip=100.0, use_tis=False
+    )
+
+    out_tis = step_tis(model_tis, [(inp, tgt, mask, adv, None, old_logp)], lr)
+    out_ref = step_ref(model_ref, [(inp, tgt, mask, adv * const_tis_w)], lr)
+
+    assert np.isclose(out_tis["loss"], out_ref["loss"], rtol=1e-4, atol=1e-4)
+    sd_tis = model_tis._portable_state_dict()
+    sd_ref = model_ref._portable_state_dict()
+    for k in sd_tis:
+        assert np.allclose(sd_tis[k], sd_ref[k], rtol=1e-4, atol=1e-5), (
+            f"TIS gradient leaked through ratio on param {k}"
+        )
+
+
+def test_live_router_agreement_diverges_after_gradient_step():
+    """After a real gradient step shifts router weights, R3 replay reports live agreement < 100%."""
+    from src.model.blocks import MambaConfig
+
+    cfg = MambaConfig(
+        d_model=16, n_layers=2, head_dim=8, d_state=8, vocab_size=32,
+        seq_len=8, precision="fp32", moe_every=1, n_experts=4, top_k=2,
+        moe_d_ff=16, moe_impl="dense",
+    )
+    torch.manual_seed(53)
+    model = CUDAMambaModel(cfg)
+    inp, tgt, mask, adv = _grpo_batch(cfg, B=4, L=8, seed=53)
+
+    model.set_moe_routing_record(True)
+    with torch.no_grad():
+        _ = model.forward(inp)
+    model.set_moe_routing_record(False)
+    rollout_routing = [recs[0] for recs in model.pop_moe_recorded_routing()]
+
+    with torch.no_grad():
+        old_lp = _masked_seq_logprob(model, inp, tgt, mask).cpu().numpy()
+
+    opt = _adamw(model, 0.5, wd=0.0)
+    step = make_grpo_train_step(model, opt, use_gspo=False, track_router_drift=True)
+
+    # Step 0: identical weights -> 100% live agreement; applies a large weight update.
+    out0 = step(model, [(inp, tgt, mask, adv, None, old_lp, rollout_routing)], 0.5)
+    assert out0["router_agreement_pct"] == pytest.approx(100.0, abs=1e-6)
+
+    # Step 1: replay the stale rollout_routing after weights shifted -> live router diverged (< 100%).
+    out1 = step(model, [(inp, tgt, mask, adv, None, old_lp, rollout_routing)], 0.0)
+    assert 0.0 <= out1["router_agreement_pct"] < 100.0
+    assert out1["router_exact_match_pct"] < 100.0

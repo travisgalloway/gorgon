@@ -78,6 +78,7 @@ PORTABLE_MODULES = [
     "src.data.rlvr_sources",
     "src.train.dpo_math",
     "src.train.grpo",
+    "src.train.async_rlvr",
     "src.train.verifiers",
     "src.train.verifiers.core",
     "src.train.verifiers.architecture",

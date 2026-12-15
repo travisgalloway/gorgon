@@ -1970,6 +1970,17 @@ class MoEBlock(nn.Module):
                 topk_ids = self._replay_topk_ids
                 if topk_ids.device != xn.device:
                     topk_ids = topk_ids.to(xn.device)
+                if self._record_routing:
+                    # #533: capture the live training router's top-k selection (detached)
+                    # even while R3 replay overrides expert dispatch, so rollout-vs-train
+                    # router agreement telemetry is never vacuously 100%.
+                    with torch.no_grad():
+                        sel = (logits + self._route_bias) if self._bias_active else probs
+                        live_order = torch.argsort(-sel, dim=-1, stable=True)
+                        live_topk_ids, _ = torch.sort(live_order[..., :k], dim=-1)
+                        self._recorded_routing.append(
+                            live_topk_ids.to(torch.int32).cpu().numpy()
+                        )
             else:
                 # Loss-Free-Balancing (#213 D2): when active, rank by the BIASED selection
                 # score `logits + route_bias` (LOGIT space); the gate weight below stays
@@ -1983,11 +1994,10 @@ class MoEBlock(nn.Module):
                 # explicit negative test in tests/test_cuda_moe.py).
                 order = torch.argsort(-sel, dim=-1, stable=True)       # descending rank
                 topk_ids, _ = torch.sort(order[..., :k], dim=-1)       # ascending: dense-order sum
-
-            if self._record_routing:
-                self._recorded_routing.append(
-                    topk_ids.detach().to(torch.int32).cpu().numpy()
-                )
+                if self._record_routing:
+                    self._recorded_routing.append(
+                        topk_ids.detach().to(torch.int32).cpu().numpy()
+                    )
 
             if self._count_loads:
                 # Per-expert load bookkeeping for the balancer (#213), detached from the

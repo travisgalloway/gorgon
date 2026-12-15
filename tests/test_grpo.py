@@ -392,3 +392,194 @@ def test_train_rollout_kl_stats():
 
     empty = train_rollout_kl_stats([], [])
     assert empty["train_rollout_kl_mean"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# #533: Truncated Importance Sampling (TIS) & MoE Router-Agreement Telemetry
+# --------------------------------------------------------------------------- #
+def test_tis_weights_truncation_ess_and_on_policy_identity():
+    from src.train.grpo import (
+        DEFAULT_TIS_CAP,
+        grpo_loss_from_logprobs,
+        gspo_loss_from_logprobs,
+        sapo_loss_from_logprobs,
+        tis_importance_weights,
+        tis_stats,
+        tis_weighted_loss_from_logprobs,
+    )
+
+    assert DEFAULT_TIS_CAP == pytest.approx(2.0)
+
+    # Hand-computed ratios: [0.5, 1.0, 2.5, 4.0] with tis_cap = 2.0
+    # -> truncated weights = [0.5, 1.0, 2.0, 2.0]
+    # sum_w = 5.5, sum_w2 = 0.25 + 1.0 + 4.0 + 4.0 = 9.25 -> ESS = 30.25 / 9.25
+    target_ratios = np.array([0.5, 1.0, 2.5, 4.0])
+    seq_lens = np.array([4.0, 6.0, 8.0, 10.0])
+    old_logp = np.array([-8.0, -12.0, -16.0, -20.0])
+    logp = old_logp + seq_lens * np.log(target_ratios)
+
+    w = tis_importance_weights(logp, old_logp, seq_lens, tis_cap=2.0)
+    assert np.allclose(w, [0.5, 1.0, 2.0, 2.0], rtol=1e-9)
+
+    st = tis_stats(logp, old_logp, seq_lens, tis_cap=2.0)
+    assert st["tis_mean_weight"] == pytest.approx(5.5 / 4.0, rel=1e-9)
+    assert st["tis_max_weight"] == pytest.approx(2.0, rel=1e-9)
+    assert st["tis_trunc_frac"] == pytest.approx(0.5, rel=1e-9)
+    assert st["tis_ess"] == pytest.approx(30.25 / 9.25, rel=1e-9)
+
+    # On-policy (logp == old_logp): weights == 1.0, trunc_frac == 0.0, ESS == N,
+    # and TIS-weighted losses match unweighted GRPO/GSPO/SAPO identically.
+    adv = np.array([1.0, -0.5, 0.25, -0.75])
+    w_on = tis_importance_weights(old_logp, old_logp, seq_lens, tis_cap=2.0)
+    assert np.allclose(w_on, 1.0)
+    st_on = tis_stats(old_logp, old_logp, seq_lens, tis_cap=2.0)
+    assert st_on["tis_trunc_frac"] == 0.0
+    assert st_on["tis_ess"] == pytest.approx(4.0)
+
+    grpo_base, _ = grpo_loss_from_logprobs(old_logp, adv)
+    grpo_tis, _ = tis_weighted_loss_from_logprobs(old_logp, old_logp, adv, seq_lens, mode="grpo")
+    assert grpo_tis == pytest.approx(grpo_base, rel=1e-9)
+
+    gspo_base, _ = gspo_loss_from_logprobs(old_logp, old_logp, adv, seq_lens)
+    gspo_tis, _ = tis_weighted_loss_from_logprobs(old_logp, old_logp, adv, seq_lens, mode="gspo")
+    assert gspo_tis == pytest.approx(gspo_base, rel=1e-9)
+
+    sapo_base, _ = sapo_loss_from_logprobs(old_logp, old_logp, adv, seq_lens)
+    sapo_tis, _ = tis_weighted_loss_from_logprobs(old_logp, old_logp, adv, seq_lens, mode="sapo")
+    assert sapo_tis == pytest.approx(sapo_base, rel=1e-9)
+
+    # Off-policy GRPO hand-computed: -mean([0.5*1*(-8+4*ln(0.5)), ...])
+    expected_off = float(-np.mean(w * adv * logp))
+    off_loss, off_stats = tis_weighted_loss_from_logprobs(
+        logp, old_logp, adv, seq_lens, tis_cap=2.0, mode="grpo"
+    )
+    assert off_loss == pytest.approx(expected_off, rel=1e-9)
+    assert off_stats["tis_trunc_frac"] == pytest.approx(0.5)
+
+    # Empty input is safe
+    empty_loss, empty_stats = tis_weighted_loss_from_logprobs([], [], [], [])
+    assert empty_loss == 0.0
+    assert empty_stats["tis_trunc_frac"] == 0.0
+
+
+@pytest.mark.parametrize("bad_cap", [0.0, -1.0, float("nan"), float("inf"), True])
+def test_tis_rejects_invalid_cap(bad_cap):
+    from src.train.grpo import (
+        tis_importance_weights,
+        tis_stats,
+        tis_weighted_loss_from_logprobs,
+    )
+
+    with pytest.raises(ValueError, match="tis_cap"):
+        tis_importance_weights([-1.0], [-1.0], [4.0], tis_cap=bad_cap)
+    with pytest.raises(ValueError, match="tis_cap"):
+        tis_stats([-1.0], [-1.0], [4.0], tis_cap=bad_cap)
+    with pytest.raises(ValueError, match="tis_cap"):
+        tis_weighted_loss_from_logprobs([-1.0], [-1.0], [1.0], [4.0], tis_cap=bad_cap)
+
+
+def test_router_agreement_stats_exact_partial_disjoint_masked_and_empty():
+    from src.train.grpo import router_agreement_stats
+
+    # Layer 0: 2 tokens in batch (1, 2, 2):
+    # token 0: rollout [0, 1] vs train [1, 0] -> same set (reordered) -> 100% overlap, exact match
+    # token 1: rollout [0, 1] vs train [1, 2] -> 1/2 overlap (50%), not exact match
+    r_l0 = np.array([[[0, 1], [0, 1]]], dtype=np.int32)
+    t_l0 = np.array([[[1, 0], [1, 2]]], dtype=np.int32)
+    # Layer 1:
+    # token 0: rollout [2, 3] vs train [0, 1] -> 0/2 overlap (0%)
+    # token 1: rollout [2, 3] vs train [2, 3] -> 2/2 overlap (100%), exact match
+    r_l1 = np.array([[[2, 3], [2, 3]]], dtype=np.int32)
+    t_l1 = np.array([[[0, 1], [2, 3]]], dtype=np.int32)
+
+    all_stats = router_agreement_stats([r_l0, r_l1], [t_l0, t_l1])
+    assert all_stats["router_agreement_per_layer"] == [pytest.approx(75.0), pytest.approx(50.0)]
+    assert all_stats["router_agreement_pct"] == pytest.approx(62.5)
+    assert all_stats["router_exact_match_pct"] == pytest.approx(50.0)
+    assert all_stats["router_n_tokens"] == 2
+
+    # Masking out token 1 leaves only token 0: layer 0 = 100%, layer 1 = 0% -> mean 50%
+    mask_t0 = np.array([[1.0, 0.0]], dtype=np.float32)
+    masked_stats = router_agreement_stats([r_l0, r_l1], [t_l0, t_l1], mask=mask_t0)
+    assert masked_stats["router_agreement_per_layer"] == [pytest.approx(100.0), pytest.approx(0.0)]
+    assert masked_stats["router_agreement_pct"] == pytest.approx(50.0)
+    assert masked_stats["router_exact_match_pct"] == pytest.approx(50.0)
+    assert masked_stats["router_n_tokens"] == 1
+
+    # All-zero mask returns 0.0 cleanly (no NaN)
+    zero_mask = np.zeros((1, 2), dtype=np.float32)
+    empty_stats = router_agreement_stats([r_l0, r_l1], [t_l0, t_l1], mask=zero_mask)
+    assert empty_stats["router_agreement_pct"] == 0.0
+    assert empty_stats["router_exact_match_pct"] == 0.0
+    assert empty_stats["router_n_tokens"] == 0
+
+    # Validation errors on mismatched layer count, shape, or mask shape
+    with pytest.raises(ValueError, match="layers"):
+        router_agreement_stats([r_l0], [t_l0, t_l1])
+    with pytest.raises(ValueError, match="shape mismatch"):
+        router_agreement_stats([r_l0], [t_l0[:, :1, :]])
+    with pytest.raises(ValueError, match="mask shape"):
+        router_agreement_stats([r_l0], [t_l0], mask=np.ones((2, 2)))
+
+
+def test_tis_hypothesis_invariants():
+    """Property-based fuzzing of TIS weights and Kish ESS across extreme logp diffs and caps."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    from src.train.grpo import tis_importance_weights, tis_stats
+
+    @settings(max_examples=80, deadline=None)
+    @given(
+        n=st.integers(min_value=1, max_value=32),
+        data=st.data(),
+        tis_cap=st.one_of(
+            st.floats(min_value=1e-6, max_value=1e6, allow_nan=False, allow_infinity=False),
+            st.sampled_from([1e-200, 1e-100, 0.5, 1.0, 2.0, 1e12]),
+        ),
+    )
+    def _check(n, data, tis_cap):
+        logp = np.array(
+            data.draw(
+                st.lists(
+                    st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False),
+                    min_size=n,
+                    max_size=n,
+                )
+            ),
+            dtype=np.float64,
+        )
+        old_logp = np.array(
+            data.draw(
+                st.lists(
+                    st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False),
+                    min_size=n,
+                    max_size=n,
+                )
+            ),
+            dtype=np.float64,
+        )
+        seq_lens = np.array(
+            data.draw(
+                st.lists(
+                    st.floats(min_value=0.0, max_value=2048.0, allow_nan=False, allow_infinity=False),
+                    min_size=n,
+                    max_size=n,
+                )
+            ),
+            dtype=np.float64,
+        )
+
+        weights = tis_importance_weights(logp, old_logp, seq_lens, tis_cap=tis_cap)
+        stats = tis_stats(logp, old_logp, seq_lens, tis_cap=tis_cap)
+
+        assert weights.shape == (n,)
+        assert np.all(np.isfinite(weights))
+        assert np.all(weights > 0.0)
+        assert np.all(weights <= tis_cap)
+        assert np.isfinite(stats["tis_mean_weight"]) and stats["tis_mean_weight"] > 0.0
+        assert np.isfinite(stats["tis_max_weight"]) and stats["tis_max_weight"] <= tis_cap
+        assert 0.0 <= stats["tis_trunc_frac"] <= 1.0
+        assert np.isfinite(stats["tis_ess"])
+        assert 1.0 <= stats["tis_ess"] <= float(n)
+
+    _check()

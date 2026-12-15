@@ -36,11 +36,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 
+from src.train.async_rlvr import (AsyncRolloutTask, AsyncVerifierQueue,
+                                  AsyncVerifierQueueConfig)
 from src.train.grpo import (DEFAULT_GSPO_EPS_HIGH, DEFAULT_GSPO_EPS_LOW,
                             DEFAULT_SAPO_TAU_NEG, DEFAULT_SAPO_TAU_POS,
-                            advantage_stats, align_rollout_routing_for_training,
+                            DEFAULT_TIS_CAP, advantage_stats,
+                            align_rollout_routing_for_training,
                             compute_kl_penalty, group_advantages,
-                            is_zero_variance_group, kl_stats, reward_stats)
+                            is_zero_variance_group, kl_stats, reward_stats,
+                            train_rollout_kl_stats)
 from src.train.verifiers import (CppVerifier, KotlinVerifier, LspVerifier, MathVerifier,
                                  MemoizedVerifier, RustVerifier, SwiftVerifier,
                                  SympyVerifier, ToolSchemaVerifier,
@@ -50,10 +54,12 @@ from src.train.verifiers import (CppVerifier, KotlinVerifier, LspVerifier, MathV
 
 
 def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None,
-                     replay_routing=None, *, pad_id: int = 0):
+                     replay_routing=None, rollout_routing_telemetry=None, *,
+                     pad_id: int = 0):
     """Pad a group of (prompt_ids, gen_ids) rollouts into a GRPO/GSPO/SAPO micro-batch
     `(inputs, targets, mask, advantages)` (5-tuple with `ref_logp`, 6-tuple with
-    `ref_logp` and `old_logp`, or 7-tuple adding `replay_routing` for R3); mask = 1 on
+    `ref_logp` and `old_logp`, 7-tuple adding `replay_routing` for R3, or 8-tuple adding
+    `rollout_routing_telemetry` when tracking router drift without R3); mask = 1 on
     the generated (completion) tokens so the loss only credits what the model produced."""
     fulls = [list(p) + list(g) for p, g in rollouts]
     glens = [len(g) for _, g in rollouts]
@@ -67,6 +73,10 @@ def collate_rollouts(rollouts, advantages, ref_logp=None, old_logp=None,
     inputs, targets = full[:, :-1], full[:, 1:]
     mask = gen_mask[:, 1:]                              # target j is a gen token?
     adv_arr = np.asarray(advantages, dtype=np.float32)
+    if rollout_routing_telemetry is not None:
+        ref_arr = np.asarray(ref_logp, dtype=np.float32) if ref_logp is not None else None
+        old_arr = np.asarray(old_logp, dtype=np.float32) if old_logp is not None else None
+        return inputs, targets, mask, adv_arr, ref_arr, old_arr, replay_routing, rollout_routing_telemetry
     if replay_routing is not None:
         ref_arr = np.asarray(ref_logp, dtype=np.float32) if ref_logp is not None else None
         old_arr = np.asarray(old_logp, dtype=np.float32) if old_logp is not None else None
@@ -219,6 +229,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="DAPO dynamic sampling: skip zero-variance rollout groups (#460)")
     ap.add_argument("--normalize-std", action=argparse.BooleanOptionalAction, default=True,
                     help="standardize group advantages by std (use --no-normalize-std for Dr. GRPO)")
+    ap.add_argument("--async-verifier-queue", action=argparse.BooleanOptionalAction, default=False,
+                    help="overlap CPU/IO verifier workers with GPU rollout + policy updates (#533)")
+    ap.add_argument("--async-queue-size", type=int, default=8,
+                    help="bounded submission/result queue capacity for --async-verifier-queue (default: 8)")
+    ap.add_argument("--max-staleness", type=int, default=1,
+                    help="max policy-version staleness allowed for async verified batches (default: 1)")
+    ap.add_argument("--use-tis", action=argparse.BooleanOptionalAction, default=False,
+                    help="enable Truncated Importance Sampling (TIS) off-policy weighting (#533)")
+    ap.add_argument("--tis-cap", type=float, default=DEFAULT_TIS_CAP,
+                    help=f"TIS upper ratio truncation cap (default: {DEFAULT_TIS_CAP})")
+    ap.add_argument("--track-router-drift", action=argparse.BooleanOptionalAction, default=False,
+                    help="log per-step MoE rollout-vs-train top-k router agreement telemetry (#533)")
+    ap.add_argument("--measure-r3-kl-delta", action=argparse.BooleanOptionalAction, default=False,
+                    help="when --use-r3 is active, also log train-vs-rollout KL without R3 and r3_kl_delta (#533)")
     args = ap.parse_args(argv)
 
     if args.use_gspo and args.use_sapo:
@@ -229,6 +253,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ap.error(f"--seq-len must be a positive integer, got {args.seq_len}")
     if args.rope_base is not None and (not math.isfinite(args.rope_base) or args.rope_base <= 0.0):
         ap.error(f"--rope-base must be a finite positive float, got {args.rope_base}")
+    if args.async_queue_size < 1:
+        ap.error(f"--async-queue-size must be >= 1, got {args.async_queue_size}")
+    if args.max_staleness < 0:
+        ap.error(f"--max-staleness must be >= 0, got {args.max_staleness}")
+    if not math.isfinite(args.tis_cap) or args.tis_cap <= 0.0:
+        ap.error(f"--tis-cap must be finite and > 0, got {args.tis_cap}")
 
     # Fail fast BEFORE any model load — an --reward lsp run with no toolchain
     # should not pay the checkpoint-load cost only to die on step 0's first reward.
@@ -439,7 +469,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                                             eps_high=args.gspo_eps_high,
                                             use_sapo=args.use_sapo,
                                             sapo_tau_pos=args.sapo_tau_pos,
-                                            sapo_tau_neg=args.sapo_tau_neg)
+                                            sapo_tau_neg=args.sapo_tau_neg,
+                                            use_tis=args.use_tis,
+                                            tis_cap=args.tis_cap,
+                                            track_router_drift=args.track_router_drift)
     attach_balancer(balancer, model)
 
     ref_model = None
@@ -682,20 +715,40 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 reward_fn = raw_verifier
 
         executor = None
-        if args.verifier_workers > 1:
+        async_queue = None
+        if args.async_verifier_queue:
+            async_cfg = AsyncVerifierQueueConfig(
+                max_queue_size=args.async_queue_size,
+                num_workers=max(1, args.verifier_workers),
+                max_staleness=args.max_staleness,
+                base_seed=args.seed,
+            )
+            async_queue = AsyncVerifierQueue(config=async_cfg)
+            stack.enter_context(async_queue)
+        elif args.verifier_workers > 1:
             executor = ThreadPoolExecutor(max_workers=args.verifier_workers)
             stack.callback(executor.shutdown, wait=True)
 
         run_start = time.monotonic()
 
-
-
+        latest_step = 0
+        policy_version = 0
         latest_stats = {"mean_reward": 0.0, "frac_solved": 0.0}
         latest_adv_stat = {"mean_adv": 0.0, "mean_abs_adv": 0.0}
         latest_mean_kl = None
         kl_history: list[float] = []
-        latest_metrics = {"loss": 0.0}
+        latest_metrics: dict = {"loss": 0.0}
         n_skipped_zero_var = 0
+
+        has_moe_routing = bool(
+            hasattr(model, "moe_blocks")
+            and model.moe_blocks()
+            and cfg.top_k < cfg.n_experts
+        )
+        r3_active = bool(args.use_r3 and has_moe_routing)
+        record_rollout_routing = bool(
+            (r3_active or args.track_router_drift) and has_moe_routing
+        )
 
         def write_telemetry() -> None:
             elapsed = time.monotonic() - run_start
@@ -725,8 +778,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 and not any_kl_negative
                 and (max_kl is None or max_kl <= args.max_kl_threshold)
             )
-            t["grpo"] = {
-                "step": step if "step" in locals() else 0,
+            grpo_t = {
+                "step": latest_step,
+                "policy_version": policy_version,
                 "backend": backend.name,
                 "loss": float(latest_metrics.get("loss", 0.0)),
                 "mean_reward": float(latest_stats.get("mean_reward", 0.0)),
@@ -760,48 +814,47 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "dapo_filter": args.dapo_filter,
                 "normalize_std": args.normalize_std,
                 "n_skipped_zero_var": n_skipped_zero_var,
+                "use_tis": args.use_tis,
+                "tis_cap": float(args.tis_cap),
+                "track_router_drift": args.track_router_drift,
             }
+            for k_float in (
+                "tis_mean_weight",
+                "tis_max_weight",
+                "tis_trunc_frac",
+                "tis_ess",
+                "router_agreement_pct",
+                "router_exact_match_pct",
+                "train_rollout_kl_with_r3",
+                "train_rollout_kl_no_r3",
+                "r3_kl_delta",
+            ):
+                if k_float in latest_metrics:
+                    grpo_t[k_float] = float(latest_metrics[k_float])
+            if "router_agreement_per_layer" in latest_metrics:
+                grpo_t["router_agreement_per_layer"] = [
+                    float(v) for v in latest_metrics["router_agreement_per_layer"]
+                ]
+            t["grpo"] = grpo_t
+            if async_queue is not None:
+                t["async_queue"] = async_queue.telemetry()
             telemetry_path.write_text(json.dumps(t, indent=2), encoding="utf-8")
 
-        for step in range(args.steps):
-            prob = problems[step % len(problems)]
+        def _generate_rollout(step_idx: int) -> dict:
+            prob = problems[step_idx % len(problems)]
             prompt_text = prob.get("prompt") or prob.get("question") or ""
             prompt_ids = list(tok.encode(prompt_text)) or [eos or 0]
             extra_kwargs = {}
-            if "tools" in prob:
-                extra_kwargs["tools"] = prob["tools"]
-            if "category" in prob:
-                extra_kwargs["category"] = prob["category"]
-            if "abstain" in prob:
-                extra_kwargs["abstain"] = prob["abstain"]
-            if "constraints" in prob:
-                extra_kwargs["constraints"] = prob["constraints"]
-            if "tests" in prob:
-                extra_kwargs["tests"] = prob["tests"]
-            if "test_code" in prob:
-                extra_kwargs["test_code"] = prob["test_code"]
-            if "language" in prob:
-                extra_kwargs["language"] = prob["language"]
-            if "runner" in prob:
-                extra_kwargs["runner"] = prob["runner"]
-            if "allowed_imports" in prob:
-                extra_kwargs["allowed_imports"] = prob["allowed_imports"]
-            if "repo" in prob:
-                extra_kwargs["repo"] = prob["repo"]
-            if "mutated_file" in prob:
-                extra_kwargs["mutated_file"] = prob["mutated_file"]
-            if "mutated_content" in prob:
-                extra_kwargs["mutated_content"] = prob["mutated_content"]
-            if "ground_truth" in prob:
-                extra_kwargs["ground_truth"] = prob["ground_truth"]
-            step_reward_fn = (partial(verifier.reward, prompt=prompt_text, **extra_kwargs)
-                              if verifier is not None else reward_fn)
-            # Batched rollout generation: parallel prefill + concurrent decode across group_size
-            r3_active = bool(
-                args.use_r3
-                and hasattr(model, "moe_blocks")
-                and model.moe_blocks()
-                and cfg.top_k < cfg.n_experts
+            for key in (
+                "tools", "category", "abstain", "constraints", "tests", "test_code",
+                "language", "runner", "allowed_imports", "repo", "mutated_file",
+                "mutated_content", "ground_truth",
+            ):
+                if key in prob:
+                    extra_kwargs[key] = prob[key]
+            step_reward_fn = (
+                partial(verifier.reward, prompt=prompt_text, **extra_kwargs)
+                if verifier is not None else reward_fn
             )
             recorded_routing = None
             p_np = np.repeat(
@@ -810,7 +863,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 axis=0,
             )
             p_batch = _make_token_batch(backend.name, p_np, model=model)
-            if r3_active:
+            if record_rollout_routing:
                 model.pop_moe_recorded_routing()
                 model.set_moe_routing_record(True)
             rollout_ctx = contextlib.nullcontext()
@@ -823,7 +876,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     batched_gens = [[] for _ in range(args.group_size)]
                     rollout_logp = np.zeros(args.group_size, dtype=np.float64)
                     finished = [False] * args.group_size
-                    rngs = [np.random.default_rng(int(rng.integers(1 << 30))) for _ in range(args.group_size)]
+                    rngs = [
+                        np.random.default_rng(int(rng.integers(1 << 30)))
+                        for _ in range(args.group_size)
+                    ]
 
                     logits_np = np_to(logits)
                     for _ in range(args.max_new_tokens):
@@ -834,7 +890,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                                 next_tokens.append(eos or 0)
                                 continue
                             row = np.asarray(logits_np[k], dtype=np.float64).reshape(-1)
-                            tk = sample(logits_np[k], temperature=args.temperature, top_k=args.top_k, rng=rngs[k])
+                            tk = sample(
+                                logits_np[k],
+                                temperature=args.temperature,
+                                top_k=args.top_k,
+                                rng=rngs[k],
+                            )
                             row_max = float(row.max())
                             lse = row_max + float(np.log(np.exp(row - row_max).sum()))
                             rollout_logp[k] += float(row[tk] - lse)
@@ -855,21 +916,43 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                         logits, state = model.step(step_batch, state)
                         logits_np = np_to(logits)
             finally:
-                if r3_active:
+                if record_rollout_routing:
                     model.set_moe_routing_record(False)
                     recorded_routing = model.pop_moe_recorded_routing()
 
             rollouts = [(prompt_ids, g or [eos or 0]) for g in batched_gens]
-            ans_str = str(prob.get("answer") if prob.get("answer") is not None else prob.get("solution", ""))
+            ans_str = str(
+                prob.get("answer") if prob.get("answer") is not None else prob.get("solution", "")
+            )
             decoded_completions = [tok.decode(g) for g in batched_gens]
-            rewards = score_rollouts(step_reward_fn, decoded_completions, ans_str, executor=executor)
+            return {
+                "step_idx": step_idx,
+                "rollouts": rollouts,
+                "rollout_logp": rollout_logp,
+                "recorded_routing": recorded_routing,
+                "decoded_completions": decoded_completions,
+                "ans_str": ans_str,
+                "step_reward_fn": step_reward_fn,
+                "task_id": str(prob.get("id", step_idx)),
+            }
+
+        def _apply_policy_update(
+            step_idx: int,
+            rollouts,
+            rewards,
+            rollout_logp: np.ndarray,
+            recorded_routing,
+        ) -> None:
+            nonlocal latest_step, policy_version, latest_stats, latest_adv_stat
+            nonlocal latest_mean_kl, latest_metrics, n_skipped_zero_var
+            latest_step = step_idx
 
             if args.dapo_filter and is_zero_variance_group(rewards):
                 n_skipped_zero_var += 1
                 latest_stats = reward_stats(rewards)
-                if args.ckpt_every and step > 0 and step % args.ckpt_every == 0:
+                if args.ckpt_every and step_idx > 0 and step_idx % args.ckpt_every == 0:
                     model.save(weights_path)
-                continue
+                return
 
             adv = group_advantages([rewards], normalize_std=args.normalize_std)[0]  # (K,)
             adv_stat = advantage_stats(adv)
@@ -879,18 +962,40 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             old_logp = None
             mean_kl = None
             replay_routing = None
+            rollout_routing_telemetry = None
             mb_in, mb_tgt, mb_mask, _ = collate_rollouts(rollouts, adv)
-            if r3_active and recorded_routing:
-                replay_routing = align_rollout_routing_for_training(
+            if record_rollout_routing and recorded_routing:
+                aligned = align_rollout_routing_for_training(
                     recorded_routing, seq_len=mb_in.shape[1], top_k=cfg.top_k
                 )
-            if args.use_gspo or args.use_sapo or args.use_r3:
+                if r3_active:
+                    replay_routing = aligned
+                else:
+                    rollout_routing_telemetry = aligned
+            if args.use_gspo or args.use_sapo or args.use_r3 or args.use_tis:
                 old_logp = rollout_logp.astype(np.float32)
-            if ref_model is not None:
-                pol_lp_arr = _compute_masked_seq_logprob(
+
+            kl_no_r3_val = None
+            no_r3_lp = None
+            if args.measure_r3_kl_delta and r3_active and old_logp is not None:
+                no_r3_lp_arr = _compute_masked_seq_logprob(
                     backend.name, model, mb_in, mb_tgt, mb_mask, no_grad=True
                 )
-                pol_logp = np_to(pol_lp_arr)
+                no_r3_lp = np_to(no_r3_lp_arr)
+                kl_no_r3_val = float(
+                    train_rollout_kl_stats(
+                        no_r3_lp, old_logp, estimator=args.kl_estimator
+                    )["train_rollout_kl_mean"]
+                )
+
+            if ref_model is not None:
+                if no_r3_lp is not None:
+                    pol_logp = no_r3_lp
+                else:
+                    pol_lp_arr = _compute_masked_seq_logprob(
+                        backend.name, model, mb_in, mb_tgt, mb_mask, no_grad=True
+                    )
+                    pol_logp = np_to(pol_lp_arr)
                 ref_lp_arr = _compute_masked_seq_logprob(
                     backend.name, ref_model, mb_in, mb_tgt, mb_mask, no_grad=True
                 )
@@ -903,60 +1008,163 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             mb = collate_rollouts(
                 rollouts, adv, ref_logp=ref_logp, old_logp=old_logp,
                 replay_routing=replay_routing,
+                rollout_routing_telemetry=rollout_routing_telemetry,
             )
             metrics = grpo_step(model, [mb], args.lr)
+            if kl_no_r3_val is not None:
+                kl_with_r3_val = float(metrics.get("train_rollout_kl", 0.0))
+                metrics["train_rollout_kl_with_r3"] = kl_with_r3_val
+                metrics["train_rollout_kl_no_r3"] = kl_no_r3_val
+                metrics["r3_kl_delta"] = float(kl_no_r3_val - kl_with_r3_val)
             latest_metrics = metrics
+            policy_version += 1
 
-            if step % args.log_every == 0:
+            if step_idx % args.log_every == 0:
                 stats = reward_stats(rewards)
                 latest_stats = stats
-                line = (f"step {step:4d}  loss {metrics['loss']:.4f}  "
-                       f"mean_reward {stats['mean_reward']:.3f}  solved {stats['frac_solved']:.3f}  "
-                       f"mean_adv {adv_stat['mean_adv']:.3f}")
+                line = (
+                    f"step {step_idx:4d}  loss {metrics['loss']:.4f}  "
+                    f"mean_reward {stats['mean_reward']:.3f}  solved {stats['frac_solved']:.3f}  "
+                    f"mean_adv {adv_stat['mean_adv']:.3f}"
+                )
                 if mean_kl is not None:
                     line += f"  mean_kl {mean_kl:.4f}"
+                if "tis_mean_weight" in metrics:
+                    line += (
+                        f"  tis_w {metrics['tis_mean_weight']:.3f}  "
+                        f"tis_trunc {metrics['tis_trunc_frac']:.2f}"
+                    )
+                if "router_agreement_pct" in metrics:
+                    line += f"  router_agree {metrics['router_agreement_pct']:.1f}%"
+                if "r3_kl_delta" in metrics:
+                    line += f"  r3_kl_delta {metrics['r3_kl_delta']:.4f}"
                 if verifier is not None:
                     t = verifier.telemetry()
                     elapsed = time.monotonic() - run_start
                     if "n_samples" in t:
                         n = max(t.get("n_samples", 0), 1)
-                        line += (f"  oracle_calls {t.get('n_calls', 0)}  oracle_wall_s {t.get('wall_s', 0.0):.1f}  "
-                                f"frac_hacked {t.get('n_hacked', 0) / n:.3f}  "
-                                f"frac_degenerate {t.get('n_degenerate', 0) / n:.3f}  "
-                                f"oracle_wall_frac {(t.get('wall_s', 0.0) / elapsed) if elapsed > 0 else 0.0:.3f}")
+                        line += (
+                            f"  oracle_calls {t.get('n_calls', 0)}  "
+                            f"oracle_wall_s {t.get('wall_s', 0.0):.1f}  "
+                            f"frac_hacked {t.get('n_hacked', 0) / n:.3f}  "
+                            f"frac_degenerate {t.get('n_degenerate', 0) / n:.3f}  "
+                            f"oracle_wall_frac "
+                            f"{(t.get('wall_s', 0.0) / elapsed) if elapsed > 0 else 0.0:.3f}"
+                        )
                         if "n_valid" in t:
-                            line += (f"  frac_valid {t.get('n_valid', 0) / n:.3f}  "
-                                    f"frac_hallucinated {t.get('n_hallucinations', 0) / n:.3f}  "
-                                    f"frac_syntax_err {t.get('n_syntax_errors', 0) / n:.3f}")
+                            line += (
+                                f"  frac_valid {t.get('n_valid', 0) / n:.3f}  "
+                                f"frac_hallucinated {t.get('n_hallucinations', 0) / n:.3f}  "
+                                f"frac_syntax_err {t.get('n_syntax_errors', 0) / n:.3f}"
+                            )
                         if "n_hallucinated_imports" in t:
-                            line += (f"  clean_rate {t.get('clean_rate', 0.0):.3f}  "
-                                    f"syntax_err {t.get('n_syntax_errors', 0)}  "
-                                    f"hallucinated_imports {t.get('n_hallucinated_imports', 0)}  "
-                                    f"symbol_err {t.get('n_symbol_errors', 0)}")
+                            line += (
+                                f"  clean_rate {t.get('clean_rate', 0.0):.3f}  "
+                                f"syntax_err {t.get('n_syntax_errors', 0)}  "
+                                f"hallucinated_imports {t.get('n_hallucinated_imports', 0)}  "
+                                f"symbol_err {t.get('n_symbol_errors', 0)}"
+                            )
                         if "mutant_kill_rate" in t:
-                            line += (f"  pass_rate {t.get('pass_rate', 0.0):.3f}  "
-                                    f"mut_kill {t.get('mutant_kill_rate', 0.0):.3f}  "
-                                    f"mut_score {t.get('mean_mutation_score', 0.0):.3f}")
+                            line += (
+                                f"  pass_rate {t.get('pass_rate', 0.0):.3f}  "
+                                f"mut_kill {t.get('mutant_kill_rate', 0.0):.3f}  "
+                                f"mut_score {t.get('mean_mutation_score', 0.0):.3f}"
+                            )
                         if "n_abstain_success" in t:
-                            line += (f"  frac_abstain {t.get('n_abstain_success', 0) / n:.3f}  "
-                                    f"frac_spurious {t.get('n_spurious_calls', 0) / n:.3f}")
+                            line += (
+                                f"  frac_abstain {t.get('n_abstain_success', 0) / n:.3f}  "
+                                f"frac_spurious {t.get('n_spurious_calls', 0) / n:.3f}"
+                            )
                         if "n_equivalent" in t:
                             line += f"  frac_equiv {t.get('n_equivalent', 0) / n:.3f}"
                         if "n_satisfied" in t:
                             line += f"  frac_sat {t.get('n_satisfied', 0) / n:.3f}"
                         if "n_exact" in t:
-                            line += f"  frac_exact {t.get('n_exact', 0) / n:.3f}  frac_sympy {t.get('n_sympy', 0) / n:.3f}"
+                            line += (
+                                f"  frac_exact {t.get('n_exact', 0) / n:.3f}  "
+                                f"frac_sympy {t.get('n_sympy', 0) / n:.3f}"
+                            )
                     if "cache_hit_rate" in t and (t.get("cache_hits", 0) + t.get("cache_misses", 0)) > 0:
                         line += f"  cache_hit {t['cache_hit_rate']:.2f}"
                 print(line)
-            if args.ckpt_every and step > 0 and step % args.ckpt_every == 0:
+            if args.ckpt_every and step_idx > 0 and step_idx % args.ckpt_every == 0:
                 model.save(weights_path)
-                print(f"  [ckpt] step {step} -> {weights_path}")
-                if verifier is not None:
+                print(f"  [ckpt] step {step_idx} -> {weights_path}")
+                if verifier is not None or async_queue is not None:
                     write_telemetry()   # a crashed long run still leaves cost evidence
 
+        def _consume_verified_batch(batch) -> None:
+            if batch.error is not None:
+                print(f"  [async-verifier] step {batch.step_idx} error: {batch.error}", file=sys.stderr)
+                return
+            payload = batch.payload
+            _apply_policy_update(
+                batch.step_idx,
+                payload["rollouts"],
+                batch.rewards,
+                payload["rollout_logp"],
+                payload["recorded_routing"],
+            )
+
+        if async_queue is not None:
+            for step in range(args.steps):
+                while True:
+                    ready_batch = async_queue.get_ready(policy_version, block=False)
+                    if ready_batch is None:
+                        break
+                    _consume_verified_batch(ready_batch)
+                rollout_data = _generate_rollout(step)
+                task = AsyncRolloutTask(
+                    step_idx=step,
+                    policy_version=policy_version,
+                    completions=rollout_data["decoded_completions"],
+                    reference=rollout_data["ans_str"],
+                    reward_fn=rollout_data["step_reward_fn"],
+                    payload={
+                        "rollouts": rollout_data["rollouts"],
+                        "rollout_logp": rollout_data["rollout_logp"],
+                        "recorded_routing": rollout_data["recorded_routing"],
+                    },
+                    task_id=rollout_data["task_id"],
+                )
+                while not async_queue.try_submit(task):
+                    ready_batch = async_queue.get_ready(policy_version, block=True, timeout=0.2)
+                    if ready_batch is not None:
+                        _consume_verified_batch(ready_batch)
+                if args.max_staleness == 0:
+                    ready_batch = async_queue.get_ready(policy_version, block=True, timeout=30.0)
+                    if ready_batch is not None:
+                        _consume_verified_batch(ready_batch)
+
+            while async_queue.in_flight > 0:
+                ready_batch = async_queue.get_ready(policy_version, block=True, timeout=0.5)
+                if ready_batch is not None:
+                    _consume_verified_batch(ready_batch)
+        else:
+            for step in range(args.steps):
+                rollout_data = _generate_rollout(step)
+                rewards = score_rollouts(
+                    rollout_data["step_reward_fn"],
+                    rollout_data["decoded_completions"],
+                    rollout_data["ans_str"],
+                    executor=executor,
+                )
+                _apply_policy_update(
+                    step,
+                    rollout_data["rollouts"],
+                    rewards,
+                    rollout_data["rollout_logp"],
+                    rollout_data["recorded_routing"],
+                )
+
         model.save(weights_path)
-        if verifier is not None:
+        if (
+            verifier is not None
+            or async_queue is not None
+            or args.track_router_drift
+            or args.use_tis
+            or args.measure_r3_kl_delta
+        ):
             write_telemetry()
         print(f"done — wrote {weights_path}")
 

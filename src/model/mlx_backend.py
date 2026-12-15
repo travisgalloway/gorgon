@@ -1457,7 +1457,12 @@ class MoEBlock(nn.Module):
         """Return and clear recorded rollout top_k expert indices (`int32` numpy arrays)."""
         recorded = self._recorded_routing
         self._recorded_routing = []
-        return recorded
+        if not recorded:
+            return []
+        mx_items = [x for x in recorded if isinstance(x, mx.array)]
+        if mx_items:
+            mx.eval(*mx_items)
+        return [np.array(x, dtype=np.int32) for x in recorded]
 
     def set_replay_routing(self, topk_ids: Optional[np.ndarray]) -> None:
         """Set or clear replayed top_k expert indices for training forward (#488 R3)."""
@@ -1563,6 +1568,14 @@ class MoEBlock(nn.Module):
                     mask = mx.any(
                         topk_ids[..., None] == mx.arange(E, dtype=topk_ids.dtype), axis=-2
                     )
+                if self._record_routing:
+                    # #533: capture the live training router's top-k selection (stop_gradient,
+                    # tracer-safe inside nn.value_and_grad) even while R3 replay overrides
+                    # expert dispatch, so rollout-vs-train agreement is never vacuously 100%.
+                    sel = (logits + self._route_bias) if self._bias_active else probs
+                    live_order = mx.stop_gradient(mx.argsort(-sel, axis=-1))
+                    live_topk_ids = mx.stop_gradient(mx.sort(live_order[..., :k], axis=-1))
+                    self._recorded_routing.append(live_topk_ids.astype(mx.int32))
             else:
                 # Loss-Free-Balancing (#213 D2): when active, rank by the BIASED selection
                 # score `logits + route_bias`; the gate weight below stays `probs` (unbiased).
@@ -1579,8 +1592,8 @@ class MoEBlock(nn.Module):
                 mask = ranks < k
                 if self._use_gather or self._record_routing:
                     topk_ids = mx.stop_gradient(mx.sort(order[..., :k], axis=-1))
-            if self._record_routing:
-                self._recorded_routing.append(np.array(topk_ids, dtype=np.int32))
+                if self._record_routing:
+                    self._recorded_routing.append(topk_ids.astype(mx.int32))
             if self._count_loads:
                 # Per-expert load bookkeeping for the balancer: how many tokens (summed
                 # over every non-expert axis) this forward routed to each expert, detached

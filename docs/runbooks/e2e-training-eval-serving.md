@@ -183,6 +183,46 @@ torchrun \
     --ckpt-every 5000
 ```
 
+### 3.4 Stage 4 Post-Training: Async RLVR Verifier Queue, TIS & MoE Router-Drift Telemetry (`#533`)
+
+During Stage 4 RLVR (`scripts/rlvr.py`), overlap CPU/IO-bound sandbox, AST mutation, and `src/lsp/`
+verification with GPU rollouts and policy updates using the bounded async verifier queue, detached
+Truncated Importance Sampling (TIS), and live MoE router-drift telemetry:
+
+```bash
+python scripts/rlvr.py \
+  --config config/code-large-v2.yaml \
+  --backend cuda \
+  --init /mnt/checkpoints/mvp-sft-32k/weights.safetensors \
+  --problems data/shared/rlvr/mvp_coding_train.jsonl \
+  --out /mnt/checkpoints/mvp-rlvr-async \
+  --reward mutation-exec-lsp \
+  --verifier-workers 4 \
+  --async-verifier-queue \
+  --async-queue-size 8 \
+  --max-staleness 1 \
+  --use-gspo \
+  --use-r3 \
+  --dapo-filter \
+  --use-tis \
+  --tis-cap 2.0 \
+  --track-router-drift \
+  --measure-r3-kl-delta \
+  --beta 0.04 \
+  --track-kl \
+  --group-size 8 \
+  --steps 500
+```
+
+Inspect `<out>/telemetry.json` during and after the run:
+- `async_queue`: `n_submitted`, `n_completed`, `n_consumed`, `n_dropped_stale` (enforcing live
+  `0 <= v_now - v_rollout <= max_staleness`), `n_errors`, `backpressure_events`, `max_queue_depth`,
+  `max_observed_staleness`, `mean_verify_wall_s`.
+- `grpo`: `tis_mean_weight`, `tis_max_weight`, `tis_trunc_frac`, `tis_ess` (scale-invariant Kish
+  ESS), `router_agreement_pct`, `router_exact_match_pct`, `router_agreement_per_layer` (captured
+  from live router choices even when `--use-r3` replay is active), `train_rollout_kl_with_r3`,
+  `train_rollout_kl_no_r3`, `r3_kl_delta`.
+
 ---
 
 ## 4. Stage 3: Evaluation and Verification Suite
@@ -361,3 +401,11 @@ Memory consumed at 256k tokens:
 - **Symptom**: Resumed model loss does not match uninterrupted run.
 - **Cause**: Mamba-2 recurrent state buffers (`prev_state`) or optimizer momentum missing from checkpoint.
 - **Verification**: Run `task smoke` to execute the exact resume parity check. The numerical difference must strictly be `0.0`.
+
+### 7.4 Async RLVR Staleness Drops or MoE Router Drift (`#533`)
+- **Symptom**: `async_queue.n_dropped_stale` climbs, `grpo.tis_trunc_frac` spikes / `grpo.tis_ess` drops, or `grpo.router_agreement_pct` degrades during MoE RLVR.
+- **Cause**: Verifier workers falling behind GPU updates (`v_now - v_rollout > max_staleness`) or rollout-vs-train MoE routing divergence.
+- **Remedy**:
+  1. Increase `--verifier-workers` or reduce `--async-queue-size` / tighten `--max-staleness` (use `0` for strict on-policy gating).
+  2. Keep `--use-tis --tis-cap 2.0` enabled when `--max-staleness > 0` to bound off-policy variance.
+  3. Enable `--use-r3 --track-router-drift --measure-r3-kl-delta` to stabilize MoE updates and verify positive `r3_kl_delta`.
