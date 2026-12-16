@@ -760,6 +760,71 @@ python scripts/consolidate_checkpoint.py \
 
 ---
 
+## Local-first Trackio experiment tracking and SkyPilot Managed Jobs spot failover (#534)
+
+Gorgon supports two complementary operational workflows for multi-day cloud pretraining:
+
+| Workflow | Entry point | Best for | Persistence |
+|---|---|---|---|
+| **Manual on-demand RunPod launcher** | [`scripts/cloud_pod.py`](../scripts/cloud_pod.py) | Single-provider on-demand pods, interactive SSH debugging, RunPod network volumes | RunPod volume + R2 checkpoint sync |
+| **Optional SkyPilot Managed Jobs spot failover** | [`deploy/skypilot/gorgon-spot-pretrain.yaml`](../deploy/skypilot/gorgon-spot-pretrain.yaml) | Automated spot-GPU preemption recovery (`FAILOVER`) across hosts/regions | Fully stateless against Cloudflare R2 (`--stream-r2-shards`, `--r2-ckpt-uri`) |
+
+`scripts/cloud_pod.py` remains fully supported for manual on-demand RunPod workflows; SkyPilot is strictly optional.
+
+### 1. Local-first Trackio SQLite/Parquet tracking (`--tracker trackio`)
+
+Both `scripts/train_dist.py` and `scripts/train.py` default to `--tracker jsonl` (writing `<out>/metrics.jsonl`) and accept `--tracker trackio` to layer local-first SQLite/Parquet tracking (`src/train/logging.py::TrackioLogger`) alongside `metrics.jsonl` via `CompositeLogger`:
+
+```bash
+# Install optional Trackio / W&B logging extras (never pulls torch/mlx above the seam):
+pip install -e ".[logging]"
+
+# Enable Trackio alongside metrics.jsonl:
+torchrun --standalone --nproc_per_node=4 scripts/train_dist.py \
+    --config config/code-large-v2.yaml \
+    --data-uri s3://gorgon-training/data/shards/ --stream-r2-shards --verify-manifest \
+    --r2-ckpt-uri s3://gorgon-training/ckpt/mvp/ \
+    --out /tmp/gorgon-spot-run --total-tokens 50000000000 \
+    --tracker trackio --trackio-project gorgon-mvp --trackio-run-name mvp-spot-1
+```
+
+- **Rank-0 isolation & strict JSON normalization:** Only rank 0 opens `--trackio-db` (default `<out>/trackio_metrics.sqlite`, WAL mode) and initializes the lazy `trackio` adapter; non-zero ranks are silent no-ops. Non-finite floats (`NaN`, `Inf`, `-Inf`) and NumPy scalars are normalized to RFC 8259 `null` / Python primitives across `metrics.jsonl`, SQLite, Parquet, and optional `trackio` forwarding.
+- **Preemption-safe R2 snapshots:** Inside `on_checkpoint` (before `BackgroundCheckpointSync.submit(resume_root)`), rank 0 freezes `<resume_root>/metrics_snapshot/metrics_snapshot.sqlite` using SQLite's online backup API (`sqlite3.Connection.backup()`) via an atomic `.tmp-*` swap file + `os.replace`, atomically exports `metrics_snapshot.parquet` (when `pyarrow` is installed, or `metrics_snapshot.jsonl` when `pyarrow` is absent) plus `metrics_snapshot_meta.json`, and removes stale alternate `.parquet`/`.jsonl` snapshot artifacts on mode changes or when Parquet export is disabled. The live WAL database is never copied directly into R2.
+- **Resume continuity:** Restarting against an existing run directory (`start_step > 0`) opens both `metrics.jsonl` and `trackio_metrics.sqlite` in append mode so prior steps are preserved without truncation.
+
+### 2. Optional SkyPilot Managed Jobs spot failover (`deploy/skypilot/gorgon-spot-pretrain.yaml`)
+
+The checked-in SkyPilot recipe runs statelessly against Cloudflare R2 using bounded-cache shard streaming (`--stream-r2-shards`), elastic `(shard_idx, sample_offset, rng_state)` shard-cursor persistence in `MicroBatchStream`, automatic startup checkpoint restore (`--r2-ckpt-uri`), and rank-0 Trackio snapshotting:
+
+```bash
+# 1. Validate the SkyPilot Managed Jobs YAML locally without provisioning GPUs:
+sky jobs launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml
+# (or for a single-cluster dry run: sky launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml)
+
+# 2. Load R2 / HF credentials from your local .env (never hardcode secrets in YAML):
+set -a; . ./.env; set +a
+
+# 3. Launch a Managed Spot Job with automatic FAILOVER recovery:
+sky jobs launch -n gorgon-mvp-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
+    --env AWS_ACCESS_KEY_ID \
+    --env AWS_SECRET_ACCESS_KEY \
+    --env AWS_ENDPOINT_URL_S3 \
+    --env HF_TOKEN
+
+# Optional GPU/cloud overrides at launch time:
+#   --gpus H100:4          (override default A100-80GB:4)
+#   --cloud any            (allow multi-cloud failover across RunPod/Lambda/GCP/AWS)
+
+# 4. Monitor logs, inspect managed job queue, or cancel:
+sky jobs queue
+sky jobs logs --name gorgon-mvp-spot
+sky jobs cancel -n gorgon-mvp-spot
+```
+
+When a spot instance is preempted, `PreemptionGuard` traps `SIGTERM`, commits a final checkpoint slot + frozen `metrics_snapshot/`, and flushes `BackgroundCheckpointSync` to `--r2-ckpt-uri`. SkyPilot's `FAILOVER` controller provisions a fresh spot host and re-runs `scripts/train_dist.py` against the same `--r2-ckpt-uri` and `--data-uri`, restoring weights, optimizer state, and exact elastic shard cursor position (preserving `_pending_cursor` so consecutive/double checkpoints without intermediate batch consumption remain exact) with zero duplicated or skipped batches. The checked-in YAML's `torchrun` flags are also validated directly against `scripts/train_dist.py`'s CLI parser in `tests/test_logging.py`.
+
+---
+
 ## Resumable-job checklist
 
 A rented pod is interruptible; everything above exists to make an interruption a non-event. Work

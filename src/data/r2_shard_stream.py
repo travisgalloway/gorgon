@@ -16,6 +16,8 @@ lazily via `src.data.r2_sync._fs_for`.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -25,13 +27,46 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
 from .r2_sync import _fs_for, sha256_file
 
 DEFAULT_R2_SHARDS_URI = "s3://gorgon-training/data/shards/"
+CURSOR_VERSION = 1
+
+
+def _serialize_rng_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Convert a NumPy BitGenerator state dict into a strictly JSON-serializable structure."""
+
+    def _conv(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {str(k): _conv(v) for k, v in obj.items()}
+        if isinstance(obj, np.ndarray):
+            return {"__ndarray__": True, "dtype": obj.dtype.str, "data": obj.tolist()}
+        if isinstance(obj, np.generic):
+            return obj.item()
+        if isinstance(obj, (list, tuple)):
+            return [_conv(v) for v in obj]
+        return obj
+
+    return _conv(state)
+
+
+def _deserialize_rng_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Invert `_serialize_rng_state` back into a NumPy BitGenerator state dict."""
+
+    def _conv(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            if obj.get("__ndarray__") is True:
+                return np.asarray(obj["data"], dtype=np.dtype(obj["dtype"]))
+            return {k: _conv(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_conv(v) for v in obj]
+        return obj
+
+    return _conv(state)
 
 
 @dataclass(frozen=True)
@@ -190,6 +225,185 @@ class R2ShardStreamLoader:
         )
         self._closed = False
 
+        fp_payload = json.dumps(
+            {
+                "dtype": self.dtype.name,
+                "shards": [
+                    {"name": s.name, "n_tokens": s.n_tokens, "sha256": s.sha256}
+                    for s in self._shards
+                ],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        self._corpus_fingerprint = hashlib.sha256(fp_payload).hexdigest()
+
+        # Elastic cursor state (#534): tracks exact (shard_idx, sample_offset, rng_state)
+        self._cursor_shard_idx: int = 0
+        self._prev_cursor_shard_idx: int = 0
+        self._cursor_sample_offset: int = 0
+        self._cursor_epoch_rng_state: dict[str, Any] = _serialize_rng_state(
+            self.rng.bit_generator.state
+        )
+        self._cursor_epoch_seed: Optional[int] = int(seed)
+
+    def cursor_state(self) -> dict[str, Any]:
+        """Return JSON-serializable elastic cursor state `(shard_idx, sample_offset, rng_state)`."""
+        return {
+            "version": CURSOR_VERSION,
+            "shard_idx": int(self._cursor_shard_idx),
+            "sample_offset": int(self._cursor_sample_offset),
+            "rng_state": copy.deepcopy(self._cursor_epoch_rng_state),
+            "epoch_seed": self._cursor_epoch_seed,
+            "dp_rank": int(self.dp_rank),
+            "dp_size": int(self.dp_size),
+            "seq_len": int(self.seq_len),
+            "batch_size": int(self.batch_size),
+            "n_shards": len(self._shards),
+            "n_chunks": int(self.n_chunks),
+            "rank_chunks": int(self.rank_chunks),
+            "n_tokens": int(self.n_tokens),
+            "corpus_fingerprint": self._corpus_fingerprint,
+        }
+
+    def validate_cursor(self, cursor: dict[str, Any]) -> None:
+        """Fail-fast validation of a saved elastic shard cursor against this loader."""
+        if not isinstance(cursor, dict):
+            raise ValueError(f"shard cursor must be a dict, got {type(cursor).__name__}")
+        version = cursor.get("version")
+        if version != CURSOR_VERSION:
+            raise ValueError(f"shard cursor version {version!r} != {CURSOR_VERSION}")
+
+        for req in ("shard_idx", "sample_offset", "rng_state"):
+            if req not in cursor:
+                raise ValueError(f"shard cursor missing required key {req!r}")
+
+        shard_idx = cursor["shard_idx"]
+        if isinstance(shard_idx, bool) or not isinstance(shard_idx, int):
+            raise ValueError(f"shard cursor shard_idx must be an int, got {shard_idx!r}")
+        if not (0 <= shard_idx < len(self._shards)):
+            raise ValueError(
+                f"shard cursor shard_idx {shard_idx} is out of range for {len(self._shards)} shards"
+            )
+
+        sample_offset = cursor["sample_offset"]
+        if isinstance(sample_offset, bool) or not isinstance(sample_offset, int):
+            raise ValueError(f"shard cursor sample_offset must be an int, got {sample_offset!r}")
+        if not (0 <= sample_offset <= self.rank_chunks):
+            raise ValueError(
+                f"shard cursor sample_offset {sample_offset} is out of range [0, {self.rank_chunks}]"
+            )
+
+        rng_state = cursor["rng_state"]
+        if not isinstance(rng_state, dict) or "bit_generator" not in rng_state:
+            raise ValueError("shard cursor rng_state must be a NumPy BitGenerator state dict")
+        try:
+            restored_state = _deserialize_rng_state(rng_state)
+            probe_rng = np.random.default_rng()
+            probe_rng.bit_generator.state = restored_state
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"shard cursor rng_state is invalid: {exc}") from exc
+
+        checks = (
+            ("n_shards", len(self._shards)),
+            ("n_chunks", self.n_chunks),
+            ("n_tokens", self.n_tokens),
+            ("dp_rank", self.dp_rank),
+            ("dp_size", self.dp_size),
+            ("seq_len", self.seq_len),
+        )
+        for key, expected in checks:
+            if key in cursor:
+                raw_val = cursor[key]
+                if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+                    raise ValueError(
+                        f"shard cursor {key} must be an int, got {raw_val!r}"
+                    )
+                if raw_val != expected:
+                    raise ValueError(
+                        f"shard cursor {key} mismatch: saved={raw_val!r}, current={expected!r}"
+                    )
+
+        if "corpus_fingerprint" in cursor and cursor["corpus_fingerprint"] != self._corpus_fingerprint:
+            raise ValueError(
+                "shard cursor corpus_fingerprint mismatch: saved corpus does not match current shards"
+            )
+
+    def _build_rank_schedule(self, rng: np.random.Generator) -> list[tuple[int, int]]:
+        """Build this rank's deterministic `(shard_idx, chunk_idx)` epoch schedule."""
+        shard_order = np.arange(len(self._shards))
+        if self.shuffle:
+            rng.shuffle(shard_order)
+
+        full_schedule: list[tuple[int, int]] = []
+        for s_idx in shard_order:
+            spec = self._shards[int(s_idx)]
+            if spec.n_chunks == 0:
+                continue
+            local_order = np.arange(spec.n_chunks)
+            if self.shuffle:
+                rng.shuffle(local_order)
+            for c_idx in local_order:
+                full_schedule.append((int(s_idx), int(c_idx)))
+
+        if self.dp_size > 1:
+            usable = self.rank_chunks * self.dp_size
+            full_schedule = full_schedule[:usable][self.dp_rank::self.dp_size]
+        return full_schedule
+
+    def adapt_cursor_for_rank(self, cursor: dict[str, Any]) -> dict[str, Any]:
+        """Adapt a shared rank-0 cursor to this loader's `dp_rank` without mutating input.
+
+        Only adapts when `self.dp_size > 1`, `self.dp_rank > 0`, and `cursor` originated
+        from `dp_rank == 0` with matching `dp_size`. Preserves all validation metadata
+        (`sample_offset`, `rng_state`, `dp_size`, `n_shards`, `n_chunks`, `seq_len`,
+        `corpus_fingerprint`, etc.) and recomputes `shard_idx` for this rank at
+        `sample_offset`. `validate_cursor()` itself remains strict on `dp_rank`.
+        """
+        if not isinstance(cursor, dict):
+            return cursor
+        adapted = copy.deepcopy(cursor)
+        raw_dp_rank = adapted.get("dp_rank")
+        raw_dp_size = adapted.get("dp_size")
+        if (
+            self.dp_size <= 1
+            or self.dp_rank <= 0
+            or isinstance(raw_dp_rank, bool)
+            or raw_dp_rank != 0
+            or isinstance(raw_dp_size, bool)
+            or raw_dp_size != self.dp_size
+        ):
+            return adapted
+
+        adapted["dp_rank"] = int(self.dp_rank)
+        sample_offset = adapted.get("sample_offset")
+        rng_state = adapted.get("rng_state")
+        if (
+            isinstance(sample_offset, int)
+            and not isinstance(sample_offset, bool)
+            and 0 <= sample_offset <= self.rank_chunks
+            and isinstance(rng_state, dict)
+            and "bit_generator" in rng_state
+        ):
+            try:
+                probe_rng = np.random.default_rng()
+                probe_rng.bit_generator.state = _deserialize_rng_state(rng_state)
+                full_schedule = self._build_rank_schedule(probe_rng)
+                yielded = min(sample_offset, len(full_schedule))
+                if yielded < len(full_schedule):
+                    adapted["shard_idx"] = int(full_schedule[yielded][0])
+                elif full_schedule:
+                    adapted["shard_idx"] = int(full_schedule[-1][0])
+                else:
+                    adapted["shard_idx"] = 0
+            except (KeyError, TypeError, ValueError):
+                pass
+        return adapted
+
+    def seek_cursor(self, cursor: dict[str, Any]) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Restore exact `(shard_idx, sample_offset, rng_state)` cursor and yield remaining batches."""
+        self.validate_cursor(cursor)
+        return self.epoch(cursor=cursor)
+
     def __len__(self) -> int:
         full = self.rank_chunks // self.batch_size
         return full if self.drop_last else (self.rank_chunks + self.batch_size - 1) // self.batch_size
@@ -303,35 +517,48 @@ class R2ShardStreamLoader:
         self,
         reseed: Optional[int] = None,
         skip_batches: int = 0,
+        *,
+        cursor: Optional[dict[str, Any]] = None,
     ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Yield `(inputs, targets)` batches for one pass over this rank's shard partition."""
         if self._closed:
             raise RuntimeError("R2ShardStreamLoader is closed")
-        if skip_batches < 0:
-            raise ValueError(f"skip_batches must be >= 0, got {skip_batches}")
-        if reseed is not None:
-            self.rng = np.random.default_rng(reseed)
 
-        shard_order = np.arange(len(self._shards))
-        if self.shuffle:
-            self.rng.shuffle(shard_order)
+        if cursor is not None:
+            if reseed is not None or skip_batches != 0:
+                raise ValueError("cursor cannot be combined with reseed or skip_batches")
+            self.validate_cursor(cursor)
+            restored_state = _deserialize_rng_state(cursor["rng_state"])
+            self.rng = np.random.default_rng()
+            self.rng.bit_generator.state = restored_state
+            epoch_seed = cursor.get("epoch_seed")
+            start_sample_offset = int(cursor["sample_offset"])
+        else:
+            if skip_batches < 0:
+                raise ValueError(f"skip_batches must be >= 0, got {skip_batches}")
+            if reseed is not None:
+                self.rng = np.random.default_rng(reseed)
+                epoch_seed = int(reseed)
+            else:
+                epoch_seed = None
+            start_sample_offset = skip_batches * self.batch_size
 
-        schedule: list[tuple[int, int]] = []
-        for s_idx in shard_order:
-            spec = self._shards[int(s_idx)]
-            if spec.n_chunks == 0:
-                continue
-            local_order = np.arange(spec.n_chunks)
-            if self.shuffle:
-                self.rng.shuffle(local_order)
-            for c_idx in local_order:
-                schedule.append((int(s_idx), int(c_idx)))
+        self._cursor_epoch_rng_state = _serialize_rng_state(self.rng.bit_generator.state)
+        self._cursor_epoch_seed = epoch_seed
 
-        if self.dp_size > 1:
-            usable = self.rank_chunks * self.dp_size
-            schedule = schedule[:usable][self.dp_rank::self.dp_size]
-        if skip_batches:
-            schedule = schedule[skip_batches * self.batch_size:]
+        full_schedule = self._build_rank_schedule(self.rng)
+
+        yielded_samples = min(start_sample_offset, len(full_schedule))
+        self._cursor_sample_offset = yielded_samples
+        if yielded_samples < len(full_schedule):
+            self._cursor_shard_idx = full_schedule[yielded_samples][0]
+        elif full_schedule:
+            self._cursor_shard_idx = full_schedule[-1][0]
+        else:
+            self._cursor_shard_idx = 0
+        self._prev_cursor_shard_idx = self._cursor_shard_idx
+
+        schedule = full_schedule[start_sample_offset:]
 
         # Group consecutive entries by shard so each shard is opened once and prefetched cleanly.
         groups: list[tuple[int, list[int]]] = []
@@ -376,6 +603,13 @@ class R2ShardStreamLoader:
                         chunk = np.asarray(mm[start : start + self.stride], dtype=np.int64)
                         batch.append(chunk)
                         if len(batch) == self.batch_size:
+                            self._prev_cursor_shard_idx = self._cursor_shard_idx
+                            yielded_samples += len(batch)
+                            self._cursor_sample_offset = yielded_samples
+                            if yielded_samples < len(full_schedule):
+                                self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                            else:
+                                self._cursor_shard_idx = s_idx
                             yield self._collate(batch)
                             batch = []
                 finally:
@@ -383,6 +617,13 @@ class R2ShardStreamLoader:
                         self._pinned_shards.discard(s_idx)
 
             if batch and not self.drop_last:
+                self._prev_cursor_shard_idx = self._cursor_shard_idx
+                yielded_samples += len(batch)
+                self._cursor_sample_offset = yielded_samples
+                if yielded_samples < len(full_schedule):
+                    self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                elif full_schedule:
+                    self._cursor_shard_idx = full_schedule[-1][0]
                 yield self._collate(batch)
         finally:
             try:

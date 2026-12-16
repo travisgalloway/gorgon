@@ -94,6 +94,14 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--max-runtime-hours", type=float, default=None,
                     help="optional wall-clock runtime ceiling in hours (mutually exclusive with --max-runtime-seconds)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tracker", choices=("jsonl", "trackio"), default="jsonl",
+                    help="experiment tracking backend ('jsonl' default or 'trackio' local SQLite/Parquet + JSONL)")
+    ap.add_argument("--trackio-project", type=str, default="gorgon",
+                    help="Trackio project name when --tracker trackio is enabled")
+    ap.add_argument("--trackio-run-name", type=str, default=None,
+                    help="Trackio run name (default: --out directory name)")
+    ap.add_argument("--trackio-db", type=Path, default=None,
+                    help="local SQLite path for TrackioLogger (default: <out>/trackio_metrics.sqlite)")
     args = ap.parse_args()
     if args.r2_cache_max_shards < 1:
         ap.error(f"--r2-cache-max-shards must be >= 1, got {args.r2_cache_max_shards}")
@@ -226,6 +234,51 @@ def _build_train_loader_factory(
     return _packed_factory
 
 
+def _adapt_shared_data_state_for_dp_rank(
+    data_state: dict | None,
+    *,
+    dp_rank: int,
+    dp_size: int,
+    train_loader,
+    curriculum=None,
+    loader_factory=None,
+) -> dict | None:
+    """Adapt rank-0's shared `data_state['shard_cursor']` for a local non-zero `dp_rank`.
+
+    `save_resume_dcp` writes a single shared `dcp_meta.json` from rank 0 (`dp_rank=0`).
+    On multi-DP resume (`dp_size > 1`), non-zero DP ranks adapt the shared cursor to
+    their local `dp_rank` and recompute `shard_idx` at `sample_offset` while preserving
+    all other cursor fields (`sample_offset`, `rng_state`, `dp_size`, `n_shards`,
+    `n_chunks`, `seq_len`, `corpus_fingerprint`).
+    """
+    if not isinstance(data_state, dict) or dp_size <= 1 or dp_rank <= 0:
+        return data_state
+
+    cursor = data_state.get("shard_cursor")
+    if not isinstance(cursor, dict):
+        return data_state
+
+    target_loader = train_loader
+    if curriculum is not None and loader_factory is not None:
+        raw_stage = data_state.get("stage_idx")
+        if isinstance(raw_stage, int) and not isinstance(raw_stage, bool):
+            if 0 <= raw_stage < len(curriculum.stages):
+                st = curriculum.stages[raw_stage]
+                if (
+                    getattr(train_loader, "seq_len", None) != st.seq_len
+                    or getattr(train_loader, "batch_size", None) != st.batch_size
+                ):
+                    target_loader = loader_factory(st.seq_len, st.batch_size)
+
+    adapt_fn = getattr(target_loader, "adapt_cursor_for_rank", None)
+    if not callable(adapt_fn):
+        return data_state
+
+    adapted_state = dict(data_state)
+    adapted_state["shard_cursor"] = adapt_fn(cursor)
+    return adapted_state
+
+
 def main() -> None:
     args = _parse_args()
 
@@ -252,7 +305,7 @@ def main() -> None:
     from src.train.curriculum import build_curriculum
     from src.train.replay import build_replay_loader_factory
     from src.train.loop import TrainConfig, train
-    from src.train.logging import JsonlLogger
+    from src.train.logging import create_logger, restore_trackio_db_from_snapshot
     from src.train.checkpoint import (
         CheckpointStore,
         check_weight_keys,
@@ -265,6 +318,7 @@ def main() -> None:
     rank, world_size = get_rank(), get_world_size()
     bg_sync: BackgroundCheckpointSync | None = None
     stop_guard: PreemptionGuard | None = None
+    logger = None
     final_step: int | None = None
     final_tokens_seen: int = 0
     stopped_early: bool = False
@@ -446,6 +500,15 @@ def main() -> None:
             meta = load_resume_dcp(model, opt, resume_root, ep_size=pcfg.ep_size)
             start_step = int(meta["step"])
             start_data_state = meta.get("data_state")
+            if start_data_state is not None and not args.ignore_data_state:
+                start_data_state = _adapt_shared_data_state_for_dp_rank(
+                    start_data_state,
+                    dp_rank=dp_rank,
+                    dp_size=pcfg.dp_size,
+                    train_loader=train_loader,
+                    curriculum=curriculum,
+                    loader_factory=loader_factory,
+                )
             if is_primary():
                 print(f"[resume] from step {start_step} (world_size={world_size}, "
                      f"ep_size={pcfg.ep_size})")
@@ -458,8 +521,32 @@ def main() -> None:
                 retry_backoff_seconds=args.r2_sync_backoff,
             )
 
-        logger = JsonlLogger(str(out / "metrics.jsonl"), append=(start_step > 0)) \
-            if is_primary() else (lambda payload: None)
+        if is_primary() and args.tracker == "trackio" and start_step > 0:
+            target_trackio_db = (
+                args.trackio_db
+                if args.trackio_db is not None
+                else (out / "trackio_metrics.sqlite")
+            )
+            if restore_trackio_db_from_snapshot(
+                Path(resume_root) / "metrics_snapshot", target_trackio_db
+            ):
+                print(f"[resume] restored Trackio metrics DB -> {target_trackio_db}")
+
+        logger = create_logger(
+            out,
+            backend=args.tracker,
+            rank=rank,
+            append=(start_step > 0),
+            project=args.trackio_project,
+            run_name=args.trackio_run_name,
+            db_path=args.trackio_db,
+            config={
+                "config": str(args.config),
+                "world_size": world_size,
+                "ep_size": pcfg.ep_size,
+                "seed": args.seed,
+            },
+        )
 
         def on_checkpoint(step: int, data_state=None) -> None:
             sync_err: BaseException | None = None
@@ -487,6 +574,8 @@ def main() -> None:
                 data_state=data_state,
                 is_primary=is_primary(), barrier=barrier, rank=rank,
             )
+            if is_primary() and hasattr(logger, "snapshot_metrics"):
+                logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
             if bg_sync is not None:
                 bg_sync.submit(resume_root)
 
@@ -547,6 +636,11 @@ def main() -> None:
         for ldr in created_loaders:
             try:
                 ldr.close()
+            except Exception:
+                pass
+        if logger is not None and hasattr(logger, "close"):
+            try:
+                logger.close()
             except Exception:
                 pass
         try:

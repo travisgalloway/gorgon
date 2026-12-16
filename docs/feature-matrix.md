@@ -89,12 +89,12 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-1 | A person can run a real training run from a config | done | done | done | done | Shipped | — | design/05 |
 | TRAIN-2 | A person can resume a run exactly from a checkpoint | done | done | done | done | In progress | — | design/05 |
 | TRAIN-3 | A person can train in fp16 with dynamic loss scaling | done | done | done | n/a | Shipped | — | design/05 |
-| TRAIN-4 | A person can stream shards from remote storage | done | n/a | n/a | n/a | Shipped | — | design/05 |
+| TRAIN-4 | A person can stream shards from remote storage with elastic `(shard_idx, sample_offset, rng_state)` cursor persistence | done | n/a | n/a | n/a | Shipped | #430, #534 | design/05, design/25 |
 | TRAIN-5 | A person can use a WSD learning-rate schedule | done | done | done | n/a | Shipped | #238 | design/05 |
 | TRAIN-6 | A person can train with the Muon/AdamW hybrid (Mamba `out_proj` + attn + MoE experts + Engram `w_k`/`w_v` on Muon; Mamba `in_proj`/`x_proj` on AdamW) | n/a | n/a | done | n/a | Shipped | #237, #487 | design/13, design/24 |
 | TRAIN-7 | A person can shard a run across GPUs (FSDP2 + expert-parallel) | done | n/a | done | n/a | Shipped | #271, #480 | design/13, design/23 |
 | TRAIN-8 | A person can train with 8-bit moments and fp8 expert GEMMs | n/a | n/a | done | n/a | Shipped | #240 | design/13 |
-| TRAIN-9 | A person can read structured progress from a run | done | n/a | n/a | n/a | Shipped | — | design/05 |
+| TRAIN-9 | A person can read structured progress from a run (JSONL + local-first Trackio SQLite/Parquet with preemption-safe online backup snapshots) | done | n/a | n/a | n/a | Shipped | #534 | design/05, design/25 |
 | TRAIN-10 | A person can run a frozen-backbone training and calibration pipeline for the decision critic | done | n/a | n/a | n/a | Shipped | #387 | design/13 |
 | TRAIN-11 | A person can run a WSD decay-phase general-knowledge replay buffer alongside the code corpus | done | n/a | n/a | n/a | Shipped | #364 | design/05 |
 | TRAIN-12 | A person can execute the POC dense baseline tranche and sparse upcycle to Small MoE on real CUDA GPUs ‡ | done | done | done | n/a | In progress | #421, #422, #430, #431, #432 | design/16 |
@@ -240,3 +240,4 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | OPS-2 | A person gets every gate run automatically in CI | done | done | done | done | Shipped | #249, #302, #312 | design/06 |
 | OPS-3 | A person can read a provenance-tagged benchmark ledger | done | n/a | n/a | done | Shipped | #170 | benchmarks |
 | OPS-4 | A person can provision and manage single- and multi-GPU cloud pods (templates, `--network-volume-id`, NCCL env, remote R2 `--heartbeat-uri` watch) and SSH tunnels | done | n/a | done | n/a | Shipped | #354, #430, #431 | design/16 |
+| OPS-5 | A person can run optional SkyPilot Managed Jobs spot-GPU failover (`deploy/skypilot/gorgon-spot-pretrain.yaml`) statelessly against Cloudflare R2 alongside `scripts/cloud_pod.py` | done | n/a | done | n/a | Shipped | #534 | infrastructure, design/25 |

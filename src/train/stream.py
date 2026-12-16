@@ -19,6 +19,7 @@ duck-typed contract `__len__`, `epoch(reseed, skip_batches)`, `.seq_len`, `.batc
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any, Callable, Optional
 
@@ -84,6 +85,7 @@ class MicroBatchStream:
         self._loaders: dict[int, Any] = {}       # memoized per stage (memmap => cheap)
         self._it = None                          # live, PRIMED epoch iterator
         self._pending = None                     # the batch priming pulled off it
+        self._pending_cursor: Optional[dict] = None  # shard cursor before `_pending` is consumed
 
         self._replay_loaders: dict[int, Any] = {}
         self._replay_it = None
@@ -161,6 +163,22 @@ class MicroBatchStream:
         self._it = iter(loader.epoch(reseed=self.seed + self.epoch_idx,
                                      skip_batches=self.batches_into_epoch))
         self._pending = next(self._it, None)
+        self._pending_cursor = None
+        if self._pending is not None:
+            cursor_fn = getattr(loader, "cursor_state", None)
+            if callable(cursor_fn):
+                cursor = copy.deepcopy(cursor_fn())
+                if isinstance(cursor, dict) and "sample_offset" in cursor:
+                    batch_len = (
+                        len(self._pending[0])
+                        if isinstance(self._pending, tuple) and len(self._pending) > 0
+                        else getattr(loader, "batch_size", 0)
+                    )
+                    cursor["sample_offset"] = max(0, int(cursor["sample_offset"]) - int(batch_len))
+                    prev_shard = getattr(loader, "_prev_cursor_shard_idx", None)
+                    if isinstance(prev_shard, int) and not isinstance(prev_shard, bool):
+                        cursor["shard_idx"] = prev_shard
+                self._pending_cursor = cursor
 
     def _open_replay_epoch(self) -> None:
         """Open the current replay epoch's iterator and prime it."""
@@ -180,6 +198,7 @@ class MicroBatchStream:
         self.batches_into_epoch = 0
         self._it = None
         self._pending = None
+        self._pending_cursor = None
 
         if self.replay_loader_factory is not None:
             self.replay_epoch_idx += 1
@@ -213,6 +232,7 @@ class MicroBatchStream:
                 self._open_epoch()
             if self._pending is not None:
                 batch, self._pending = self._pending, None
+                self._pending_cursor = None
                 break
             nxt = next(self._it, None)
             if nxt is not None:
@@ -298,6 +318,7 @@ class MicroBatchStream:
         self.global_micro = n
         self._it = None                  # reopened lazily; skipped chunks are never read
         self._pending = None
+        self._pending_cursor = None
 
     def seek_step(self, step: int) -> None:
         """Reconstruct the position at optimizer `step`, generalized across stages.
@@ -332,6 +353,7 @@ class MicroBatchStream:
                 self.batches_into_epoch = micro - rolls * per_epoch if micro else 0
                 self._it = None
                 self._pending = None
+                self._pending_cursor = None
                 return
             epoch_idx += rolls + 1       # +1: `_advance_stage` bumps at the boundary
             remaining -= st.steps
@@ -368,6 +390,18 @@ class MicroBatchStream:
         rng = getattr(self._loaders.get(self.stage_idx), "rng", None)
         return rng.bit_generator.state if rng is not None else None
 
+    def _shard_cursor(self) -> Optional[dict]:
+        """The live shard loader's elastic cursor state, or None if not supported."""
+        if self._it is None:
+            return None
+        if self._pending is not None and self._pending_cursor is not None:
+            return _jsonable(copy.deepcopy(self._pending_cursor))
+        loader = self._loaders.get(self.stage_idx)
+        cursor_fn = getattr(loader, "cursor_state", None)
+        if not callable(cursor_fn):
+            return None
+        return _jsonable(cursor_fn())
+
     def state_dict(self) -> dict:
         d = {
             "version": STATE_VERSION,
@@ -382,6 +416,9 @@ class MicroBatchStream:
                                for s in self.curriculum.stages],
             "fingerprint": self.fingerprint(),
         }
+        shard_cursor = self._shard_cursor()
+        if shard_cursor is not None:
+            d["shard_cursor"] = shard_cursor
         if self.replay_loader_factory is not None or self.replay_micro > 0 or self.decay_micro > 0:
             replay_data = {
                 "replay_micro": self.replay_micro,
@@ -438,6 +475,24 @@ class MicroBatchStream:
         self.batches_into_epoch = int(state["batches_into_epoch"])
         self._it = None                  # reopened lazily at the restored position
         self._pending = None
+        self._pending_cursor = None
+
+        # Elastic shard-cursor validation & restoration (#534) when the active loader
+        # exposes `validate_cursor` / `seek_cursor` (e.g. `R2ShardStreamLoader`).
+        saved_cursor = state.get("shard_cursor")
+        opened_from_cursor = False
+        if saved_cursor is not None:
+            loader = self.loader()
+            validate_fn = getattr(loader, "validate_cursor", None)
+            if callable(validate_fn):
+                validate_fn(saved_cursor)
+            seek_fn = getattr(loader, "seek_cursor", None)
+            if callable(seek_fn):
+                self._it = iter(seek_fn(saved_cursor))
+                self._pending = next(self._it, None)
+                if self._pending is not None:
+                    self._pending_cursor = copy.deepcopy(saved_cursor)
+                opened_from_cursor = True
 
         # Tripwire: reopen the stage's epoch and check the shuffle RNG lands exactly
         # where it did at save time. Coarse (the rng only advances at epoch start), but
@@ -446,7 +501,8 @@ class MicroBatchStream:
         # only, never fed back into numpy, which is what lets `_jsonable` skip an inverse.
         saved_rng = state.get("rng_state")
         if saved_rng is not None:
-            self._open_epoch()           # constructs the loader, reseeds, shuffles
+            if not opened_from_cursor:
+                self._open_epoch()       # constructs the loader, reseeds, shuffles
             current = json.loads(json.dumps(_jsonable(self._rng_state())))
             if current != json.loads(json.dumps(saved_rng)):
                 raise ValueError(

@@ -412,3 +412,86 @@ def test_active_stage_accessors_track_the_boundary(tmp_path):
     assert (s.seq_len, s.batch_size, s.tokens_per_step) == (8, 4, 8 * 4 * 2)
     _take(s, 3 * 2)
     assert (s.seq_len, s.batch_size, s.tokens_per_step) == (16, 2, 16 * 2 * 2)
+
+
+# --- elastic shard cursor persistence (#534) --------------------------------
+def test_microbatch_stream_persists_and_validates_r2_shard_cursor(tmp_path):
+    """#534: MicroBatchStream records shard_cursor and fails fast on out-of-range/corpus mismatch."""
+    import json
+
+    from src.data.r2_shard_stream import R2ShardStreamLoader
+    from src.data.r2_sync import sha256_file
+
+    corpus_dir = tmp_path / "sharded"
+    corpus_dir.mkdir()
+    seq_len, batch_size = 8, 2
+    stride = seq_len + 1
+    shards = []
+    offset = 0
+    for i in range(4):
+        name = f"part-{i:05d}"
+        arr = np.arange(offset, offset + 6 * stride, dtype=np.uint16)
+        offset += 6 * stride
+        p = corpus_dir / f"{name}.bin"
+        arr.tofile(p)
+        shards.append(
+            {
+                "name": name,
+                "n_tokens": int(6 * stride),
+                "size_bytes": int(p.stat().st_size),
+                "sha256": sha256_file(p),
+            }
+        )
+    (corpus_dir / "manifest.json").write_text(
+        json.dumps({"dtype": "uint16", "n_tokens": offset, "shards": shards}),
+        encoding="utf-8",
+    )
+    uri = corpus_dir.as_uri()
+    c = LengthCurriculum.single(seq_len=seq_len, batch_size=batch_size, steps=12, grad_accum=1)
+
+    loaders_a: list[R2ShardStreamLoader] = []
+    loaders_b: list[R2ShardStreamLoader] = []
+    loaders_bad: list[R2ShardStreamLoader] = []
+
+    def _mk(cache_name: str, bucket: list):
+        def _f(sl: int, bs: int) -> R2ShardStreamLoader:
+            ldr = R2ShardStreamLoader(
+                uri, seq_len=sl, batch_size=bs, cache_dir=tmp_path / cache_name,
+                max_cache_shards=2, shuffle=True, seed=77,
+            )
+            bucket.append(ldr)
+            return ldr
+        return _f
+
+    try:
+        a = MicroBatchStream(c, _mk("cache_a", loaders_a), seed=77)
+        _take(a, 5)
+        saved = json.loads(json.dumps(a.state_dict()))
+        assert "shard_cursor" in saved
+        assert saved["shard_cursor"]["sample_offset"] == 10
+        assert 0 <= saved["shard_cursor"]["shard_idx"] < 4
+        assert "rng_state" in saved["shard_cursor"]
+
+        expected_tail = _take(a, 5)
+
+        b = MicroBatchStream(c, _mk("cache_b", loaders_b), seed=77)
+        b.load_state_dict(saved)
+        assert _take(b, 5) == expected_tail
+
+        # Out-of-range shard_idx fails fast
+        bad_shard_state = copy.deepcopy(saved)
+        bad_shard_state["shard_cursor"]["shard_idx"] = 42
+        bad_stream = MicroBatchStream(c, _mk("cache_bad1", loaders_bad), seed=77)
+        with pytest.raises(ValueError, match="shard_idx 42 is out of range"):
+            bad_stream.load_state_dict(bad_shard_state)
+
+        # Mismatched corpus_fingerprint fails fast
+        bad_fp_state = copy.deepcopy(saved)
+        bad_fp_state["shard_cursor"]["corpus_fingerprint"] = "deadbeef"
+        bad_stream2 = MicroBatchStream(c, _mk("cache_bad2", loaders_bad), seed=77)
+        with pytest.raises(ValueError, match="corpus_fingerprint mismatch"):
+            bad_stream2.load_state_dict(bad_fp_state)
+    finally:
+        for ldr in loaders_a + loaders_b + loaders_bad:
+            ldr.close()
+

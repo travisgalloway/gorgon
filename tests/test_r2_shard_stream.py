@@ -520,3 +520,357 @@ def test_epoch_unpins_prefetch_shard_when_executor_submit_fails(tmp_path: Path) 
             with pytest.raises(RuntimeError, match="executor shutdown"):
                 list(loader.epoch())
         assert loader._pinned_shards == set()
+
+
+def test_elastic_cursor_mid_epoch_spot_restart_is_bit_identical(tmp_path: Path) -> None:
+    """#534: Mid-epoch cursor_state() -> JSON -> fresh loader seek_cursor() yields bit-exact tail."""
+    corpus_dir = tmp_path / "elastic_corpus"
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=6, seq_len=8)
+    uri = corpus_dir.as_uri()
+
+    # Reference uninterrupted epoch
+    with R2ShardStreamLoader(
+        uri, seq_len=8, batch_size=2, cache_dir=tmp_path / "c_ref", max_cache_shards=2, shuffle=True, seed=31
+    ) as ref_loader:
+        ref_batches = [(inp.copy(), tgt.copy()) for inp, tgt in ref_loader.epoch(reseed=31)]
+
+    assert len(ref_batches) == 12
+
+    # Pod 1: iterate 5 batches, export JSON cursor, close
+    head_batches = []
+    with R2ShardStreamLoader(
+        uri, seq_len=8, batch_size=2, cache_dir=tmp_path / "c_pod1", max_cache_shards=2, shuffle=True, seed=31
+    ) as pod1:
+        it = iter(pod1.epoch(reseed=31))
+        for _ in range(5):
+            inp, tgt = next(it)
+            head_batches.append((inp.copy(), tgt.copy()))
+        cursor_json = json.dumps(pod1.cursor_state())
+        it.close()
+
+    cursor = json.loads(cursor_json)
+    assert cursor["version"] == 1
+    assert cursor["sample_offset"] == 10
+    assert 0 <= cursor["shard_idx"] < 4
+    assert isinstance(cursor["rng_state"], dict) and "bit_generator" in cursor["rng_state"]
+
+    # Pod 2: fresh loader with different initial seed and empty cache restores exact cursor
+    with R2ShardStreamLoader(
+        uri, seq_len=8, batch_size=2, cache_dir=tmp_path / "c_pod2", max_cache_shards=2, shuffle=True, seed=999
+    ) as pod2:
+        tail_batches = [(inp.copy(), tgt.copy()) for inp, tgt in pod2.seek_cursor(cursor)]
+
+    assert len(head_batches) + len(tail_batches) == len(ref_batches)
+    for (i1, t1), (i2, t2) in zip(ref_batches, head_batches + tail_batches):
+        assert np.array_equal(i1, i2)
+        assert np.array_equal(t1, t2)
+
+
+def test_elastic_cursor_unshuffled_skips_completed_shards_and_validates_errors(tmp_path: Path) -> None:
+    """#534: seek_cursor avoids re-downloading skipped shards and fails fast on invalid cursors."""
+    corpus_dir = tmp_path / "elastic_val_corpus"
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=4, seq_len=8)
+    uri = corpus_dir.as_uri()
+
+    with R2ShardStreamLoader(
+        uri, seq_len=8, batch_size=2, cache_dir=tmp_path / "c1", max_cache_shards=2, shuffle=False
+    ) as ldr1:
+        it = iter(ldr1.epoch())
+        for _ in range(4):  # consumes shards 0 and 1 (2 batches each)
+            next(it)
+        cursor = ldr1.cursor_state()
+        it.close()
+
+    assert cursor["shard_idx"] == 2
+    assert cursor["sample_offset"] == 8
+
+    pod2_cache = tmp_path / "c2"
+    with R2ShardStreamLoader(
+        uri, seq_len=8, batch_size=2, cache_dir=pod2_cache, max_cache_shards=4, shuffle=False
+    ) as ldr2:
+        tail = list(ldr2.seek_cursor(cursor))
+        assert len(tail) == 4
+        assert not (pod2_cache / "part-00000.bin").exists()
+        assert not (pod2_cache / "part-00001.bin").exists()
+
+        # Fail-fast validation cases
+        bad_shard = dict(cursor, shard_idx=99)
+        with pytest.raises(ValueError, match="shard_idx 99 is out of range"):
+            ldr2.validate_cursor(bad_shard)
+
+        bad_offset = dict(cursor, sample_offset=-1)
+        with pytest.raises(ValueError, match="sample_offset -1 is out of range"):
+            ldr2.validate_cursor(bad_offset)
+
+        bad_fp = dict(cursor, corpus_fingerprint="0" * 64)
+        with pytest.raises(ValueError, match="corpus_fingerprint mismatch"):
+            ldr2.validate_cursor(bad_fp)
+
+        bad_ver = dict(cursor, version=999)
+        with pytest.raises(ValueError, match="shard cursor version"):
+            ldr2.validate_cursor(bad_ver)
+
+        with pytest.raises(ValueError, match="cannot be combined"):
+            next(iter(ldr2.epoch(reseed=0, cursor=cursor)))
+
+
+def test_elastic_cursor_multi_point_restart_multi_rank_and_double_checkpoint(tmp_path: Path) -> None:
+    """#534: Multi-point restarts across mid-shard & shard-boundary offsets and 2 DP ranks are bit-exact."""
+    import copy
+
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    corpus_dir = tmp_path / "prop_corpus"
+    # 4 shards * 6 chunks = 24 chunks -> dp_size=2 => 12 chunks/rank => 6 batches/rank (batch_size=2)
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=6, seq_len=8)
+    uri = corpus_dir.as_uri()
+    curriculum = LengthCurriculum.single(seq_len=8, batch_size=2, steps=10, grad_accum=1)
+
+    # Precompute uninterrupted reference streams for rank 0 and rank 1 across 2 epochs (10 batches)
+    refs: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for rank in (0, 1):
+        created: list[R2ShardStreamLoader] = []
+        try:
+            def _mk_ref(sl: int, bs: int, r: int = rank) -> R2ShardStreamLoader:
+                ldr = R2ShardStreamLoader(
+                    uri, seq_len=sl, batch_size=bs, cache_dir=tmp_path / f"ref_r{r}",
+                    max_cache_shards=2, shuffle=True, seed=53, dp_rank=r, dp_size=2,
+                )
+                created.append(ldr)
+                return ldr
+
+            s_ref = MicroBatchStream(curriculum, _mk_ref, seed=53)
+            refs[rank] = [(x.copy(), y.copy()) for x, y in (next(s_ref) for _ in range(10))]
+        finally:
+            for ldr in created:
+                ldr.close()
+
+    @settings(max_examples=12, deadline=None)
+    @given(
+        rank=st.sampled_from([0, 1]),
+        cut1=st.integers(min_value=1, max_value=5),
+        cut2=st.integers(min_value=0, max_value=4),
+    )
+    def _check_multi_restart(rank: int, cut1: int, cut2: int) -> None:
+        # cut2 == 0 exercises immediate double-checkpoint right after load_state_dict()
+        run_id = uuid.uuid4().hex[:8]
+        created: list[R2ShardStreamLoader] = []
+        try:
+            def _mk(tag: str):
+                def _f(sl: int, bs: int) -> R2ShardStreamLoader:
+                    ldr = R2ShardStreamLoader(
+                        uri, seq_len=sl, batch_size=bs,
+                        cache_dir=tmp_path / f"p_{run_id}_{tag}",
+                        max_cache_shards=2, shuffle=True, seed=53, dp_rank=rank, dp_size=2,
+                    )
+                    created.append(ldr)
+                    return ldr
+                return _f
+
+            s1 = MicroBatchStream(curriculum, _mk("s1"), seed=53)
+            part1 = [(x.copy(), y.copy()) for x, y in (next(s1) for _ in range(cut1))]
+            st1 = json.loads(json.dumps(s1.state_dict()))
+
+            s2 = MicroBatchStream(curriculum, _mk("s2"), seed=53)
+            s2.load_state_dict(st1)
+            part2 = [(x.copy(), y.copy()) for x, y in (next(s2) for _ in range(cut2))]
+            st2 = json.loads(json.dumps(s2.state_dict()))
+
+            remaining = 10 - cut1 - cut2
+            s3 = MicroBatchStream(curriculum, _mk("s3"), seed=53)
+            s3.load_state_dict(st2)
+            part3 = [(x.copy(), y.copy()) for x, y in (next(s3) for _ in range(remaining))]
+
+            combined = part1 + part2 + part3
+            assert len(combined) == len(refs[rank])
+            for (rx, ry), (ax, ay) in zip(refs[rank], combined):
+                assert np.array_equal(rx, ax)
+                assert np.array_equal(ry, ay)
+        finally:
+            for ldr in created:
+                ldr.close()
+
+    _check_multi_restart()
+
+    # Also test tampered/incompatible cursors all raise ValueError cleanly (never TypeError)
+    with R2ShardStreamLoader(
+        uri, seq_len=8, batch_size=2, cache_dir=tmp_path / "tamper_cache",
+        max_cache_shards=2, shuffle=True, seed=53, dp_rank=0, dp_size=2,
+    ) as ldr:
+        it = iter(ldr.epoch(reseed=53))
+        next(it)
+        valid_cursor = ldr.cursor_state()
+        it.close()
+
+        tampered_cases = [
+            ("wrong world_size", {**valid_cursor, "dp_size": 4}),
+            ("wrong rank", {**valid_cursor, "dp_rank": 1}),
+            ("negative sample_offset", {**valid_cursor, "sample_offset": -3}),
+            ("sample_offset beyond rank_chunks", {**valid_cursor, "sample_offset": ldr.rank_chunks + 1}),
+            ("missing rng_state", {k: v for k, v in valid_cursor.items() if k != "rng_state"}),
+            ("corrupt rng_state", {**valid_cursor, "rng_state": {"bit_generator": "PCG64", "state": "corrupt"}}),
+            ("changed corpus_fingerprint", {**valid_cursor, "corpus_fingerprint": "f" * 64}),
+            ("wrong seq_len", {**valid_cursor, "seq_len": 16}),
+            ("none dp_size", {**valid_cursor, "dp_size": None}),
+            ("bool dp_rank", {**valid_cursor, "dp_rank": True}),
+        ]
+        for label, bad in tampered_cases:
+            with pytest.raises(ValueError):
+                ldr.validate_cursor(copy.deepcopy(bad))
+            with pytest.raises(ValueError):
+                next(iter(ldr.seek_cursor(copy.deepcopy(bad))))
+
+
+def test_shared_rank0_state_dict_resumes_multi_dp_bit_exact(tmp_path: Path) -> None:
+    """#534: Shared rank-0 dcp_meta data_state adapts cleanly for dp_rank > 0 with bit-exact parity."""
+    from scripts.train_dist import _adapt_shared_data_state_for_dp_rank
+
+    corpus_dir = tmp_path / "shared_dp_corpus"
+    # 4 shards * 6 chunks = 24 chunks -> dp_size=2 => 12 chunks/rank => 6 batches/rank
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=6, seq_len=8)
+    uri = corpus_dir.as_uri()
+    curriculum = LengthCurriculum.single(seq_len=8, batch_size=2, steps=10, grad_accum=1)
+
+    created: list[R2ShardStreamLoader] = []
+
+    def _mk(tag: str, dp_rank: int):
+        def _f(sl: int, bs: int) -> R2ShardStreamLoader:
+            ldr = R2ShardStreamLoader(
+                uri,
+                seq_len=sl,
+                batch_size=bs,
+                cache_dir=tmp_path / f"cache_{tag}_r{dp_rank}",
+                max_cache_shards=2,
+                shuffle=True,
+                seed=61,
+                dp_rank=dp_rank,
+                dp_size=2,
+            )
+            created.append(ldr)
+            return ldr
+
+        return _f
+
+    try:
+        # Uninterrupted reference streams across 2 epochs (10 batches per rank)
+        ref0 = MicroBatchStream(curriculum, _mk("ref", 0), seed=61)
+        ref1 = MicroBatchStream(curriculum, _mk("ref", 1), seed=61)
+        expected0 = [(x.copy(), y.copy()) for x, y in (next(ref0) for _ in range(10))]
+        expected1 = [(x.copy(), y.copy()) for x, y in (next(ref1) for _ in range(10))]
+
+        # Pod 1: both ranks consume 4 batches; only rank 0 persists shared data_state
+        p1_r0 = MicroBatchStream(curriculum, _mk("p1", 0), seed=61)
+        p1_r1 = MicroBatchStream(curriculum, _mk("p1", 1), seed=61)
+        head0 = [(x.copy(), y.copy()) for x, y in (next(p1_r0) for _ in range(4))]
+        head1 = [(x.copy(), y.copy()) for x, y in (next(p1_r1) for _ in range(4))]
+        shared_rank0_state = json.loads(json.dumps(p1_r0.state_dict()))
+        assert shared_rank0_state["shard_cursor"]["dp_rank"] == 0
+
+        # Direct validate_cursor on dp_rank=1 MUST still reject raw rank-0 cursor
+        direct_r1_loader = _mk("direct_val", 1)(8, 2)
+        with pytest.raises(ValueError, match="dp_rank mismatch"):
+            direct_r1_loader.validate_cursor(shared_rank0_state["shard_cursor"])
+
+        # Pod 2: both ranks restore from the single shared rank-0 state_dict via train_dist helper
+        p2_r0_factory = _mk("p2", 0)
+        p2_r1_factory = _mk("p2", 1)
+        p2_r0_loader = p2_r0_factory(8, 2)
+        p2_r1_loader = p2_r1_factory(8, 2)
+
+        state_for_r0 = _adapt_shared_data_state_for_dp_rank(
+            shared_rank0_state,
+            dp_rank=0,
+            dp_size=2,
+            train_loader=p2_r0_loader,
+            curriculum=curriculum,
+            loader_factory=p2_r0_factory,
+        )
+        state_for_r1 = _adapt_shared_data_state_for_dp_rank(
+            shared_rank0_state,
+            dp_rank=1,
+            dp_size=2,
+            train_loader=p2_r1_loader,
+            curriculum=curriculum,
+            loader_factory=p2_r1_factory,
+        )
+        assert state_for_r1 is not None
+        assert state_for_r1["shard_cursor"]["dp_rank"] == 1
+        assert state_for_r1["shard_cursor"]["sample_offset"] == shared_rank0_state["shard_cursor"]["sample_offset"]
+        assert state_for_r1["shard_cursor"]["corpus_fingerprint"] == shared_rank0_state["shard_cursor"]["corpus_fingerprint"]
+
+        p2_r0 = MicroBatchStream(curriculum, lambda _sl, _bs: p2_r0_loader, seed=61)
+        p2_r1 = MicroBatchStream(curriculum, lambda _sl, _bs: p2_r1_loader, seed=61)
+        p2_r0.load_state_dict(state_for_r0)
+        p2_r1.load_state_dict(state_for_r1)
+
+        tail0 = [(x.copy(), y.copy()) for x, y in (next(p2_r0) for _ in range(6))]
+        tail1 = [(x.copy(), y.copy()) for x, y in (next(p2_r1) for _ in range(6))]
+
+        for (rx, ry), (ax, ay) in zip(expected0, head0 + tail0):
+            assert np.array_equal(rx, ax)
+            assert np.array_equal(ry, ay)
+        for (rx, ry), (ax, ay) in zip(expected1, head1 + tail1):
+            assert np.array_equal(rx, ax)
+            assert np.array_equal(ry, ay)
+    finally:
+        for ldr in created:
+            ldr.close()
+
+
+def test_legacy_v1_state_without_shard_cursor_immediate_resave_skips_zero_batches(tmp_path: Path) -> None:
+    """#534: Legacy v1 resume (no shard_cursor) followed immediately by state_dict() must not skip 1 batch."""
+    corpus_dir = tmp_path / "legacy_v1_corpus"
+    # 4 shards * 4 chunks = 16 chunks; batch_size=2 => 2 batches/shard, 8 batches/epoch
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=4, seq_len=8)
+    uri = corpus_dir.as_uri()
+    curriculum = LengthCurriculum.single(seq_len=8, batch_size=2, steps=8, grad_accum=1)
+
+    created: list[R2ShardStreamLoader] = []
+
+    def _mk(tag: str):
+        def _f(sl: int, bs: int) -> R2ShardStreamLoader:
+            ldr = R2ShardStreamLoader(
+                uri,
+                seq_len=sl,
+                batch_size=bs,
+                cache_dir=tmp_path / f"legacy_{tag}",
+                max_cache_shards=2,
+                shuffle=False,
+                seed=19,
+            )
+            created.append(ldr)
+            return ldr
+
+        return _f
+
+    try:
+        # Consume 1 batch (mid-shard 0 -> next batch crosses shard 0 -> shard 1 boundary!)
+        s1 = MicroBatchStream(curriculum, _mk("s1"), seed=19)
+        _ = next(s1)
+        legacy_state = json.loads(json.dumps(s1.state_dict()))
+        legacy_state.pop("shard_cursor", None)  # Simulate pre-cursor STATE_VERSION = 1 bundle
+        expected_tail = [(x.copy(), y.copy()) for x, y in (next(s1) for _ in range(5))]
+
+        # Resume from legacy v1 state, then IMMEDIATELY save state_dict() before consuming _pending
+        s2 = MicroBatchStream(curriculum, _mk("s2"), seed=19)
+        s2.load_state_dict(legacy_state)
+        resaved_state = json.loads(json.dumps(s2.state_dict()))
+        assert resaved_state["shard_cursor"]["sample_offset"] == 2
+        assert resaved_state["shard_cursor"]["shard_idx"] == 0
+
+        # Resume from resaved_state and verify zero batches were skipped
+        s3 = MicroBatchStream(curriculum, _mk("s3"), seed=19)
+        s3.load_state_dict(resaved_state)
+        actual_tail = [(x.copy(), y.copy()) for x, y in (next(s3) for _ in range(5))]
+
+        assert len(actual_tail) == len(expected_tail)
+        for (rx, ry), (ax, ay) in zip(expected_tail, actual_tail):
+            assert np.array_equal(rx, ax)
+            assert np.array_equal(ry, ay)
+    finally:
+        for ldr in created:
+            ldr.close()
+
+
+

@@ -47,6 +47,9 @@ pip install -e ".[dev,data,cuda-fast,cuda-fla]"   # + flash-linear-attention (FL
 
 # Optional, for the Tier-2 benchmark harness:
 pip install -e ".[eval]"             # pulls lm-eval (and transitively torch)
+
+# Optional, for local-first Trackio experiment tracking (#534; no torch/mlx):
+pip install -e ".[logging]"
 ```
 
 Tokenizers auto-download from the HF Hub on first use (cached under `~/.cache/huggingface`,
@@ -647,6 +650,41 @@ heartbeat watching (`scripts/cloud_pod.py watch --heartbeat-uri`), and eval weig
 for final 20% cosine WSD decay planning (`decay-plan`), completion verification
 (`verify-completion`), portable/Swift MLX conformance, `dcp_meta.json` provenance, and
 manifest-last R2 baseline publication (`consolidate_checkpoint.py`).
+
+### 3e. Local-first experiment tracking with Trackio (`--tracker trackio`, #534)
+
+Both `scripts/train.py` and `scripts/train_dist.py` default to `--tracker jsonl` (writing
+`<out>/metrics.jsonl`) and accept `--tracker trackio` to layer rank-0 local SQLite/Parquet
+tracking (`src/train/logging.py::TrackioLogger`) alongside `metrics.jsonl` via `CompositeLogger`
+(keeping `scripts/mvp_pretrain.py monitor` and `verify-completion` fully compatible):
+
+```bash
+# Optional extra (never pulls torch/mlx above the hardware seam):
+pip install -e ".[logging]"
+
+# Single-host or distributed training with local-first Trackio tracking:
+.venv/bin/python scripts/train.py \
+    --config config/poc.yaml --data data/split --out runs/poc \
+    --tracker trackio --trackio-project gorgon-poc \
+    --trackio-run-name poc-1 --trackio-db runs/poc/trackio_metrics.sqlite
+```
+
+- **CLI flags (`scripts/train.py` & `scripts/train_dist.py`):**
+  - `--tracker {jsonl,trackio}` (default `jsonl`)
+  - `--trackio-project <name>` (default `gorgon`)
+  - `--trackio-run-name <name>` (default: `--out` directory name)
+  - `--trackio-db <path>` (default: `<out>/trackio_metrics.sqlite`; WAL mode, rank-0 only)
+- **RFC 8259 & resume safety:** non-finite floats (`NaN`/`Inf`) and NumPy scalars are normalized to
+  strict JSON (`null`/Python primitives) across `metrics.jsonl`, SQLite, Parquet, and lazy `trackio`
+  forwarding. Resuming (`start_step > 0`) opens both `metrics.jsonl` and the SQLite DB in append
+  mode without truncating prior steps.
+- **Preemption-safe `metrics_snapshot/`:** on every checkpoint (and before R2 sync in
+  `scripts/train_dist.py`), rank 0 freezes `<resume_root>/metrics_snapshot/metrics_snapshot.sqlite`
+  via SQLite's online backup API (`sqlite3.Connection.backup()`) + atomic `.tmp-*` swap, exports
+  `metrics_snapshot.parquet` (or `metrics_snapshot.jsonl` when `pyarrow` is absent) +
+  `metrics_snapshot_meta.json`, and cleans up stale alternate snapshot artifacts. For distributed
+  R2 checkpoint sync and optional SkyPilot spot failover, see
+  [`infrastructure.md`](infrastructure.md#local-first-trackio-experiment-tracking-and-skypilot-managed-jobs-spot-failover-534).
 
 ---
 
