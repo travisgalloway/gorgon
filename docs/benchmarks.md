@@ -262,6 +262,18 @@ Training throughput targets and cloud execution modeling for the scale MoE miles
 | MHM-P5 (#223) | `config/code-large-a.yaml` | 3.88B / 710M | 4x NVIDIA A100-SXM4 (80GB) | ~900,000 tok/s | **RunPod cloud profile** (`scripts/run_large_moe.py --cloud-spec`), FSDP2 + EP=4 cluster |
 | MHM-P5 (#223) | `config/code-large-a.yaml` | 3.88B / 710M | 4x NVIDIA H100-SXM5 (80GB) | ~2,000,000 tok/s | **RunPod cloud profile** (`scripts/run_large_moe.py --cloud-spec`), Hopper NVLink cluster |
 
+## Python / MLX Fused GDN-2 Metal Kernel & `SwitchGLU` MoE Decode (#535)
+
+Measured batch-1 decode (`16` warmup steps + `64` timed `model.step` + `mx.eval` steps, `fp32`) comparing `GORGON_DISABLE_MLX_FAST_KERNELS=1` (baseline OFF: unfused `_moe_gather` with `np.bincount` host sync + 4-pass pure-MLX GDN-2 recurrence) vs. `GORGON_DISABLE_MLX_FAST_KERNELS=0` (fast kernels ON: zero-host-sync `mx.gather_mm` `SwitchGLU` + fused `fused_conv_step` / `fused_gdn2_recurrence` Metal kernels):
+
+| Config | Params | Fast Kernels OFF (tok/s · ms/tok · peak MiB) | Fast Kernels ON (tok/s · ms/tok · peak MiB) | Speedup | Machine & Provenance |
+|---|---|---|---|---|---|
+| `config/code-small-moe.yaml` (`fp32`) | 685.15M | 37.54 tok/s · 26.64 ms · 2629.4 MiB | **54.29 tok/s** · 18.42 ms · 2722.0 MiB | **1.45x (+44.6%)** | **developer Apple Silicon** (`MacBookPro18,3`, Apple M1 Pro, 32 GB, macOS 27.2.1, Python 3.12.13, MLX 0.32.5) |
+| `config/ablation-v2-paired-gdn2.yaml` (`fp32`) | 9.45M | 112.19 tok/s · 8.91 ms · 37.0 MiB | **130.44 tok/s** · 7.67 ms · 39.4 MiB | **1.16x (+16.3%)** | **developer Apple Silicon** (same host; 0.67x of `paired-mamba2` ON vs. 0.50x prior to #535) |
+| `config/ablation-v2-paired-mamba2.yaml` (`fp32`) | 9.12M | 154.80 tok/s · 6.46 ms · 37.7 MiB | **193.86 tok/s** · 5.16 ms · 38.3 MiB | **1.25x (+25.2%)** | **developer Apple Silicon** (same host) |
+
+*Memory profile & quantized fallback*: When expert weights match compute dtype (`fp32`), `SwitchGLU` stacks each layer's experts once on first inference, rebinds `e.{gate,up,down}.weight` to zero-copy slices `W[i]`, and passes transposed views `W.swapaxes(-1, -2)` to `mx.gather_mm` — adding only ~93 MiB transient packing peak (and ~0.4 MiB steady-state active memory) on `code-small-moe` instead of duplicating the ~1.72 GiB expert weights (**-1.63 GiB** peak vs. naive copy). Under mixed precision (`bf16`/`fp16`), `fp32` master weights remain untouched and only the cast `SwitchGLU` cache is allocated for inference. Quantized MoE experts (`nn.QuantizedLinear`) automatically fall back to the standard quantized gather path.
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row

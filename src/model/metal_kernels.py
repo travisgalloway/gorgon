@@ -1,15 +1,17 @@
-"""Fused Metal kernels for Mamba-2 / SSD selective SSM on Apple Silicon (Issue #171).
+"""Fused Metal kernels for Mamba-2 / GDN-2 / MoE on Apple Silicon (Issues #171, #535).
 
-Implements custom Metal kernels via `mx.fast.metal_kernel`:
+Implements custom Metal kernels via `mx.fast.metal_kernel` and MLX fast-path guards:
   1. `fused_chunk_state`: intra-chunk state scan computing each chunk's final SSM state.
   2. `fused_chunk_out`: intra-chunk output scan computing Y from entering state and inputs.
   3. `fused_chunked_ssd_scan`: replaces the generic einsum chain (_segsum -> Lmask ->
      intra/inter-chunk einsums) with the 2-kernel fused chunked SSD scan.
   4. `fused_conv_step`: fused causal depthwise conv + SiLU + window update for decode.
   5. `fused_ssm_recurrence`: fused one-step SSM recurrence state update and output.
+  6. `fused_gdn2_recurrence`: fused one-step decoupled erase/write GDN-2 recurrence.
+  7. `is_switch_glu_available`: availability check for zero-host-sync `mx.gather_mm` MoE.
 
-All kernels operate at fp32 precision and agree with `SelectiveSSM.parallel` /
-`SelectiveSSM.recurrence` at ~1e-4 rel (well within the conformance seam).
+All kernels operate at fp32 precision and agree with generic pure-MLX and CUDA
+implementations at ~1e-4 rel (well within the conformance seam).
 """
 
 from __future__ import annotations
@@ -25,20 +27,41 @@ from .interface import Array, State
 # Availability & Caching
 # --------------------------------------------------------------------------- #
 
-_METAL_FAST_DISABLED = os.environ.get("GORGON_DISABLE_METAL_FAST", "0") in ("1", "true", "True")
+_METAL_FAST_DISABLED = False
 
 _CHUNK_STATE_KERNEL = None
 _CHUNK_OUT_KERNEL = None
 _CONV_STEP_KERNEL = None
 _SSM_REC_KERNEL = None
+_GDN2_REC_KERNEL = None
+
+
+def _fast_kernels_disabled() -> bool:
+    """True when fast kernels are disabled via module flag or environment kill-switches."""
+    if _METAL_FAST_DISABLED:
+        return True
+    for var in ("GORGON_DISABLE_METAL_FAST", "GORGON_DISABLE_MLX_FAST_KERNELS"):
+        if os.environ.get(var, "0") in ("1", "true", "True"):
+            return True
+    return False
 
 
 def is_metal_fast_available() -> bool:
     """True if running on Apple Silicon GPU with mx.fast.metal_kernel support."""
-    if _METAL_FAST_DISABLED:
+    if _fast_kernels_disabled():
         return False
     try:
         return mx.default_device() == mx.gpu and hasattr(mx.fast, "metal_kernel")
+    except Exception:
+        return False
+
+
+def is_switch_glu_available() -> bool:
+    """True if MLX fast kernels are enabled and `mx.gather_mm` is available."""
+    if _fast_kernels_disabled():
+        return False
+    try:
+        return hasattr(mx, "gather_mm")
     except Exception:
         return False
 
@@ -181,6 +204,40 @@ _SRC_SSM_REC = """
     y_out[idx] = y_acc + x_val * d_val;
 """
 
+_SRC_GDN2_REC = """
+    uint idx = thread_position_in_grid.x;
+    uint total = B_val * H_val * D_val;
+    if (idx >= total) return;
+
+    uint j = idx % D_val;
+    uint bh = idx / D_val;
+
+    uint s_base = bh * (D_val * D_val);
+    uint v_base = bh * D_val;
+
+    float a_val = alpha[bh];
+    float b_val = b_gate[bh];
+    float w_val = w_gate[bh];
+
+    float s_col[256];
+    float sk = 0.0f;
+    for (uint i = 0; i < D_val; ++i) {
+        float s_hat = a_val * S_state[s_base + i * D_val + j];
+        s_col[i] = s_hat;
+        sk += s_hat * k[v_base + i];
+    }
+
+    float u_j = w_val * v_bar[v_base + j] - b_val * sk;
+
+    float y_acc = 0.0f;
+    for (uint i = 0; i < D_val; ++i) {
+        float s_new = s_col[i] + k[v_base + i] * u_j;
+        S_new[s_base + i * D_val + j] = s_new;
+        y_acc += s_new * q[v_base + i];
+    }
+    y_out[v_base + j] = y_acc;
+"""
+
 
 # --------------------------------------------------------------------------- #
 # Kernel Getters (Lazy Compiled)
@@ -235,6 +292,21 @@ def get_ssm_recurrence_kernel():
             source=_SRC_SSM_REC,
         )
     return _SSM_REC_KERNEL
+
+
+def get_gdn2_recurrence_kernel():
+    global _GDN2_REC_KERNEL
+    if _GDN2_REC_KERNEL is None:
+        _GDN2_REC_KERNEL = mx.fast.metal_kernel(
+            name="fused_gdn2_rec",
+            input_names=[
+                "S_state", "q", "k", "v_bar", "alpha", "b_gate", "w_gate",
+                "B_val", "H_val", "D_val",
+            ],
+            output_names=["y_out", "S_new"],
+            source=_SRC_GDN2_REC,
+        )
+    return _GDN2_REC_KERNEL
 
 
 # --------------------------------------------------------------------------- #
@@ -399,3 +471,54 @@ def fused_ssm_recurrence(
     )
     y = y_out if cd == mx.float32 else y_out.astype(cd)
     return y.reshape(B, -1), new_st
+
+
+def fused_gdn2_recurrence(
+    S_state: Array,
+    q: Array,
+    k: Array,
+    v_bar: Array,
+    alpha: Array,
+    b_gate: Array,
+    w_gate: Array,
+    B: int,
+    H: int,
+    D: int,
+) -> Tuple[Array, Array]:
+    """Fused one-step decoupled erase/write GDN-2 recurrence in fp32.
+
+    Computes in a single pass per (b, h, j):
+      S_hat = alpha * S_state
+      Sk    = S_hat^T @ k
+      u     = w_gate * v_bar - b_gate * Sk
+      S_new = S_hat + k @ u^T
+      y     = S_new^T @ q
+    """
+    if D > 256:
+        raise ValueError(f"fused_gdn2_recurrence supports head_dim <= 256, got D={D}")
+
+    kernel = get_gdn2_recurrence_kernel()
+    B_arr = mx.array(B, dtype=mx.uint32)
+    H_arr = mx.array(H, dtype=mx.uint32)
+    D_arr = mx.array(D, dtype=mx.uint32)
+
+    total_threads = B * H * D
+    tg = max(1, min(256, total_threads))
+
+    s_f32 = S_state if S_state.dtype == mx.float32 else S_state.astype(mx.float32)
+    q_f32 = q if q.dtype == mx.float32 else q.astype(mx.float32)
+    k_f32 = k if k.dtype == mx.float32 else k.astype(mx.float32)
+    v_f32 = v_bar if v_bar.dtype == mx.float32 else v_bar.astype(mx.float32)
+    a_f32 = alpha if alpha.dtype == mx.float32 else alpha.astype(mx.float32)
+    b_f32 = b_gate if b_gate.dtype == mx.float32 else b_gate.astype(mx.float32)
+    w_f32 = w_gate if w_gate.dtype == mx.float32 else w_gate.astype(mx.float32)
+
+    y_out, S_new = kernel(
+        inputs=[s_f32, q_f32, k_f32, v_f32, a_f32, b_f32, w_f32, B_arr, H_arr, D_arr],
+        template=[("T", mx.float32)],
+        grid=(total_threads, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(B, H, D), (B, H, D, D)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return y_out, S_new

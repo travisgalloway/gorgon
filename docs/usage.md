@@ -819,6 +819,32 @@ still exactly what the last committed turn left behind and the next turn continu
 > and chat replies are *template-shaped but not reliably correct*. The POC goal is the learning
 > curve, not answer quality.
 
+### Apple Silicon MLX fast-kernel decode (`#535`)
+
+On Apple Silicon (`MLXMambaModel`), custom MLX/Metal decode acceleration is **enabled by default**
+with no extra flags:
+
+- **Fused Metal decode kernels** (`src/model/metal_kernels.py`): `fused_conv_step`,
+  `fused_ssm_recurrence` (Mamba-2), and `fused_gdn2_recurrence` (Option C GDN-2, with automatic
+  fallback when `head_dim > 256`).
+- **Zero-copy `SwitchGLU` MoE inference** (`src/model/mlx_backend.py`): uses zero-host-sync
+  `mx.gather_mm` with zero-copy expert-weight view packing (`W[i]` / `W.swapaxes(-1, -2)`) for
+  unquantized dense-linear MoE experts; quantized experts (`nn.QuantizedLinear`) automatically fall
+  back to the standard quantized gather path.
+
+To disable all custom MLX/Metal fast kernels dynamically at runtime for apples-to-apples A/B
+benchmarking or debugging (maintaining fp32 `~1e-4` parity), set
+`GORGON_DISABLE_MLX_FAST_KERNELS=1` (or the legacy alias `GORGON_DISABLE_METAL_FAST=1`):
+
+```bash
+# Baseline decode without custom MLX/Metal fast kernels:
+GORGON_DISABLE_MLX_FAST_KERNELS=1 .venv/bin/python scripts/bench_train_step.py \
+    --config config/code-small-moe.yaml --mode decode
+```
+
+See [`benchmarks.md`](benchmarks.md#python--mlx-fused-gdn-2-metal-kernel--switchglu-moe-decode-535)
+for measured M1 Pro decode speedups and peak memory profiles.
+
 ### Stateful HTTP/SSE Model Server (`python -m src.serve.server`)
 
 For programmatic clients and the cross-platform Rust harness (`gorgon-client`), [`src/serve/server.py`](../src/serve/server.py) exposes persistent SSM + hybrid KV sessions, streaming delta decode over SSE (with zero live LSP logit masking), and $O(1)$ turn-boundary `snapshot`/`rewind` over localhost TCP or a POSIX Unix domain socket:

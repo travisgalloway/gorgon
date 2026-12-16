@@ -14,12 +14,23 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 
 from src.conformance.grad_parity import compare_param_grads
-from src.model.blocks import load_config
-from src.model.mlx_backend import MLXMambaModel, SelectiveSSM, MambaBlock, _silu, _cast, _DTYPES
+from src.model.blocks import MambaConfig, load_config
+from src.model.mlx_backend import (
+    GDN2Block,
+    MLXMambaModel,
+    MoEBlock,
+    SelectiveSSM,
+    MambaBlock,
+    _silu,
+    _cast,
+    _DTYPES,
+)
 from src.model.metal_kernels import (
     is_metal_fast_available,
+    is_switch_glu_available,
     fused_conv_step,
     fused_ssm_recurrence,
+    fused_gdn2_recurrence,
     fused_chunked_ssd_scan,
 )
 
@@ -35,16 +46,40 @@ def _np(a):
 
 
 def test_metal_fast_availability_and_toggle(monkeypatch):
-    assert is_metal_fast_available() is True
-    monkeypatch.setenv("GORGON_DISABLE_METAL_FAST", "1")
+    import importlib
     from src.model import metal_kernels
-    # Re-read disabled flag
+
+    assert is_metal_fast_available() is True
+    assert is_switch_glu_available() is True
+
+    # Dynamic env kill-switches disable both Metal fast kernels and SwitchGLU,
+    # and unsetting them re-enables fast kernels cleanly (even if set at import time).
+    monkeypatch.setenv("GORGON_DISABLE_METAL_FAST", "1")
+    importlib.reload(metal_kernels)
+    assert metal_kernels._METAL_FAST_DISABLED is False
+    assert metal_kernels.is_metal_fast_available() is False
+    assert metal_kernels.is_switch_glu_available() is False
+    monkeypatch.delenv("GORGON_DISABLE_METAL_FAST")
+    assert metal_kernels.is_metal_fast_available() is True
+    assert metal_kernels.is_switch_glu_available() is True
+
+    monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+    assert metal_kernels.is_metal_fast_available() is False
+    assert metal_kernels.is_switch_glu_available() is False
+    monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+    assert metal_kernels.is_metal_fast_available() is True
+    assert metal_kernels.is_switch_glu_available() is True
+
+    # Module-level flag compatibility preserved.
     old_disabled = metal_kernels._METAL_FAST_DISABLED
     try:
         metal_kernels._METAL_FAST_DISABLED = True
         assert metal_kernels.is_metal_fast_available() is False
+        assert metal_kernels.is_switch_glu_available() is False
     finally:
         metal_kernels._METAL_FAST_DISABLED = old_disabled
+    assert metal_kernels.is_metal_fast_available() is True
+    assert metal_kernels.is_switch_glu_available() is True
 
 
 @pytest.mark.parametrize("L", [16, 32, 64, 128, 256, 512])
@@ -305,5 +340,551 @@ def test_selective_ssm_parallel_backward_matches_cuda(tmp_path):
         context="SelectiveSSM.parallel/mlx-vs-cuda",
     )
     assert res["ok"] and res["n_nonzero"] > 0
+
+
+# --------------------------------------------------------------------------- #
+# #535: Fused GDN-2 Metal Decode Kernel & SwitchGLU (mx.gather_mm) Tests
+# --------------------------------------------------------------------------- #
+
+def _make_gdn2_block_cfg(
+    *,
+    d_model: int = 32,
+    gdn_n_heads: int = 4,
+    gdn_head_dim: int = 8,
+    gdn_use_rope_phase: bool = True,
+    gdn_use_trapezoidal: bool = True,
+    gdn_conv_width: int = 4,
+) -> MambaConfig:
+    cfg = MambaConfig(
+        d_model=d_model,
+        n_layers=2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=8,
+        vocab_size=64,
+        seq_len=64,
+        precision="fp32",
+        chunk_size=8,
+        recurrent_mixer="gdn2",
+        gdn_n_heads=gdn_n_heads,
+        gdn_head_dim=gdn_head_dim,
+        gdn_use_rope_phase=gdn_use_rope_phase,
+        gdn_use_trapezoidal=gdn_use_trapezoidal,
+        gdn_conv_width=gdn_conv_width,
+    )
+    cfg.validate()
+    return cfg
+
+
+def test_fused_gdn2_recurrence_matches_reference_fp32():
+    """Direct kernel parity for decoupled erase/write GDN-2 recurrence."""
+    mx.random.seed(12)
+    B, H, D = 2, 4, 32
+    S_state = mx.random.normal((B, H, D, D)) * 0.1
+    q = mx.random.normal((B, H, D)) * 0.2
+    k = mx.random.normal((B, H, D)) * 0.2
+    v_bar = mx.random.normal((B, H, D)) * 0.2
+    alpha = mx.sigmoid(mx.random.normal((B, H)))
+    b_gate = 2.0 * mx.sigmoid(mx.random.normal((B, H)))
+    w_gate = 2.0 * mx.sigmoid(mx.random.normal((B, H)))
+
+    y_fused, S_fused = fused_gdn2_recurrence(S_state, q, k, v_bar, alpha, b_gate, w_gate, B, H, D)
+
+    S_hat = alpha[..., None, None] * S_state
+    Sk = mx.sum(S_hat * k[..., :, None], axis=-2)
+    u = w_gate[..., None] * v_bar - b_gate[..., None] * Sk
+    S_ref = S_hat + k[..., :, None] * u[..., None, :]
+    y_ref = mx.sum(S_ref * q[..., :, None], axis=-2)
+
+    assert np.allclose(_np(y_fused), _np(y_ref), rtol=1e-4, atol=1e-5)
+    assert np.allclose(_np(S_fused), _np(S_ref), rtol=1e-4, atol=1e-5)
+
+    with pytest.raises(ValueError, match="head_dim <= 256"):
+        fused_gdn2_recurrence(S_state, q, k, v_bar, alpha, b_gate, w_gate, B, H, 260)
+
+
+@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize("use_trap", [True, False])
+@pytest.mark.parametrize("conv_width", [1, 4])
+def test_gdn2_block_step_fused_vs_generic_parity(use_rope, use_trap, conv_width):
+    """GDN2Block.step fused Metal path matches pure-MLX across RoPE, trapezoidal, conv_width, and reset_mask."""
+    mx.random.seed(42)
+    cfg = _make_gdn2_block_cfg(
+        gdn_use_rope_phase=use_rope,
+        gdn_use_trapezoidal=use_trap,
+        gdn_conv_width=conv_width,
+    )
+    block = GDN2Block(cfg)
+    B, H, D = 2, cfg.gdn_n_heads_resolved, cfg.gdn_head_dim
+    x = mx.random.normal((B, cfg.d_model)) * 0.2
+    conv_st = mx.random.normal((B, conv_width - 1, 3 * cfg.gdn_d_inner)) * 0.1
+    S_st = mx.random.normal((B, H, D, D)) * 0.1
+    prev_v = mx.random.normal((B, H, D)) * 0.1 if use_trap else mx.zeros((B, 0))
+    pos = mx.array([5, 11], dtype=mx.int32)
+    st = (conv_st, S_st, prev_v, pos)
+
+    for reset_mask in (None, np.array([True, False])):
+        out_f, st_f = block.step(x, st, reset_mask=reset_mask, fused=True)
+        out_g, st_g = block.step(x, st, reset_mask=reset_mask, fused=False)
+        assert np.allclose(_np(out_f), _np(out_g), rtol=1e-4, atol=1e-5)
+        for a, b_arr in zip(st_f, st_g):
+            assert np.allclose(_np(a), _np(b_arr), rtol=1e-4, atol=1e-5)
+
+
+def test_gdn2_block_step_head_dim_gt_256_falls_back_cleanly():
+    """GDN2Block.step falls back to pure MLX without error when gdn_head_dim > 256."""
+    mx.random.seed(5)
+    cfg = _make_gdn2_block_cfg(
+        d_model=16,
+        gdn_n_heads=1,
+        gdn_head_dim=260,
+        gdn_use_rope_phase=False,
+        gdn_use_trapezoidal=False,
+        gdn_conv_width=2,
+    )
+    block = GDN2Block(cfg)
+    B = 1
+    x = mx.random.normal((B, cfg.d_model)) * 0.1
+    st = (
+        mx.zeros((B, 1, 3 * cfg.gdn_d_inner)),
+        mx.zeros((B, 1, 260, 260)),
+        mx.zeros((B, 0)),
+        mx.zeros((B,), dtype=mx.int32),
+    )
+    out_auto, st_auto = block.step(x, st)
+    out_gen, st_gen = block.step(x, st, fused=False)
+    assert np.allclose(_np(out_auto), _np(out_gen), rtol=1e-5, atol=1e-6)
+    assert np.allclose(_np(st_auto[1]), _np(st_gen[1]), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("block_mode", ["sequential", "paired"])
+def test_switch_glu_moe_inference_parity_and_param_preservation(block_mode, monkeypatch):
+    """SwitchGLU (mx.gather_mm) matches unfused gather and dense MoE in fp32 for both
+    small decode batches (N*k < 64) and large prefill batches (N*k >= 64), with shared
+    experts and active route bias, while preserving portable parameter counts."""
+    mx.random.seed(7)
+    cfg_kwargs = dict(
+        d_model=32,
+        n_layers=4 if block_mode == "sequential" else 2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=8,
+        vocab_size=64,
+        seq_len=64,
+        precision="fp32",
+        chunk_size=8,
+        n_experts=6,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=24,
+        moe_impl="gather",
+        block_mode=block_mode,
+        recurrent_mixer="gdn2" if block_mode == "paired" else "mamba2",
+        gdn_n_heads=4,
+        gdn_head_dim=8,
+    )
+    if block_mode == "sequential":
+        cfg_kwargs["moe_every"] = 2
+    cfg = MambaConfig(**cfg_kwargs)
+    cfg.validate()
+    model = MLXMambaModel(cfg)
+
+    # Activate Loss-Free-Balancing route bias to verify biased routing + unbiased gate.
+    biases = [[0.1 * (e - 2.5) for e in range(cfg.n_experts)] for _ in model.moe_blocks()]
+    model.set_moe_biases(biases)
+
+    rng = np.random.default_rng(13)
+    # B=2, L=24 -> N*k = 48*2 = 96 >= 64 (exercises sorted gather_mm path in prefill)
+    # step() uses B=2, N*k = 4 < 64 (exercises direct unsorted gather_mm path in decode)
+    prompt = rng.integers(0, cfg.vocab_size, size=(2, 24), dtype=np.int32)
+    next_tok = rng.integers(0, cfg.vocab_size, size=(2,), dtype=np.int32)
+
+    assert is_switch_glu_available() is True
+    logits_pre_sw, st_sw = model.prefill(prompt)
+    logits_step_sw, _ = model.step(next_tok, st_sw)
+
+    # Verify _switch_* caches were populated and are EXCLUDED from parameters / portable state dict.
+    from mlx.utils import tree_flatten
+    for blk in model.moe_blocks():
+        assert blk._switch_gate_w is not None
+    param_keys = {k for k, _ in tree_flatten(model.parameters())}
+    assert not any("_switch" in k for k in param_keys)
+    sd = model._portable_state_dict()
+    assert not any("_switch" in k for k in sd)
+    # Subtract active moe_route_bias keys (which are non-parameter routing state) when checking num_parameters().
+    param_elems = sum(int(v.size) for k, v in sd.items() if not k.startswith("moe_route_bias."))
+    assert param_elems == cfg.num_parameters()
+
+    # Compare against unfused gather (fast kernels disabled).
+    monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+    assert is_switch_glu_available() is False
+    logits_pre_unfused, st_unfused = model.prefill(prompt)
+    logits_step_unfused, _ = model.step(next_tok, st_unfused)
+    monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+
+    assert np.allclose(_np(logits_pre_sw), _np(logits_pre_unfused), rtol=1e-4, atol=1e-5)
+    assert np.allclose(_np(logits_step_sw), _np(logits_step_unfused), rtol=1e-4, atol=1e-5)
+
+    # Also compare against dense MoE reference on the same weights.
+    for blk in model.moe_blocks():
+        blk._use_gather = False
+    logits_pre_dense, st_dense = model.prefill(prompt)
+    logits_step_dense, _ = model.step(next_tok, st_dense)
+    assert np.allclose(_np(logits_pre_sw), _np(logits_pre_dense), rtol=1e-4, atol=1e-5)
+    assert np.allclose(_np(logits_step_sw), _np(logits_step_dense), rtol=1e-4, atol=1e-5)
+
+
+def test_switch_glu_weight_reload_invalidates_cache(tmp_path):
+    """Reloading weights via load() or update() invalidates cached _switch_* weights."""
+    from mlx.utils import tree_map
+
+    cfg = MambaConfig(
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=8,
+        vocab_size=64,
+        seq_len=32,
+        precision="fp32",
+        chunk_size=8,
+        moe_every=2,
+        n_experts=4,
+        top_k=2,
+        moe_d_ff=24,
+        moe_impl="gather",
+    )
+    cfg.validate()
+
+    mx.random.seed(1)
+    model_a = MLXMambaModel(cfg)
+    mx.random.seed(2)
+    model_b = MLXMambaModel(cfg)
+    ckpt_b = str(tmp_path / "model_b.safetensors")
+    model_b.save(ckpt_b)
+
+    tokens = np.random.default_rng(3).integers(0, cfg.vocab_size, size=(1, 8), dtype=np.int32)
+    tok_next = np.array([5], dtype=np.int32)
+
+    # Populate SwitchGLU cache on model_a.
+    logits_a, st_a = model_a.prefill(tokens)
+    model_a.step(tok_next, st_a)
+    old_refs = [blk._switch_gate_w for blk in model_a.moe_blocks()]
+    assert all(r is not None for r in old_refs)
+
+    # Reload model_b checkpoint into model_a via load().
+    model_a.load(ckpt_b)
+    logits_a_reloaded, st_a2 = model_a.prefill(tokens)
+    step_a_reloaded, _ = model_a.step(tok_next, st_a2)
+    logits_b_fresh, st_b = model_b.prefill(tokens)
+    step_b_fresh, _ = model_b.step(tok_next, st_b)
+
+    assert not np.allclose(_np(logits_a), _np(logits_a_reloaded), rtol=1e-3, atol=1e-3)
+    assert np.allclose(_np(logits_a_reloaded), _np(logits_b_fresh), rtol=1e-5, atol=1e-6)
+    assert np.allclose(_np(step_a_reloaded), _np(step_b_fresh), rtol=1e-5, atol=1e-6)
+
+    # Mutate weights via update() (e.g. optimizer step / weight replacement) and confirm invalidation.
+    scaled = tree_map(lambda x: x * 0.5, model_a.parameters())
+    model_a.update(scaled)
+    model_b.update(tree_map(lambda x: x * 0.5, model_b.parameters()))
+    logits_a_upd, _ = model_a.prefill(tokens)
+    logits_b_upd, _ = model_b.prefill(tokens)
+    assert np.allclose(_np(logits_a_upd), _np(logits_b_upd), rtol=1e-5, atol=1e-6)
+
+
+def test_mlx_fast_kernels_toggle_preserves_paired_gdn2_moe_backward_grads(monkeypatch):
+    """Toggling GORGON_DISABLE_MLX_FAST_KERNELS preserves finite, identical training
+    backward gradients on a paired GDN-2 + MoE model."""
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+
+    mx.random.seed(9)
+    cfg = MambaConfig(
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=8,
+        vocab_size=64,
+        seq_len=32,
+        precision="fp32",
+        chunk_size=8,
+        block_mode="paired",
+        recurrent_mixer="gdn2",
+        gdn_n_heads=4,
+        gdn_head_dim=8,
+        n_experts=4,
+        top_k=2,
+        moe_d_ff=24,
+        moe_impl="gather",
+    )
+    cfg.validate()
+    model = MLXMambaModel(cfg)
+    tokens = np.random.default_rng(17).integers(0, cfg.vocab_size, size=(2, 16), dtype=np.int32)
+    ids = mx.array(tokens)
+    tgt = mx.array(tokens[:, 1:])
+
+    def _run_grads():
+        def loss_fn(m):
+            logits = m.forward(ids)
+            return mx_nn.losses.cross_entropy(logits[:, :-1, :], tgt, reduction="mean")
+
+        loss, grads = mx_nn.value_and_grad(model, loss_fn)(model)
+        mx.eval(loss, grads)
+        return {k: np.array(v) for k, v in tree_flatten(grads)}
+
+    grads_on = _run_grads()
+    monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+    grads_off = _run_grads()
+    monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+
+    res = compare_param_grads(grads_on, grads_off, context="paired-gdn2-moe-fast-toggle")
+    assert res["ok"] and res["n_nonzero"] > 0
+    # Training forward/backward must never populate inference-only SwitchGLU caches.
+    assert all(blk._switch_weight_refs is None for blk in model.moe_blocks())
+
+
+def test_fused_gdn2_edge_shapes_dtypes_and_non_contiguous():
+    """Adversarial coverage for fused_gdn2_recurrence & GDN2Block.step:
+    non-contiguous S_state views, non-power-of-two head_dim (including D=256),
+    and bf16/fp16 precision with B=3 mixed reset_mask."""
+    mx.random.seed(21)
+    B, H, D = 2, 3, 24
+    S_orig = mx.random.normal((B, H, D, D)) * 0.1
+    S_big = mx.random.normal((B, H, D * 2, D * 2)) * 0.1
+    q = mx.random.normal((B, H, D)) * 0.2
+    k = mx.random.normal((B, H, D)) * 0.2
+    v = mx.random.normal((B, H, D)) * 0.2
+    alpha = mx.sigmoid(mx.random.normal((B, H)))
+    b_gate = 2.0 * mx.sigmoid(mx.random.normal((B, H)))
+    w_gate = 2.0 * mx.sigmoid(mx.random.normal((B, H)))
+
+    for S_view in (mx.swapaxes(S_orig, -1, -2), S_big[:, :, ::2, ::2]):
+        y_f, S_f = fused_gdn2_recurrence(S_view, q, k, v, alpha, b_gate, w_gate, B, H, D)
+        S_hat = alpha[..., None, None] * S_view
+        Sk = mx.sum(S_hat * k[..., :, None], axis=-2)
+        u = w_gate[..., None] * v - b_gate[..., None] * Sk
+        S_ref = S_hat + k[..., :, None] * u[..., None, :]
+        y_ref = mx.sum(S_ref * q[..., :, None], axis=-2)
+        assert np.allclose(_np(y_f), _np(y_ref), rtol=1e-4, atol=1e-5)
+        assert np.allclose(_np(S_f), _np(S_ref), rtol=1e-4, atol=1e-5)
+
+    for head_dim in (24, 48, 256):
+        cfg = _make_gdn2_block_cfg(
+            d_model=32,
+            gdn_n_heads=2,
+            gdn_head_dim=head_dim,
+            gdn_conv_width=4,
+        )
+        m = MLXMambaModel(cfg)
+        blk = m.layers[0]
+        st = m.init_state(batch_size=2)[0]
+        x = mx.random.normal((2, cfg.d_model)) * 0.2
+        y_f, st_f = blk.step(x, st, fused=True)
+        y_u, st_u = blk.step(x, st, fused=False)
+        assert np.allclose(_np(y_f), _np(y_u), rtol=1e-4, atol=1e-5)
+        assert np.allclose(_np(st_f[1]), _np(st_u[1]), rtol=1e-4, atol=1e-5)
+
+    for prec, dtype, atol in (("bf16", mx.bfloat16, 2e-2), ("fp16", mx.float16, 3e-3)):
+        cfg = _make_gdn2_block_cfg(d_model=32, gdn_n_heads=2, gdn_head_dim=24)
+        cfg.precision = prec
+        m = MLXMambaModel(cfg)
+        blk = m.layers[0]
+        st0 = m.init_state(batch_size=3)[0]
+        x = (mx.random.normal((3, cfg.d_model)) * 0.2).astype(dtype)
+        _, st_f1 = blk.step(x, st0, fused=True)
+        _, st_u1 = blk.step(x, st0, fused=False)
+        rm = np.array([True, False, True])
+        y_f2, st_f2 = blk.step(x, st_f1, reset_mask=rm, fused=True)
+        y_u2, st_u2 = blk.step(x, st_u1, reset_mask=rm, fused=False)
+        assert y_f2.dtype == dtype
+        assert bool(mx.all(mx.isfinite(y_f2)))
+        assert np.allclose(_np(y_f2.astype(mx.float32)), _np(y_u2.astype(mx.float32)), rtol=2e-2, atol=atol)
+        assert np.allclose(_np(st_f2[1]), _np(st_u2[1]), rtol=2e-2, atol=atol)
+
+
+def test_switch_glu_quantized_moe_falls_back_cleanly(monkeypatch):
+    """Quantized MoE experts (`nn.QuantizedLinear`) bypass `mx.gather_mm` SwitchGLU
+    cleanly without crashing and match the unfused gather path."""
+    import mlx.nn as mx_nn
+
+    mx.random.seed(15)
+    cfg = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=8,
+        vocab_size=64,
+        seq_len=32,
+        precision="fp32",
+        chunk_size=8,
+        moe_every=2,
+        n_experts=4,
+        top_k=2,
+        moe_d_ff=128,
+        moe_impl="gather",
+    )
+    cfg.validate()
+    model = MLXMambaModel(cfg)
+    mx.eval(model.parameters())
+
+    prompt = np.array([[1, 2, 3, 4]], dtype=np.int32)
+    next_tok = np.array([5], dtype=np.int32)
+
+    # Populate SwitchGLU caches via fp32 inference before quantizing.
+    model.prefill(prompt)
+    assert all(
+        blk._switch_gate_w is not None and blk._switch_weight_refs is not None
+        for blk in model.moe_blocks()
+    )
+
+    mx_nn.quantize(
+        model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda p, m: (
+            isinstance(m, mx_nn.Linear)
+            and m.weight.shape[-1] % 32 == 0
+            and not p.endswith("router")
+        ),
+    )
+    mx.eval(model.parameters())
+
+    logits_pre_on, st_on = model.prefill(prompt)
+    logits_step_on, _ = model.step(next_tok, st_on)
+    assert all(
+        blk._switch_gate_w is None
+        and blk._switch_up_w is None
+        and blk._switch_down_w is None
+        and blk._switch_weight_refs is None
+        and blk._switch_cache_dtype is None
+        for blk in model.moe_blocks()
+    )
+
+    monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+    logits_pre_off, st_off = model.prefill(prompt)
+    logits_step_off, _ = model.step(next_tok, st_off)
+    monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+
+    assert np.allclose(_np(logits_pre_on), _np(logits_pre_off), rtol=1e-5, atol=1e-6)
+    assert np.allclose(_np(logits_step_on), _np(logits_step_off), rtol=1e-5, atol=1e-6)
+
+
+def test_switch_glu_threshold_boundaries_top_k_lowp_and_post_infer_autodiff(monkeypatch):
+    """SwitchGLU matches unfused gather across k in (1, 2, 4) at the exact N*k=63/64/65
+    sorted/unsorted dispatch boundary, under bf16/fp16 (preserving fp32 master weights),
+    and preserves exact value_and_grad parity after shared-view inference packing."""
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+    from src.model.mlx_backend import MoEBlock
+
+    mx.random.seed(19)
+    for k_val in (1, 2, 4):
+        cfg = MambaConfig(
+            d_model=32,
+            n_layers=1,
+            d_state=8,
+            expand=2,
+            d_conv=4,
+            head_dim=8,
+            vocab_size=64,
+            seq_len=128,
+            precision="fp32",
+            chunk_size=8,
+            moe_every=1,
+            n_experts=6,
+            top_k=k_val,
+            moe_d_ff=32,
+            moe_impl="gather",
+        )
+        cfg.validate()
+        blk = MoEBlock(cfg)
+        for nk_target in (63, 64, 65):
+            N = (nk_target + k_val - 1) // k_val
+            x = mx.random.normal((1, N, 32)) * 0.2
+            y_sw, _ = blk.forward_prefill(x)
+            monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+            y_ga, _ = blk.forward_prefill(x)
+            monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+            assert np.allclose(_np(y_sw), _np(y_ga), rtol=1e-4, atol=1e-5)
+
+    for prec, dtype in (("bf16", mx.bfloat16), ("fp16", mx.float16)):
+        cfg_lp = MambaConfig(
+            d_model=32,
+            n_layers=1,
+            d_state=8,
+            expand=2,
+            d_conv=4,
+            head_dim=8,
+            vocab_size=64,
+            seq_len=64,
+            precision=prec,
+            chunk_size=8,
+            moe_every=1,
+            n_experts=4,
+            top_k=2,
+            moe_d_ff=32,
+            moe_impl="gather",
+        )
+        cfg_lp.validate()
+        blk = MoEBlock(cfg_lp)
+        for N in (1, 32, 33):
+            x = (mx.random.normal((1, N, 32)) * 0.2).astype(dtype)
+            y_sw, _ = blk.forward_prefill(x)
+            monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+            y_ga, _ = blk.forward_prefill(x)
+            monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+            assert y_sw.dtype == dtype and bool(mx.all(mx.isfinite(y_sw)))
+            assert np.allclose(_np(y_sw.astype(mx.float32)), _np(y_ga.astype(mx.float32)), rtol=1e-3, atol=1e-3)
+        # Master weights must stay fp32 under mixed precision.
+        assert all(e.gate.weight.dtype == mx.float32 for e in blk.experts)
+
+    # Verify shared-view packing during fp32 inference preserves subsequent autodiff grads.
+    cfg_ad = MambaConfig(
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=8,
+        vocab_size=64,
+        seq_len=32,
+        precision="fp32",
+        chunk_size=8,
+        moe_every=2,
+        n_experts=4,
+        top_k=2,
+        moe_d_ff=24,
+        moe_impl="gather",
+    )
+    cfg_ad.validate()
+    model = MLXMambaModel(cfg_ad)
+    ids = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+    tgt = mx.array([[2, 3, 4, 5, 6, 7]], dtype=mx.int32)
+
+    def _loss(m):
+        return mx_nn.losses.cross_entropy(m.forward(ids), tgt, reduction="mean")
+
+    vg = mx_nn.value_and_grad(model, _loss)
+    l_before, g_before = vg(model)
+    mx.eval(l_before, g_before)
+    g_before_np = {k: np.array(v) for k, v in tree_flatten(g_before)}
+
+    # Trigger SwitchGLU shared-view packing via inference, then re-run value_and_grad.
+    model.prefill(np.array(ids))
+    l_after, g_after = vg(model)
+    mx.eval(l_after, g_after)
+    g_after_np = {k: np.array(v) for k, v in tree_flatten(g_after)}
+
+    res = compare_param_grads(g_before_np, g_after_np, context="switch-glu-post-infer-autodiff")
+    assert res["ok"] and res["n_nonzero"] > 0
+
+
 
 
