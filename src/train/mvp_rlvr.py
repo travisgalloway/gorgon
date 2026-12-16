@@ -128,6 +128,12 @@ class MVPRLVRPlan:
     use_r3: bool = True
     dapo_filter: bool = True
     normalize_std: bool = True
+    async_verifier_queue: bool = False
+    async_queue_size: int = 8
+    max_staleness: int = 1
+    use_tis: bool = False
+    tis_cap: float = 2.0
+    track_router_drift: bool = False
     group_size: int = 8
     steps: int = 500
     lr: float = 1e-6
@@ -224,6 +230,9 @@ class MVPRLVRPlan:
         _require_int("ckpt_every", self.ckpt_every, min_val=0)
         _require_int("top_k", self.top_k, min_val=0)
         _require_int("verifier_workers", self.verifier_workers, min_val=0)
+        _require_int("async_queue_size", self.async_queue_size, min_val=1)
+        _require_int("max_staleness", self.max_staleness, min_val=0)
+        _require_float("tis_cap", self.tis_cap, min_val=0.0, strict_gt=True)
         _require_int("seed", self.seed)
         return cfg
 
@@ -289,6 +298,15 @@ class MVPRLVRPlan:
             "--use-r3" if self.use_r3 else "--no-use-r3",
             "--dapo-filter" if self.dapo_filter else "--no-dapo-filter",
             "--normalize-std" if self.normalize_std else "--no-normalize-std",
+            "--async-verifier-queue" if self.async_verifier_queue else "--no-async-verifier-queue",
+            "--async-queue-size",
+            str(self.async_queue_size),
+            "--max-staleness",
+            str(self.max_staleness),
+            "--use-tis" if self.use_tis else "--no-use-tis",
+            "--tis-cap",
+            str(self.tis_cap),
+            "--track-router-drift" if self.track_router_drift else "--no-track-router-drift",
             "--group-size",
             str(self.group_size),
             "--steps",
@@ -342,6 +360,12 @@ class MVPRLVRPlan:
             "use_r3": self.use_r3,
             "dapo_filter": self.dapo_filter,
             "normalize_std": self.normalize_std,
+            "async_verifier_queue": self.async_verifier_queue,
+            "async_queue_size": self.async_queue_size,
+            "max_staleness": self.max_staleness,
+            "use_tis": self.use_tis,
+            "tis_cap": self.tis_cap,
+            "track_router_drift": self.track_router_drift,
             "group_size": self.group_size,
             "steps": self.steps,
             "lr": self.lr,

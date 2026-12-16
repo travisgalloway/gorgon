@@ -26,6 +26,7 @@ DEFAULT_GSPO_EPS_LOW: float = 3e-4
 DEFAULT_GSPO_EPS_HIGH: float = 4e-4
 DEFAULT_SAPO_TAU_POS: float = 1.0
 DEFAULT_SAPO_TAU_NEG: float = 1.05
+DEFAULT_TIS_CAP: float = 2.0
 
 
 def group_advantages(rewards: np.ndarray, eps: float = 1e-6, *,
@@ -337,6 +338,211 @@ def train_rollout_kl_stats(train_logp: np.ndarray, rollout_logp: np.ndarray, *,
         "train_rollout_kl_mean": float(kl.mean()),
         "train_rollout_kl_max": float(kl.max()),
         "train_rollout_log_ratio_abs_mean": float(np.mean(np.abs(t_lp - r_lp))),
+    }
+
+
+def _validate_tis_cap(tis_cap: float) -> None:
+    if (
+        isinstance(tis_cap, bool)
+        or not isinstance(tis_cap, (int, float))
+        or not np.isfinite(tis_cap)
+        or float(tis_cap) <= 0.0
+    ):
+        raise ValueError(f"tis_cap must be finite and > 0.0; got {tis_cap!r}")
+
+
+def tis_importance_weights(
+    logp: np.ndarray,
+    old_logp: np.ndarray,
+    seq_lens: np.ndarray,
+    *,
+    tis_cap: float = DEFAULT_TIS_CAP,
+    max_log_ratio: float = 20.0,
+) -> np.ndarray:
+    """Compute Truncated Importance Sampling (TIS) sequence weights (#533).
+
+    `w_i = min(exp(clip((logp_i - old_logp_i) / max(|y_i|, 1), -max_log_ratio, max_log_ratio)), tis_cap)`
+    Used as a detached / stop-gradient off-policy weight to bound variance under async
+    rollout staleness (`verl`/`AReaL` pattern).
+    """
+    _validate_tis_cap(tis_cap)
+    ratios = gspo_sequence_ratios(logp, old_logp, seq_lens, max_log_ratio=max_log_ratio)
+    return np.minimum(ratios, float(tis_cap))
+
+
+def tis_stats(
+    logp: np.ndarray,
+    old_logp: np.ndarray,
+    seq_lens: np.ndarray,
+    *,
+    tis_cap: float = DEFAULT_TIS_CAP,
+    max_log_ratio: float = 20.0,
+) -> dict:
+    """Compute Truncated Importance Sampling (TIS) diagnostics including Kish ESS (#533)."""
+    _validate_tis_cap(tis_cap)
+    ratios = gspo_sequence_ratios(logp, old_logp, seq_lens, max_log_ratio=max_log_ratio)
+    if ratios.size == 0:
+        return {
+            "tis_mean_weight": 1.0,
+            "tis_max_weight": 1.0,
+            "tis_trunc_frac": 0.0,
+            "tis_ess": 0.0,
+        }
+    cap = float(tis_cap)
+    weights = np.minimum(ratios, cap)
+    w_max = float(np.max(weights))
+    if w_max > 0.0:
+        scaled = weights / w_max
+        sum_w = float(np.sum(scaled))
+        sum_w2 = float(np.sum(scaled * scaled))
+        ess = float(min(max((sum_w * sum_w) / sum_w2, 1.0), float(weights.size)))
+    else:
+        ess = 0.0
+    return {
+        "tis_mean_weight": float(weights.mean()),
+        "tis_max_weight": float(weights.max()),
+        "tis_trunc_frac": float(np.mean(ratios > cap)),
+        "tis_ess": ess,
+    }
+
+
+def tis_weighted_loss_from_logprobs(
+    logp: np.ndarray,
+    old_logp: np.ndarray,
+    advantages: np.ndarray,
+    seq_lens: np.ndarray,
+    *,
+    tis_cap: float = DEFAULT_TIS_CAP,
+    mode: str = "grpo",
+    eps_low: float = DEFAULT_GSPO_EPS_LOW,
+    eps_high: float = DEFAULT_GSPO_EPS_HIGH,
+    tau_pos: float = DEFAULT_SAPO_TAU_POS,
+    tau_neg: float = DEFAULT_SAPO_TAU_NEG,
+    ref_logp: Optional[np.ndarray] = None,
+    beta: float = 0.0,
+    kl_estimator: str = "schulman",
+    max_log_ratio: float = 20.0,
+) -> Tuple[float, dict]:
+    """Portable reference for TIS-weighted GRPO / GSPO / SAPO loss (#533).
+
+    Multiplies per-sequence policy-gradient terms by detached TIS weights
+    `w_i = min(s_i, tis_cap)` so off-policy rollouts remain variance-bounded while
+    on-policy rollouts (`logp == old_logp`) produce `w_i == 1.0` identically.
+    """
+    _validate_tis_cap(tis_cap)
+    if mode not in ("grpo", "gspo", "sapo"):
+        raise ValueError(f"unknown TIS mode {mode!r}; expected 'grpo', 'gspo', or 'sapo'")
+    if mode == "gspo":
+        _validate_gspo_bounds(eps_low, eps_high)
+    elif mode == "sapo":
+        _validate_sapo_temps(tau_pos, tau_neg)
+
+    lp = np.asarray(logp, dtype=np.float64)
+    adv = np.asarray(advantages, dtype=np.float64)
+    if adv.size == 0:
+        return 0.0, {
+            "mean_abs_adv": 0.0,
+            **tis_stats(np.empty(0), np.empty(0), np.empty(0), tis_cap=tis_cap),
+        }
+
+    ratios = gspo_sequence_ratios(lp, old_logp, seq_lens, max_log_ratio=max_log_ratio)
+    weights = np.minimum(ratios, float(tis_cap))
+    if mode == "grpo":
+        pg_loss = float(-np.mean(weights * adv * lp))
+    elif mode == "gspo":
+        clipped = np.clip(ratios, 1.0 - eps_low, 1.0 + eps_high)
+        surr = np.minimum(ratios * adv, clipped * adv)
+        pg_loss = float(-np.mean(weights * surr))
+    else:
+        gate = sapo_soft_gate(ratios, adv, tau_pos=tau_pos, tau_neg=tau_neg)
+        pg_loss = float(-np.mean(weights * gate * adv))
+
+    if ref_logp is not None and beta > 0.0:
+        kl = compute_kl_penalty(lp, ref_logp, estimator=kl_estimator)
+        loss = pg_loss + float(beta * np.mean(kl))
+    else:
+        loss = pg_loss
+
+    stats = {
+        "mean_abs_adv": float(np.mean(np.abs(adv))),
+        **tis_stats(lp, old_logp, seq_lens, tis_cap=tis_cap, max_log_ratio=max_log_ratio),
+    }
+    if mode == "gspo":
+        stats.update(gspo_clip_stats(ratios, eps_low=eps_low, eps_high=eps_high))
+    return loss, stats
+
+
+def router_agreement_stats(
+    rollout_routing: Sequence[np.ndarray],
+    train_routing: Sequence[np.ndarray],
+    mask: Optional[np.ndarray] = None,
+) -> dict:
+    """Measure rollout-vs-train MoE top-k expert set overlap over active tokens (#533).
+
+    Compares per-layer `rollout_routing[l]` and `train_routing[l]` (each `(..., k)` int
+    expert indices) over positions where `mask > 0` (or all positions if `mask is None`).
+    Set overlap `|S_rollout ∩ S_train| / k * 100` is invariant to within-top-k ordering.
+    """
+    if len(rollout_routing) != len(train_routing):
+        raise ValueError(
+            f"rollout_routing has {len(rollout_routing)} layers, "
+            f"but train_routing has {len(train_routing)}"
+        )
+    if len(rollout_routing) == 0:
+        return {
+            "router_agreement_pct": 100.0,
+            "router_exact_match_pct": 100.0,
+            "router_agreement_per_layer": [],
+            "router_n_tokens": 0,
+        }
+
+    active_mask = None if mask is None else (np.asarray(mask) > 0)
+    per_layer_agree: list[float] = []
+    per_layer_exact: list[float] = []
+    n_tokens = 0
+
+    for layer_idx, (r_raw, t_raw) in enumerate(zip(rollout_routing, train_routing)):
+        r_arr = np.asarray(r_raw, dtype=np.int32)
+        t_arr = np.asarray(t_raw, dtype=np.int32)
+        if r_arr.shape != t_arr.shape:
+            raise ValueError(
+                f"layer {layer_idx} routing shape mismatch: "
+                f"rollout {r_arr.shape} vs train {t_arr.shape}"
+            )
+        if r_arr.ndim < 2 or r_arr.shape[-1] <= 0:
+            raise ValueError(
+                f"layer {layer_idx} routing must have shape (..., k) with k > 0; got {r_arr.shape}"
+            )
+        k = int(r_arr.shape[-1])
+        if active_mask is not None:
+            if active_mask.shape != r_arr.shape[:-1]:
+                raise ValueError(
+                    f"layer {layer_idx} mask shape {active_mask.shape} does not match "
+                    f"routing leading shape {r_arr.shape[:-1]}"
+                )
+            r_active = r_arr[active_mask]
+            t_active = t_arr[active_mask]
+        else:
+            r_active = r_arr.reshape(-1, k)
+            t_active = t_arr.reshape(-1, k)
+
+        n_tokens = int(r_active.shape[0])
+        if n_tokens == 0:
+            per_layer_agree.append(0.0)
+            per_layer_exact.append(0.0)
+            continue
+
+        # Pairwise set membership per token: (N_active, k, k) -> (N_active, k)
+        matches = np.any(r_active[:, :, None] == t_active[:, None, :], axis=-1)
+        overlap = matches.sum(axis=-1)
+        per_layer_agree.append(float(np.mean(overlap / float(k)) * 100.0))
+        per_layer_exact.append(float(np.mean(overlap == k) * 100.0))
+
+    return {
+        "router_agreement_pct": float(np.mean(per_layer_agree)),
+        "router_exact_match_pct": float(np.mean(per_layer_exact)),
+        "router_agreement_per_layer": per_layer_agree,
+        "router_n_tokens": n_tokens,
     }
 
 

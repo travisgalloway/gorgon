@@ -450,6 +450,58 @@ stability via `scripts/mvp_rlvr.py`:
   `<= --max-kl-threshold` (`0.5`), and hack/degenerate rates stay within `--max-hack-rate` /
   `--max-degenerate-rate` (`0.0`).
 
+#### Async verifier queue, TIS weighting & MoE router-drift telemetry (#533)
+
+To overlap CPU/IO-bound RLVR verification (Docker execution, AST mutation, `src/lsp/` diagnostics)
+with GPU rollouts and policy updates, enable the portable bounded async verifier queue
+(`src/train/async_rlvr.py`), detached Truncated Importance Sampling (TIS), and live MoE
+router-drift / R3 KL-delta telemetry on `scripts/rlvr.py`:
+
+```bash
+.venv/bin/python scripts/rlvr.py --config config/code-large-v2.yaml \
+    --backend auto --tokenizer m12 \
+    --init runs/mvp_sft_32k/weights.safetensors \
+    --problems data/shared/rlvr/mvp_coding_train.jsonl --out runs/mvp_rlvr_async \
+    --reward mutation-exec-lsp --verifier-workers 4 \
+    --async-verifier-queue --async-queue-size 8 --max-staleness 1 \
+    --use-gspo --use-r3 --dapo-filter \
+    --use-tis --tis-cap 2.0 \
+    --track-router-drift --measure-r3-kl-delta \
+    --beta 0.04 --track-kl --group-size 8 --steps 500 --lr 1e-6 --ckpt-every 50
+```
+
+**CLI flags (`scripts/rlvr.py`):**
+
+- `--async-verifier-queue` / `--no-async-verifier-queue` (default off): run verifier workers in a
+  bounded background pool (`--verifier-workers`) overlapping verification with rollout generation
+  and policy updates.
+- `--async-queue-size` (default `8`, `>= 1`): bounded capacity for both pending and ready queues
+  (enforces backpressure when verifiers saturate).
+- `--max-staleness` (default `1`, `>= 0`): live `policy_version` gate — verified batches are
+  accepted only when `0 <= v_now - v_rollout <= max_staleness`; stale or future-version batches are
+  dropped before policy updates (`n_dropped_stale`).
+- `--use-tis` / `--no-use-tis` (default off): apply detached sequence-level TIS off-policy weights
+  `w_i = min(s_i, tis_cap)` to GRPO/GSPO/SAPO updates (`w_i == 1.0` on-policy).
+- `--tis-cap` (default `2.0`, finite `> 0`): upper truncation cap for TIS weights.
+- `--track-router-drift` / `--no-track-router-drift` (default off): capture live rollout-vs-train
+  MoE top-$k$ router agreement % (remains non-vacuous under active `--use-r3` replay by capturing
+  the model's live router choices before replay substitution).
+- `--measure-r3-kl-delta` / `--no-measure-r3-kl-delta` (default off): when `--use-r3` is active,
+  also evaluate train-vs-rollout KL without R3 and log `r3_kl_delta = kl_no_r3 - kl_with_r3`.
+
+**Telemetry emitted in `<out>/telemetry.json`:**
+
+- `async_queue` (when `--async-verifier-queue` is enabled): `max_queue_size`, `num_workers`,
+  `max_staleness`, `n_submitted`, `n_completed`, `n_consumed`, `n_dropped_stale`, `n_errors`,
+  `backpressure_events`, `max_queue_depth`, `max_observed_staleness`, `in_flight`, `pending_depth`,
+  `ready_depth`, `total_verify_wall_s`, `mean_verify_wall_s`, `closed`.
+- `grpo`:
+  - TIS: `use_tis`, `tis_cap`, `tis_mean_weight`, `tis_max_weight`, `tis_trunc_frac`, `tis_ess`
+    (scale-invariant Kish effective sample size).
+  - Router drift & R3 delta: `track_router_drift`, `router_agreement_pct`,
+    `router_exact_match_pct`, `router_agreement_per_layer`, `train_rollout_kl_with_r3`,
+    `train_rollout_kl_no_r3`, `r3_kl_delta`.
+
 #### MVP post-train DPO & rejection fine-tuning (#435)
 
 Following Phase 4 MVP composite RLVR (`#434`), align the MVP backbone (`config/code-large-v2.yaml`,

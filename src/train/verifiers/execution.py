@@ -35,19 +35,23 @@ from src.train.verifiers.mutations import MutationEngine, Mutant, score_mutation
 
 
 def _resolve_python_runner() -> List[str]:
-    """Find the best pytest command (active venv, PATH, or sys.executable)."""
+    """Find the best pytest command (active interpreter `-m pytest` first, then PATH/venv)."""
+    if sys.executable and os.path.exists(sys.executable):
+        import importlib.util
+        if importlib.util.find_spec("pytest") is not None:
+            return [sys.executable, "-m", "pytest", "-q", "--tb=no"]
     pytest_path = shutil.which("pytest")
     if pytest_path:
         return [pytest_path, "-q", "--tb=no"]
     for candidate in (
-        Path.cwd() / ".venv" / "bin" / "pytest",
         Path.cwd() / ".venv" / "bin" / "python3",
+        Path.cwd() / ".venv" / "bin" / "pytest",
         Path(sys.executable).parent / "pytest",
     ):
-        if candidate.exists() and "pytest" in candidate.name:
-            return [str(candidate), "-q", "--tb=no"]
-        elif candidate.exists() and "python" in candidate.name:
+        if candidate.exists() and "python" in candidate.name:
             return [str(candidate), "-m", "pytest", "-q", "--tb=no"]
+        elif candidate.exists() and "pytest" in candidate.name:
+            return [str(candidate), "-q", "--tb=no"]
     return [sys.executable, "-m", "pytest", "-q", "--tb=no"]
 
 

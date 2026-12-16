@@ -26,6 +26,10 @@ from ..train.grpo import (
     DEFAULT_GSPO_EPS_LOW,
     DEFAULT_SAPO_TAU_NEG,
     DEFAULT_SAPO_TAU_POS,
+    DEFAULT_TIS_CAP,
+    _validate_tis_cap,
+    router_agreement_stats,
+    tis_stats,
     train_rollout_kl_stats,
 )
 from ..train.moe_balance import moe_routing_metrics
@@ -539,13 +543,17 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                          eps_high: float = DEFAULT_GSPO_EPS_HIGH,
                          use_sapo: bool = False,
                          sapo_tau_pos: float = DEFAULT_SAPO_TAU_POS,
-                         sapo_tau_neg: float = DEFAULT_SAPO_TAU_NEG) -> Callable:
+                         sapo_tau_neg: float = DEFAULT_SAPO_TAU_NEG,
+                         use_tis: bool = False,
+                         tis_cap: float = DEFAULT_TIS_CAP,
+                         track_router_drift: bool = False) -> Callable:
     """Build a GRPO / GSPO / SAPO `train_step(model, micro_batches, lr) -> dict`.
 
     `micro_batches` is a list of `(inputs, targets, mask, advantages)` (optionally
     5-tuples with `ref_logp`, 6-tuples `(..., ref_logp, old_logp)` for off-policy
-    GSPO/SAPO where `ref_logp` may be `None`, or 7-tuples `(..., replay_routing)` for
-    Rollout Routing Replay (R3, #488)).
+    GSPO/SAPO/TIS where `ref_logp` may be `None`, 7-tuples `(..., replay_routing)` for
+    Rollout Routing Replay (R3, #488), or 8-tuples `(..., replay_routing, rollout_routing)`
+    to measure rollout-vs-train router agreement even when R3 replay is off (#533)).
     - When `use_gspo=False` and `use_sapo=False` (default): vanilla GRPO loss
       `-mean(advantage * logp) + beta * mean(kl)`.
     - When `use_gspo=True` (#460/#488): GSPO sequence-level length-normalized geometric mean
@@ -554,6 +562,10 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
     - When `use_sapo=True` (#488): SAPO smooth asymmetric soft-gated objective
       `f(s_i; tau_i) = (4 / tau_i) * sigmoid(tau_i * (s_i - 1))` (mutually exclusive with
       `use_gspo`).
+    - When `use_tis=True` (#533): multiplies per-sequence policy-gradient terms by detached
+      Truncated Importance Sampling weights `w_i = min(s_i.detach(), tis_cap)`.
+    - When `track_router_drift=True` (#533): records live training-pass MoE top-k expert
+      indices (even when R3 replay overrides dispatch) and reports `router_agreement_*`.
     `balancer` (#213/#214) and `load_reduce` (#271) as in `make_train_step`.
     """
     if use_gspo and use_sapo:
@@ -568,10 +580,16 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
             raise ValueError(f"sapo_tau_pos must be finite and > 0.0; got {sapo_tau_pos}")
         if not (np.isfinite(sapo_tau_neg) and sapo_tau_neg > 0.0):
             raise ValueError(f"sapo_tau_neg must be finite and > 0.0; got {sapo_tau_neg}")
+    if use_tis:
+        _validate_tis_cap(tis_cap)
 
     params = list(model.parameters())
     step_train_lps: list[np.ndarray] = []
     step_rollout_lps: list[np.ndarray] = []
+    step_tis_train_lps: list[np.ndarray] = []
+    step_tis_old_lps: list[np.ndarray] = []
+    step_tis_seq_lens: list[np.ndarray] = []
+    step_router_pairs: list[tuple] = []
 
     def _loss(mb) -> torch.Tensor:
         inputs = mb[0]
@@ -582,11 +600,14 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
         adv = torch.as_tensor(np.asarray(advantages), dtype=torch.float32,
                               device=logp.device).reshape(-1)        # (B,)
         has_old_logp = len(mb) > 5 and mb[5] is not None
+        logp_np_f64 = None
         if has_old_logp:
             old_lp_np = np.asarray(mb[5], dtype=np.float64).reshape(-1)
-            step_train_lps.append(logp.detach().to(torch.float64).cpu().numpy())
+            logp_np_f64 = logp.detach().to(torch.float64).cpu().numpy()
+            step_train_lps.append(logp_np_f64)
             step_rollout_lps.append(old_lp_np)
-        if use_gspo or use_sapo:
+        tis_w = None
+        if use_gspo or use_sapo or use_tis:
             m = torch.as_tensor(np.asarray(mask), dtype=torch.float32, device=logp.device)
             seq_lens = torch.clamp(m.sum(dim=-1), min=1.0)
             if has_old_logp:
@@ -596,16 +617,33 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 old_lp = logp.detach()
             log_ratio = torch.clamp((logp - old_lp) / seq_lens, -20.0, 20.0)
             ratio = torch.exp(log_ratio)
-            if use_gspo:
-                clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
-                loss = -torch.minimum(ratio * adv, clipped * adv).mean()
-            else:
-                tau = torch.where(adv > 0.0, float(sapo_tau_pos), float(sapo_tau_neg))
-                u = torch.clamp(tau * (ratio - 1.0), -60.0, 60.0)
-                gate = (4.0 / tau) * torch.sigmoid(u)
-                loss = -(gate * adv).mean()
+            if use_tis:
+                tis_w = torch.clamp(ratio.detach(), max=float(tis_cap))
+                if logp_np_f64 is None:
+                    logp_np_f64 = logp.detach().to(torch.float64).cpu().numpy()
+                old_for_tis = (
+                    np.asarray(mb[5], dtype=np.float64).reshape(-1)
+                    if has_old_logp
+                    else logp_np_f64
+                )
+                step_tis_train_lps.append(logp_np_f64)
+                step_tis_old_lps.append(old_for_tis)
+                step_tis_seq_lens.append(
+                    np.maximum(np.asarray(mask, dtype=np.float64).sum(axis=-1), 1.0).reshape(-1)
+                )
+        if use_gspo:
+            clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
+            surr = torch.minimum(ratio * adv, clipped * adv)
+            loss = -(tis_w * surr).mean() if tis_w is not None else -surr.mean()
+        elif use_sapo:
+            tau = torch.where(adv > 0.0, float(sapo_tau_pos), float(sapo_tau_neg))
+            u = torch.clamp(tau * (ratio - 1.0), -60.0, 60.0)
+            gate = (4.0 / tau) * torch.sigmoid(u)
+            surr = gate * adv
+            loss = -(tis_w * surr).mean() if tis_w is not None else -surr.mean()
         else:
-            loss = -(adv * logp).mean()
+            pg_term = adv * logp
+            loss = -(tis_w * pg_term).mean() if tis_w is not None else -pg_term.mean()
         if beta > 0.0 and len(mb) > 4 and mb[4] is not None:
             ref_lp = torch.as_tensor(np.asarray(mb[4]), dtype=torch.float32,
                                      device=logp.device).reshape(-1)
@@ -620,18 +658,44 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
     @contextlib.contextmanager
     def _replay_ctx(active_model, mb):
         replay = mb[6] if len(mb) > 6 else None
+        rollout_ref = (
+            replay
+            if replay is not None
+            else (mb[7] if (len(mb) > 7 and mb[7] is not None) else None)
+        )
         set_replay = getattr(active_model, "set_moe_replay_routing", None)
+        set_record = getattr(active_model, "set_moe_routing_record", None)
+        pop_record = getattr(active_model, "pop_moe_recorded_routing", None)
+        should_record = bool(
+            track_router_drift
+            and rollout_ref is not None
+            and set_record is not None
+            and pop_record is not None
+        )
         if replay is not None and set_replay is not None:
             set_replay(replay)
+        if should_record:
+            pop_record()
+            set_record(True)
         try:
             yield
         finally:
+            if should_record:
+                set_record(False)
+                live_recorded = pop_record()
+                live_layers = [recs[0] for recs in live_recorded if recs]
+                if len(live_layers) == len(rollout_ref) and live_layers:
+                    step_router_pairs.append((rollout_ref, live_layers, np.asarray(mb[2])))
             if set_replay is not None:
                 set_replay(None)
 
     def train_step(model, micro_batches, lr: float) -> dict:
         step_train_lps.clear()
         step_rollout_lps.clear()
+        step_tis_train_lps.clear()
+        step_tis_old_lps.clear()
+        step_tis_seq_lens.clear()
+        step_router_pairs.clear()
         try:
             out = _accumulate_and_step(
                 model, optimizer, params, _loss, micro_batches, lr,
@@ -647,10 +711,56 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 )
                 out["train_rollout_kl"] = kl_metrics["train_rollout_kl_mean"]
                 out.update(kl_metrics)
+            if use_tis and step_tis_train_lps:
+                out.update(
+                    tis_stats(
+                        np.concatenate(step_tis_train_lps),
+                        np.concatenate(step_tis_old_lps),
+                        np.concatenate(step_tis_seq_lens),
+                        tis_cap=tis_cap,
+                    )
+                )
+            if step_router_pairs:
+                if len(step_router_pairs) == 1:
+                    r_ref, t_live, m_arr = step_router_pairs[0]
+                    out.update(router_agreement_stats(r_ref, t_live, mask=m_arr))
+                else:
+                    per_mb = [
+                        router_agreement_stats(r_ref, t_live, mask=m_arr)
+                        for r_ref, t_live, m_arr in step_router_pairs
+                    ]
+                    total_toks = sum(s["router_n_tokens"] for s in per_mb)
+                    if total_toks > 0:
+                        n_layers = len(per_mb[0]["router_agreement_per_layer"])
+                        per_layer = [
+                            float(
+                                sum(
+                                    s["router_agreement_per_layer"][li] * s["router_n_tokens"]
+                                    for s in per_mb
+                                )
+                                / total_toks
+                            )
+                            for li in range(n_layers)
+                        ]
+                        out.update({
+                            "router_agreement_pct": float(np.mean(per_layer)) if per_layer else 100.0,
+                            "router_exact_match_pct": float(
+                                sum(s["router_exact_match_pct"] * s["router_n_tokens"] for s in per_mb)
+                                / total_toks
+                            ),
+                            "router_agreement_per_layer": per_layer,
+                            "router_n_tokens": int(total_toks),
+                        })
+                    else:
+                        out.update(per_mb[0])
             return out
         finally:
             step_train_lps.clear()
             step_rollout_lps.clear()
+            step_tis_train_lps.clear()
+            step_tis_old_lps.clear()
+            step_tis_seq_lens.clear()
+            step_router_pairs.clear()
 
     return train_step
 

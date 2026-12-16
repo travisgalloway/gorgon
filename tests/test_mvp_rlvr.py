@@ -494,6 +494,36 @@ def test_mvp_rlvr_plan_valid_and_invalid():
     assert "--no-lsp-ignore-module-resolution" in cmd
     assert "--lsp-hatches" in cmd and cmd[cmd.index("--lsp-hatches") + 1] == "superset"
     assert "--seq-len" in cmd and cmd[cmd.index("--seq-len") + 1] == "32768"
+    assert "--no-async-verifier-queue" in cmd
+    assert "--async-queue-size" in cmd and cmd[cmd.index("--async-queue-size") + 1] == "8"
+    assert "--max-staleness" in cmd and cmd[cmd.index("--max-staleness") + 1] == "1"
+    assert "--no-use-tis" in cmd
+    assert "--tis-cap" in cmd and cmd[cmd.index("--tis-cap") + 1] == "2.0"
+    assert "--no-track-router-drift" in cmd
+
+    async_plan = MVPRLVRPlan(
+        config_path=Path("config/code-large-v2.yaml"),
+        async_verifier_queue=True,
+        async_queue_size=16,
+        max_staleness=2,
+        use_tis=True,
+        tis_cap=3.5,
+        track_router_drift=True,
+    )
+    async_cmd = async_plan.build_rlvr_command(python_executable="python3")
+    assert "--async-verifier-queue" in async_cmd
+    assert async_cmd[async_cmd.index("--async-queue-size") + 1] == "16"
+    assert async_cmd[async_cmd.index("--max-staleness") + 1] == "2"
+    assert "--use-tis" in async_cmd
+    assert async_cmd[async_cmd.index("--tis-cap") + 1] == "3.5"
+    assert "--track-router-drift" in async_cmd
+    async_dict = async_plan.to_dict()
+    assert async_dict["async_verifier_queue"] is True
+    assert async_dict["async_queue_size"] == 16
+    assert async_dict["max_staleness"] == 2
+    assert async_dict["use_tis"] is True
+    assert async_dict["tis_cap"] == 3.5
+    assert async_dict["track_router_drift"] is True
 
     # Invalid hyperparameters fail fast
     for kwargs, match in [
@@ -511,6 +541,13 @@ def test_mvp_rlvr_plan_valid_and_invalid():
         ({"beta": True}, "beta"),
         ({"mutation_gamma": True}, "mutation_gamma"),
         ({"seed": False}, "seed"),
+        ({"async_queue_size": 0}, "async_queue_size"),
+        ({"async_queue_size": True}, "async_queue_size"),
+        ({"max_staleness": -1}, "max_staleness"),
+        ({"max_staleness": True}, "max_staleness"),
+        ({"tis_cap": 0.0}, "tis_cap"),
+        ({"tis_cap": float("nan")}, "tis_cap"),
+        ({"tis_cap": True}, "tis_cap"),
     ]:
         with pytest.raises(ValueError, match=match):
             MVPRLVRPlan(**kwargs).validate()
