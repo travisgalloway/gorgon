@@ -80,6 +80,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-18 | A person can train sequential MTP heads with Soft-MTP KL gradient recovery (`mtp_soft_kl_weight`) | done | done | done | n/a | Shipped | #463 | design/21 |
 | MODEL-19 | A person can benchmark the Option C Phase-Rotated Trapezoidal GDN-2 backbone vs Mamba-2 | done | done | done | n/a | Shipped | #464 | design/22 |
 | MODEL-20 | A person can build and train a paired `[Mixer + MoE]` v2 backbone (`code-large-v2.yaml`) with GQA, per-head QK-Norm, and SDPA Output Gating | done | done | done | n/a | Shipped | #489 | design/24 |
+| MODEL-21 | A person gets auto-detected `flash-linear-attention` (`fla`) Triton kernels (`chunk_gated_delta_rule`, `fused_recurrent_gated_delta_rule`, optional Mamba-2) with native `cu_seqlens` varlen doc-boundary masking and `GORGON_DISABLE_FLA=1` fallback behind `cuda_backend.py` | n/a | n/a | done | n/a | Shipped | #531 | design/22, design/25 |
 
 ## Training
 

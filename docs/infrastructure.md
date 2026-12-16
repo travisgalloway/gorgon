@@ -319,11 +319,14 @@ RunPod **`-devel`** image so the build sees the preinstalled CUDA torch (e.g.
 
 ```bash
 # 1. Backend install (the [cuda] extra pulls torch; mlx is Mac-only).
-#    For any GPU TRAINING/precompute run use the [cuda-fast] extra — it adds the fused
-#    mamba-ssm Triton SSD scan + causal-conv1d (#40). Without them the SSD scan/conv fall
-#    back to pure PyTorch (much slower); the CUDA backend logs a RuntimeWarning at model
+#    For any GPU TRAINING/precompute run use [cuda-fast] (fused mamba-ssm Triton SSD scan +
+#    causal-conv1d, #40) and [cuda-fla] (flash-linear-attention Triton kernels for GDN-2 +
+#    optional Mamba-2 with native cu_seqlens doc boundaries, #531). Without them the mixers
+#    fall back to pure PyTorch (much slower); the CUDA backend logs a RuntimeWarning at model
 #    build if it's running on GPU without them, so you catch a missing install early.
-pip install -e ".[dev,data,cuda-fast]"
+pip install -e ".[dev,data,cuda-fast,cuda-fla]"
+#    Check active kernel dispatch (opt out of FLA for A/B timing via GORGON_DISABLE_FLA=1|true|yes):
+python -c "from src.model.cuda_backend import fast_path_status, fla_status; print('fast=', fast_path_status(), 'fla=', fla_status())"
 #    [cuda] alone (no fused kernels) is fine only for CPU-parity tests / data-prep:
 #    pip install -e ".[dev,data,cuda]"
 

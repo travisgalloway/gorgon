@@ -18,6 +18,7 @@ it stays out of `tests/test_import_guard.py`'s portable set.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import inspect
 import math
 import os
@@ -119,6 +120,180 @@ def _report_fast_path_once(device: "torch.device") -> None:
             "The SSD scan/conv fall back to pure PyTorch (much slower). Install the fast "
             "path with: pip install -e \".[dev,data,cuda-fast]\" (#40).",
             RuntimeWarning, stacklevel=2)
+
+
+# --------------------------------------------------------------------------- #
+# Optional flash-linear-attention (FLA) Triton kernels (#531):
+# Lazy sentinel-cached probes mirroring `_fused_scan()` and `_te_linear_cls()`.
+# Auto-enabled on CUDA when installed; bypassable via `GORGON_DISABLE_FLA=1`
+# for A/B benchmarking and fallback verification.
+# --------------------------------------------------------------------------- #
+_FLA_CHUNK_GDN_FN = None       # sentinel: None = untried; False = unavailable
+_FLA_RECURRENT_GDN_FN = None   # sentinel: None = untried; False = unavailable
+_FLA_MAMBA2_SCAN_FN = None     # sentinel: None = untried; False = unavailable
+_FLA_SIG_PARAMS: Dict[Any, frozenset[str]] = {}
+_FLA_STATUS_REPORTED: set[str] = set()
+
+
+def _is_cuda_tensor(t: torch.Tensor) -> bool:
+    """True iff `t` lives on a CUDA device (isolated helper for hermetic CPU tests)."""
+    return t.device.type == "cuda"
+
+
+def _fla_disabled() -> bool:
+    """Explicit kill-switch mirroring `GORGON_DISABLE_METAL_FAST=1`."""
+    return os.environ.get("GORGON_DISABLE_FLA", "").strip().lower() in ("1", "true", "yes")
+
+
+def _fn_params(fn: Any) -> frozenset[str]:
+    """Cached callable parameter-name set to absorb FLA kwarg drift across versions."""
+    try:
+        cached = _FLA_SIG_PARAMS.get(fn)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    try:
+        params = frozenset(inspect.signature(fn).parameters.keys())
+    except (TypeError, ValueError):
+        params = frozenset()
+    try:
+        _FLA_SIG_PARAMS[fn] = params
+    except TypeError:
+        pass
+    return params
+
+
+def _fla_chunk_gdn():
+    """Return `fla.ops.gated_delta_rule.chunk_gated_delta_rule`, or None if unavailable/disabled."""
+    global _FLA_CHUNK_GDN_FN
+    if _fla_disabled():
+        return None
+    if _FLA_CHUNK_GDN_FN is None:
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+            _FLA_CHUNK_GDN_FN = chunk_gated_delta_rule
+        except Exception:
+            _FLA_CHUNK_GDN_FN = False
+    return _FLA_CHUNK_GDN_FN if _FLA_CHUNK_GDN_FN else None
+
+
+def _fla_recurrent_gdn():
+    """Return `fla.ops.gated_delta_rule.fused_recurrent_gated_delta_rule`, or None."""
+    global _FLA_RECURRENT_GDN_FN
+    if _fla_disabled():
+        return None
+    if _FLA_RECURRENT_GDN_FN is None:
+        try:
+            from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+            _FLA_RECURRENT_GDN_FN = fused_recurrent_gated_delta_rule
+        except Exception:
+            _FLA_RECURRENT_GDN_FN = False
+    return _FLA_RECURRENT_GDN_FN if _FLA_RECURRENT_GDN_FN else None
+
+
+def _is_compatible_mamba2_scan(fn: Any) -> bool:
+    """True iff `fn` accepts the 6 positional args `(x, dt, A, B, C, chunk_size)`."""
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+        sig.bind(None, None, None, None, None, None)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _fla_mamba2_scan():
+    """Return an FLA Mamba-2 chunk scan kernel if exposed by the installed FLA version, or None."""
+    global _FLA_MAMBA2_SCAN_FN
+    if _fla_disabled():
+        return None
+    if _FLA_MAMBA2_SCAN_FN is None:
+        for mod_name, attr_name in (
+            ("fla.ops.mamba2", "chunk_mamba2"),
+            ("fla.ops.mamba2", "mamba_chunk_scan_combined"),
+            ("fla.ops.ssd", "chunk_ssd"),
+        ):
+            try:
+                mod = importlib.import_module(mod_name)
+                fn = getattr(mod, attr_name, None)
+                if _is_compatible_mamba2_scan(fn):
+                    _FLA_MAMBA2_SCAN_FN = fn
+                    break
+            except Exception:
+                continue
+        else:
+            _FLA_MAMBA2_SCAN_FN = False
+    return _FLA_MAMBA2_SCAN_FN if _FLA_MAMBA2_SCAN_FN else None
+
+
+def fla_status() -> Dict[str, bool]:
+    """Report per-kernel flash-linear-attention (FLA) availability (#531).
+
+    Probes lazily on demand (never at module import time) and respects
+    `GORGON_DISABLE_FLA=1`. Keeps `fast_path_status()`'s 2-tuple untouched.
+    """
+    disabled = _fla_disabled()
+    return {
+        "disabled": disabled,
+        "chunk_gdn": _fla_chunk_gdn() is not None,
+        "recurrent_gdn": _fla_recurrent_gdn() is not None,
+        "mamba2_scan": _fla_mamba2_scan() is not None,
+    }
+
+
+def _report_fla_status_once(device: "torch.device", recurrent_mixer: str = "mamba2") -> None:
+    """On the first CUDA model built per recurrent mixer, log whether FLA Triton kernels are active (#531)."""
+    if device.type != "cuda":
+        return
+    st = fla_status()
+    key = "disabled" if st["disabled"] else recurrent_mixer
+    if key in _FLA_STATUS_REPORTED:
+        return
+    _FLA_STATUS_REPORTED.add(key)
+    if st["disabled"]:
+        val = os.environ.get("GORGON_DISABLE_FLA", "1").strip()
+        print(f"[cuda] FLA Triton kernels DISABLED via GORGON_DISABLE_FLA={val}.")
+        return
+    if recurrent_mixer == "gdn2":
+        if st["chunk_gdn"] and st["recurrent_gdn"]:
+            print(
+                "[cuda] FLA Triton GDN-2 kernels ACTIVE "
+                "(chunk_gated_delta_rule + fused_recurrent_gated_delta_rule)."
+            )
+        else:
+            import warnings
+            warnings.warn(
+                "[cuda] running GDN-2 on GPU WITHOUT FLA Triton kernels — falling back to "
+                "pure PyTorch WY scan. Install with: pip install -e \".[dev,data,cuda-fla]\" (#531).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    elif st["mamba2_scan"]:
+        print("[cuda] FLA Triton Mamba-2 kernel ACTIVE.")
+
+
+def _seg_ids_to_cu_seqlens(seg_ids: torch.Tensor) -> torch.Tensor:
+    """Convert Gorgon's `(B, L)` document-id tensor into 1D `cu_seqlens` offsets (#531).
+
+    Flattens `(B, L)` into a single packed sequence of length `B * L` and places a
+    segment boundary at every batch-row start (`b * L`) and every adjacent transition
+    `seg_ids[b, t] != seg_ids[b, t - 1]`, plus the terminal offset `B * L`.
+    Supports chunk-aligned, arbitrary mid-chunk unaligned, and single-token segments.
+    """
+    if seg_ids.ndim != 2:
+        raise ValueError(f"seg_ids must be 2D (B, L), got shape {tuple(seg_ids.shape)}")
+    B, L = seg_ids.shape
+    dev = seg_ids.device
+    if B == 0 or L == 0:
+        return torch.zeros((1,), dtype=torch.long, device=dev)
+    is_start = torch.ones((B, L), dtype=torch.bool, device=dev)
+    if L > 1:
+        is_start[:, 1:] = seg_ids[:, 1:] != seg_ids[:, :-1]
+    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.long)
+    end = torch.tensor([B * L], dtype=torch.long, device=dev)
+    return torch.cat([starts, end], dim=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -406,9 +581,57 @@ class SelectiveSSM(nn.Module):
         cd = _DTYPES[self.config.precision]
         delta, a, Bm, Cm = self._project(x)          # delta (B,L,H); Bm,Cm (B,L,N) — fp32
 
+        # --- optional FLA Mamba-2 Triton fast path (#531) -------------------------
+        fla_m2 = _fla_mamba2_scan() if _is_cuda_tensor(x) else None
+        if fla_m2 is not None:
+            params = _fn_params(fla_m2)
+            use_varlen = seg_ids is not None
+            if not use_varlen or "cu_seqlens" in params or "seq_idx" in params:
+                X = _f32(x).reshape(B_, L, H, P)
+                fla_kwargs: Dict[str, Any] = {}
+                has_d = "D" in params
+                if has_d:
+                    fla_kwargs["D"] = self.D
+                if "dt_softplus" in params:
+                    fla_kwargs["dt_softplus"] = False
+                if use_varlen and "cu_seqlens" in params:
+                    fla_kwargs["cu_seqlens"] = _seg_ids_to_cu_seqlens(seg_ids)
+                    X_in = X.reshape(1, B_ * L, H, P)
+                    dt_in = delta.reshape(1, B_ * L, H)
+                    B_in = Bm.reshape(1, B_ * L, 1, N)
+                    C_in = Cm.reshape(1, B_ * L, 1, N)
+                else:
+                    if use_varlen:
+                        fla_kwargs["seq_idx"] = seg_ids.to(torch.int32)
+                    X_in = X
+                    dt_in = delta
+                    B_in = Bm[:, :, None, :]
+                    C_in = Cm[:, :, None, :]
+                if return_state:
+                    if "return_final_states" in params:
+                        fla_kwargs["return_final_states"] = True
+                    elif "output_final_state" in params:
+                        fla_kwargs["output_final_state"] = True
+                    else:
+                        fla_m2 = None
+                if fla_m2 is not None:
+                    res = fla_m2(X_in, dt_in, a, B_in, C_in, Q, **fla_kwargs)
+                    if return_state:
+                        Y, final = res
+                        Y = Y.reshape(B_, L, H, P)
+                        if not has_d:
+                            Y = Y + X * self.D[None, None, :, None]
+                        final = _f32(final).reshape(B_, H, P, N)
+                        return _cast(Y.reshape(B_, L, d_inner), cd), final
+                    Y = res[0] if isinstance(res, tuple) else res
+                    Y = Y.reshape(B_, L, H, P)
+                    if not has_d:
+                        Y = Y + X * self.D[None, None, :, None]
+                    return _cast(Y.reshape(B_, L, d_inner), cd)
+
         # --- fused CUDA fast path (#40) -------------------------------------------
         fn = _fused_scan()
-        if fn is not None and x.device.type == "cuda":
+        if fn is not None and _is_cuda_tensor(x):
             # mamba_chunk_scan_combined expects:
             #   x    (B,L,H,P) fp32    — raw head-shaped input (kernel handles dt*x)
             #   dt   (B,L,H)   fp32    — softplus(dt_proj(dt_pre)), already computed
@@ -689,12 +912,8 @@ def _apply_rope(x: Array, cos: Array, sin: Array) -> Array:
 
 # --------------------------------------------------------------------------- #
 # Phase-Rotated Trapezoidal GDN-2 (#464, Option C): decoupled erase/write
-# delta-rule recurrent mixer with chunkwise WY parallel scan (+ optional FLA).
+# delta-rule recurrent mixer with chunkwise WY parallel scan (+ lazy FLA #531).
 # --------------------------------------------------------------------------- #
-try:
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_GDN
-except Exception:
-    _FLA_GDN = None
 
 
 def _invert_unit_lower_tri(M: Array) -> Array:
@@ -861,32 +1080,43 @@ class GDN2Block(nn.Module):
         *,
         return_state: bool = False,
     ) -> Tuple[Array, Array]:
-        """Chunkwise WY parallel GDN-2 scan in fp32 (with opt-in FLA CUDA fast path)."""
-        if (
-            _FLA_GDN is not None
-            and q.is_cuda
-            and seg is None
-            and os.environ.get("GORGON_ENABLE_FLA") == "1"
-            and bool((b >= 1e-2).all().item())
-        ):
-            g_log = torch.log(alpha.clamp(1e-6, 1.0))
-            v_scaled = (w / b)[..., None] * v_bar
-            fla_kwargs: Dict[str, Any] = {
-                "g": g_log,
-                "beta": b,
-                "scale": 1.0,
-                "output_final_state": return_state,
-            }
-            if "head_first" in inspect.signature(_FLA_GDN).parameters:
-                fla_kwargs["head_first"] = False
-            y_fla, S_fla = _FLA_GDN(q, k, v_scaled, **fla_kwargs)
-            if S_fla is None:
-                S_fla = torch.zeros(
-                    (q.shape[0], self.n_heads, self.head_dim, self.head_dim),
-                    dtype=torch.float32,
-                    device=q.device,
-                )
-            return y_fla.to(torch.float32), S_fla.to(torch.float32)
+        """Chunkwise WY parallel GDN-2 scan in fp32 (with lazy FLA CUDA fast path #531)."""
+        fla_fn = _fla_chunk_gdn() if _is_cuda_tensor(q) else None
+        if fla_fn is not None and b.numel() > 0 and bool((b >= 1e-2).all().item()):
+            params = _fn_params(fla_fn)
+            use_varlen = seg is not None
+            if not use_varlen or "cu_seqlens" in params:
+                B_, L, H, D = q.shape
+                g_log = torch.log(alpha.clamp(1e-6, 1.0))
+                v_scaled = (w / b)[..., None] * v_bar
+                fla_kwargs: Dict[str, Any] = {
+                    "g": g_log,
+                    "beta": b,
+                    "scale": 1.0,
+                    "output_final_state": return_state,
+                }
+                if "head_first" in params:
+                    fla_kwargs["head_first"] = False
+                if use_varlen:
+                    cu_seqlens = _seg_ids_to_cu_seqlens(seg)
+                    q_in = q.reshape(1, B_ * L, H, D)
+                    k_in = k.reshape(1, B_ * L, H, D)
+                    v_in = v_scaled.reshape(1, B_ * L, H, D)
+                    fla_kwargs["g"] = g_log.reshape(1, B_ * L, H)
+                    fla_kwargs["beta"] = b.reshape(1, B_ * L, H)
+                    fla_kwargs["cu_seqlens"] = cu_seqlens
+                else:
+                    q_in, k_in, v_in = q, k, v_scaled
+                y_fla, S_fla = fla_fn(q_in, k_in, v_in, **fla_kwargs)
+                if use_varlen:
+                    y_fla = y_fla.reshape(B_, L, H, D)
+                if S_fla is None:
+                    S_fla = torch.zeros(
+                        (B_, self.n_heads, self.head_dim, self.head_dim),
+                        dtype=torch.float32,
+                        device=q.device,
+                    )
+                return y_fla.to(torch.float32), S_fla.to(torch.float32)
 
         B_, L, H, D = q.shape
         dev = q.device
@@ -1141,11 +1371,34 @@ class GDN2Block(nn.Module):
             v_bar = v
             new_prev_v = prev_v
 
-        S_hat = alpha[..., None, None] * _f32(S_state)
-        Sk = torch.sum(S_hat * k[..., :, None], dim=-2)
-        u = w[..., None] * v_bar - b[..., None] * Sk
-        S_new = S_hat + k[..., :, None] * u[..., None, :]
-        y = torch.sum(S_new * q[..., :, None], dim=-2)
+        fla_rec = _fla_recurrent_gdn() if _is_cuda_tensor(q) else None
+        if fla_rec is not None and b.numel() > 0 and bool((b >= 1e-2).all().item()):
+            params = _fn_params(fla_rec)
+            g_log = torch.log(alpha.clamp(1e-6, 1.0))
+            v_scaled = (w / b)[..., None] * v_bar
+            fla_kwargs: Dict[str, Any] = {
+                "g": g_log[:, None, :],
+                "beta": b[:, None, :],
+                "scale": 1.0,
+                "initial_state": _f32(S_state),
+                "output_final_state": True,
+            }
+            if "head_first" in params:
+                fla_kwargs["head_first"] = False
+            y_fla, S_fla = fla_rec(
+                q[:, None, :, :],
+                k[:, None, :, :],
+                v_scaled[:, None, :, :],
+                **fla_kwargs,
+            )
+            y = y_fla[:, 0].to(torch.float32)
+            S_new = S_fla.to(torch.float32)
+        else:
+            S_hat = alpha[..., None, None] * _f32(S_state)
+            Sk = torch.sum(S_hat * k[..., :, None], dim=-2)
+            u = w[..., None] * v_bar - b[..., None] * Sk
+            S_new = S_hat + k[..., :, None] * u[..., None, :]
+            y = torch.sum(S_new * q[..., :, None], dim=-2)
 
         y = self.out_norm(y).reshape(B_, self.d_gdn)
         y = _cast(y, cd) * _silu(g_gate)
@@ -2611,6 +2864,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if self._device.type == "cuda":
             torch.set_float32_matmul_precision("high")
         _report_fast_path_once(self._device)
+        _report_fla_status_once(self._device, getattr(config, "recurrent_mixer", "mamba2"))
         if config.fp8_experts and config.n_moe_layers:
             _report_fp8_status_once(self._device)
         # torch.compile (#145, #239): fuse the pure-tensor forward (layer loop + head) via

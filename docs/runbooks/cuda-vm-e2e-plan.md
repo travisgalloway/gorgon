@@ -153,8 +153,8 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip setuptools wheel
 
-# Install with CUDA and fast-path extras
-pip install -e ".[dev,data,cuda,cuda-fast,cuda-8bit,eval]"
+# Install with CUDA, fast-path, and FLA Triton extras
+pip install -e ".[dev,data,cuda,cuda-fast,cuda-fla,cuda-8bit,eval]"
 
 # Build native Swift tokenizer and engine tools
 (cd swift && swift build -c release --build-system native)
@@ -162,15 +162,17 @@ pip install -e ".[dev,data,cuda,cuda-fast,cuda-8bit,eval]"
 
 ### 3.4 Step 2.4: Verify Fast-Path Triton & Fused CUDA Kernels
 ```bash
-# Verify PyTorch CUDA, GPU visibility, and mamba-ssm / causal-conv1d fast paths
+# Verify PyTorch CUDA, GPU visibility, mamba-ssm / causal-conv1d, and FLA Triton fast paths
+# (Set GORGON_DISABLE_FLA=1, true, or yes to opt out of FLA for A/B fallback comparison.)
 python -c "
 import torch
-from src.model.cuda_backend import fast_path_status
+from src.model.cuda_backend import fast_path_status, fla_status
 scan_ok, conv_ok = fast_path_status()
 print(f'CUDA available: {torch.cuda.is_available()}')
 print(f'Device: {torch.cuda.get_device_name(0)}')
 print(f'Fused SSD scan (mamba-ssm): {scan_ok}')
 print(f'Causal Conv1d: {conv_ok}')
+print(f'FLA Triton kernels: {fla_status()}')
 assert torch.cuda.is_available(), 'CUDA not detected'
 "
 ```

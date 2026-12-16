@@ -55,6 +55,13 @@ cuda = ["torch>=2.0"]
 # Note: mamba-ssm 2.x top-level package requires a compatible transformers version;
 # the ops submodule used here (mamba_ssm.ops.triton) works independently.
 cuda-fast = ["torch>=2.0", "mamba-ssm>=2.0", "causal-conv1d>=1.0"]
+# Optional pure-Triton linear-attention / SSM kernels (#531): flash-linear-attention (FLA)
+# provides fused Gated DeltaNet-2 (`chunk_gated_delta_rule`, `fused_recurrent_gated_delta_rule`)
+# and Mamba-2 Triton kernels with native `cu_seqlens` varlen document-boundary isolation.
+# Auto-detected lazily at runtime inside `src/model/cuda_backend.py` (bypassable via
+# `GORGON_DISABLE_FLA=1`) and degrades gracefully to `mamba-ssm` or pure PyTorch when absent
+# or on CPU.
+cuda-fla = ["torch>=2.0", "flash-linear-attention>=0.2"]
 # fp8 MoE-expert linears via NVIDIA Transformer Engine (#240), separate from `cuda-fast`:
 # TE is Hopper-only (sm_90+) and a heavy dependency, and fp8 applies only to the expert
 # GEMMs (gate/up/down), not the whole model. Auto-detected at runtime by
