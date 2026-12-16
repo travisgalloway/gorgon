@@ -104,6 +104,14 @@ def _parse_args() -> argparse.Namespace:
                          "reconstruct it from the step instead. ESCAPE HATCH only — it "
                          "is how you resume after deliberately changing the curriculum "
                          "or the token budget, and it will resample data.")
+    ap.add_argument("--tracker", choices=("jsonl", "trackio"), default="jsonl",
+                    help="experiment tracking backend ('jsonl' default or 'trackio' local SQLite/Parquet + JSONL)")
+    ap.add_argument("--trackio-project", type=str, default="gorgon",
+                    help="Trackio project name when --tracker trackio is enabled")
+    ap.add_argument("--trackio-run-name", type=str, default=None,
+                    help="Trackio run name (default: --out directory name)")
+    ap.add_argument("--trackio-db", type=Path, default=None,
+                    help="local SQLite path for TrackioLogger (default: <out>/trackio_metrics.sqlite)")
     return ap.parse_args()
 
 
@@ -121,7 +129,7 @@ def main() -> None:
     from src.train.moe_balance import attach_balancer, balancer_for_config
     from src.train.curriculum import build_curriculum
     from src.train.loop import TrainConfig, train
-    from src.train.logging import JsonlLogger
+    from src.train.logging import create_logger, restore_trackio_db_from_snapshot
     from src.train.checkpoint import CheckpointStore, check_weight_keys, load_weights_dict
     from src.eval.val_loss import evaluate
 
@@ -284,8 +292,8 @@ def main() -> None:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     weights_path = str(out / "weights.safetensors")
-    store = CheckpointStore(str(args.resume) if args.resume is not None
-                            else str(out / "resume"))
+    resume_root = str(args.resume) if args.resume is not None else str(out / "resume")
+    store = CheckpointStore(resume_root)
     resuming = store.has_checkpoint()
 
     start_step = 0
@@ -337,7 +345,27 @@ def main() -> None:
     if args.moe_diag_every:
         model.set_moe_load_counting(True)
 
-    logger = JsonlLogger(str(out / "metrics.jsonl"), append=resuming)
+    if args.tracker == "trackio" and resuming:
+        target_trackio_db = (
+            args.trackio_db
+            if args.trackio_db is not None
+            else (out / "trackio_metrics.sqlite")
+        )
+        if restore_trackio_db_from_snapshot(
+            Path(resume_root) / "metrics_snapshot", target_trackio_db
+        ):
+            print(f"[resume] restored Trackio metrics DB -> {target_trackio_db}")
+
+    logger = create_logger(
+        out,
+        backend=args.tracker,
+        rank=0,
+        append=resuming,
+        project=args.trackio_project,
+        run_name=args.trackio_run_name,
+        db_path=args.trackio_db,
+        config={"config": str(args.config), "backend": backend.name, "seed": args.seed},
+    )
 
     def on_checkpoint(step: int, data_state=None) -> None:
         # `data_state` rides INSIDE resume_meta.json, inside the slot, and is therefore
@@ -347,6 +375,8 @@ def main() -> None:
                    weights_serializer=lambda p: model.save(p),  # portable weights + config
                    optimizer_serializer=lambda p: backend.save_optimizer(opt, p),
                    data_state=data_state)
+        if hasattr(logger, "snapshot_metrics"):
+            logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
 
     tcfg = TrainConfig(
         total_steps=total_steps, base_lr=args.base_lr, warmup_steps=warmup,
@@ -385,25 +415,27 @@ def main() -> None:
                   "free). Not a regression — each is preceded by an 'event: stage' log "
                   "line in metrics.jsonl.")
 
-    result = train(model, train_loader, tcfg, train_step,
-                   val_eval=val_eval, moe_diag=moe_diag, logger=logger,
-                   on_checkpoint=on_checkpoint,
-                   start_step=start_step, curriculum=curriculum,
-                   loader_factory=loader_factory if curriculum is not None else None,
-                   replay_loader_factory=replay_loader_factory,
-                   start_data_state=start_data_state,
-                   ignore_data_state=args.ignore_data_state)
+    try:
+        result = train(model, train_loader, tcfg, train_step,
+                       val_eval=val_eval, moe_diag=moe_diag, logger=logger,
+                       on_checkpoint=on_checkpoint,
+                       start_step=start_step, curriculum=curriculum,
+                       loader_factory=loader_factory if curriculum is not None else None,
+                       replay_loader_factory=replay_loader_factory,
+                       start_data_state=start_data_state,
+                       ignore_data_state=args.ignore_data_state)
 
-    # --- final checkpoint + full eval ------------------------------------------
-    # The loop already checkpoints at `step == total_steps` when total_steps is a
-    # multiple of ckpt_every; guard so we don't write (and re-serialize) it twice.
-    if total_steps % tcfg.ckpt_every != 0:
-        on_checkpoint(total_steps, result["data_state"])
-    # Materialize the portable weights at the canonical out/weights.safetensors for
-    # downstream eval/serving/distillation (the live copy otherwise lives in the slot).
-    model.save(weights_path)
-    final = evaluate(model, val_loader, max_batches=max_b, to_numpy=np_to)
-    logger.close()
+        # --- final checkpoint + full eval ------------------------------------------
+        # The loop already checkpoints at `step == total_steps` when total_steps is a
+        # multiple of ckpt_every; guard so we don't write (and re-serialize) it twice.
+        if total_steps % tcfg.ckpt_every != 0:
+            on_checkpoint(total_steps, result["data_state"])
+        # Materialize the portable weights at the canonical out/weights.safetensors for
+        # downstream eval/serving/distillation (the live copy otherwise lives in the slot).
+        model.save(weights_path)
+        final = evaluate(model, val_loader, max_batches=max_b, to_numpy=np_to)
+    finally:
+        logger.close()
     print(f"[done] step={total_steps}  tokens={result['tokens_seen']}  "
           f"val_loss={final['val_loss']:.4f}  "
           f"val_perplexity={final['val_perplexity']:.4f}  metrics={out / 'metrics.jsonl'}")

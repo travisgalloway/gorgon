@@ -76,8 +76,8 @@ cuda-fp8 = ["torch>=2.0", "transformer-engine>=1.0"]
 # only when `config.optimizer_8bit=True`, so a missing install surfaces as a legible
 # `SystemExit` naming this extra, not an `ImportError` at module import.
 cuda-8bit = ["torch>=2.0", "bitsandbytes>=0.43"]
-# Experiment logging.
-logging = ["wandb>=0.16"]
+# Experiment logging (local-first Trackio SQLite/Parquet + optional W&B; lazy-imported above the seam).
+logging = ["trackio>=0.2", "wandb>=0.16"]
 # Tier-2 OLMES/lm-eval benchmark harness. A heavy optional dependency (some
 # versions pull in torch) — install only where benchmarks run; above the seam
 # it may only ever be imported lazily (inside functions), never at module level.
