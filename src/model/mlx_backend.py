@@ -35,9 +35,11 @@ from .engram import engram_hash_multipliers
 from .interface import ModelInterface, State, Array
 from .metal_kernels import (
     is_metal_fast_available,
+    is_switch_glu_available,
     fused_chunked_ssd_scan,
     fused_conv_step,
     fused_ssm_recurrence,
+    fused_gdn2_recurrence,
 )
 
 
@@ -891,7 +893,14 @@ class GDN2Block(nn.Module):
     def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
         return self._run_seq(x, seg_ids, return_state=True)
 
-    def step(self, x: Array, state: State, *, reset_mask: Array = None) -> Tuple[Array, State]:
+    def step(
+        self,
+        x: Array,
+        state: State,
+        *,
+        reset_mask: Array = None,
+        fused: bool | None = None,
+    ) -> Tuple[Array, State]:
         conv_state, S_state, prev_v, pos_offset = state
         B_ = x.shape[0]
         H, D = self.n_heads, self.head_dim
@@ -913,11 +922,19 @@ class GDN2Block(nn.Module):
         w = 2.0 * mx.sigmoid(_f32(_linear(self.w_proj, xn, cd)))     # (B, H)
         gamma = mx.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
 
-        window = mx.concatenate([conv_state, qkv_pre[:, None, :]], axis=1)  # (B, K, 3*d_gdn)
-        wk = self.conv.weight[:, :, 0].T                                    # (K, 3*d_gdn)
-        conv_out = (mx.sum(window.astype(cd) * wk.astype(cd)[None], axis=1)
-                    + self.conv.bias.astype(cd))
-        qkv = _f32(_silu(conv_out))
+        use_fused = (fused if fused is not None else is_metal_fast_available()) and D <= 256
+        wk = self.conv.weight[:, :, 0].T                         # (K, 3*d_gdn)
+        if use_fused:
+            qkv, new_conv_state = fused_conv_step(
+                conv_state, qkv_pre, wk, self.conv.bias, B_, 3 * self.d_gdn, self.conv_width
+            )
+        else:
+            window = mx.concatenate([conv_state, qkv_pre[:, None, :]], axis=1)  # (B, K, 3*d_gdn)
+            conv_out = (mx.sum(window.astype(cd) * wk.astype(cd)[None], axis=1)
+                        + self.conv.bias.astype(cd))
+            qkv = _f32(_silu(conv_out))
+            new_conv_state = window[:, 1:]
+
         q, k, v = mx.split(qkv, 3, axis=-1)
         q = q.reshape(B_, H, D)
         k = k.reshape(B_, H, D)
@@ -940,17 +957,20 @@ class GDN2Block(nn.Module):
             v_bar = v
             new_prev_v = prev_v
 
-        S_hat = alpha[..., None, None] * _f32(S_state)            # (B, H, D, D)
-        # S_hat^T @ k -> (B, H, D)
-        Sk = mx.sum(S_hat * k[..., :, None], axis=-2)
-        u = w[..., None] * v_bar - b[..., None] * Sk              # (B, H, D)
-        S_new = S_hat + k[..., :, None] * u[..., None, :]         # (B, H, D, D)
-        y = mx.sum(S_new * q[..., :, None], axis=-2)              # (B, H, D)
+        if use_fused:
+            y, S_new = fused_gdn2_recurrence(S_state, q, k, v_bar, alpha, b, w, B_, H, D)
+        else:
+            S_hat = alpha[..., None, None] * _f32(S_state)            # (B, H, D, D)
+            # S_hat^T @ k -> (B, H, D)
+            Sk = mx.sum(S_hat * k[..., :, None], axis=-2)
+            u = w[..., None] * v_bar - b[..., None] * Sk              # (B, H, D)
+            S_new = S_hat + k[..., :, None] * u[..., None, :]         # (B, H, D, D)
+            y = mx.sum(S_new * q[..., :, None], axis=-2)              # (B, H, D)
 
         y = self.out_norm(y).reshape(B_, self.d_gdn)
         y = _cast(y, cd) * _silu(g_gate)
         out = x + _linear(self.out_proj, y, cd)
-        return out, (window[:, 1:], S_new, new_prev_v, pos_offset + 1)
+        return out, (new_conv_state, S_new, new_prev_v, pos_offset + 1)
 
 
 def _softmax_lastdim(scores: Array) -> Array:
@@ -1391,6 +1411,15 @@ class MoEBlock(nn.Module):
         self._record_routing: bool = False
         self._recorded_routing: List[np.ndarray] = []
         self._replay_topk_ids: Optional[Array] = None
+        # #535 SwitchGLU (`mx.gather_mm`) inference weight cache: leading-underscore
+        # attributes are excluded from `parameters()`, `trainable_parameters()`, and
+        # `_portable_state_dict()`, and invalidate automatically via object identity
+        # whenever `load()` or `update()` replaces expert weights.
+        self._switch_gate_w: Optional[Array] = None
+        self._switch_up_w: Optional[Array] = None
+        self._switch_down_w: Optional[Array] = None
+        self._switch_weight_refs: Optional[Tuple[Array, ...]] = None
+        self._switch_cache_dtype = None
 
     def set_route_bias(self, vec) -> None:
         """Set the per-expert selection bias (Loss-Free-Balancing, #213) — `vec` a
@@ -1528,7 +1557,124 @@ class MoEBlock(nn.Module):
         combined = mx.sum(_f32(out_dispatch) * flat_gate[..., None], axis=1)
         return combined.reshape(*lead_shape, D)
 
-    def _moe(self, xn: Array, *, return_aux: bool = False):
+    def _experts_are_dense_linear(self) -> bool:
+        """True when all routed expert projections are unquantized `nn.Linear` layers."""
+        return all(
+            isinstance(proj, nn.Linear)
+            for e in self.experts
+            for proj in (e.gate, e.up, e.down)
+        )
+
+    def _clear_switch_cache(self) -> None:
+        """Release cached stacked SwitchGLU expert tensors."""
+        self._switch_gate_w = None
+        self._switch_up_w = None
+        self._switch_down_w = None
+        self._switch_weight_refs = None
+        self._switch_cache_dtype = None
+
+    def _get_switch_weights(self, cd) -> Tuple[Array, Array, Array]:
+        """Return cached stacked transposed expert weights `(W_gate_T, W_up_T, W_down_T)`
+        in compute dtype `cd`, rebuilding automatically if any expert weight object
+        changed (e.g. after `load()` or `update()`).
+
+        When every expert weight already matches `cd` (the common `fp32` inference case),
+        stacks weights once without copying a separate transpose and rebinds each
+        `e.{gate,up,down}.weight` to its zero-copy slice `W[i]`, exposing
+        `W.swapaxes(-1, -2)` to `mx.gather_mm`. This eliminates the ~1.7 GB duplicate
+        expert-weight footprint on `code-small-moe` while preserving portable
+        `safetensors` keys, parameter counts, and autodiff parity.
+        """
+        refs = tuple(
+            w
+            for e in self.experts
+            for w in (e.gate.weight, e.up.weight, e.down.weight)
+        )
+        if (
+            self._switch_weight_refs is None
+            or self._switch_cache_dtype != cd
+            or len(refs) != len(self._switch_weight_refs)
+            or any(a is not b for a, b in zip(refs, self._switch_weight_refs))
+        ):
+            if all(w.dtype == cd for w in refs):
+                Wg = mx.stack([e.gate.weight for e in self.experts], axis=0)
+                Wu = mx.stack([e.up.weight for e in self.experts], axis=0)
+                Wd = mx.stack([e.down.weight for e in self.experts], axis=0)
+                try:
+                    mx.eval(Wg, Wu, Wd)
+                except Exception:
+                    # Inside `mx.compile` tracing, skip eager eval; views still alias W*.
+                    pass
+                for i, e in enumerate(self.experts):
+                    e.gate.weight = Wg[i]
+                    e.up.weight = Wu[i]
+                    e.down.weight = Wd[i]
+                self._switch_gate_w = Wg.swapaxes(-1, -2)
+                self._switch_up_w = Wu.swapaxes(-1, -2)
+                self._switch_down_w = Wd.swapaxes(-1, -2)
+                refs = tuple(
+                    w
+                    for e in self.experts
+                    for w in (e.gate.weight, e.up.weight, e.down.weight)
+                )
+            else:
+                self._switch_gate_w = mx.stack(
+                    [_cast(e.gate.weight, cd) for e in self.experts], axis=0
+                ).swapaxes(-1, -2)
+                self._switch_up_w = mx.stack(
+                    [_cast(e.up.weight, cd) for e in self.experts], axis=0
+                ).swapaxes(-1, -2)
+                self._switch_down_w = mx.stack(
+                    [_cast(e.down.weight, cd) for e in self.experts], axis=0
+                ).swapaxes(-1, -2)
+            self._switch_weight_refs = refs
+            self._switch_cache_dtype = cd
+        return self._switch_gate_w, self._switch_up_w, self._switch_down_w
+
+    def _moe_switch_glu(self, xn: Array, cd, topk_ids: Array, gate_kept: Array) -> Array:
+        """Zero-host-sync grouped SwiGLU MoE inference via `mx.gather_mm` (#535).
+
+        Mirrors `mlx-lm`'s `SwitchGLU` dispatch: sorts token-expert pairs for coalesced
+        access when `N * k >= 64` (prefill / larger batches) and dispatches unsorted for
+        small decode batches (`N * k < 64`), avoiding all GPU-to-CPU syncs and per-expert
+        Python loops while keeping `self.experts` as the sole parameter tree.
+        """
+        k = self.config.top_k
+        D = xn.shape[-1]
+        lead_shape = xn.shape[:-1]
+        flat_x = _cast(xn.reshape(-1, D), cd)
+        N = flat_x.shape[0]
+        if N == 0:
+            return mx.zeros((*lead_shape, D), dtype=mx.float32)
+
+        flat_ids = topk_ids.reshape(N, k).astype(mx.uint32)
+        flat_gate = gate_kept.reshape(N, k)
+        W_gate_T, W_up_T, W_down_T = self._get_switch_weights(cd)
+
+        if N * k >= 64:
+            flat_ids_1d = flat_ids.reshape(-1)
+            order = mx.argsort(flat_ids_1d)
+            inv_order = mx.argsort(order)
+            sorted_ids = flat_ids_1d[order]
+            x_sorted = flat_x[order // k][:, None, :]
+            g = mx.gather_mm(x_sorted, W_gate_T, rhs_indices=sorted_ids, sorted_indices=True)
+            u = mx.gather_mm(x_sorted, W_up_T, rhs_indices=sorted_ids, sorted_indices=True)
+            h = _silu(g) * u
+            out_sorted = mx.gather_mm(h, W_down_T, rhs_indices=sorted_ids, sorted_indices=True)
+            out_dispatch = out_sorted[inv_order].reshape(N, k, D)
+        else:
+            x_in = flat_x[:, None, None, :]
+            g = mx.gather_mm(x_in, W_gate_T, rhs_indices=flat_ids, sorted_indices=False)
+            u = mx.gather_mm(x_in, W_up_T, rhs_indices=flat_ids, sorted_indices=False)
+            h = _silu(g) * u
+            out_dispatch = mx.gather_mm(
+                h, W_down_T, rhs_indices=flat_ids, sorted_indices=False
+            ).squeeze(-2)
+
+        combined = mx.sum(_f32(out_dispatch) * flat_gate[..., None], axis=1)
+        return combined.reshape(*lead_shape, D)
+
+    def _moe(self, xn: Array, *, return_aux: bool = False, use_switch: bool = False):
         cd = _DTYPES[self.config.precision]
         E, k = self.config.n_experts, self.config.top_k
         # #488 FP32 router projection guard: promote both activations and router weights
@@ -1628,7 +1774,12 @@ class MoEBlock(nn.Module):
                 if replaying:
                     denom = mx.maximum(denom, 1e-12)
                 flat_gate = flat_gate / denom
-                y = self._moe_gather(xn, cd, topk_ids, flat_gate)
+                if use_switch and is_switch_glu_available() and self._experts_are_dense_linear():
+                    y = self._moe_switch_glu(xn, cd, topk_ids, flat_gate)
+                else:
+                    if self._switch_weight_refs is not None and not self._experts_are_dense_linear():
+                        self._clear_switch_cache()
+                    y = self._moe_gather(xn, cd, topk_ids, flat_gate)
             else:
                 gate = mx.where(mask, probs, mx.zeros_like(probs))
                 denom = mx.sum(gate, axis=-1, keepdims=True)
@@ -1664,10 +1815,10 @@ class MoEBlock(nn.Module):
         # 2-tuple unpack stays valid).
         B_ = x.shape[0]
         z = mx.zeros((B_, 0))
-        return x + self._moe(self.norm(x)), (z, z)
+        return x + self._moe(self.norm(x), use_switch=True), (z, z)
 
     def step(self, x: Array, state: State) -> Tuple[Array, State]:
-        return x + self._moe(self.norm(x)), state            # stateless: pass state through
+        return x + self._moe(self.norm(x), use_switch=True), state  # stateless: pass state through
 
 
 class PairedBlock(nn.Module):

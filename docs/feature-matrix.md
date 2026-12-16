@@ -74,7 +74,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-12 | A person can configure a hybrid layer to use Multi-Head Latent Attention instead of plain MHA | done | done | done | n/a | Shipped | #355 | design/13 |
 | MODEL-13 | A person can train with sequential Multi-Token Prediction and a speculative head | done | done | done | n/a | Shipped | #356 | design/13 |
 | MODEL-14 | A person can run an architecture ablation sweep and an AR-harness ablation comparison | done | done | done | n/a | Shipped | #219, #200, #201 | design/13 |
-| MODEL-15 | A person gets a fused Metal SSD-scan/conv kernel on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443 | design/14 |
+| MODEL-15 | A person gets fused Metal SSD-scan/conv/GDN-2 decode kernels and zero-copy, zero-host-sync `SwitchGLU` (`mx.gather_mm`) MoE inference (with quantized MoE fallback) on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443, #535 | design/14, design/25 |
 | MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) with `uint64` wraparound parity | done | done | done | n/a | Shipped | #461, #482 | design/19, design/23 |
 | MODEL-17 | A person can apply Quamba2 / MambaQuant outlier rotations for W4+KV8 quantization | done | done | done | n/a | Shipped | #462 | design/21 |
 | MODEL-18 | A person can train sequential MTP heads with Soft-MTP KL gradient recovery (`mtp_soft_kl_weight`) | done | done | done | n/a | Shipped | #463 | design/21 |

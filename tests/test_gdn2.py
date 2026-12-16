@@ -360,3 +360,34 @@ def test_cuda_gdn2_conformance_and_mlx_parity(tmp_path: Path):
         rtol=1e-5,
         atol=1e-6,
     )
+
+
+def test_mlx_gdn2_fast_kernel_toggle_parity(monkeypatch):
+    """#535: Toggling GORGON_DISABLE_MLX_FAST_KERNELS keeps GDN-2 step (with reset_mask)
+    consistent with pure MLX within fp32 tolerance."""
+    mlx = _require_mlx_backend()
+    mlx.seed(41)
+    cfg = _make_gdn2_cfg(
+        n_layers=2,
+        chunk_size=8,
+        gdn_use_rope_phase=True,
+        gdn_use_trapezoidal=True,
+    )
+    model = mlx.model_cls(cfg)
+    rng = np.random.default_rng(41)
+    tokens = rng.integers(0, cfg.vocab_size, size=(2, 10), dtype=np.int32)
+
+    def _run_steps():
+        st = model.init_state(2)
+        outs = []
+        for t in range(tokens.shape[1]):
+            rm = np.array([True, False]) if t == 5 else None
+            logits, st = model.step(tokens[:, t], st, reset_mask=rm)
+            outs.append(mlx.to_numpy(logits))
+        return np.stack(outs, axis=1)
+
+    out_on = _run_steps()
+    monkeypatch.setenv("GORGON_DISABLE_MLX_FAST_KERNELS", "1")
+    out_off = _run_steps()
+    monkeypatch.delenv("GORGON_DISABLE_MLX_FAST_KERNELS")
+    np.testing.assert_allclose(out_on, out_off, rtol=1e-4, atol=1e-5)
