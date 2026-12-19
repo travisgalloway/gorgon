@@ -10,7 +10,7 @@ This runbook covers operator and developer workflows for **`gorgon-tok`** (`harn
 flowchart LR
     Input["Corpus Inputs\n.parquet (Snappy/Uncompressed)\n.jsonl · .txt · Directory\n--repo-manifest (RepoProject)"]
     CLI["gorgon-tokenize\n(harness/crates/gorgon-tok)"]
-    Tok["tokenizer.json (v1)\nsorted-key LF JSON"]
+    Tok["tokenizer.json (HF v1.0)\n+ tokenizer_config.json\nsorted-key LF JSON"]
     Shards["Packed Shards\npart-NNNNN.bin (u16 LE)\npart-NNNNN.bounds (u8)\nmanifest.json (LF JSON)"]
     Consumers["Downstream Consumers\nPython Training/Tests · swift/engine (gorgon-generate)"]
 
@@ -65,13 +65,13 @@ cargo run --release -p gorgon-tok --bin gorgon-tokenize -- --help
 ## Workflow 2: Training, Encoding, Decoding & Corpus Stats
 
 ### Goal / When to use
-Train a deterministic code-oriented byte-level BPE vocabulary (`v1` `tokenizer.json`), inspect tokenizations via CLI or pipes, and measure compression (`bytes/token`) across languages.
+Train a deterministic code-oriented 49,152-vocab byte-level BPE tokenizer emitting standard HuggingFace `tokenizer.json` (`version: "1.0"`, GPT-2 `ByteLevel`, Option A non-lookahead pretokenizer) and companion `tokenizer_config.json` (`<|im_end|>` chat EOS), inspect tokenizations via CLI or pipes, and measure compression (`bytes/token`) across languages.
 
 ### Reserved vocabulary layout
 `gorgon-tokenize train` assigns token IDs positionally:
-- **`0..8` (8 special tokens):** `<|endoftext|>` (`0`, EOS), `<|fim_prefix|>` (`1`), `<|fim_middle|>` (`2`), `<|fim_suffix|>` (`3`), `<|fim_pad|>` (`4`), `<mask|>` (`5`), `<|repo_name|>` (`6`), `<|file_sep|>` (`7`).
-- **`8..264`:** 256 base bytes.
-- **`264..vocab_size`:** Learned BPE merges (seeded with 2/4/8/12/16-space indentation merges; no composite `\n`/`\r` tokens; `digit_group = 1`).
+- **`0..16` (16 special tokens):** `<|endoftext|>` (`0`, pretrain EOS), `<|fim_prefix|>` (`1`), `<|fim_middle|>` (`2`), `<|fim_suffix|>` (`3`), `<|fim_pad|>` (`4`), `<mask|>` (`5`), `<|repo_name|>` (`6`), `<|file_sep|>` (`7`), `<|im_start|>` (`8`), `<|im_end|>` (`9`, chat EOS), `<think>` (`10`), `</think>` (`11`), `<tool_call>` (`12`), `</tool_call>` (`13`), `<tool_response>` (`14`), `</tool_response>` (`15`).
+- **`16..272`:** 256 base bytes (GPT-2 `ByteLevel` alphabet).
+- **`272..vocab_size`:** Learned BPE merges (seeded with 2/4/8/12/16-space `Ġ` indentation merges; no composite `\n`/`\r` tokens; Option A single-digit pretokenizer with `digit_group = 1`).
 
 ### 2a. Train a tokenizer (`train`)
 
@@ -85,12 +85,13 @@ harness/target/release/gorgon-tokenize train \
 | Flag | Default | Notes |
 |---|---|---|
 | `--in <corpus>` | *required* | `.parquet` (`"text"` column), `.jsonl` (`"text"` field), plain text file, or directory (walks `.ts`, `.tsx`, `.js`, `.jsx`, `.py`, `.txt`, `.md`, `.json`, `.swift`, `.parquet` in sorted POSIX path order; Parquet files take precedence if present in a directory). |
-| `--out <tokenizer.json>` | *required* | Writes canonical sorted-key LF JSON (`version: 1`, `digit_group: 1`). |
-| `--vocab-size <N>` | `49152` | Must be in `264..=65536` (`specials + 256` minimum; `uint16` ceiling). |
+| `--out <tokenizer.json>` | *required* | Writes canonical sorted-key LF HuggingFace `tokenizer.json` (`version: "1.0"`) plus sibling `tokenizer_config.json` (`eos_token: "<\|im_end\|>"`). |
+| `--vocab-size <N>` | `49152` | Must be in `272..=65536` (`16 specials + 256 base bytes` minimum; `uint16` ceiling). |
+| `--picky-ios <float>` | *off* | Optional Picky BPE IoS merge-pruning threshold in `(0.0, 1.0]`. |
 
 Expected stdout:
 ```text
-trained 49152 tokens (48888 merges, 8 special) -> data/tokenizer.json
+trained 49152 tokens (48880 merges, 16 special) -> data/tokenizer.json
 ```
 
 ### 2b. Encode & decode (`encode`, `decode`)
@@ -273,8 +274,9 @@ To run Python differential and workflow contract tests from the repo root (after
 | `column 'text' not found in <file>` / `unsupported Parquet schema` | Parquet file lacks a flat, non-repeated `BYTE_ARRAY` `"text"` column (e.g., nested struct or list column). | Project/flatten the string column to a top-level `"text"` string column before packing. |
 | `--fim-mode must be one of 'psm', 'spm', 'joint', 'off', got '<val>'` | Invalid value passed to `--fim-mode`. | Pass one of `psm`, `spm`, `joint`, or `off`. |
 | `--fim-rate must be a number in [0, 1], got '<val>'` / `--fim-rate must be in [0, 1], got '<val>'` | Non-numeric, `NaN`/`inf`, negative, or `> 1.0` value for `--fim-rate`. | Pass a finite decimal in `[0.0, 1.0]` (recommended FIM band is `0.4`–`0.5`; `0.0` disables FIM). |
-| `--vocab-size must be >= 264 (specials + 256 base bytes), got <N>` / `--vocab-size must be <= 65536 for the uint16 packing path, got <N>` | `--vocab-size` is below the minimum base vocabulary or exceeds the `uint16` ceiling. | Choose `--vocab-size` in `264..=65536` (default `49152`). |
+| `--vocab-size must be >= 272 (specials + 256 base bytes), got <N>` / `--vocab-size must be <= 65536 for the uint16 packing path, got <N>` | `--vocab-size` is below the minimum base vocabulary or exceeds the `uint16` ceiling. | Choose `--vocab-size` in `272..=65536` (default `49152`). |
+| `--picky-ios must be a finite number in (0.0, 1.0], got '<val>'` | Invalid or out-of-range value passed to `--picky-ios`. | Pass a finite decimal in `(0.0, 1.0]` (e.g., `0.9`), or omit `--picky-ios`. |
 | `pack: failed to load --repo-manifest <path>` | Manifest file does not exist, is empty, or is not valid `RepoProject` JSON/JSONL. | Verify the file path and ensure each record has a `"files"` array of `{ "path": "...", "content": "..." }` objects (with `"repo"` or `"repo_name"`). |
 | `invalid pack argument: seqLen <S> must be a multiple of chunkAlign <C>` / `chunkAlign must be positive, got 0` | `--chunk-align` is `0` or does not evenly divide `--seq-len`. | Set `--chunk-align` to a positive divisor of `--seq-len` (e.g., `64` or `128` for `--seq-len 8192`), or omit `--chunk-align`. |
-| `invalid tokenizer format: unsupported version ...` / `digit_group must be positive` / `special_tokens[0] must be "<\|endoftext\|>"` | Corrupt or non-v1 `tokenizer.json` artifact. | Re-train or restore a valid v1 `tokenizer.json` generated by `gorgon-tokenize train`. |
+| `invalid tokenizer format: unsupported version ...` / `special_tokens[0] must be "<\|endoftext\|>"` | Corrupt or non-HF-v1.0 `tokenizer.json` artifact. | Re-train or restore a valid HF v1.0 `tokenizer.json` generated by `gorgon-tokenize train`. |
 | `decode: non-integer token id '<token>'` | Non-numeric token passed to `gorgon-tokenize decode` (e.g. raw JSON brackets `[1,2]`). | Strip brackets or pass whitespace-/comma-separated integer IDs only. |

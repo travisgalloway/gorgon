@@ -112,6 +112,26 @@ otherwise uint32 (`packing_dtype_for` in [`src/data/pack.py`](../src/data/pack.p
 > `--max-docs` and `--max-tokens` for your token budget. At ~99 s/step the M1 Pro does
 > ~114M tokens/day, so a ~100M-token run is ~1 day.
 
+### 2c. M12 code corpus & AST-FIM packing (`scripts/build_corpus.py`)
+
+For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus.py) cleans/dedups in Python and invokes Rust `gorgon-tokenize pack` with the 49,152-vocab HuggingFace `tokenizer.json` (`data/tokenizer/tokenizer.json` or `--tokenizer <path>`). It supports `--fim-mode ast` with `--ast-node-rate` (default `0.70`, alongside `psm`/`spm`/`joint`) for Tree-sitter AST-boundary FIM masking, and **fails fast** if `gorgon-tokenize` or a 49,152-vocab `tokenizer.json` is missing (no legacy `vocab-32768.json` or parity-fixture auto-train fallback):
+
+```bash
+# Pack already-cleaned JSONL with AST-FIM (--tokenize-pack):
+.venv/bin/python scripts/build_corpus.py \
+    --tokenize-pack --from-cleaned data/pretrain_clean/cleaned.jsonl \
+    --out data/m12-corpus \
+    --tokenizer data/tokenizer/tokenizer.json \
+    --fim-mode ast --fim-rate 0.5 --ast-node-rate 0.70 --fim-seed 42
+
+# Or clean + pack in one pass (--pack):
+.venv/bin/python scripts/build_corpus.py \
+    --source jsonl --from-jsonl data/raw/code.jsonl \
+    --out data/m12-corpus --pack \
+    --tokenizer data/tokenizer/tokenizer.json \
+    --fim-mode ast --fim-rate 0.5 --ast-node-rate 0.70 --fim-seed 42
+```
+
 ---
 
 ## 3. Train
@@ -860,7 +880,7 @@ For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1
 ### Cross-Platform Rust Harness & `gorgon` CLI (`harness/`)
 
 - **Coding Agent & `gorgon` CLI (`gorgon-agent`, `gorgon-cli`):** For running one-shot coding tasks (`gorgon run`), interactive sessions (`gorgon repl`), and headless POC/MVP benchmarks (`gorgon benchmark --stage poc|mvp|all`) against `src/serve/server.py` or `--openai-url`, plus SHA-256 read-before-write, anti-spin, compaction, planning, rewind-on-failure, and the legacy `src/agent/` + `GorgonLSP` retirement note, see [`runbooks/rust-agent-cli.md`](runbooks/rust-agent-cli.md).
-- **BPE Tokenizer & Shard Packer (`gorgon-tok` / `gorgon-tokenize`):** For building `gorgon-tokenize`, training byte-level BPE vocabularies (`train`), encoding/decoding (`encode`/`decode`), measuring corpus stats (`stats`), packing `uint16` shards with FIM (`off`/`psm`/`spm`/`joint`) or repo-DAG manifests (`--repo-manifest`) from JSONL/text/Snappy Parquet, running the 3-OS golden SHA-256 parity gate, and the `GorgonTokenizer` retirement note, see [`runbooks/rust-tokenizer-packer.md`](runbooks/rust-tokenizer-packer.md).
+- **BPE Tokenizer & Shard Packer (`gorgon-tok` / `gorgon-tokenize`):** For building `gorgon-tokenize`, training 49,152-vocab standard HuggingFace `tokenizer.json` + `tokenizer_config.json` artifacts (`train` with Option A pretokenizer, 16 reserved special tokens including ChatML/reasoning/tool-call, `<|im_end|>` chat EOS, and optional `--picky-ios <float>`), encoding/decoding (`encode`/`decode`), measuring corpus stats (`stats`), packing `uint16` shards with FIM (`off`/`psm`/`spm`/`joint`) or repo-DAG manifests (`--repo-manifest`) from JSONL/text/Snappy Parquet, running the 3-OS golden SHA-256 parity gate, and the `GorgonTokenizer` retirement note, see [`runbooks/rust-tokenizer-packer.md`](runbooks/rust-tokenizer-packer.md).
 - **Foundation Crates (`gorgon-tools`, `gorgon-client`):** For building, linting, and testing the native Rust workspace across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
 - **Formal Protocol Verification & Kani Proofs (`CONF-9`):** For running Quint/Apalache bounded model checking on `harness/specs/stateful_serving.qnt`, replaying checked-in and live ITF traces against `src/serve/server.py` (`tests/test_quint_trace_replay.py`), running `cargo kani` on `gorgon-tools` and `gorgon-client`, and troubleshooting the `formal-verification` CI gate, see [`runbooks/formal-verification.md`](runbooks/formal-verification.md).
 

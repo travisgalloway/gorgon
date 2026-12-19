@@ -16,6 +16,7 @@ struct GoldenChecksums {
     fim_rate: String,
     fim_seed: u64,
     tokenizer_json_sha256: String,
+    tokenizer_config_json_sha256: String,
     packs: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -71,6 +72,20 @@ fn train_and_pack_match_golden_checksums_bit_for_bit() {
         sha256_file(&tok_path),
         golden.tokenizer_json_sha256,
         "tokenizer.json SHA-256 diverged from golden reference"
+    );
+    let cfg_path = tmp.path().join("tokenizer_config.json");
+    assert!(
+        cfg_path.exists(),
+        "train must emit companion tokenizer_config.json"
+    );
+    assert_eq!(
+        sha256_file(&cfg_path),
+        golden.tokenizer_config_json_sha256,
+        "tokenizer_config.json SHA-256 diverged from golden reference"
+    );
+    assert!(
+        !std::fs::read(&cfg_path).unwrap().contains(&b'\r'),
+        "tokenizer_config.json must use LF line endings"
     );
 
     let modes: [(&str, Vec<String>); 4] = [
@@ -389,4 +404,92 @@ fn cli_encode_decode_stats_and_invalid_fim_mode() {
         .output()
         .unwrap();
     assert!(!unknown.status.success());
+
+    // All 16 reserved special tokens encode to fixed single IDs 0..16 via CLI.
+    for (expected_id, &sp) in gorgon_tok::DEFAULT_SPECIAL_TOKENS.iter().enumerate() {
+        let mut sp_enc = Command::new(bin_path())
+            .args([
+                "encode",
+                "--tokenizer",
+                tok_path.to_str().unwrap(),
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sp_enc
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(sp.as_bytes())
+            .unwrap();
+        let sp_out = sp_enc.wait_with_output().unwrap();
+        assert!(sp_out.status.success());
+        let sp_ids: Vec<usize> = serde_json::from_slice(&sp_out.stdout).unwrap();
+        assert_eq!(
+            sp_ids,
+            vec![expected_id],
+            "CLI encode mismatch for special token {sp}"
+        );
+    }
+
+    // --picky-ios valid threshold produces deterministic HF tokenizer.json + tokenizer_config.json
+    let picky1 = tmp.path().join("picky1").join("tokenizer.json");
+    let picky2 = tmp.path().join("picky2").join("tokenizer.json");
+    std::fs::create_dir_all(picky1.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(picky2.parent().unwrap()).unwrap();
+    for out_p in [&picky1, &picky2] {
+        let out = Command::new(bin_path())
+            .args([
+                "train",
+                "--in",
+                corpus.to_str().unwrap(),
+                "--out",
+                out_p.to_str().unwrap(),
+                "--vocab-size",
+                "600",
+                "--picky-ios",
+                "0.9",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "picky-ios 0.9 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        sha256_file(&picky1),
+        sha256_file(&picky2),
+        "--picky-ios 0.9 must be deterministic"
+    );
+    assert!(picky1
+        .parent()
+        .unwrap()
+        .join("tokenizer_config.json")
+        .exists());
+
+    // Invalid --picky-ios values must fail.
+    for bad_ios in ["0", "0.0", "-0.1", "1.5", "NaN", "inf"] {
+        let res = Command::new(bin_path())
+            .args([
+                "train",
+                "--in",
+                corpus.to_str().unwrap(),
+                "--out",
+                tmp.path().join("bad-picky.json").to_str().unwrap(),
+                "--vocab-size",
+                "600",
+                "--picky-ios",
+                bad_ios,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "--picky-ios {bad_ios} should have failed"
+        );
+    }
 }

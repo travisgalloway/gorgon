@@ -52,7 +52,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
     rationale for demoting the LSP signal to secondary.
 13. **[The M12 code model — Mamba-2 hybrid MoE + SSI](13-code-model-moe.md)** — the **live
     program** (#198): the MHM spine (49,152-vocab BPE — ported to Rust `gorgon-tok` in `#468`,
-    migrating to HF `tokenizer.json` in `#543`/`#545` → Essential-Web + Stack-v2 corpus `#544`/`#546`
+    migrated to HF `tokenizer.json` + Option A single-digit pretokenizer in `#543`, corpus sweep `#545` → Essential-Web + Stack-v2 corpus `#544`/`#546`
     → Loss-Free/ID Balancing MoE `#213`/`#491` **done** → CUDA MoE + FSDP2/EP `#214`/`#271`/`#288`/`#480`
     **done** → AST-FIM/WSD curriculum/evals `#215`/`#216`/`#221`/`#490` **done** → paired v2 backbone
     `config/code-large-v2.yaml` frozen in `#489`, see topic 24 & 27) and the secondary SSI
@@ -150,7 +150,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Success metric | held-out val perplexity (Tier-1) | a smoothly decreasing curve *is* the POC goal | `src/eval/val_loss.py` |
 | OLMES / lm-eval | implemented (Tier-2); scores near chance at POC scale | loglikelihood + generative tasks run end-to-end | `src/eval/olmes_adapter.py` |
 | Build method (M12) | **from-scratch** Mamba-2 hybrid **MoE** code model (not distillation) | model quality is the primary axis; MoE = capability per active param | `docs/design/13-code-model-moe.md` |
-| Tokenizer (M12) | **own byte-level BPE — Rust `gorgon-tok`** (`harness/crates/gorgon-tok`, `#468`; migrating to HF `tokenizer.json` in `#543`/`#545`) | 3-OS bit-identical (macOS, Linux, Windows), `#![forbid(unsafe_code)]`, uint16, 49,152 vocab; retired `swift/Sources/GorgonTokenizer` (`#468`) | `docs/design/13-code-model-moe.md`, `docs/design/20-cross-platform-harness.md` |
+| Tokenizer (M12) | **own byte-level BPE — Rust `gorgon-tok`** (`harness/crates/gorgon-tok`, `#468`; HF `tokenizer.json` + Option A single-digit pretokenizer in `#543`, sweep in `#545`) | 3-OS bit-identical (macOS, Linux, Windows), `#![forbid(unsafe_code)]`, uint16, 49,152 vocab, 16 reserved special tokens, parallel/Picky BPE trainer; retired `swift/Sources/GorgonTokenizer` (`#468`) | `docs/design/13-code-model-moe.md`, `docs/design/20-cross-platform-harness.md` |
 | Model sizes (M12 / v2) | small ablation rungs (`code-small-dense` / `code-small-moe`) + **frozen v2 MVP `config/code-large-v2.yaml`**: paired `d_model=1536`, `28L`, `d_state=128`, `32 top-4 + 1 shared`, Engram `[2, 14]` → **`1.14B` active / `4.84B` backbone / `5.11B` total** | **Superseded v1 `768d/56L` Large A in `#489`:** from-scratch wider paired MoE beats Drop-Upcycled `768d/56L` at 50B–70B tokens (`D2/D1 = 25–35×`). FSDP2/EP (`#271`, `#288`, `#480`) are shipped; `v2+` capacity gates (`Block AttnRes`, `Engram ~20%`, `LatentMoE`) are tracked in topic 27 | `config/code-large-v2.yaml`, `docs/design/24-architecture-research-review.md`, `docs/design/27-capacity-and-small-model-scaling.md` |
 | Structural signal (M12, secondary) | LSP/opengrep as measurement + training signal (SSI) | validated clean-rate tool, functional ceiling found; #225/#226/#227/#230 | `docs/design/13-code-model-moe.md` |
 | SSI measurement contract | M1–M5: one variable/arm, ≥3 seeds + paired stats, repo-level split, null arms, ten-hatch lint gate | prevents confounded arms and reward hacking from reading as a win (#225) | `src/eval/ssi_contract.py`, `docs/design/15-ssi-measurement-contract.md` |

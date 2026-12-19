@@ -11,11 +11,12 @@
 //!   gorgon-tokenize stats  --tokenizer <tokenizer.json> --in <jsonl> [--json]
 
 use gorgon_tok::fim::{transform as fim_transform, FimMode, FimOptions, FimStats};
+use gorgon_tok::format::DEFAULT_SPECIAL_TOKENS;
 use gorgon_tok::packing::{pack, pack_repos, RepoFileEntry, RepoProject};
 use gorgon_tok::parquet::read_string_column;
 use gorgon_tok::pretokenizer::pretokenize;
-use gorgon_tok::tokenizer::{Tokenizer, FILE_SEP_TOKEN, REPO_NAME_TOKEN};
-use gorgon_tok::trainer::train;
+use gorgon_tok::tokenizer::Tokenizer;
+use gorgon_tok::trainer::train_with_options;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -25,16 +26,7 @@ use std::process;
 use std::str::FromStr;
 use walkdir::WalkDir;
 
-const SPECIAL_TOKENS: &[&str] = &[
-    "<|endoftext|>",
-    "<|fim_prefix|>",
-    "<|fim_middle|>",
-    "<|fim_suffix|>",
-    "<|fim_pad|>",
-    "<mask|>",
-    REPO_NAME_TOKEN,
-    FILE_SEP_TOKEN,
-];
+const SPECIAL_TOKENS: &[&str] = &DEFAULT_SPECIAL_TOKENS;
 const DEFAULT_VOCAB_SIZE: usize = 49152;
 const DEFAULT_DIGIT_GROUP: usize = 1;
 
@@ -252,6 +244,24 @@ fn load_tokenizer(flags: &HashMap<String, String>) -> Tokenizer {
     }
 }
 
+fn parse_picky_ios(flags: &HashMap<String, String>) -> Result<Option<f64>, String> {
+    let Some(raw) = flags.get("picky-ios") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err("--picky-ios requires a float value in (0.0, 1.0]".to_string());
+    }
+    let v = raw
+        .parse::<f64>()
+        .map_err(|_| format!("--picky-ios must be a finite number in (0.0, 1.0], got '{raw}'"))?;
+    if !v.is_finite() || v <= 0.0 || v > 1.0 {
+        return Err(format!(
+            "--picky-ios must be a finite number in (0.0, 1.0], got '{raw}'"
+        ));
+    }
+    Ok(Some(v))
+}
+
 fn cmd_train(flags: &HashMap<String, String>) {
     let Some(in_path) = flags.get("in") else {
         fail("train: --in <corpus> is required");
@@ -271,19 +281,26 @@ fn cmd_train(flags: &HashMap<String, String>) {
             "--vocab-size must be <= 65536 for the uint16 packing path, got {vocab}"
         ));
     }
+    let picky_ios = match parse_picky_ios(flags) {
+        Ok(v) => v,
+        Err(msg) => fail(&msg),
+    };
     let docs = read_docs(in_path);
     if docs.is_empty() {
         fail(&format!("train: no documents read from {in_path}"));
     }
     let specials: Vec<String> = SPECIAL_TOKENS.iter().map(|s| (*s).to_string()).collect();
-    let fmt = train(&docs, vocab, &specials, DEFAULT_DIGIT_GROUP);
-    if let Err(e) = fmt.save(Path::new(out_path)) {
+    let fmt = match train_with_options(&docs, vocab, &specials, DEFAULT_DIGIT_GROUP, picky_ios) {
+        Ok(f) => f,
+        Err(e) => fail(&format!("train: {e}")),
+    };
+    if let Err(e) = fmt.save_with_config(Path::new(out_path)) {
         fail(&format!("train: cannot write {out_path}: {e}"));
     }
-    let vocab_size = SPECIAL_TOKENS.len() + 256 + fmt.merges.len();
+    let vocab_size = fmt.vocab_size();
     println!(
         "trained {vocab_size} tokens ({} merges, {} special) -> {out_path}",
-        fmt.merges.len(),
+        fmt.model.merges.len(),
         SPECIAL_TOKENS.len()
     );
 }
@@ -721,5 +738,37 @@ fn main() {
         other => fail(&format!(
             "unknown subcommand '{other}' (train|encode|decode|pack|stats)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_tokens_table_has_16_reserved_entries() {
+        assert_eq!(SPECIAL_TOKENS.len(), 16);
+        assert_eq!(SPECIAL_TOKENS[0], "<|endoftext|>");
+        assert_eq!(SPECIAL_TOKENS[9], "<|im_end|>");
+        assert_eq!(SPECIAL_TOKENS[15], "</tool_response>");
+    }
+
+    #[test]
+    fn parse_picky_ios_validates_bounds() {
+        let empty = HashMap::new();
+        assert_eq!(parse_picky_ios(&empty).unwrap(), None);
+
+        let mut ok = HashMap::new();
+        ok.insert("picky-ios".to_string(), "0.9".to_string());
+        assert_eq!(parse_picky_ios(&ok).unwrap(), Some(0.9));
+
+        for bad in ["", "0", "0.0", "-0.1", "1.1", "NaN", "inf", "abc"] {
+            let mut m = HashMap::new();
+            m.insert("picky-ios".to_string(), bad.to_string());
+            assert!(
+                parse_picky_ios(&m).is_err(),
+                "expected error for --picky-ios {bad}"
+            );
+        }
     }
 }

@@ -16,10 +16,11 @@ path = "src/bin/gorgon-tokenize.rs"
 
 [dependencies]
 rayon.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-unicode-general-category.workspace = true
+tokenizers.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]

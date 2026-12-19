@@ -291,6 +291,7 @@ def test_run_tokenization_packing_domains_alignment_with_generator_and_empty_row
         seq_len=32,
         shard_size_mb=1,
         r2_upload=False,
+        allow_fallback=True,
     )
     assert m["has_domains"] is True
     shard_name = m["shards"][0]["name"]
@@ -329,3 +330,275 @@ def test_pack_sequences_and_atomic_emit_domains_sidecar(tmp_path):
     doms_a = open_shard_domains(out_atom, "part-00000")
     assert doms_a is not None
     assert len(doms_a) == len(toks_a) == len(bnds_a) == 8
+
+
+def test_m12_rust_python_hf_tokenizer_bit_identity(gorgon_tokenize, tmp_path):
+    """Rust `gorgon-tokenize` and Python `M12Tokenizer` produce bit-identical IDs on HF tokenizer.json (#543)."""
+    from src.data.tokenize import M12_SPECIAL_TOKENS, load_m12_tokenizer
+
+    corpus = REPO_ROOT / "harness" / "crates" / "gorgon-tok" / "fixtures" / "parity-corpus.jsonl"
+    assert corpus.exists(), f"missing fixture {corpus}"
+
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    tok_path = tok_dir / "tokenizer.json"
+    res = subprocess.run(
+        [
+            str(gorgon_tokenize),
+            "train",
+            "--in",
+            str(corpus),
+            "--out",
+            str(tok_path),
+            "--vocab-size",
+            "2000",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert tok_path.exists()
+    cfg_path = tok_dir / "tokenizer_config.json"
+    assert cfg_path.exists(), f"missing companion tokenizer_config.json: {res.stdout}"
+
+    # Load from both file path and directory path.
+    py_tok = load_m12_tokenizer(tok_path)
+    py_tok_dir = load_m12_tokenizer(tok_dir)
+    assert py_tok.vocab_size == py_tok_dir.vocab_size
+    assert py_tok.eos_token_id == 9  # <|im_end|> chat EOS
+
+    # All 16 special tokens map to fixed single IDs 0..16.
+    for expected_id, sp in enumerate(M12_SPECIAL_TOKENS):
+        assert py_tok.encode(sp) == [expected_id]
+        assert py_tok.decode([expected_id]) == sp
+
+    probes = [
+        "function add(a: number, b: number): number { return a + b; }",
+        "const a = 'string'; const b = 'true'; const c = 'return';",
+        "  \n    const x = 123; // 1234567\n",
+        "cafe\u0301 and cafe\u0301",
+        "    const y = 'π≈3.14'; // 数字 🚀",
+        "<|im_start|>user\n<think>step 1</think><tool_call>{\"x\": 1}</tool_call><tool_response>ok</tool_response><|im_end|>",
+        "<|fim_prefix|>def f(x):<|fim_suffix|>return x<|fim_middle|>    x += 1\n<|endoftext|>",
+    ]
+    for probe in probes:
+        rust_out = subprocess.check_output(
+            [str(gorgon_tokenize), "encode", "--tokenizer", str(tok_path), "--json"],
+            input=probe.encode("utf-8"),
+        )
+        rust_ids = json.loads(rust_out.decode("utf-8"))
+        py_ids = py_tok.encode(probe)
+        assert py_ids == rust_ids, f"Rust/Python mismatch on {probe!r}: py={py_ids} rust={rust_ids}"
+        assert py_tok.decode(py_ids) == probe
+
+
+def test_build_corpus_cli_ast_fim_forwarding_and_default_tokenizer(tmp_path, monkeypatch):
+    """CLI exposes/forwards --fim-mode ast & --ast-node-rate; find_default_tokenizer never auto-trains or returns 32k (#543)."""
+    import scripts.build_corpus as bc
+    import src.data.datatrove_pipeline as dt
+
+    # 1. --help exposes --ast-node-rate and ast choice for --fim-mode.
+    res = subprocess.run(
+        [sys.executable, "scripts/build_corpus.py", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    assert "--ast-node-rate" in res.stdout
+    assert "ast" in res.stdout
+
+    # 2. --tokenize-pack --fim-mode ast --ast-node-rate 0.75 forwards to run_tokenization_packing.
+    captured: dict = {}
+
+    def _fake_pack(**kwargs):
+        captured.update(kwargs)
+        return {"total_token_count": 0, "shards": []}
+
+    monkeypatch.setattr(dt, "run_tokenization_packing", _fake_pack)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_corpus.py",
+            "--tokenize-pack",
+            "--out",
+            str(tmp_path),
+            "--fim-mode",
+            "ast",
+            "--ast-node-rate",
+            "0.75",
+        ],
+    )
+    bc.main()
+    assert captured["fim_mode"] == "ast"
+    assert captured["ast_node_rate"] == pytest.approx(0.75)
+
+    # 3. find_default_tokenizer never returns vocab-32768.json or spawns a subprocess.
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "data" / "tokenizer").mkdir(parents=True)
+    (fake_repo / "data" / "tokenizer" / "vocab-32768.json").write_text("{}", encoding="utf-8")
+    (fake_repo / "configs" / "tokenizer").mkdir(parents=True)
+    (fake_repo / "configs" / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(bc, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "empty_home"))
+
+    def _forbid_subproc(*args, **kwargs):
+        raise AssertionError("find_default_tokenizer must never spawn a subprocess")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subproc)
+    assert bc.find_default_tokenizer() is None
+
+
+def test_run_tokenization_packing_fail_fast_guards(tmp_path):
+    """Default allow_fallback=False fails fast on missing binary, missing tokenizer, or vocab_size != 49152 (#543)."""
+    docs = [{"text": "export const x = 1;\n", "domain": "code", "is_code": True}]
+
+    # 1. Missing binary raises FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="gorgon-tokenize"):
+        run_tokenization_packing(
+            docs=docs,
+            shards_out_uri=tmp_path / "out1",
+            tokenize_bin=tmp_path / "no-such-bin",
+            tokenizer_path=tmp_path / "no-such-tok.json",
+            r2_upload=False,
+        )
+
+    # 2. Existing binary + missing tokenizer raises FileNotFoundError
+    fake_bin = tmp_path / "gorgon-tokenize"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="tokenizer.json"):
+        run_tokenization_packing(
+            docs=docs,
+            shards_out_uri=tmp_path / "out2",
+            tokenize_bin=fake_bin,
+            tokenizer_path=tmp_path / "no-such-tok.json",
+            r2_upload=False,
+        )
+
+    # 3. Existing binary + tokenizer with vocab_size != 49152 raises ValueError naming observed & 49152
+    small_tok = tmp_path / "small_tokenizer.json"
+    small_tok.write_text(
+        json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {"<|endoftext|>": 0, "a": 1}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="vocab_size=2.*49152"):
+        run_tokenization_packing(
+            docs=docs,
+            shards_out_uri=tmp_path / "out3",
+            tokenize_bin=fake_bin,
+            tokenizer_path=small_tok,
+            r2_upload=False,
+        )
+
+
+def test_pack_cleaned_shards_ast_fim_transforms_and_disables_rust_fim(tmp_path, monkeypatch):
+    """pack_cleaned_shards with fim_mode='ast' applies AST-FIM in Python and passes --fim-mode off to gorgon-tokenize."""
+    from scripts.build_corpus import pack_cleaned_shards
+
+    cleaned_jsonl = tmp_path / "cleaned.jsonl"
+    code_doc = (
+        "export function add(a: number, b: number): number {\n"
+        "  const total = a + b;\n"
+        "  return total;\n"
+        "}\n"
+    )
+    cleaned_jsonl.write_text(
+        json.dumps({"text": code_doc, "language": "typescript", "is_code": True}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Subprocess path: verify gorgon-tokenize is never called with --fim-mode ast
+    seen_cmd: list[str] = []
+    seen_input_text: list[str] = []
+
+    def _fake_run(cmd, check=False, **kwargs):
+        seen_cmd.extend(cmd)
+        in_idx = cmd.index("--in") + 1
+        out_idx = cmd.index("--out") + 1
+        seen_input_text.append(Path(cmd[in_idx]).read_text(encoding="utf-8"))
+        out_dir = Path(cmd[out_idx])
+        (out_dir / "manifest.json").write_text(
+            json.dumps({"n_tokens": 32, "n_sequences": 1, "shards": []}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    shards_dir = tmp_path / "shards_bin"
+    manifest = pack_cleaned_shards(
+        cleaned_jsonl,
+        shards_dir,
+        tmp_path / "tokenizer.json",
+        seq_len=64,
+        tokenize_bin=tmp_path / "gorgon-tokenize",
+        fim_mode="ast",
+        fim_rate=1.0,
+        fim_seed=42,
+        ast_node_rate=0.75,
+    )
+    assert "--fim-mode" in seen_cmd
+    mode_arg = seen_cmd[seen_cmd.index("--fim-mode") + 1]
+    assert mode_arg == "off"
+    assert "ast" not in seen_cmd[seen_cmd.index("--fim-mode"):seen_cmd.index("--fim-mode") + 2]
+    assert "<|fim_prefix|>" in seen_input_text[0]
+    assert manifest["fim_mode"] == "ast"
+    assert manifest["ast_node_rate"] == pytest.approx(0.75)
+    assert manifest["fim_metadata"]["fim_applied_docs"] == 1
+
+    # 2. Fallback path (tokenize_bin=None): AST-FIM still applied and recorded
+    shards_fb = tmp_path / "shards_fb"
+    manifest_fb = pack_cleaned_shards(
+        cleaned_jsonl,
+        shards_fb,
+        tmp_path / "tokenizer.json",
+        seq_len=64,
+        tokenize_bin=None,
+        fim_mode="ast",
+        fim_rate=1.0,
+        fim_seed=42,
+        ast_node_rate=0.75,
+    )
+    assert manifest_fb["fim_mode"] == "ast"
+    assert manifest_fb["fim_metadata"]["fim_applied_docs"] == 1
+
+
+def test_m12_tokenizer_config_eos_and_corrupt_json_and_pretokenize_guard(tmp_path):
+    """Verify tokenizer_config.json eos_token override, corrupt JSON rejection, and digit_group<=0 guard."""
+    from src.data.tokenize import M12Tokenizer, _pretokenize_option_a, load_m12_tokenizer
+
+    # 1. Custom eos_token in tokenizer_config.json is respected (not overwritten by <|im_end|>)
+    tok_dir = tmp_path / "custom_eos"
+    tok_dir.mkdir()
+    tok_json = tok_dir / "tokenizer.json"
+    tok_json.write_text(
+        json.dumps({
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "special": True},
+                {"id": 9, "content": "<|im_end|>", "special": True},
+            ],
+            "vocab": {"<|endoftext|>": 0, "<|im_end|>": 9, "a": 10},
+        }),
+        encoding="utf-8",
+    )
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps({"eos_token": "<|endoftext|>"}),
+        encoding="utf-8",
+    )
+    tok = M12Tokenizer(vocab_path=tok_json)
+    assert tok.eos_token_id == 0
+
+    # Without tokenizer_config.json, <|im_end|> fallback applies
+    (tok_dir / "tokenizer_config.json").unlink()
+    tok_default = M12Tokenizer(vocab_path=tok_json)
+    assert tok_default.eos_token_id == 9
+
+    # 2. Corrupt JSON raises ValueError instead of silently falling back
+    bad_json = tmp_path / "corrupt_tokenizer.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid HF tokenizer"):
+        load_m12_tokenizer(bad_json)
+
+    # 3. _pretokenize_option_a guards against digit_group <= 0
+    for bad_dg in (0, -1, -5):
+        with pytest.raises(ValueError, match="digit_group must be positive"):
+            _pretokenize_option_a("abc 12345", digit_group=bad_dg)

@@ -141,25 +141,7 @@ Namespaced **MHM-P#** to avoid colliding with backlog priority tiers (P0/P1/P2):
   Post-training SFT adds standard developer tool definitions (`src/data/tool_sources.py`: `execute_bash`,
   `view_file`, `edit_file`, `grep_search`, `find_files`), system design and architecture patterns
   (`src/data/sft_sources.py`), and thinking-before-coding reasoning traces (`src/data/reasoning_traces.py`).
-- **MHM-P1b — Tokenizer** (#191, **done** — PR #245): own byte-level BPE, shipped as a **native
-  Swift package** (`swift/Sources/GorgonTokenizer` + the `gorgon-tokenize` CLI) rather than a Python build.
-  Its own **tiktoken-style JSON format**, **raw-byte** BPE (no GPT-2 `bytes_to_unicode` remap), and
-  an **o200k-style pretokenizer** (digit runs split ≤3; whitespace/indentation runs grouped so BPE
-  learns indentation merges). It **builds and runs on macOS *and* Linux/CUDA with bit-identical
-  trained vocab and token ids** (Swift stdlib only in the BPE core; no regex engine). This makes it
-  the M13 native engine's tokenizer directly (#163/#167) and the corpus tokenizer for training.
-  **MLX is deliberately not used here** — BPE is branchy integer/hash work, not tensor math, so a
-  GPU buys nothing and would threaten the cross-platform bit-exact guarantee; MLX's role stays the
-  *model* (#163). The Python code-tokenizer path was retired with this switch
-  (`src/data/tokenizer_train.py` deleted; `CodeTokenizer`/`load_code_tokenizer`/`--tokenizer code`
-  removed). New corpus split: **Python cleans → Swift tokenizes+packs.** `gorgon-tokenize pack`
-  emits the exact `src/data/shard.py` shard layout (uint16 `.bin` + `.bounds` + `manifest.json`),
-  so the Python training loop reads Swift-produced shards unchanged. Since #247,
-  `gorgon-tokenize` reads the corpus pipeline's Parquet shards **directly** (a minimal
-  pure-Swift reader, `swift/Sources/GorgonTokenizer/Parquet/` — UNCOMPRESSED/SNAPPY only, no
-  zstd), so a full corpus build no longer round-trips through `cleaned.jsonl`; shards must be
-  written `compression="snappy"` (`src/data/corpus.py --compression snappy`) for the Swift
-  packer to read them.
+- **MHM-P1b — Tokenizer** (#191, **done** — PR #245; ported to Rust `gorgon-tok` in `#468`; migrated to standard HF `tokenizer.json` in `#543`): own 49,152-vocab byte-level BPE shipped in the cross-platform Rust crate (`harness/crates/gorgon-tok` + `gorgon-tokenize` CLI) emitting standard HuggingFace `tokenizer.json` (v1.0, GPT-2 `ByteLevel`, seeded 2/4/8/12/16-space `Ġ` merges, 16 reserved special tokens) and companion `tokenizer_config.json` (`<|im_end|>` chat EOS). Uses the **Option A non-lookahead pretokenizer** (unspaced single-digit `\p{N}`, Unicode combining marks `\p{M}` attached to letters, no English contraction split so single-quoted code strings are preserved, isolated `\n`/`\r`, and non-lookahead horizontal indentation runs). Both Rust `gorgon-tok` (via pure-Rust `tokenizers` crate with `fancy-regex`) and Python `M12Tokenizer`/`AutoTokenizer` execute the exact same HF `tokenizer.json` with bit-identical token IDs across macOS, Linux, and Windows. **MLX is deliberately not used here** — BPE is branchy integer/hash work, not tensor math, so a GPU buys nothing and would threaten the cross-platform bit-exact guarantee; MLX's role stays the *model* (#163). Corpus split: **Python cleans → Rust `gorgon-tokenize pack` tokenizes+packs** directly from SNAPPY/UNCOMPRESSED Parquet shards into uint16 `.bin` + `.bounds` + `manifest.json` shards (`src/data/shard.py` layout).
 - **MHM-P2 — Architecture & harness build** (the large net-new engineering): aux-loss-free
   balancing router (#213, **done on MLX** — portable `MoEBalancer` policy above the seam +
   selection-only route bias in `MoEBlock`; the bias rides in the portable safetensors so a served
