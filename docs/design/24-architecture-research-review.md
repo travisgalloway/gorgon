@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-**Status:** Adopted research review & pre-cloud revision plan (`#487`–`#491`, `#462`).
+**Status:** Adopted research review & pre-cloud revision plan (`#487`–`#491`, `#462`). Follow-on `v2+` capacity and low-parameter scaling ablations (`Block AttnRes`, `Engram 6% → 20%`, `Stable LatentMoE`, `Rho-1/ESLM`, `AZR`, `S*`) are specified in [27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md).
 
 This document records the 2024–2026 literature review of Gorgon's Mamba-2 / GDN-2 hybrid MoE code model, compares Gorgon's current `code-large-a` shape against production peer models (`Granite 4.0 H-Tiny`, `Nemotron-H`, `Nemotron 3 Nano`, `Qwen3-Next`, `Kimi Linear`), and specifies the concrete architecture, optimizer, data, RLVR, and quantization revisions gated ahead of Stage 3 cloud pretraining.
 
@@ -46,7 +46,7 @@ flowchart LR
 | **Recurrent State** | `d_state=16`, `24` heads | **`d_state=128`**, `48` heads (`d_head=64`) | **`gdn_n_heads=24`**, `d_k=d_v=64` (RoPE + trap.) | `d_state=128`, `48` heads |
 | **Attention Mechanism** | Standard SDPA | **16 Q / 4 KV GQA**, **QK-Norm + SDPA Output Gate** | **16 Q / 4 KV GQA**, **QK-Norm + SDPA Output Gate** | 12 Q heads GQA |
 | **MoE Granularity** | 64 top-8 + 1 shared (`moe_d_ff=1536`, 16L) | **32 top-4 + 1 shared** (`moe_d_ff=1024`, `shared=1024`, 28L) | **32 top-4 + 1 shared** (`moe_d_ff=1024`, `shared=1024`, 28L) | 64 top-6 + shared (`1024`, 40L) |
-| **Engram Placement** | `[1, 15]` (~538M, 27% depth) | **`[2, 14]`** (7% & **50%** depth, ~450M–540M) | **`[2, 14]`** (7% & **50%** depth, ~450M–540M) | None |
+| **Engram Placement** | `[1, 15]` (~268M tables, 27% depth) | **`[2, 14]`** (7% & **50%** depth, **268.4M** tables / **271.6M** total) | **`[2, 14]`** (7% & **50%** depth, **268.4M** tables / **271.6M** total) | None |
 | **Est. Active / Total** *(excl. Engram)* | ~710M / ~3.88B | **1.14B active / 4.84B total** (4.25×, `config/code-large-v2.yaml`) | **~0.95B active / ~4.4B total** (4.6×) | ~1.0B active / ~7.0B total |
 
 ### Key Architectural Justifications

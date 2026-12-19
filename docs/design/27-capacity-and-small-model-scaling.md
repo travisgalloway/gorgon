@@ -1,0 +1,93 @@
+# Capacity & Low-Parameter Scaling Plan (`v2+`)
+
+[← Index](README.md)
+
+**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`; gates `config/code-large-v2.yaml` upgrades ahead of 50B–70B cloud pretraining, plus Stage 4 post-training and Stage 6 serving multipliers).
+
+This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon v2 (`~1.14B` active / `~5.11B` total, 50B–70B pretraining tokens, M1 Pro `>= 250 tok/s` local decode target).
+
+```mermaid
+flowchart LR
+    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 50B-70B Pretrain<br/>Frozen v2+ Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
+    S3 --> S4["Stage 4: Clean Post-Train<br/>SFT -> GSPO/R3 RLVR<br/>+ AZR Self-Play + SDPO"]
+    S4 --> S6["Stage 6: Serving & Agent<br/>gorgon-serve (W4 + INT8 Engram)<br/>+ S* Selection + Critic BoN<br/>+ Optional 2b Cold / REAP"]
+```
+
+---
+
+## 1. Projected Profile: Gorgon v2 Baseline vs. `v2+` Target
+
+| Dimension | Current Gorgon v2 ([`code-large-v2.yaml`](../../config/code-large-v2.yaml)) | Target `v2+` (Pending Stage 2 Gates) | Net Effect |
+| :--- | :--- | :--- | :--- |
+| **Active Backbone Params** | `~1.14B` | `~1.14B` (`~1.21B` if LatentMoE `d↔l` adopted) | `+0%` to `+5.8%` active |
+| **Active Expressivity** | Standard PreNorm residuals | **+ Block AttnRes** (`N = 7` layer blocks / 8 bank entries incl. $h_0$; `~43K` paired-layer or `~86K` sublayer params) | `~1.25×` training compute efficiency; `< 2%` decode overhead |
+| **Routed MoE Experts** | `32` experts, `top_k=4` (`4.23B`, `12.5%` tok/expert) | **`64` experts, `top_k=8` at $\ell=768$** (if A/B passes) | **2× distinct experts** in same `~4.23B` (`~2.4 GB` W4) & same `12.5%` tok/expert |
+| **Inactive Lookup Memory (Engram)** | `268.4M` (`6.0%` of sparse budget) | **`~1.07B`** (`~20%` of sparse budget, INT8 host-RAM/`mmap`) | **`+800M` raw inactive params**, constant `1.0 KB/tok` INT8 read (`2.0 KB/tok` BF16), `+0 GB` VRAM if offloaded |
+| **Total Parameters** | `~5.11B` | **`~5.91B–5.98B`** | `+16%` raw inactive params + `2×` routing granularity |
+| **Local Resident Footprint (`gorgon-serve`)** | `~3.0 GB` (W4A16) | `~3.0 GB` GPU/unified + `~1.07 GB` INT8 Engram (RAM/`mmap`) | Fits 8–16 GB Apple Silicon; preserves `>= 250 tok/s` target |
+
+---
+
+## 2. Tier 1 — Stage 2 Small-Rung Ablation Gates (Pre-Stage 3)
+
+All Tier 1 upgrades live behind config flags in `src/model/blocks.py` / `src/train/` and must pass small-rung MLX/CUDA parity and empirical ablations before modifying `config/code-large-v2.yaml`.
+
+### 2.1 Block Attention Residuals (`Block AttnRes`)
+- **Primary source:** Moonshot AI *Attention Residuals* ([arXiv:2603.15031](https://arxiv.org/abs/2603.15031), Mar 2026); complementary family: DeepSeek `mHC` ([arXiv:2512.24880](https://arxiv.org/abs/2512.24880)), `LAuReL` ([arXiv:2411.07501](https://arxiv.org/abs/2411.07501)).
+- **Design:** Partition the 28 paired layers into `N = 7` layer blocks (4 layers/block; 8 residual-bank entries including the initial embedding output $h_0$). Snapshot block outputs into an $O(N \cdot d)$ residual bank and replace plain additive PreNorm accumulation with learned softmax attention using 1 pseudo-query vector $w_l \in \mathbb{R}^d$ per paired layer (`28 × 1536 ≈ 43K` params = `0.0008%`) or per Mixer/MoE sublayer (`56 × 1536 ≈ 86K` params = `0.0017%`; ablate both granularities in Stage 2).
+- **Rationale:** Directly validated on Kimi Linear (hybrid linear-recurrence + MLA + MoE), yielding `1.25×` training compute efficiency, `+3.1` HumanEval, `+1.9` MBPP, and `+7.5` GPQA-Diamond at `< 4%` train and `< 2%` inference overhead, with zero modification to Mamba-2 inner scan kernels.
+- **Touchpoints:** `src/model/blocks.py` (`use_block_attn_res: false`, `attn_res_block_size: 4`), `src/model/mlx_backend.py`, `src/model/cuda_backend.py`, `harness/crates/gorgon-serve`.
+
+### 2.2 Engram Scaling (`6% → ~20%` Sparse Share) & INT8 Host-RAM Prefetch
+- **Primary source:** DeepSeek *Engram* ([arXiv:2601.07372](https://arxiv.org/abs/2601.07372), U-shaped sparsity allocation law); validated for edge host offloading by Google Gemma 3n Per-Layer Embeddings (PLE).
+- **Design:** Scale `engram_table_size` from `262,139` (`268.4M`, `6.0%` of sparse budget) toward `~1,048,573` prime (`~1.07B`, `~20%` of sparse budget) across `engram_layers: [2, 14]`.
+- **Serving contract:** Quantize Engram tables to **INT8** (`~1.07 GB` total) and prefetch deterministic token-ID rows asynchronously from host RAM / `mmap` ahead of layers `2` and `14` in `gorgon-serve` (constant `16` rows/layer = `1,024` elements = **`1.0 KB/token` INT8** / `2.0 KB/token` BF16, `< 0.2%` active FLOPs, `< 3%` latency overhead).
+- **Touchpoints:** [19-engram-conditional-memory.md](19-engram-conditional-memory.md), `config/code-large-v2.yaml`, [26-local-candle-serving-harness.md](26-local-candle-serving-harness.md).
+
+### 2.3 Stable LatentMoE (`d_model → d_model / 2`, `64 top-8`) A/B Gate
+- **Primary sources:** NVIDIA *LatentMoE* ([arXiv:2601.18089](https://arxiv.org/abs/2601.18089), Nemotron-3); *MoLAE* ([arXiv:2503.23100](https://arxiv.org/abs/2503.23100)); Moonshot Kimi K3 *Stable LatentMoE*.
+- **Design:** Project hidden states $d \to \ell$ (`1536 → 768`) before routed expert dispatch, run `64` routed experts (`top_k=8`, `moe_d_ff=1024`) in latent width $\ell$, apply **RMSNorm to the aggregated latent output** before $\ell \to d$ up-projection (preventing activation spikes/overflow), and keep the shared expert at full width `d = 1536`.
+- **Budget invariance:** Matches `32 top-4` at full width in **total routed bytes (`4.23B`, `~2.4 GB` W4)**, **active routed expert FLOPs (`528.5M`)**, and **tokens seen per expert (`8/64 = 4/32 = 12.5%` of 60B tokens)**, while doubling distinct experts (`32 → 64`), cutting EP All-to-All traffic by `2×`, and adding only `66M` shared `d↔l` projection params.
+- **Gate:** Adopt for Stage 3 *only* if small-rung A/B proves lower val BPB / higher `code_recall` AND Apple Silicon Metal `M=1` tok/s does not regress materially from `top_k=8` dispatch.
+- **Touchpoints:** `src/model/blocks.py` (`moe_latent_dim: null`), `src/model/mlx_backend.py`, `src/model/cuda_backend.py`.
+
+### 2.4 Selective Token Loss Weighting (`Rho-1` / Online `ESLM`)
+- **Primary source:** *Rho-1: Not All Tokens Are What You Need* ([arXiv:2404.07965](https://arxiv.org/abs/2404.07965), NeurIPS 2024 Oral) and online reference-free follow-ups (`ESLM`).
+- **Design:** Mask pretraining cross-entropy loss on low-excess-loss tokens (noisy/boilerplate or already-mastered tokens) to concentrate Gorgon's fixed **50B–70B** token budget on high-signal code/reasoning tokens (`+6.8%` general accuracy on 80B tokens; up to `~33×` domain CPT efficiency).
+- **Gate:** Validate loss-masking stability alongside Muon + ID Balancing on the small rung before enabling in Stage 3.
+- **Touchpoints:** `src/train/loop.py` (portable token-loss mask hook above the hardware seam).
+
+---
+
+## 3. Tier 2 — Stage 4 Post-Training & Stage 6 Harness / Serving Multipliers
+
+1. **S\* Execution-Grounded Test-Time Selection + `MODEL-11` Critic (`gorgon-agent`):**
+   - **Primary sources:** *S\** ([arXiv:2502.14382](https://arxiv.org/abs/2502.14382)), *CodeMonkeys* ([arXiv:2501.14723](https://arxiv.org/abs/2501.14723)), *Scaling LLM Test-Time Compute Optimally* ([arXiv:2408.03314](https://arxiv.org/abs/2408.03314)).
+   - **Design:** Leverage `gorgon-serve`'s `>= 250 tok/s` decode and $O(1)$ SSM prefix-cache/rewind to sample `N = 4–8` parallel candidates, run 2–3 rounds of compiler/test-guided debugging, and pick winners via pairwise distinguishing test synthesis + Gorgon's existing `MODEL-11` auxiliary critic (`SERVE-6`). Demonstrated `+20.6` pp (`7.0% → 27.6%`) on `Qwen2.5-Coder-1.5B` and `+24.3` pp (`18.4% → 42.7%`, beating `GPT-4o-mini`) on `3B` LiveCodeBench.
+2. **Clean-License Self-Play (`AZR`) + On-Policy Self-Distillation (`SDPO`/`GKD`) Strictly After SFT:**
+   - **Primary sources:** *Absolute Zero Reasoner* ([arXiv:2505.03335](https://arxiv.org/abs/2505.03335)); *RLVR Base-Model Coverage Limits* ([arXiv:2504.13837](https://arxiv.org/abs/2504.13837)).
+   - **Design:** Always run multi-turn SFT before RLVR to expand base `pass@k` coverage and guard against small-model entropy collapse. Layer zero-external-data proposer–solver self-play (`AZR`) and token-level self-distillation (`SDPO`) onto Gorgon's containerized sandbox (`src/runtime/sandbox.py`) and `AsyncVerifierQueue` (`#533`), preserving the strict clean-license / zero-Claude boundary.
+3. **Post-Stage 3 Compression & Edge-Tier Toolkit (Optional):**
+   - **Mixed-Precision Cold Experts (`BitsMoE` [arXiv:2606.00079](https://arxiv.org/abs/2606.00079), `PMQ` [arXiv:2510.10962](https://arxiv.org/abs/2510.10962)):** Keep Mamba-2/GQA trunk + shared experts protected (W4+KLT/Smooth-Fused or FP16/INT8); compress cold routed experts to **aligned 2-bit blocks** (never unaligned 3-bit on Metal).
+   - **REAP Expert Pruning ([arXiv:2510.13999](https://arxiv.org/abs/2510.13999), ICLR 2026):** If a smaller edge footprint is needed post-training, prune 25%–50% of experts via router-weighted activation pruning (`96%–100%` coding retention) instead of expert merging.
+
+---
+
+## 4. Tier 3 — Deferred to v2.1 / v3
+
+- **Over-Encoding ([arXiv:2501.16975](https://arxiv.org/abs/2501.16975)):** Layer-0 hashed $n$-gram embeddings; evaluate only after testing overlap with expanded Engram.
+- **BlockFFN ([arXiv:2507.08771](https://arxiv.org/abs/2507.08771)):** Chunk-level activation sparsity; revisit if speculative-decoding expert-union growth exceeds `MoE-Spec` budgets in `gorgon-serve`.
+- **Selective MXFP4 QAT (`0.53125 B/weight`, routed experts only):** Optional final-5% annealing pass; only `~5.9%` smaller than W4A16 `g64` and lacks native FP4 Tensor Cores on A100/H100/M1.
+- **Looped Depth (`Ouro` [arXiv:2510.25741](https://arxiv.org/abs/2510.25741), `Huginn` [arXiv:2502.05171](https://arxiv.org/abs/2502.05171)) & UltraMemV2 ([arXiv:2508.18756](https://arxiv.org/abs/2508.18756)):** Deferred to v3; looped depth slows baseline decode `2–4×` and requires per-pass Mamba-2 states.
+
+---
+
+## 5. Explicitly Rejected Approaches (Locked Non-Goals)
+
+| Rejected Approach | Rationale |
+| :--- | :--- |
+| **NVMe/SSD MoE streaming & LRU expert caching** (`kimi-k3-in-c`, MoE-Infinity, HOBBIT, Fiddler, PowerInfer-2) | Does not shrink disk footprint; suffers `0.0%` LRU hit rate under Loss-Free/ID Balancing below large cache knees; caps single-stream decode at `0.03–11.7 tok/s` (`> 20×–8,000×` below Gorgon's `>= 250 tok/s` local target). |
+| **Naive INT4 on Mamba-2/GQA trunks** & **uniform 3-bit / BitNet b1.58** | `kimi-k3-in-c` measured `17.4%` mean relative weight error on unquantized-trained trunk projections at INT4 vs `1.0%` at INT8; uniform 3-bit is slower on Metal due to unaligned 3-byte unpacking; BitNet conflicts with Gorgon's BF16/Muon/Mamba-2 stack. |
+| **Expert merging** (`HC-SMoE`, `M-SMoE`) | Causes functional subspace collapse on generative coding benchmarks (`~59%–65%` retention vs `96%–100%` for REAP pruning). |
+| **Token-level early-exit recursion (`MoR`) on Mamba-2** | Skipped tokens leave stale SSM recurrent-state "cache holes" that corrupt sequence evolution. |
+| **Zero-SFT RLVR or proprietary-teacher distillation** | Pure RLVR shrinks large-$k$ coverage on small models ([arXiv:2504.13837](https://arxiv.org/abs/2504.13837)); external teacher transcripts violate Gorgon's clean-license / zero-Claude boundary. |

@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-**Status:** Proposed design (not yet implemented).
+**Status:** Phases 1–4 shipped (`#465`–`#468`); headless Candle local model server (`gorgon-serve`) specified in [26-local-candle-serving-harness.md](26-local-candle-serving-harness.md).
 
 This specification defines a platform-independent architecture for shipping Gorgon's coding agent harness across **Linux, Windows, and macOS** (x86_64 and ARM64) while keeping all training, data engineering, and LSP-based RLVR verifiers in the existing Python stack.
 
@@ -19,7 +19,7 @@ This specification defines a platform-independent architecture for shipping Gorg
    - Model inference sits behind a **thin stateful HTTP/SSE seam** so any backend (Python CUDA, Python MLX, or a future native engine) can plug in without changing the harness.
 3. **Stateful serving wrapper over generic stateless APIs.**
    - Coding agents repeatedly append short tool outputs and frequently backtrack/retry edits.
-   - A thin Gorgon-aware model server (~200–400 lines over `ModelInterface`) keeps the tiny **~6 MB SSM state** + 12.5% attention KV cache resident per session and exposes $O(1)$ `snapshot`/`rewind` endpoints — eliminating re-prefill across turns without writing custom GPU kernels from scratch.
+   - A thin Gorgon-aware model server (~200–400 lines over `ModelInterface`) keeps the compact $O(1)$ SSM state (`~6 MB` on v1 `768d/d_state=16`; `~18.4 MiB` fp16 / `~36.8 MiB` fp32 on v2 `code-large-v2.yaml`) + sparse attention KV cache (`14.3%` GQA layers on v2; `12.5%` on v1) resident per session and exposes $O(1)$ `snapshot`/`rewind` endpoints — eliminating re-prefill across turns without writing custom GPU kernels from scratch.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TB
         AGENT["gorgon-agent (ReAct loop, compaction, planning, safety)"]
         TOOLS["gorgon-tools (native read/edit/glob/grep + Docker/Podman API + WASI)"]
         CLIENT["gorgon-client (streaming HTTP/SSE + tool-call parser + rewind)"]
-        TOK["gorgon-tok (optional: cross-platform BPE + FIM/SPM packer)"]
+        TOK["gorgon-tok (shipped #468: cross-platform BPE + FIM/SPM packer)"]
         CLI --> AGENT
         AGENT --> TOOLS
         AGENT --> CLIENT
@@ -46,7 +46,7 @@ flowchart TB
 
     subgraph SERVERS["Pluggable Stateful Model Servers"]
         PY["Python ModelInterface Server (CUDA / MLX)"]
-        NAT["Native C++/Rust Engine Server (future)"]
+        NAT["gorgon-serve (Candle + mistralrs-quant: GenAI / Anthropic / OpenAI — design/26)"]
         OAI["Generic OpenAI-Compat Fallback (stateless)"]
     end
 
@@ -78,11 +78,11 @@ flowchart TB
 | `gorgon-client` | `src/serve/{sessions,rewind,generate}.py` (client/session half) | Streaming SSE client, tool-call parser/validator, and turn-boundary conversation rewind tree. |
 | `gorgon-tok` *(shipped, #468)* | `swift/Sources/GorgonTokenizer/` | Unifies byte-level BPE tokenization, pure-Rust Parquet reading, SplitMix64 FIM (PSM/SPM/joint/off), and uint16 shard + repo-DAG packing into one `#![forbid(unsafe_code)]` crate (`gorgon-tokenize`) that produces bit-identical outputs on Linux, Windows, and macOS. |
 
-### Retire Once Parity Gates Pass
+### Retired & Retained Modules
 
-- `swift/Sources/GorgonLSP/`: Retired completely (eliminates POSIX-only `Glibc`/`Darwin` pipe and signal-handling code in `PipeTransport.swift` and `ProcessSupervisor.swift`).
-- `src/agent/` and `src/runtime/sandbox.py`: Retired once `gorgon-agent` and `gorgon-tools` pass `benchmark.py` parity.
-- `swift/Sources/GorgonTokenizer/`: Retired in `#468` after `harness/crates/gorgon-tok` passed byte-for-byte parity against Swift on `parity-corpus.jsonl` (`tokenizer.json`, `manifest.json`, and FIM `part-*.bin`/`.bounds` shards across `off`, `psm`, `spm`, `joint`), with golden SHA-256 verification gated across Linux, macOS, and Windows in `ci.yml`. `swift/engine/` (`GorgonEngine`, `gorgon-generate`, etc.) remains intact and invokes Rust `gorgon-tokenize` for `--tokenizer` paths.
+- `swift/Sources/GorgonLSP/`: **Retired (`#467`)** (eliminated POSIX-only `Glibc`/`Darwin` pipe and signal-handling code in `PipeTransport.swift` and `ProcessSupervisor.swift`).
+- `src/agent/`: **Retired (`#467`)** once `gorgon-agent` and `gorgon-tools` passed `benchmark.py` parity. `src/runtime/sandbox.py` is **retained** exclusively for Python/Linux RLVR verifier execution (`src/train/verifiers/`, `scripts/rlvr.py`), not live serving.
+- `swift/Sources/GorgonTokenizer/`: **Retired (`#468`)** after `harness/crates/gorgon-tok` passed byte-for-byte parity against Swift on `parity-corpus.jsonl` (`tokenizer.json`, `manifest.json`, and FIM `part-*.bin`/`.bounds` shards across `off`, `psm`, `spm`, `joint`), with golden SHA-256 verification gated across Linux, macOS, and Windows in `ci.yml`. `swift/engine/` (`GorgonEngine`, `gorgon-generate`, etc.) remains intact and invokes Rust `gorgon-tokenize` for `--tokenizer` paths. (`#543` migrates `gorgon-tok` from its legacy `v1` JSON schema to standard HuggingFace `tokenizer.json` for `gorgon-serve` and ecosystem parity.)
 
 ---
 
@@ -95,26 +95,27 @@ Because LSP logit masking is removed from live inference, the harness never bloc
 | `GET /v1/model/info` | Returns `vocab_size`, `max_ctx`, `supports_rewind` | Static config fallback |
 | `POST /v1/sessions` | Allocates a persistent SSM + hybrid KV state slot | Client-managed message history |
 | `POST /v1/sessions/{id}/stream` | Appends new tokens/messages, prefills delta only, streams tokens via SSE | Standard `/v1/chat/completions` (`stream: true`) |
-| `POST /v1/sessions/{id}/snapshot` | Copies the ~6 MB SSM state + KV pointer ($O(1)$, < 1 ms) | No-op (history truncation) |
+| `POST /v1/sessions/{id}/snapshot` | Copies the fixed-size SSM state (`~6 MB` v1 / `~18.4 MiB` fp16 v2) + KV pointer ($O(1)$, < 1 ms) | No-op (history truncation) |
 | `POST /v1/sessions/{id}/rewind` | Restores a prior snapshot ID for exact turn-boundary backtracking | Re-send truncated message list |
 
 - **Zero per-token sync barrier:** Speculative decoding and MTP draft heads run at full native backend speed.
-- **Pluggable backends:** Day 1 uses a thin Python server wrapping `ModelInterface` (`cuda_backend` and `mlx_backend`). If Python host dispatch becomes a bottleneck at >150–200 tok/s, only the server binary behind this contract is swapped (e.g. a compiled C++/libtorch or Rust server) with zero harness changes.
+- **Pluggable backends:** Day 1 uses `src/serve/server.py` wrapping `ModelInterface` (`cuda_backend` and `mlx_backend`). For zero-Python local serving across macOS/Linux/Windows, [`gorgon-serve` (`26-local-candle-serving-harness.md`)](26-local-candle-serving-harness.md) implements a Candle + `mistralrs-quant` server exposing Google GenAI, Anthropic Messages, and OpenAI Chat Completions with turn-boundary SSM/KV prefix caching (`gorgon-client` connects via its OpenAI-compat client with zero harness changes, or via optional `/v1/sessions` endpoints if explicit client-driven `rewind` is added).
 
 ---
 
-## 5. Incremental Migration Plan
+## 5. Incremental Migration Plan (Phases 1–4 Shipped)
 
-1. **Phase 1 — Thin Stateful Python Server:** Expose the 5-endpoint HTTP/SSE + `snapshot`/`rewind` server over `ModelInterface` (`cuda_backend` + `mlx_backend`) with parity tests against `src/serve/sessions.py` and `rewind.py`.
-2. **Phase 2 — `gorgon-tools` + `gorgon-client` (Rust):** Implement native cross-platform file tools, Docker/Podman API + WASI sandbox drivers, and the streaming SSE/rewind client; add Linux/Windows/macOS CI build jobs.
-3. **Phase 3 — `gorgon-agent` (Rust):** Port the ReAct loop, context compaction, planning, and safety gates from `src/agent/`; verify parity on the agent benchmark suite, then retire `src/agent/` and `swift/Sources/GorgonLSP/`.
+1. **Phase 1 *(shipped, #465)* — Thin Stateful Python Server (`src/serve/server.py`):** Exposed the 5-endpoint HTTP/SSE + `snapshot`/`rewind` server over `ModelInterface` (`cuda_backend` + `mlx_backend`) with parity tests against `src/serve/sessions.py` and `rewind.py` and Quint/Apalache formal verification (`#485`).
+2. **Phase 2 *(shipped, #466)* — `gorgon-tools` + `gorgon-client` (Rust):** Implemented native cross-platform file tools, Docker/Podman API + WASI sandbox drivers, and the streaming SSE/rewind + OpenAI-compat client with 3-OS CI and `cargo kani` proofs (`#485`).
+3. **Phase 3 *(shipped, #467)* — `gorgon-agent` + `gorgon-cli` (Rust):** Ported the ReAct loop, context compaction, planning, and safety gates from `src/agent/`; verified parity on the agent benchmark suite, and retired `src/agent/` and `swift/Sources/GorgonLSP/`.
 4. **Phase 4 *(shipped, #468)* — `gorgon-tok` (Rust):** Ported BPE + pure-Rust Parquet + SplitMix64 FIM + uint16/repo-DAG packing into `harness/crates/gorgon-tok` (`gorgon-tokenize`), verified byte-for-byte parity against Swift before retirement, retired `swift/Sources/GorgonTokenizer/` + root `swift/Package.swift` + Swift tokenizer CI jobs, and gated 3-OS golden SHA-256 bit-identity in `.github/workflows/ci.yml`.
+5. **Phase 5 *(specified, [design/26](26-local-candle-serving-harness.md))* — `gorgon-serve` (Rust/Candle):** Headless zero-Python local model server targeting Gorgon v2 (post-Stage 3/4 weights) for Antigravity/Gemini CLI, Claude Code, OpenAI clients, and `gorgon-client`.
 
 ---
 
 ## 6. Cross-Platform Tool, Skill & Search Provider Contracts (#496)
 
-The future Rust `gorgon-tools` and `gorgon-agent` crates MUST mirror the portable Python reference contracts in `src/data/tool_sources.py`, `src/data/chat_template.py`, `src/agent/search.py`, and `src/agent/runtime.py` identically across Linux, Windows, and macOS:
+The Rust `gorgon-tools` and `gorgon-agent` crates MUST stay aligned with the portable Python reference contracts in `src/data/tool_sources.py` and `src/data/chat_template.py` identically across Linux, Windows, and macOS:
 
 1. **MCP Namespaced Tool Naming & Deferred Discovery**:
    - External MCP tools use `mcp__<server>__<tool>` (`is_mcp_tool_name`, `validate_mcp_tool_name`, `parse_mcp_tool_name`, `format_mcp_tool_name`), with lowercase alphanumeric/underscore/hyphen segments and no extra `__` separators.

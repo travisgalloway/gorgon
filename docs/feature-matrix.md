@@ -15,7 +15,7 @@ Status is one of `Planned`, `In progress`, `Shipped`, `Deprecated` — nothing e
 meaning *partially done*; that state lives in the per-layer columns. A capability reaches
 `Shipped` only when its full definition of done passes.
 
-Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-05 for POC/MVP hardware-verification clarity and planned P0/P1, corpus, and Rust harness milestones.
+Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-19 for Rust harness/tokenizer retirements (`#467`, `#468`), `gorgon-serve` (`design/26`), and `v2+` scaling plan (`design/27`).
 
 **‡ Code-complete / simulated verification only (not yet hardware-verified on cloud GPUs).**
 Rows marked `‡` (including POC/MVP pipeline runs `#421`–`#423`) have verified code paths and
@@ -28,8 +28,8 @@ real hardware checkpoints and eval artifacts are recorded.
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | DATA-1 | A person can download and clean a raw corpus | done | n/a | n/a | n/a | Shipped | #193 | design/04 |
-| DATA-2 | A person can tokenize text to ids | done | n/a | n/a | done | Shipped | #191 | design/04 |
-| DATA-3 | A person can pack ids into shards a loader reads | done | n/a | n/a | done | Shipped | #191 | design/04 |
+| DATA-2 | A person can tokenize text to ids (Python + Rust `gorgon-tok`; Swift tokenizer retired `#468`) | done | n/a | n/a | retired | Shipped | #191, #468 | design/04, design/20 |
+| DATA-3 | A person can pack ids into shards a loader reads (Python + Rust `gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #191, #468 | design/04, design/20 |
 | DATA-4 | A person can split a packed corpus into train/val | done | n/a | n/a | n/a | Shipped | — | design/04 |
 | DATA-5 | A person can sync a corpus to and from R2/S3 | done | n/a | n/a | n/a | Shipped | — | infrastructure |
 | DATA-6 | A person can build a scale corpus with datatrove | done | n/a | n/a | n/a | Shipped | #193 | design/08 |
@@ -39,22 +39,22 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-10 | A person can build a decontamination blocklist | done | n/a | n/a | n/a | Shipped | — | design/08 |
 | DATA-11 | A person can sweep vocab size against a sample | done | n/a | n/a | n/a | Shipped | #251 | design/08 |
 | DATA-12 | A person can train with FIM and a length curriculum | done | done | done | done | Shipped | #216 | design/13 |
-| DATA-13 | A person can pack repository context by import-graph topological sort | done | n/a | n/a | done | Shipped | #359 | design/13 |
+| DATA-13 | A person can pack repository context by import-graph topological sort (Python + Rust `gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #359, #468 | design/13, design/20 |
 | DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | done | n/a | n/a | n/a | Shipped | #469 | design/08 |
 | DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with line-level structural fallback and shard manifest provenance | done | n/a | n/a | n/a | Shipped | #490 | design/24 |
 | DATA-16 | A person can generate, verify, and ingest clean-license multi-lab OpenRouter synthetic Agent Skills (`SKILL.md`) and Firecrawl/web-search research-to-code SFT trajectories with hard budget caps and auditable provenance | done | n/a | n/a | n/a | Shipped | #495 | design/11, design/17 |
 
-## Native tokenizer (`swift/`)
+## Native tokenizer (`harness/crates/gorgon-tok`, retired `swift/Sources/GorgonTokenizer` in `#468`)
 
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
-| TOK-1 | A person can train a byte-level BPE natively, no Python | n/a | n/a | n/a | done | Shipped | #191 | design/13 |
-| TOK-2 | A person can encode and pack to the shard layout Python reads | n/a | n/a | n/a | done | Shipped | #191 | design/13 |
-| TOK-3 | A person gets bit-identical tokenizer output on macOS and Linux | n/a | n/a | n/a | done | Shipped | #246 | design/13 |
-| TOK-4 | A person can ingest Parquet in the pack path | n/a | n/a | n/a | done | Shipped | #247 | design/13 |
-| TOK-5 | A person can pack FIM-transformed shards natively | n/a | n/a | n/a | done | Shipped | #215 | design/13 |
-| TOK-6 | A person can pack shards with Suffix-Prefix-Middle and joint FIM sampling natively | n/a | n/a | n/a | done | Shipped | #358, #370 | design/13 |
-| TOK-7 | A person gets isolated newline tokens and seeded indentation tokens from the native tokenizer | n/a | n/a | n/a | done | Shipped | #357 | design/13 |
+| TOK-1 | A person can train a byte-level BPE natively, no Python (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #191, #468 | design/13, design/20 |
+| TOK-2 | A person can encode and pack to the shard layout Python reads (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #191, #468 | design/13, design/20 |
+| TOK-3 | A person gets bit-identical tokenizer output on macOS, Linux, and Windows (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #246, #468 | design/13, design/20 |
+| TOK-4 | A person can ingest Parquet in the pack path (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #247, #468 | design/13, design/20 |
+| TOK-5 | A person can pack FIM-transformed shards natively (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #215, #468 | design/13, design/20 |
+| TOK-6 | A person can pack shards with Suffix-Prefix-Middle and joint FIM sampling natively (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #358, #370, #468 | design/13, design/20 |
+| TOK-7 | A person gets isolated newline tokens and seeded indentation tokens from the native tokenizer (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #357, #468 | design/13, design/20 |
 
 ## Model and the seam
 
@@ -197,17 +197,17 @@ what gets *committed* as an oracle and does nothing for a test process that corr
 Measured rates, the mitigation's limits, and the rerun policy (never regenerate an oracle to make a
 red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 
-## Agent harness
+## Agent harness (Python `src/agent/` retired in `#467` → superseded by `HARNESS-2`/`HARNESS-3`; `AGENT-5` retained for RLVR)
 
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
-| AGENT-1 | A person can run an autonomous multi-turn ReAct coding-agent loop with anti-spin circuit breakers | done | n/a | n/a | n/a | Shipped | #349 | design/17 |
-| AGENT-2 | A person can run staged context compaction (soft elision, hard summarization) on a long agent session | done | n/a | n/a | n/a | Shipped | #350 | design/17 |
-| AGENT-3 | A person can run the agent loop under deterministic safety gates (read-before-write, post-edit diagnostics, workspace containment) | done | n/a | n/a | n/a | Shipped | #351 | design/17 |
-| AGENT-4 | A person can drive the agent loop with capability-adaptive planning scaffolding | done | n/a | n/a | n/a | Shipped | #352 | design/17 |
-| AGENT-5 | A person can execute agent tools and RLVR verifiers inside a containerized sandbox with read-only test-harness mounting outside the writable workspace | done | n/a | n/a | n/a | Shipped | #353, #488 | design/18, design/24 |
-| AGENT-6 | A person can give the agent loop native web tools (`web_search`, `fetch_web_page`, `scrape_url`, `map_site`, `extract_structured`) with SSRF guards and pluggable `SearchProvider` backends (`BraveSearchClient`, `GeminiAgentSearchClient`/`VertexAISearchClient` via `GORGON_SEARCH_PROVIDER`) | done | n/a | n/a | n/a | Shipped | #366, #367, #368, #496 | design/17, design/20 |
-| AGENT-7 | A person can run an autonomous coding-agent benchmark harness (POC and MVP runs) ‡ | done | n/a | n/a | n/a | Shipped | #371 | design/17 |
+| AGENT-1 | A person can run an autonomous multi-turn ReAct coding-agent loop with anti-spin circuit breakers (ported to Rust `gorgon-agent` in `HARNESS-3`; Python `src/agent/` retired `#467`) | done | n/a | n/a | n/a | Shipped | #349, #467 | design/17, design/20 |
+| AGENT-2 | A person can run staged context compaction (soft elision, hard summarization) on a long agent session (ported to Rust `gorgon-agent` in `HARNESS-3`; Python `src/agent/` retired `#467`) | done | n/a | n/a | n/a | Shipped | #350, #467 | design/17, design/20 |
+| AGENT-3 | A person can run the agent loop under deterministic safety gates (read-before-write, post-edit diagnostics, workspace containment; ported to Rust `gorgon-agent` in `HARNESS-3`, Python `src/agent/` retired `#467`) | done | n/a | n/a | n/a | Shipped | #351, #467 | design/17, design/20 |
+| AGENT-4 | A person can drive the agent loop with capability-adaptive planning scaffolding (ported to Rust `gorgon-agent` in `HARNESS-3`; Python `src/agent/` retired `#467`) | done | n/a | n/a | n/a | Shipped | #352, #467 | design/17, design/20 |
+| AGENT-5 | A person can execute RLVR verifiers inside a containerized sandbox (`src/runtime/sandbox.py`, retained for Python/Linux RLVR) with read-only test-harness mounting outside the writable workspace | done | n/a | n/a | n/a | Shipped | #353, #488 | design/18, design/24 |
+| AGENT-6 | A person can give the agent loop native web tools (`web_search`, `fetch_web_page`, `scrape_url`, `map_site`, `extract_structured`) with SSRF guards and pluggable `SearchProvider` backends (schema contracts in `src/data/tool_sources.py`; runtime ported to Rust `HARNESS-2`/`HARNESS-3`, Python `src/agent/` retired `#467`) | done | n/a | n/a | n/a | Shipped | #366, #367, #368, #496, #467 | design/17, design/20 |
+| AGENT-7 | A person can run an autonomous coding-agent benchmark harness (ported to Rust `gorgon benchmark` in `HARNESS-3`; Python `src/agent/` retired `#467`) ‡ | done | n/a | n/a | n/a | Shipped | #371, #467 | design/17, design/20 |
 
 ## Cross-platform Rust harness (`harness/`)
 
@@ -216,7 +216,8 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | done | done | done | n/a | Shipped | #465 | design/20 |
 | HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/gorgon-tools`, `gorgon-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
 | HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/gorgon-agent`, `gorgon-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `GorgonLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
-| HARNESS-4 | A person can run cross-platform Rust BPE tokenization, pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS bit-identity (retires `swift/Sources/GorgonTokenizer/`) | done | n/a | n/a | n/a | Shipped | #468 | design/20 |
+| HARNESS-4 | A person can run cross-platform Rust BPE tokenization, pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS bit-identity (retires `swift/Sources/GorgonTokenizer/`; HF `tokenizer.json` migration tracked in `#543`) | done | n/a | n/a | n/a | Shipped | #468 | design/20 |
+| HARNESS-5 | A person can run a zero-Python headless Rust/Candle local model server (`harness/crates/gorgon-serve`) exposing Google GenAI, Anthropic Messages, and OpenAI Chat Completions with turn-boundary SSM/KV prefix caching, `EngramBlock`, W4A16 MoE (`mistralrs-quant`), ReplaySSM, and cascaded `SuffixDecoding`→`Soft-MTP` | none | n/a | n/a | n/a | Planned | #552 | design/26 |
 
 ## Conformance
 
