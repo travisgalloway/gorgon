@@ -99,7 +99,9 @@ All three protocol adapters share the same internal request representation (`Cha
 
 ---
 
-## 4. Turn-Boundary Prefix State Cache
+## 4. Turn-Boundary Prefix State Cache & Multi-Session Concurrency
+
+### 4.1 Turn-Boundary Prefix State Cache
 
 External coding agents are stateless HTTP clients that resend the full 10k–64k token conversation + tool definitions on every turn. Re-prefilling from token `0` on every turn destroys interactive latency.
 
@@ -108,13 +110,24 @@ External coding agents are stateless HTTP clients that resend the full 10k–64k
   - `4×` Gated GQA KV caches (layers `6, 13, 20, 27`; `4` KV heads → 4× smaller than MHA).
   - `2×` Engram states (`engram_token_history: [u32; 2]` + `conv_state: [1, 1536, 3]` for layers `2, 14`).
 - **Matching policy:** Hash token-ID blocks at turn boundaries (after `system` + tool declarations, and after each completed `assistant` / `tool_response` turn) in an LRU radix/prefix map.
-- **Execution:** On each incoming request, restore the longest matching `StateSnapshot`, prefill only the uncached suffix tokens (typically the latest tool output), stream generation, and snapshot the new turn boundary.
+- **Execution (`prefill_with_state`):** On each incoming request, restore the longest matching `StateSnapshot`, run parallel chunk prefill over only the uncached suffix tokens via `prefill_with_state(tokens, state)` (carrying Mamba-2/GDN-2 conv+SSM state, 4-layer GQA KV + RoPE offset, and Engram history instead of falling back to token-by-token `step()`), stream generation, and snapshot the new turn boundary.
+
+### 4.2 Multi-Session Concurrency & Scheduling (Apple Silicon / Single-Node)
+
+Local coding workflows typically connect 2–4 concurrent client sessions (e.g., primary coding agent + background subagent or editor tab) that alternate between tool-wait idle periods and bursts of generation. On unified-memory laptops (68–200 GB/s M1/M1 Pro, 16–32 GB RAM), single-stream speculative verification (`M = K+1`, `K = 3..4`) already saturates ~60–70% of Metal MoE memory bandwidth; naive continuous batching *on top* of speculative decoding widens the active routed-expert union per layer and hits the bandwidth ceiling immediately.
+
+| Tier | Mechanism | Target Workload | Status in `gorgon-serve` |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 (Default)** | **Token-quantum interleaving** + Turn-Boundary Prefix State Cache: yield the single Metal/CUDA execution worker every `N` tokens (4–8 tokens or 1 `verify_block` round) across active HTTP/SSE streams. | 2–4 local coding agent sessions on M1/M1 Pro or single GPU | **Required (Phase 1)** — eliminates head-of-line blocking, preserves Metal stream affinity, `batch_size = 1` kernel simplicity, and full speculative decode throughput. |
+| **Tier 2 (Optional)** | **Fixed slot pool (`P = 2..4`) with auto `K -> 1` backoff:** batch decode across `P` active slots and automatically set speculative draft length `K = 1` whenever `active_generating_sessions > 1` (restoring `K = 2..4` when `active == 1`). | Frequent *simultaneous* generation across parallel local subagents | **Optional Phase-2 upgrade** — lets multi-session decode (`M = P`) replace speculative drafting (`M = K+1`) as the bandwidth filler without compounding MoE expert-union divergence. |
+| **Tier 3 (Out of scope)** | **Hybrid paged continuous batching** (Radix tree + paged GQA KV + aligned/elastic SSM state pool + chunked prefill). | 16–128+ concurrent multi-tenant CUDA sessions | **Deferred to `#536`** (`vLLM v1` / SGLang custom model plugin). |
+| **Tier 4 (Rejected on laptop)** | **Replicated worker processes** behind a prefix-hash router. | Multi-GPU hosts / clusters | **Rejected on laptops** — duplicates `~3.0 GB` resident weights per worker in scarce unified RAM. |
 
 ---
 
 ## 5. Candle Engine, Quantization & Kernel Strategy (Option A — Pure Rust)
 
-**Locked backend choice:** Pure Rust **`candle-core` + `mistralrs-quant`** across all three platforms (`--features cuda` on Linux/Windows NVIDIA, `--features metal` on macOS Apple Silicon, default SIMD CPU fallback everywhere), isolated behind a minimal Rust `Engine` trait (`prefill`, `verify_block`, `snapshot`, `restore`) so an optional macOS `mlx-c` backend can be plugged in later only if on-device M1 Pro benchmarks require it. `gorgon-serve` MUST preserve `harness/Cargo.toml`'s workspace `[workspace.lints.rust] unsafe_code = "forbid"` by consuming safe `candle-core` / `mistralrs-quant` APIs (never relaxing `forbid(unsafe_code)` for `gorgon-tools`, `gorgon-client`, `gorgon-agent`, or `gorgon-tok`).
+**Locked backend choice:** Pure Rust **`candle-core` + `mistralrs-quant`** across all three platforms (`--features cuda` on Linux/Windows NVIDIA, `--features metal` on macOS Apple Silicon, default SIMD CPU fallback everywhere), isolated behind a minimal Rust `Engine` trait (`prefill`, `prefill_with_state`, `verify_block`, `snapshot`, `restore`) so an optional macOS `mlx-c` backend can be plugged in later only if on-device M1 Pro benchmarks require it. `gorgon-serve` MUST preserve `harness/Cargo.toml`'s workspace `[workspace.lints.rust] unsafe_code = "forbid"` by consuming safe `candle-core` / `mistralrs-quant` APIs (never relaxing `forbid(unsafe_code)` for `gorgon-tools`, `gorgon-client`, `gorgon-agent`, or `gorgon-tok`).
 
 Targets Gorgon v2 ([config/code-large-v2.yaml](../../config/code-large-v2.yaml): `28` paired `[Mixer + MoE]` layers, `d_model=1536`, `d_state=128`, `32 top-4 + 1 shared` SwiGLU MoE, `Engram` at `[2, 14]`, `vocab_size=49152` tied):
 
@@ -148,9 +161,10 @@ On a 200 GB/s M1 Pro, W4A16 single-token (`M=1`) MoE Metal decode saturates arou
 ## 7. Verification Gates
 
 1. **Numerical parity:** fp32 forward/step logits from `gorgon-serve` match Python `src/model/` within `~1e-4` relative tolerance across dense, MoE, Gated GQA, and Engram layers.
-2. **Prefix-cache & ReplaySSM exactness:** Multi-turn requests restored from `StateSnapshot` and speculative `verify_block` rollbacks (both Mamba-2 and Engram conv states) match fresh full-prompt prefill within `~1e-4` rel fp32.
-3. **Protocol conformance:**
+2. **Prefix-cache, `prefill_with_state` & ReplaySSM exactness:** Multi-turn requests restored from `StateSnapshot` (including suffix `prefill_with_state` from non-zero `pos`) and speculative `verify_block` rollbacks (both Mamba-2 and Engram conv states) match fresh full-prompt prefill within `~1e-4` rel fp32.
+3. **Protocol & concurrency conformance:**
    - Phase 1: Live multi-turn tool-calling smoke test against `gorgon-serve` via `GOOGLE_GEMINI_BASE_URL` (Gemini CLI / `agy` CLI) and `google-genai` SDK.
    - Phase 2: Live multi-turn tool-calling smoke test via `ANTHROPIC_BASE_URL` (Claude Code).
    - Phase 3: Live multi-turn tool-calling smoke test via OpenAI SDK / `LocalOpenAIAgentConfig`.
+   - Multi-session interleaving: 2+ simultaneous streaming SSE clients make interleaved progress without head-of-line blocking and without state cross-contamination.
 4. **Throughput gate:** Measure `M=1` base decode, batched `Soft-MTP` (`K=2..3`), `SuffixDecoding` file-edit throughput, multi-turn cached TTFT, and peak RSS/VRAM on Apple Silicon M1 Pro (Metal) and Linux CUDA under W4A16.
