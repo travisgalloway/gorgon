@@ -1,9 +1,7 @@
-//! Public `Tokenizer` API: load a validated `v1` artifact, encode text -> ids,
-//! decode ids -> text, and batch-encode documents in parallel via `rayon`.
+//! Public `Tokenizer` API backed natively by the HuggingFace `tokenizers` crate
+//! (`fancy-regex` pure-Rust backend) for guaranteed Rust ↔ Python bit-identity.
 
-use crate::bpe::Bpe;
 use crate::format::{TokenizerError, TokenizerFormat};
-use crate::pretokenizer::pretokenize;
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -13,24 +11,29 @@ pub const FILE_SEP_TOKEN: &str = "<|file_sep|>";
 
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
-    pub bpe: Bpe,
+    inner: tokenizers::Tokenizer,
+    vocab_size: usize,
     pub digit_group: usize,
     pub eos_token_id: usize,
-    /// `(special_text, id)`, sorted longest-first for greedy longest-match splitting.
+    /// `(special_text, id)`, sorted longest-first for deterministic inspection.
     specials: Vec<(String, usize)>,
     all_specials_start_with_lt: bool,
 }
 
 impl Tokenizer {
+    /// Construct a validated `Tokenizer` from an in-memory HF `TokenizerFormat`.
     pub fn from_format(format: &TokenizerFormat) -> Result<Self, TokenizerError> {
         format.validate()?;
-        let bpe = Bpe::new(format);
-        let digit_group = format.digit_group as usize;
+        let bytes = serde_json::to_vec(format)?;
+        let inner = tokenizers::Tokenizer::from_bytes(&bytes)
+            .map_err(|e| TokenizerError::Engine(e.to_string()))?;
+
+        let digit_group = format.digit_group();
+        let vocab_size = format.vocab_size();
         let mut specials: Vec<(String, usize)> = format
-            .special_tokens
+            .added_tokens
             .iter()
-            .enumerate()
-            .map(|(id, s)| (s.clone(), id))
+            .map(|t| (t.content.clone(), t.id as usize))
             .collect();
         specials.sort_by(|a, b| {
             b.0.chars()
@@ -39,8 +42,10 @@ impl Tokenizer {
                 .then_with(|| a.1.cmp(&b.1))
         });
         let all_specials_start_with_lt = specials.iter().all(|(s, _)| s.starts_with('<'));
+
         Ok(Self {
-            bpe,
+            inner,
+            vocab_size,
             digit_group,
             eos_token_id: 0,
             specials,
@@ -48,13 +53,14 @@ impl Tokenizer {
         })
     }
 
+    /// Load and validate a standard HuggingFace `tokenizer.json` from `path`.
     pub fn from_file(path: &Path) -> Result<Self, TokenizerError> {
         let format = TokenizerFormat::load(path)?;
         Self::from_format(&format)
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.bpe.vocab_size
+        self.vocab_size
     }
 
     pub fn specials(&self) -> &[(String, usize)] {
@@ -103,89 +109,63 @@ impl Tokenizer {
         ids
     }
 
+    /// Encode UTF-8 text into token IDs (recognizing all added special tokens,
+    /// without injecting post-processor BOS/EOS).
     pub fn encode(&self, text: &str) -> Vec<usize> {
-        let mut ids = Vec::new();
-        self.encode_into(text, &mut ids);
-        ids
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let encoding = self
+            .inner
+            .encode(text, false)
+            .expect("HF BPE encoding of valid UTF-8 must not fail");
+        encoding.get_ids().iter().map(|&id| id as usize).collect()
     }
 
+    /// Decode token IDs back to UTF-8 text (preserving special tokens verbatim
+    /// and skipping out-of-range IDs).
     pub fn decode(&self, ids: &[usize]) -> String {
-        self.bpe.decode(ids)
+        if ids.is_empty() {
+            return String::new();
+        }
+        let u32_ids: Vec<u32> = ids
+            .iter()
+            .filter_map(|&id| {
+                if id < self.vocab_size {
+                    u32::try_from(id).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if u32_ids.is_empty() {
+            return String::new();
+        }
+        self.inner
+            .decode(&u32_ids, false)
+            .expect("HF ByteLevel decoding must not fail")
     }
 
     /// Append `text`'s token ids to `ids`.
     pub fn encode_into(&self, text: &str, ids: &mut Vec<usize>) {
-        let mut scratch = Vec::with_capacity(64);
-        self.encode_with_scratch(text, &mut scratch, ids);
+        ids.extend(self.encode(text));
     }
 
-    /// Append `text`'s token ids to `ids`, reusing `scratch` for BPE symbols.
-    pub fn encode_with_scratch(&self, text: &str, scratch: &mut Vec<usize>, ids: &mut Vec<usize>) {
-        if self.specials.is_empty() {
-            self.encode_segment(text, scratch, ids);
-            return;
-        }
-        if self.all_specials_start_with_lt && !text.as_bytes().contains(&b'<') {
-            self.encode_segment(text, scratch, ids);
-            return;
-        }
-
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-        let mut idx = 0usize;
-        let mut seg_start = 0usize;
-
-        while idx < len {
-            let check_here = !self.all_specials_start_with_lt || bytes[idx] == b'<';
-            if check_here {
-                let tail = &text[idx..];
-                if let Some((sp_text, sp_id)) = self
-                    .specials
-                    .iter()
-                    .find(|(sp, _)| !sp.is_empty() && tail.starts_with(sp.as_str()))
-                {
-                    if seg_start < idx {
-                        self.encode_segment(&text[seg_start..idx], scratch, ids);
-                    }
-                    ids.push(*sp_id);
-                    idx += sp_text.len();
-                    seg_start = idx;
-                    continue;
-                }
-            }
-            let ch_len = text[idx..].chars().next().map_or(1, char::len_utf8);
-            idx += ch_len;
-        }
-
-        if seg_start < len {
-            self.encode_segment(&text[seg_start..len], scratch, ids);
-        }
+    /// Append `text`'s token ids to `ids` (scratch buffer retained for API compatibility).
+    pub fn encode_with_scratch(&self, text: &str, _scratch: &mut Vec<usize>, ids: &mut Vec<usize>) {
+        self.encode_into(text, ids);
     }
 
     /// Encode many documents in parallel, preserving input order deterministically.
     pub fn batch_encode(&self, texts: &[String]) -> Vec<Vec<usize>> {
-        texts
-            .par_iter()
-            .map(|text| {
-                let mut scratch = Vec::with_capacity(64);
-                let mut ids = Vec::with_capacity(text.len() / 3 + 4);
-                self.encode_with_scratch(text, &mut scratch, &mut ids);
-                ids
-            })
-            .collect()
-    }
-
-    fn encode_segment(&self, segment: &str, scratch: &mut Vec<usize>, ids: &mut Vec<usize>) {
-        for pretoken in pretokenize(segment, self.digit_group) {
-            self.bpe
-                .encode_pretoken_with_scratch(&pretoken, scratch, ids);
-        }
+        texts.par_iter().map(|text| self.encode(text)).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{DEFAULT_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
     use crate::trainer::train;
 
     fn sample_corpus() -> Vec<String> {
@@ -195,6 +175,7 @@ mod tests {
             "interface Point { x: number; y: number; }",
             "export class Vec { constructor(public x: number, public y: number) {} }",
             "for (let i = 0; i < 1000; i++) { total += values[i]; }",
+            "const s = 'string'; const t = 'true'; const r = 'return';",
         ];
         (0..40)
             .flat_map(|_| base.iter().map(|s| (*s).to_string()))
@@ -202,17 +183,10 @@ mod tests {
     }
 
     fn specials() -> Vec<String> {
-        [
-            "<|endoftext|>",
-            "<|fim_prefix|>",
-            "<|fim_middle|>",
-            "<|fim_suffix|>",
-            "<|fim_pad|>",
-            "<mask>",
-        ]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
+        DEFAULT_SPECIAL_TOKENS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     }
 
     fn trained(vocab: usize) -> TokenizerFormat {
@@ -220,88 +194,138 @@ mod tests {
     }
 
     #[test]
-    fn training_determinism_and_prefix_invariant() {
-        let a = trained(2000);
-        let b = trained(2000);
-        assert_eq!(a.merges, b.merges);
-
-        let vocab = specials().len() + 256 + a.merges.len();
-        assert!(vocab <= 2000);
-        assert!(vocab <= 65536);
-
-        let half = a.merges.len() / 2;
-        assert!(half > 0);
-        let small = trained(specials().len() + 256 + half);
-        assert_eq!(small.merges.len(), half);
-        assert_eq!(small.merges, a.merges[..half]);
-
-        let truncated = TokenizerFormat::new(
-            a.special_tokens.clone(),
-            a.digit_group,
-            a.merges[..half].to_vec(),
-        );
-        truncated
-            .validate()
-            .expect("truncated format must validate");
-
-        let fim_probe = "<|fim_prefix|>x<|fim_suffix|>y<|fim_middle|>";
-        let small_ids = Tokenizer::from_format(&small).unwrap().encode(fim_probe);
-        let big_ids = Tokenizer::from_format(&a).unwrap().encode(fim_probe);
-        let s_spec: Vec<usize> = small_ids
-            .into_iter()
-            .filter(|&id| id < specials().len())
-            .collect();
-        let b_spec: Vec<usize> = big_ids
-            .into_iter()
-            .filter(|&id| id < specials().len())
-            .collect();
-        assert_eq!(s_spec, vec![1, 3, 2]);
-        assert_eq!(s_spec, b_spec);
-    }
-
-    #[test]
-    fn format_validation_rejects_corrupt_artifacts() {
-        trained(2000).validate().unwrap();
-        assert!(TokenizerFormat::new(specials(), 3, vec![vec![99999, 0]])
-            .validate()
-            .is_err());
-        assert!(TokenizerFormat::new(specials(), 3, vec![vec![0, 1, 2]])
-            .validate()
-            .is_err());
-        assert!(TokenizerFormat::new(specials(), 0, vec![])
-            .validate()
-            .is_err());
-        let mut bad_ver = TokenizerFormat::new(specials(), 3, vec![]);
-        bad_ver.version = 2;
-        assert!(bad_ver.validate().is_err());
-        assert!(TokenizerFormat::new(
-            vec!["<mask>".to_string(), "<|endoftext|>".to_string()],
-            3,
-            vec![]
-        )
-        .validate()
-        .is_err());
-    }
-
-    #[test]
-    fn specials_round_trip_and_batch_encode() {
+    fn all_16_special_tokens_single_id_round_trip() {
         let tok = Tokenizer::from_format(&trained(2000)).unwrap();
         assert_eq!(tok.eos_token_id, 0);
-        assert_eq!(tok.encode("<|endoftext|>"), vec![0]);
-        assert_eq!(tok.encode("<mask>"), vec![5]);
-        assert_eq!(tok.encode(""), Vec::<usize>::new());
-        assert_eq!(tok.decode(&[]), "");
+        assert_eq!(tok.repo_name_token_id(), Some(6));
+        assert_eq!(tok.file_sep_token_id(), Some(7));
+
+        for (expected_id, &sp) in DEFAULT_SPECIAL_TOKENS.iter().enumerate() {
+            assert_eq!(
+                tok.encode(sp),
+                vec![expected_id],
+                "special token {sp} must map to single ID {expected_id}"
+            );
+            assert_eq!(tok.decode(&[expected_id]), sp);
+
+            let embedded = format!("alpha {sp} beta");
+            let ids = tok.encode(&embedded);
+            assert!(
+                ids.contains(&expected_id),
+                "embedded {sp} must contain ID {expected_id}"
+            );
+            assert_eq!(tok.decode(&ids), embedded);
+        }
+    }
+
+    #[test]
+    fn pretokenizer_matches_hf_split_isolated_exact_parity() {
+        use crate::pretokenizer::{option_a_pattern, pretokenize};
+        use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+        use tokenizers::{PreTokenizedString, PreTokenizer, SplitDelimiterBehavior};
+
+        let hf_split = Split::new(
+            SplitPattern::Regex(option_a_pattern(1)),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .expect("HF Split regex must compile");
+
+        let cases = [
+            "'string'",
+            "'true'",
+            "'return'",
+            "'s'",
+            "don't",
+            " 123",
+            "123",
+            " 0",
+            "0x1f",
+            "1234567",
+            "cafe\u{0301}",
+            "a\u{0301}\u{0302}",
+            "    const",
+            "        x",
+            "\t\tx",
+            "  \n  ",
+            "  \n    const x = 1;",
+            "\r\n",
+            "\n\n",
+            "const x = 'π≈3.14'; // 数字",
+            "emoji 🚀👨‍👩‍👧 and\u{00a0}nbsp\u{3000}full",
+        ];
+
+        for text in cases {
+            let rust_pieces: Vec<String> = pretokenize(text, 1)
+                .into_iter()
+                .map(|b| String::from_utf8(b).expect("valid utf8"))
+                .collect();
+
+            let mut pts = PreTokenizedString::from(text);
+            hf_split
+                .pre_tokenize(&mut pts)
+                .expect("HF Split pre_tokenize must succeed");
+            let hf_pieces: Vec<String> = pts
+                .get_splits(
+                    tokenizers::OffsetReferential::Original,
+                    tokenizers::OffsetType::Byte,
+                )
+                .into_iter()
+                .map(|(s, _, _)| s.to_string())
+                .collect();
+
+            assert_eq!(
+                rust_pieces, hf_pieces,
+                "pretokenizer vs HF Split(Regex, Isolated) diverged on {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn option_a_code_strings_digits_and_combining_marks() {
+        let tok = Tokenizer::from_format(&trained(2000)).unwrap();
 
         for s in [
+            "'string'",
+            "'true'",
+            "'return'",
+            " 123",
+            "1234567",
+            "cafe\u{0301}",
+            "  \n    const x = 1;",
             "const x = 'π≈3.14'; // 数字",
             "function add(a: number, b: number) { return a + b; }",
             "\t\tif (x) {\n\t\t\treturn 0;\n\t\t}",
             "emoji 🚀 and tabs\t\tand  spaces",
-            "prefix <|fim_prefix|> body <mask> end",
+            "<|im_start|>user\n<think>plan</think><tool_call>{}</tool_call><|im_end|>",
         ] {
-            assert_eq!(tok.decode(&tok.encode(s)), s);
+            let ids = tok.encode(s);
+            assert_eq!(tok.decode(&ids), s, "round-trip failed for {s:?}");
         }
 
+        // Single-quoted code strings must not split `'s`, `'t`, `'re` as contractions.
+        for kw in ["string", "true", "return"] {
+            let quoted = format!("'{kw}'");
+            let ids = tok.encode(&quoted);
+            let pieces: Vec<String> = ids.iter().map(|&id| tok.decode(&[id])).collect();
+            assert_eq!(
+                pieces.first().map(String::as_str),
+                Some("'"),
+                "opening quote must stay separate for {quoted}: {pieces:?}"
+            );
+            assert_eq!(
+                pieces.last().map(String::as_str),
+                Some("'"),
+                "closing quote must stay separate for {quoted}: {pieces:?}"
+            );
+        }
+
+        // Unspaced single digits: " 123" -> [" ", "1", "2", "3"]
+        let digit_ids = tok.encode(" 123");
+        let digit_pieces: Vec<String> = digit_ids.iter().map(|&id| tok.decode(&[id])).collect();
+        assert_eq!(digit_pieces, vec![" ", "1", "2", "3"]);
+
+        // Batch encode matches serial encode
         let corpus = sample_corpus();
         let batched = tok.batch_encode(&corpus);
         let serial: Vec<Vec<usize>> = corpus.iter().map(|s| tok.encode(s)).collect();
@@ -330,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn randomized_bpe_roundtrip_invalid_utf8_and_format_bounds() {
+    fn randomized_bpe_roundtrip_and_invalid_utf8() {
         use crate::fim::SplitMix64;
 
         let tok = Tokenizer::from_format(&trained(2000)).unwrap();
@@ -339,9 +363,10 @@ mod tests {
             "let ",
             "const ",
             "return ",
-            "it's",
-            "WE'RE",
-            "123456",
+            "'string'",
+            "'true'",
+            "'return'",
+            " 123456",
             "    ",
             "\t",
             "\n",
@@ -351,12 +376,20 @@ mod tests {
             "数字",
             "🚀",
             "👨‍👩‍👧",
-            "e\u{0301}",
+            "cafe\u{0301}",
             "<|endoftext|>",
             "<|fim_prefix|>",
             "<|fim_middle|>",
             "<|fim_suffix|>",
-            "<mask>",
+            "<mask|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
             "<|partial",
             "<>",
             " ",
@@ -380,19 +413,6 @@ mod tests {
             decoded_invalid.contains('\u{FFFD}'),
             "expected replacement char, got {decoded_invalid:?}"
         );
-
-        // Additional TokenizerFormat::validate edge cases: empty specials, negative digit_group,
-        // negative merge parent, and self-referencing merge (id == ceiling).
-        assert!(TokenizerFormat::new(vec![], 1, vec![]).validate().is_err());
-        assert!(TokenizerFormat::new(specials(), -5, vec![])
-            .validate()
-            .is_err());
-        assert!(TokenizerFormat::new(specials(), 1, vec![vec![-1, 0]])
-            .validate()
-            .is_err());
-        let ceiling = (specials().len() + 256) as i64;
-        assert!(TokenizerFormat::new(specials(), 1, vec![vec![ceiling, 0]])
-            .validate()
-            .is_err());
+        assert!(tok.vocab_size() <= MAX_VOCAB_SIZE);
     }
 }

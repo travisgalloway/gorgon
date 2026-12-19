@@ -1426,6 +1426,7 @@ def run_tokenization_packing(
     logging_dir: str | Path | None = None,
     r2_upload: bool = True,
     local_scratch_dir: str | Path | None = None,
+    allow_fallback: bool = False,
 ) -> dict:
     """Run native Swift at-scale tokenization and uint16 binary shard packing (#420).
 
@@ -1526,10 +1527,32 @@ def run_tokenization_packing(
             except Exception:
                 pass
 
-    # 2. Resolve tokenizer and binary
+    # 2. Resolve tokenizer and binary (fail fast by default unless allow_fallback=True, #543)
     from scripts.build_corpus import find_gorgon_tokenize, find_default_tokenizer
+    from src.data.tokenize import M12_VOCAB_SIZE, inspect_tokenizer_vocab_size
+
     tok_bin = Path(tokenize_bin) if tokenize_bin else find_gorgon_tokenize()
     tok_json = Path(tokenizer_path) if tokenizer_path else find_default_tokenizer()
+    if tok_json is not None and tok_json.is_dir() and (tok_json / "tokenizer.json").exists():
+        tok_json = tok_json / "tokenizer.json"
+
+    if not allow_fallback:
+        if tok_bin is None or not tok_bin.exists():
+            raise FileNotFoundError(
+                "gorgon-tokenize binary not found; build with "
+                "`cd harness && cargo build --release -p gorgon-tok` or pass "
+                "allow_fallback=True for offline tests"
+            )
+        if tok_json is None or not tok_json.exists():
+            raise FileNotFoundError(
+                "tokenizer.json not found; pass --tokenizer <path> or "
+                "allow_fallback=True for offline tests"
+            )
+        vocab_size = inspect_tokenizer_vocab_size(tok_json)
+        if vocab_size != M12_VOCAB_SIZE:
+            raise ValueError(
+                f"tokenizer {tok_json} has vocab_size={vocab_size}, expected {M12_VOCAB_SIZE}"
+            )
 
     # 3. Extract per-document text + domain tags in a single pass from `local_cleaned_file` (#469)
     # Skipping blank lines and empty-text rows consistently keeps `.domains` aligned 1:1 with

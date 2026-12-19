@@ -141,6 +141,7 @@ def test_run_corpus_pipeline_sample_end_to_end(tmp_path):
         shards_out=shards_dir,
         seq_len=64,
         val_tokens=128,
+        allow_fallback=True,
     )
 
     # 1. Verification of filter and decontam results
@@ -175,6 +176,76 @@ def test_run_corpus_pipeline_sample_end_to_end(tmp_path):
     va_loader = PackedLoader(Path(res["split"]["val_bin"]), seq_len=64, batch_size=1, shuffle=False)
     assert len(tr_loader) >= 1
     assert len(va_loader) >= 1
+
+
+def test_run_corpus_pipeline_pack_fails_fast_by_default(tmp_path):
+    """run_corpus_pipeline(..., pack=True) fails fast when allow_fallback=False (default)."""
+    from scripts.build_corpus import run_corpus_pipeline
+
+    sample_file = tmp_path / "sample.jsonl"
+    sample_file.write_text(
+        json.dumps({"text": GOOD, "id": "good_en", "metadata": {"lang": "en", "license": "odc-by"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Missing gorgon-tokenize binary -> FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="gorgon-tokenize"):
+        run_corpus_pipeline(
+            source="jsonl",
+            from_jsonl=sample_file,
+            out_dir=tmp_path / "out_no_bin",
+            quality=False,
+            license_filter=False,
+            scrub=False,
+            prettier=False,
+            decontam=False,
+            pack=True,
+            tokenize_bin=tmp_path / "missing-gorgon-tokenize",
+            tokenizer=tmp_path / "missing-tokenizer.json",
+            seq_len=64,
+        )
+
+    fake_bin = tmp_path / "gorgon-tokenize"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # 2. Missing tokenizer.json -> FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="Tokenizer JSON"):
+        run_corpus_pipeline(
+            source="jsonl",
+            from_jsonl=sample_file,
+            out_dir=tmp_path / "out_no_tok",
+            quality=False,
+            license_filter=False,
+            scrub=False,
+            prettier=False,
+            decontam=False,
+            pack=True,
+            tokenize_bin=fake_bin,
+            tokenizer=tmp_path / "missing-tokenizer.json",
+            seq_len=64,
+        )
+
+    # 3. Wrong vocab size (!= 49152) -> ValueError
+    wrong_tok = tmp_path / "vocab-32768.json"
+    wrong_tok.write_text(
+        json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {f"t{i}": i for i in range(32768)}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="49152"):
+        run_corpus_pipeline(
+            source="jsonl",
+            from_jsonl=sample_file,
+            out_dir=tmp_path / "out_wrong_vocab",
+            quality=False,
+            license_filter=False,
+            scrub=False,
+            prettier=False,
+            decontam=False,
+            pack=True,
+            tokenize_bin=fake_bin,
+            tokenizer=wrong_tok,
+            seq_len=64,
+        )
 
 
 def test_stack_v2_reader_enforces_license_and_tags_metadata():
@@ -538,6 +609,7 @@ def test_datatrove_pipeline_forwards_is_code_to_domain_id_for(tmp_path):
         seq_len=64,
         tokenize_bin=tmp_path / "nonexistent-tok-bin",
         r2_upload=False,
+        allow_fallback=True,
     )
     doms2 = open_shard_domains(packed_dir, "part-00000")
     assert doms2 is not None
@@ -593,6 +665,7 @@ def test_run_tokenization_packing_ast_fim_determinism_and_manifest(tmp_path):
         fim_seed=42,
         tokenize_bin=tmp_path / "nonexistent-tok-bin",
         r2_upload=False,
+        allow_fallback=True,
     )
     m2 = run_tokenization_packing(
         docs=docs,
@@ -604,6 +677,7 @@ def test_run_tokenization_packing_ast_fim_determinism_and_manifest(tmp_path):
         fim_seed=42,
         tokenize_bin=tmp_path / "nonexistent-tok-bin",
         r2_upload=False,
+        allow_fallback=True,
     )
 
     assert m1["fim_mode"] == "ast"
@@ -628,7 +702,10 @@ def test_run_tokenization_packing_ast_fim_passes_fim_off_to_gorgon_tokenize(tmp_
     fake_bin = tmp_path / "gorgon-tokenize"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_tok = tmp_path / "tokenizer.json"
-    fake_tok.write_text("{}", encoding="utf-8")
+    fake_tok.write_text(
+        json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {f"t{i}": i for i in range(49152)}}}),
+        encoding="utf-8",
+    )
 
     captured_cmd = []
 
@@ -688,6 +765,7 @@ def test_run_tokenization_packing_ast_fim_language_only_code_doc(tmp_path):
         fim_seed=42,
         tokenize_bin=tmp_path / "nonexistent-tok-bin",
         r2_upload=False,
+        allow_fallback=True,
     )
     assert manifest["fim_metadata"]["code_docs"] == 2
     assert manifest["fim_metadata"]["skipped_non_code_docs"] == 0

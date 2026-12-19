@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -55,30 +56,26 @@ def find_gorgon_tokenize(explicit: str | Path | None = None) -> Path | None:
 
 
 def find_default_tokenizer(explicit: str | Path | None = None) -> Path | None:
-    """Locate default M12 tokenizer vocabulary (preferring 49,152-vocab M12 artifacts, #469)."""
+    """Locate default M12 49,152-vocab tokenizer.json / vocab-49152.json (#469/#543).
+
+    Never falls back to legacy 32k vocab files or auto-trains on parity fixtures.
+    """
     if explicit:
         p = Path(explicit)
+        if p.is_dir() and (p / "tokenizer.json").exists():
+            return p / "tokenizer.json"
         return p if p.exists() else None
     candidates = [
+        REPO_ROOT / "data" / "tokenizer" / "tokenizer.json",
+        REPO_ROOT / "configs" / "tokenizer" / "tokenizer.json",
         REPO_ROOT / "data" / "tokenizer" / "vocab-49152.json",
         REPO_ROOT / "configs" / "tokenizer" / "vocab-49152.json",
         Path.home() / "gorgon-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
         Path.home() / "gorgon-data" / "vocab-sweep-251" / "tok" / "vocab-49152.json",
-        REPO_ROOT / "configs" / "tokenizer" / "vocab.json",
-        REPO_ROOT / "data" / "tokenizer" / "vocab-32768.json",
     ]
     for c in candidates:
         if c.exists():
             return c
-    tok_bin = find_gorgon_tokenize()
-    if tok_bin is not None:
-        fixture = REPO_ROOT / "swift" / "Fixtures" / "parity-corpus.jsonl"
-        if fixture.exists():
-            out_tok = REPO_ROOT / "data" / "tokenizer" / "vocab-49152.json"
-            out_tok.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([str(tok_bin), "train", "--in", str(fixture), "--out", str(out_tok), "--vocab-size", "49152"], check=True)
-            if out_tok.exists():
-                return out_tok
     return None
 
 
@@ -511,45 +508,159 @@ def pack_cleaned_shards(cleaned_jsonl: Path, shards_out: Path, tokenizer_path: P
                         fim_rate: float | None = None,
                         fim_seed: int | None = None,
                         fim_mode: str | None = None,
+                        ast_node_rate: float = 0.70,
+                        fim_format_mode: str = "psm",
                         repo_manifest: Path | None = None,
                         target_tokens: int = 52_428_800_000) -> dict:
     """Pack cleaned.jsonl or repo_manifest into uint16 .bin + .bounds + manifest.json shards."""
     shards_out = Path(shards_out)
     shards_out.mkdir(parents=True, exist_ok=True)
-    if tokenize_bin is not None:
-        cmd = [
-            str(tokenize_bin), "pack",
-            "--tokenizer", str(tokenizer_path),
-            "--out", str(shards_out),
-            "--seq-len", str(seq_len),
-            "--shard-size-mb", str(shard_size_mb),
-        ]
+    is_ast_fim = fim_mode is not None and str(fim_mode).lower() == "ast"
+    ast_fim_stats: dict | None = None
+    transformed_docs: list[dict] | None = None
+    transformed_repos: list[dict] | None = None
+
+    if is_ast_fim:
+        from src.data.ast_fim import apply_ast_fim_to_docs
+
+        eff_fim_rate = 0.5 if fim_rate is None else float(fim_rate)
+        eff_fim_seed = 42 if fim_seed is None else int(fim_seed)
+
         if repo_manifest is not None and Path(repo_manifest).exists():
-            cmd.extend(["--repo-manifest", str(repo_manifest)])
+            # Apply AST-FIM to every file entry in the repo manifest before packing.
+            flat_files: list[dict] = []
+            repo_shells: list[tuple[str, list[str]]] = []
+            with open(repo_manifest, "r", encoding="utf-8") as rmf:
+                for line in rmf:
+                    if not line.strip():
+                        continue
+                    entry = json.loads(line)
+                    paths: list[str] = []
+                    for f in entry.get("files") or ():
+                        p = str(f.get("path", ""))
+                        ext = Path(p).suffix.lstrip(".") if p else None
+                        flat_files.append({
+                            "text": str(f.get("content", "")),
+                            "path": p,
+                            "language": ext or "typescript",
+                            "is_code": True,
+                        })
+                        paths.append(p)
+                    repo_shells.append((str(entry.get("repo", "")), paths))
+            transformed_flat, ast_fim_stats = apply_ast_fim_to_docs(
+                flat_files,
+                seed=eff_fim_seed,
+                fim_rate=eff_fim_rate,
+                ast_node_rate=ast_node_rate,
+                format_mode=fim_format_mode,
+            )
+            transformed_repos = []
+            cursor = 0
+            for rname, paths in repo_shells:
+                files_out = []
+                for p in paths:
+                    files_out.append({"path": p, "content": str(transformed_flat[cursor]["text"])})
+                    cursor += 1
+                transformed_repos.append({"repo": rname, "files": files_out})
+            transformed_docs = [{"text": str(r["text"])} for r in transformed_flat]
         else:
-            cmd.extend(["--in", str(cleaned_jsonl)])
-        if chunk_align:
-            cmd.extend(["--chunk-align", str(chunk_align)])
-        if fim_rate is not None:
-            cmd.extend(["--fim-rate", str(fim_rate)])
-        if fim_seed is not None:
-            cmd.extend(["--fim-seed", str(fim_seed)])
-        if fim_mode is not None:
-            cmd.extend(["--fim-mode", str(fim_mode)])
-        subprocess.run(cmd, check=True)
+            doc_records: list[dict] = []
+            with open(cleaned_jsonl, "r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line)
+                    text_val = obj.get("text", "") if isinstance(obj, dict) else str(obj)
+                    if not text_val:
+                        continue
+                    md = (obj.get("metadata") or {}) if isinstance(obj, dict) else {}
+                    rec: dict = {"text": text_val}
+                    dom = (
+                        obj.get("domain") or md.get("domain")
+                        or obj.get("source") or md.get("source")
+                    ) if isinstance(obj, dict) else None
+                    lang = (
+                        obj.get("language") or md.get("language")
+                        or obj.get("lang") or md.get("lang")
+                        or obj.get("ext") or md.get("ext")
+                    ) if isinstance(obj, dict) else None
+                    is_code = (
+                        obj.get("is_code") if (isinstance(obj, dict) and "is_code" in obj)
+                        else md.get("is_code") if (isinstance(md, dict) and "is_code" in md)
+                        else None
+                    )
+                    if dom is not None:
+                        rec["domain"] = dom
+                    if lang is not None:
+                        rec["language"] = lang
+                    if is_code is not None:
+                        rec["is_code"] = bool(is_code)
+                    doc_records.append(rec)
+            transformed_docs, ast_fim_stats = apply_ast_fim_to_docs(
+                doc_records,
+                seed=eff_fim_seed,
+                fim_rate=eff_fim_rate,
+                ast_node_rate=ast_node_rate,
+                format_mode=fim_format_mode,
+            )
+
+    if tokenize_bin is not None:
+        with tempfile.TemporaryDirectory(prefix="gorgon_pack_ast_") as ast_tmp_dir:
+            cmd = [
+                str(tokenize_bin), "pack",
+                "--tokenizer", str(tokenizer_path),
+                "--out", str(shards_out),
+                "--seq-len", str(seq_len),
+                "--shard-size-mb", str(shard_size_mb),
+            ]
+            if transformed_repos is not None:
+                tmp_repo_manifest = Path(ast_tmp_dir) / "repo_manifest_ast_fim.jsonl"
+                with open(tmp_repo_manifest, "w", encoding="utf-8") as wf:
+                    for entry in transformed_repos:
+                        wf.write(json.dumps(entry) + "\n")
+                cmd.extend(["--repo-manifest", str(tmp_repo_manifest)])
+            elif transformed_docs is not None:
+                tmp_jsonl = Path(ast_tmp_dir) / "ast_fim_input.jsonl"
+                with open(tmp_jsonl, "w", encoding="utf-8") as wf:
+                    for rec in transformed_docs:
+                        wf.write(json.dumps(rec) + "\n")
+                cmd.extend(["--in", str(tmp_jsonl)])
+            elif repo_manifest is not None and Path(repo_manifest).exists():
+                cmd.extend(["--repo-manifest", str(repo_manifest)])
+            else:
+                cmd.extend(["--in", str(cleaned_jsonl)])
+            if chunk_align:
+                cmd.extend(["--chunk-align", str(chunk_align)])
+            if is_ast_fim:
+                # AST-FIM already applied in Python; disable Rust FIM to prevent double-masking.
+                cmd.extend(["--fim-mode", "off", "--fim-rate", "0.0"])
+                if fim_seed is not None:
+                    cmd.extend(["--fim-seed", str(fim_seed)])
+            else:
+                if fim_rate is not None:
+                    cmd.extend(["--fim-rate", str(fim_rate)])
+                if fim_seed is not None:
+                    cmd.extend(["--fim-seed", str(fim_seed)])
+                if fim_mode is not None:
+                    cmd.extend(["--fim-mode", str(fim_mode)])
+            subprocess.run(cmd, check=True)
     else:
         # Fallback to Python pack_sequences
         from src.data.shard import pack_sequences
         from src.data.tokenize import ByteTokenizer
         tok = ByteTokenizer()
-        docs = []
-        with open(cleaned_jsonl, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    docs.append(json.loads(line).get("text", ""))
+        if transformed_docs is not None:
+            docs = [str(r["text"]) for r in transformed_docs if r.get("text")]
+        else:
+            docs = []
+            with open(cleaned_jsonl, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        docs.append(json.loads(line).get("text", ""))
         tokenized = [tok.encode(d) for d in docs if d]
         pack_sequences(tokenized, shards_out, seq_len=seq_len,
-                       shard_size_mb=shard_size_mb, tokenizer="code")
+                       shard_size_mb=shard_size_mb, tokenizer="code",
+                       fim_metadata=ast_fim_stats)
 
     manifest_path = shards_out / "manifest.json"
     if not manifest_path.exists():
@@ -559,6 +670,11 @@ def pack_cleaned_shards(cleaned_jsonl: Path, shards_out: Path, tokenizer_path: P
     m["total_tokens"] = m["total_token_count"]
     m["target_token_count"] = target_tokens
     m["actual_packed_tokens"] = m.get("n_tokens", 0)
+    if ast_fim_stats is not None:
+        m["fim_metadata"] = ast_fim_stats
+        m["fim_mode"] = "ast"
+        m["fim_rate"] = ast_fim_stats["fim_rate"]
+        m["ast_node_rate"] = ast_fim_stats["ast_node_rate"]
     manifest_path.write_text(json.dumps(m, indent=2))
     return m
 
@@ -598,7 +714,9 @@ def run_corpus_pipeline(
     fim_mode: str = "joint",
     fim_rate: float | None = 0.5,
     fim_seed: int | None = 42,
+    ast_node_rate: float = 0.70,
     r2_sync_uri: str | None = None,
+    allow_fallback: bool = False,
 ) -> dict:
     """End-to-end driver: clean -> optional dedup -> consolidate -> pack -> split."""
     from src.data import datatrove_pipeline as dt
@@ -798,13 +916,29 @@ def run_corpus_pipeline(
 
     # 6. Packing
     if pack:
+        from src.data.tokenize import M12_VOCAB_SIZE, inspect_tokenizer_vocab_size
+
         shards_dir = Path(shards_out or (out_dir / "shards"))
         tok_bin = find_gorgon_tokenize(tokenize_bin)
         tok_file = find_default_tokenizer(tokenizer)
-        if tok_bin is not None and tok_file is None:
-            raise FileNotFoundError(
-                f"Tokenizer JSON file not found (given: {tokenizer}). Provide --tokenizer <path>."
-            )
+        if not allow_fallback:
+            if tok_bin is None:
+                raise FileNotFoundError(
+                    "gorgon-tokenize binary not found; build with "
+                    "`cd harness && cargo build --release -p gorgon-tok` or pass "
+                    "allow_fallback=True for offline tests"
+                )
+            if tok_file is None:
+                raise FileNotFoundError(
+                    f"Tokenizer JSON file not found (given: {tokenizer}). Provide --tokenizer <path> "
+                    "or pass allow_fallback=True for offline tests."
+                )
+            vocab_size = inspect_tokenizer_vocab_size(tok_file)
+            if vocab_size != M12_VOCAB_SIZE:
+                raise ValueError(
+                    f"tokenizer {tok_file} has vocab_size={vocab_size}, expected {M12_VOCAB_SIZE}"
+                )
+        effective_tok_bin = tok_bin if (tok_bin is not None and tok_file is not None) else None
 
         # If repository projects were extracted, write repo manifest JSONL
         if repo_projects_list and active_repo_manifest is None:
@@ -833,10 +967,11 @@ def run_corpus_pipeline(
         manifest = pack_cleaned_shards(
             cleaned_jsonl, shards_dir, tok_file if tok_file else Path("dummy"),
             seq_len=seq_len, shard_size_mb=shard_size_mb,
-            tokenize_bin=tok_bin,
+            tokenize_bin=effective_tok_bin,
             fim_rate=fim_rate,
             fim_seed=fim_seed,
             fim_mode=fim_mode,
+            ast_node_rate=ast_node_rate,
             repo_manifest=active_repo_manifest,
         )
 
@@ -847,6 +982,8 @@ def run_corpus_pipeline(
         manifest["total_raw_bytes"] = total_bytes
         manifest["fim_mode"] = fim_mode
         manifest["fim_rate"] = fim_rate
+        if fim_mode == "ast":
+            manifest["ast_node_rate"] = ast_node_rate
         manifest["repo_dag_sorted"] = dag_sort
         if repo_projects_list:
             manifest["repos"] = [r["repo"] for r in repo_projects_list]
@@ -915,12 +1052,14 @@ def main() -> None:
                     help="topologically sort multi-file repository dependencies (#359)")
     ap.add_argument("--repo-manifest", default=None,
                     help="path to custom repository manifest JSONL for packing")
-    ap.add_argument("--fim-mode", choices=("psm", "spm", "joint"), default="joint",
-                    help="FIM sentinel ordering mode: psm, spm, or joint (#358)")
+    ap.add_argument("--fim-mode", choices=("psm", "spm", "joint", "ast"), default="joint",
+                    help="FIM sentinel ordering mode: psm, spm, joint, or ast (#358/#490/#543)")
     ap.add_argument("--fim-rate", type=float, default=0.5,
                     help="probability of FIM transformation on code documents/files (default 0.5; #215/#358)")
     ap.add_argument("--fim-seed", type=int, default=42,
                     help="deterministic seed for FIM transformations (default 42)")
+    ap.add_argument("--ast-node-rate", type=float, default=0.70,
+                    help="target AST-node masking fraction when --fim-mode ast is used (default 0.70; #490/#543)")
     ap.add_argument("--r2-sync", default=None,
                     help="destination Cloudflare R2 / S3 URI to mirror packed shards (docs/infrastructure.md)")
     ap.add_argument("--stage", choices=("base", "anneal", "both"), default=None,
@@ -1044,6 +1183,7 @@ def main() -> None:
             fim_mode=args.fim_mode,
             fim_rate=args.fim_rate,
             fim_seed=args.fim_seed,
+            ast_node_rate=args.ast_node_rate,
             repo_manifest=args.repo_manifest,
             target_token_count=args.target_tokens,
             logging_dir=args.logging_dir,
@@ -1085,6 +1225,7 @@ def main() -> None:
         fim_mode=args.fim_mode,
         fim_rate=args.fim_rate,
         fim_seed=args.fim_seed,
+        ast_node_rate=args.ast_node_rate,
         r2_sync_uri=args.r2_sync,
     )
 

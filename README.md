@@ -44,7 +44,7 @@ per parameter it uses a **Mixture-of-Experts (MoE)** (`32` routed experts `top-4
 **The intended process, in order:**
 
 1. **Build the corpus + tokenizer** — a general multilingual code+text mixture (Essential-Web +
-   Stack-v2) and Gorgon's own 49,152-vocab byte-level BPE (`harness/crates/gorgon-tok`, migrating to HF `tokenizer.json` in `#543`/`#545`). Python cleans the corpus and the
+   Stack-v2) and Gorgon's own 49,152-vocab byte-level BPE (`harness/crates/gorgon-tok`, emitting standard HF `tokenizer.json` + `tokenizer_config.json` in `#543`; corpus freeze in `#545`). Python cleans the corpus and the
    native Rust tokenizer packs cleaned Parquet shards directly into `uint16` binary shards.
 2. **Build the MoE architecture & harness** — Loss-Free/ID Balancing router, the CUDA and MLX backends,
    AST fill-in-the-middle, a 3-stage WSD length curriculum, and the evals (bits-per-byte is the primary metric).
@@ -112,7 +112,7 @@ SSM-hybrid win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.
 1. **Shipped Pre-Cloud Foundations (`#440`–`#491`, `#531`–`#535`):** Pre-cloud durability/security fixes, `config/code-large-v2.yaml` paired `[Mixer + MoE]` backbone (`1536d/28L`, Gated GQA, Engram, Soft-MTP, Polar Express MuonClip, ID Balancing, GSPO/SAPO/R3 + async verifier queue, FLA Triton + MLX GDN/SwitchGLU kernels, Trackio + SkyPilot) are code-complete and CI-verified ([`design/24`](docs/design/24-architecture-research-review.md), [`design/25`](docs/design/25-training-and-serving-frameworks-audit.md)).
 2. **Stage 2 `v2+` Capacity & Efficiency Ablation Gates ([`docs/design/27`](docs/design/27-capacity-and-small-model-scaling.md)):** Small-rung A/B checks for `Block AttnRes`, scaled `Engram` (`6% → ~20%` INT8), `Stable LatentMoE` (`64 top-8` at `d/2`), and `Rho-1`/`ESLM` selective token loss before launching Stage 3 cloud runs.
 3. **Cross-Platform Rust Harness & Local Serving ([`docs/design/20`](docs/design/20-cross-platform-harness.md), [`docs/design/26`](docs/design/26-local-candle-serving-harness.md)):** Single native Rust workspace (`harness/`) for **Linux, Windows, and macOS** (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok` — Phases 1–4 shipped, `#465`–`#468`) talking to pluggable stateful model servers over streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`, plus the specified headless Candle local model server (`gorgon-serve`) for Antigravity/Gemini CLI, Claude Code, and OpenAI clients. **`src/lsp/` stays strictly in Python RLVR training** (never shipped in the user-facing harness).
-4. **Frozen HF Tokenizer, 50B–70B Cloud Pretraining & Post-Training (`#543`–`#546`, `#424`–`#438`):** Migrate `gorgon-tok` to HuggingFace `tokenizer.json` (`#543`), pack the 50B–70B R2 corpus (`#544`–`#546`), run real multi-GPU CUDA pretraining, SFT + GSPO/AZR RLVR + DPO, and full-model E2E verification.
+4. **Frozen HF Tokenizer, 50B–70B Cloud Pretraining & Post-Training (`#543`–`#546`, `#424`–`#438`):** Standard HF `tokenizer.json` + Option A pretokenizer shipped (`#543`); freeze vocab & pack the 50B–70B R2 corpus (`#544`–`#546`), run real multi-GPU CUDA pretraining, SFT + GSPO/AZR RLVR + DPO, and full-model E2E verification.
 
 | Milestone | State |
 |---|---|

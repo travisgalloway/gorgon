@@ -41,20 +41,20 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-12 | A person can train with FIM and a length curriculum | done | done | done | done | Shipped | #216 | design/13 |
 | DATA-13 | A person can pack repository context by import-graph topological sort (Python + Rust `gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #359, #468 | design/13, design/20 |
 | DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | done | n/a | n/a | n/a | Shipped | #469 | design/08 |
-| DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with line-level structural fallback and shard manifest provenance | done | n/a | n/a | n/a | Shipped | #490 | design/24 |
+| DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with line-level structural fallback, `--fim-mode ast` / `--ast-node-rate` CLI flags, fail-fast tokenizer/binary guards, and shard manifest provenance | done | n/a | n/a | n/a | Shipped | #490, #543 | design/24 |
 | DATA-16 | A person can generate, verify, and ingest clean-license multi-lab OpenRouter synthetic Agent Skills (`SKILL.md`) and Firecrawl/web-search research-to-code SFT trajectories with hard budget caps and auditable provenance | done | n/a | n/a | n/a | Shipped | #495 | design/11, design/17 |
 
 ## Native tokenizer (`harness/crates/gorgon-tok`, retired `swift/Sources/GorgonTokenizer` in `#468`)
 
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
-| TOK-1 | A person can train a byte-level BPE natively, no Python (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #191, #468 | design/13, design/20 |
-| TOK-2 | A person can encode and pack to the shard layout Python reads (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #191, #468 | design/13, design/20 |
-| TOK-3 | A person gets bit-identical tokenizer output on macOS, Linux, and Windows (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #246, #468 | design/13, design/20 |
+| TOK-1 | A person can train a byte-level BPE natively in Rust (`gorgon-tok` parallel heap-backed trainer + optional `--picky-ios`, emitting standard HF `tokenizer.json` + `tokenizer_config.json` with 16 reserved special tokens) | done | n/a | n/a | retired | Shipped | #191, #468, #543 | design/13, design/20 |
+| TOK-2 | A person can encode and pack to the shard layout Python reads with Rust ↔ Python bit-identity (`gorgon-tok` + `M12Tokenizer` loading standard HF `tokenizer.json`) | done | n/a | n/a | retired | Shipped | #191, #468, #543 | design/13, design/20 |
+| TOK-3 | A person gets bit-identical HF `tokenizer.json`, `tokenizer_config.json`, and shard output on macOS, Linux, and Windows (`gorgon-tok`) | done | n/a | n/a | retired | Shipped | #246, #468, #543 | design/13, design/20 |
 | TOK-4 | A person can ingest Parquet in the pack path (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #247, #468 | design/13, design/20 |
 | TOK-5 | A person can pack FIM-transformed shards natively (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #215, #468 | design/13, design/20 |
 | TOK-6 | A person can pack shards with Suffix-Prefix-Middle and joint FIM sampling natively (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #358, #370, #468 | design/13, design/20 |
-| TOK-7 | A person gets isolated newline tokens and seeded indentation tokens from the native tokenizer (`gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #357, #468 | design/13, design/20 |
+| TOK-7 | A person gets Option A non-lookahead pretokenization (no contraction mangling, unspaced digits, `\p{M}` combining marks), isolated newline tokens, and seeded 2/4/8/12/16-space indentation merges (`gorgon-tok`) | done | n/a | n/a | retired | Shipped | #357, #468, #543 | design/13, design/20 |
 
 ## Model and the seam
 
@@ -216,7 +216,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | done | done | done | n/a | Shipped | #465 | design/20 |
 | HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/gorgon-tools`, `gorgon-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
 | HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/gorgon-agent`, `gorgon-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `GorgonLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
-| HARNESS-4 | A person can run cross-platform Rust BPE tokenization, pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS bit-identity (retires `swift/Sources/GorgonTokenizer/`; HF `tokenizer.json` migration tracked in `#543`) | done | n/a | n/a | n/a | Shipped | #468 | design/20 |
+| HARNESS-4 | A person can run cross-platform Rust BPE tokenization (standard HF `tokenizer.json` + `tokenizer_config.json`, Option A pretokenizer, 16 reserved special tokens, parallel heap-backed / Picky BPE trainer), pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS & Rust ↔ Python bit-identity | done | n/a | n/a | n/a | Shipped | #468, #543 | design/20 |
 | HARNESS-5 | A person can run a zero-Python headless Rust/Candle local model server (`harness/crates/gorgon-serve`) exposing Google GenAI, Anthropic Messages, and OpenAI Chat Completions with turn-boundary SSM/KV prefix caching, `EngramBlock`, W4A16 MoE (`mistralrs-quant`), ReplaySSM, and cascaded `SuffixDecoding`→`Soft-MTP` | none | n/a | n/a | n/a | Planned | #552 | design/26 |
 
 ## Conformance

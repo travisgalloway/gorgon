@@ -5,27 +5,28 @@
   "packs": {
     "joint": {
       "manifest.json": "2d2fcc06936800e35745c31fee11aa52570261959a3e39be7ad70f4bae3e8a11",
-      "part-00000.bin": "51bce290f3fd89632a7208b8be6794e2252a137f196a8110f409f9aa6454ff0e",
-      "part-00000.bounds": "e3d7ccfb811d03777629c0f290f7807e3e10971efdfda14e86ab8e75d2cdca26"
+      "part-00000.bin": "bf8a6736a9615d23edd86fa6accf5948812e2aa0daae9f95703c4b22826c0aee",
+      "part-00000.bounds": "a7654806962cb73c02b7ba088beadbd79aa2597cde40d1c76a9728a500fc5160"
     },
     "off": {
-      "manifest.json": "2029809c1a8177be57ccb1ab33267f01361ab167af674e89c2b06afe7b7caedf",
-      "part-00000.bin": "ec642776378f24652a24d28e83781df5e9bcd7289660bb8ca35de76649c1dfba",
-      "part-00000.bounds": "a3c1b363ec333aa32ec551b3d85473e8b4c349d6940984b07e24b9559f012414"
+      "manifest.json": "a02508f64b5ca8ea9ba8f24b1c550557a4206c543975e9a48c77d0cae1f2bb5c",
+      "part-00000.bin": "6276922139500a184d9747fdc77b2ee1294444134eceb7ee665d37da881b80f1",
+      "part-00000.bounds": "3900e30e84cb0d4c94921b0d82833f0e779e879d1f851e5e5f07022fc2b80411"
     },
     "psm": {
       "manifest.json": "2d2fcc06936800e35745c31fee11aa52570261959a3e39be7ad70f4bae3e8a11",
-      "part-00000.bin": "e3551168a8eced956b5d587e3b6177fe55afceafb85d947685d42888d704b89b",
-      "part-00000.bounds": "e3d7ccfb811d03777629c0f290f7807e3e10971efdfda14e86ab8e75d2cdca26"
+      "part-00000.bin": "3b56b849a83d1eb9a91dde976114ead4005fad9105a45bb4203f9c834f5d321a",
+      "part-00000.bounds": "a7654806962cb73c02b7ba088beadbd79aa2597cde40d1c76a9728a500fc5160"
     },
     "spm": {
       "manifest.json": "2d2fcc06936800e35745c31fee11aa52570261959a3e39be7ad70f4bae3e8a11",
-      "part-00000.bin": "57b9bbd14c2b19a1f022a3e3599d947d6664a5f6071ae75bef0951c6dab0f2ab",
-      "part-00000.bounds": "e3d7ccfb811d03777629c0f290f7807e3e10971efdfda14e86ab8e75d2cdca26"
+      "part-00000.bin": "e603d364e3f888602b1076be3b675c67ec234af1884ba3e7315f6ea2c69b0b4f",
+      "part-00000.bounds": "a7654806962cb73c02b7ba088beadbd79aa2597cde40d1c76a9728a500fc5160"
     }
   },
   "seq_len": 64,
   "shard_size_mb": 1,
-  "tokenizer_json_sha256": "d6d78af54c293aa78f00c5f594caf6c14dbb1d3b4e86192c3782d32d55e976b0",
+  "tokenizer_config_json_sha256": "ed6863f6072a4d4005e0c7d00e07765a0bb7f5db3f73eb72e426bdae38ea4eab",
+  "tokenizer_json_sha256": "b80ed1ee0a3af826a40ef22a770cc42bc5024cac03b093a4b8a50f3076b3f5e6",
   "vocab_size": 2000
 }

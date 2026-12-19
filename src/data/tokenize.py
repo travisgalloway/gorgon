@@ -41,9 +41,29 @@ QWEN25_TOKENIZER_CANDIDATES = ("Qwen/Qwen2.5-1.5B",
 # StarCoder2 — legacy code-corpus tokenizer (~49,152, uint16); superseded by Qwen2.5.
 STARCODER2_TOKENIZER_CANDIDATES = ("bigcode/starcoder2-3b", "bigcode/starcoder2-15b")
 
-#: M12 49,152-vocab code+prose byte-level BPE tokenizer (#469, packs as uint16).
+#: M12 49,152-vocab code+prose byte-level BPE tokenizer (#469/#543, packs as uint16).
 M12_VOCAB_SIZE = 49152
+M12_SPECIAL_TOKENS = (
+    "<|endoftext|>",
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|fim_pad|>",
+    "<mask|>",
+    "<|repo_name|>",
+    "<|file_sep|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+)
 M12_TOKENIZER_CANDIDATES = (
+    Path("data/tokenizer/tokenizer.json"),
+    Path("configs/tokenizer/tokenizer.json"),
     Path("data/tokenizer/vocab-49152.json"),
     Path("configs/tokenizer/vocab-49152.json"),
     Path.home() / "gorgon-data" / "vocab-sweep-251-half" / "tok" / "vocab-49152.json",
@@ -95,12 +115,147 @@ def load_starcoder2_tokenizer(model_id: str | None = None):
     return _load_hf_tokenizer(STARCODER2_TOKENIZER_CANDIDATES, model_id, "StarCoder2")
 
 
-class M12Tokenizer:
-    """Portable wrapper for the M12 49,152-vocab tokenizer (#469, uint16-packable).
+def _resolve_tokenizer_json_path(path: str | Path) -> Path:
+    """Resolve either a `tokenizer.json` file or a directory containing `tokenizer.json`."""
+    p = Path(path)
+    if p.is_dir():
+        cand = p / "tokenizer.json"
+        if cand.exists():
+            return cand
+    return p
 
-    Loads a JSON vocabulary / HF `tokenizers` file when provided, falling back to a
-    deterministic byte+special-token encoder strictly bounded within `[0, vocab_size)`
-    when only a raw vocab JSON is present without the optional `tokenizers` wheel.
+
+def inspect_tokenizer_vocab_size(path: str | Path) -> int:
+    """Return the vocabulary size of a HuggingFace `tokenizer.json` (or legacy vocab JSON)
+    using stdlib JSON only (no hardware/ML imports)."""
+    import json
+
+    tok_file = _resolve_tokenizer_json_path(path)
+    if not tok_file.exists():
+        raise FileNotFoundError(f"tokenizer file not found: {tok_file}")
+    try:
+        raw = json.loads(tok_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"failed to parse tokenizer JSON {tok_file}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"tokenizer JSON {tok_file} must be a JSON object")
+
+    model = raw.get("model")
+    if isinstance(model, dict) and isinstance(model.get("vocab"), dict):
+        vocab = model["vocab"]
+        ids = {int(v) for v in vocab.values() if isinstance(v, int)}
+        for entry in raw.get("added_tokens") or ():
+            if isinstance(entry, dict) and isinstance(entry.get("id"), int):
+                ids.add(int(entry["id"]))
+        return len(ids)
+
+    vocab_map = raw.get("vocab")
+    if isinstance(vocab_map, dict):
+        return len(vocab_map)
+
+    if isinstance(raw.get("special_tokens"), list) and isinstance(raw.get("merges"), list):
+        return len(raw["special_tokens"]) + 256 + len(raw["merges"])
+
+    return 0
+
+
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    """Canonical GPT-2 ByteLevel bijection from bytes 0..255 to printable Unicode chars."""
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
+
+
+_GPT2_B2U: dict[int, str] | None = None
+_GPT2_U2B: dict[str, int] | None = None
+
+
+def _get_gpt2_tables() -> tuple[dict[int, str], dict[str, int]]:
+    global _GPT2_B2U, _GPT2_U2B
+    if _GPT2_B2U is None or _GPT2_U2B is None:
+        _GPT2_B2U = _gpt2_bytes_to_unicode()
+        _GPT2_U2B = {v: k for k, v in _GPT2_B2U.items()}
+    return _GPT2_B2U, _GPT2_U2B
+
+
+def _pretokenize_option_a(text: str, digit_group: int = 1) -> List[str]:
+    """Pure-Python Option A non-lookahead pretokenizer matching `gorgon-tok` (`#543`)."""
+    if digit_group <= 0:
+        raise ValueError(f"digit_group must be positive, got {digit_group}")
+    import unicodedata
+
+    def _is_letter_or_mark(c: str) -> bool:
+        o = ord(c)
+        if o < 128:
+            return (65 <= o <= 90) or (97 <= o <= 122)
+        cat = unicodedata.category(c)
+        return cat[0] in ("L", "M")
+
+    def _is_digit(c: str) -> bool:
+        o = ord(c)
+        if o < 128:
+            return 48 <= o <= 57
+        return unicodedata.category(c)[0] == "N"
+
+    def _is_ws(c: str) -> bool:
+        return c.isspace()
+
+    def _is_nl(c: str) -> bool:
+        return c in ("\n", "\r")
+
+    def _is_other(c: str) -> bool:
+        return not _is_ws(c) and not _is_letter_or_mark(c) and not _is_digit(c)
+
+    n = len(text)
+    i = 0
+    out: List[str] = []
+    while i < n:
+        start = i
+        c0 = text[i]
+        has_space = 1 if c0 == " " else 0
+        j = i + has_space
+
+        if j < n and _is_letter_or_mark(text[j]):
+            i = j
+            while i < n and _is_letter_or_mark(text[i]):
+                i += 1
+            out.append(text[start:i])
+            continue
+        if _is_digit(c0):
+            cnt = 0
+            while i < n and _is_digit(text[i]) and cnt < digit_group:
+                i += 1
+                cnt += 1
+            out.append(text[start:i])
+            continue
+        if j < n and _is_other(text[j]):
+            i = j
+            while i < n and _is_other(text[i]):
+                i += 1
+            out.append(text[start:i])
+            continue
+        if _is_nl(c0):
+            i += 1
+            out.append(text[start:i])
+            continue
+        while i < n and _is_ws(text[i]) and not _is_nl(text[i]):
+            i += 1
+        out.append(text[start:i])
+    return out
+
+
+class M12Tokenizer:
+    """Portable wrapper for the M12 49,152-vocab HuggingFace `tokenizer.json` (#469/#543).
+
+    Uses HuggingFace `tokenizers.Tokenizer.from_file` when installed (identical Rust core
+    to `gorgon-tok`), and falls back to an exact pure-Python GPT-2 ByteLevel BPE engine
+    reading the same HF `tokenizer.json` when the optional `tokenizers` wheel is absent.
     """
 
     def __init__(
@@ -111,116 +266,264 @@ class M12Tokenizer:
         eos_token_id: int = 0,
         _hf_tok=None,
     ):
-        self.vocab_path = Path(vocab_path) if vocab_path is not None else None
+        self.vocab_path = _resolve_tokenizer_json_path(vocab_path) if vocab_path is not None else None
         self.name_or_path = str(self.vocab_path) if self.vocab_path is not None else "m12-49152"
         self.vocab_size = int(vocab_size)
         self.eos_token_id = int(eos_token_id)
         self._hf_tok = _hf_tok
         self._special_tokens: dict[str, int] = {}
         self._id_to_special: dict[int, str] = {}
+        self._vocab: dict[str, int] = {}
+        self._id_to_token: dict[int, str] = {}
+        self._merge_ranks: dict[tuple[str, str], int] = {}
+        self._digit_group: int = 1
+        self._is_bytelevel_bpe: bool = False
+        eos_from_config = False
 
-        if self._hf_tok is not None:
-            for eos_tok in ("<|im_end|>", "<|endoftext|>"):
-                tid = self._hf_tok.token_to_id(eos_tok)
-                if tid is not None:
-                    self.eos_token_id = int(tid)
-                    break
-
-        if self._hf_tok is None and self.vocab_path is not None and self.vocab_path.exists():
+        if self.vocab_path is not None and self.vocab_path.exists():
             import json
             raw = json.loads(self.vocab_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                vocab_map = raw.get("vocab") or (raw.get("model") or {}).get("vocab")
+                for entry in raw.get("added_tokens") or ():
+                    if isinstance(entry, dict) and isinstance(entry.get("content"), str) and isinstance(entry.get("id"), int):
+                        tok_str = entry["content"]
+                        tid = int(entry["id"])
+                        self._special_tokens[tok_str] = tid
+                        self._id_to_special[tid] = tok_str
+
+                model = raw.get("model") if isinstance(raw.get("model"), dict) else {}
+                hf_vocab = model.get("vocab")
+                flat_vocab = raw.get("vocab")
+                vocab_map = hf_vocab or flat_vocab
                 if isinstance(vocab_map, dict) and vocab_map:
-                    max_id = max(int(v) for v in vocab_map.values() if isinstance(v, int))
-                    self.vocab_size = max(self.vocab_size, max_id + 1)
-                    for tok_str in ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"):
-                        if tok_str in vocab_map and isinstance(vocab_map[tok_str], int):
-                            tid = int(vocab_map[tok_str])
+                    self._vocab = {str(k): int(v) for k, v in vocab_map.items() if isinstance(v, int)}
+                    self._id_to_token = {v: k for k, v in self._vocab.items()}
+                    if isinstance(hf_vocab, dict) and hf_vocab:
+                        self.vocab_size = len(self._vocab)
+                    else:
+                        max_id = max(self._vocab.values())
+                        self.vocab_size = max(self.vocab_size, max_id + 1)
+                    for tok_str in M12_SPECIAL_TOKENS:
+                        if tok_str in self._vocab and tok_str not in self._special_tokens:
+                            tid = self._vocab[tok_str]
                             self._special_tokens[tok_str] = tid
                             self._id_to_special[tid] = tok_str
-                    if "<|im_end|>" in self._special_tokens:
-                        self.eos_token_id = self._special_tokens["<|im_end|>"]
-                    elif "<|endoftext|>" in self._special_tokens:
-                        self.eos_token_id = self._special_tokens["<|endoftext|>"]
+
+                merges = model.get("merges")
+                if isinstance(merges, list) and self._vocab:
+                    self._is_bytelevel_bpe = True
+                    for rank, pair in enumerate(merges):
+                        if isinstance(pair, str):
+                            parts = pair.split(" ")
+                            if len(parts) == 2:
+                                self._merge_ranks[(parts[0], parts[1])] = rank
+                        elif isinstance(pair, (list, tuple)) and len(pair) == 2:
+                            self._merge_ranks[(str(pair[0]), str(pair[1]))] = rank
+
+                # Infer digit_group from Split regex if customized.
+                pre = raw.get("pre_tokenizer")
+                if isinstance(pre, dict):
+                    for item in pre.get("pretokenizers") or ():
+                        if isinstance(item, dict) and item.get("type") == "Split":
+                            pat = (item.get("pattern") or {}).get("Regex", "")
+                            marker = r"\p{N}{1,"
+                            idx = pat.find(marker)
+                            if idx != -1:
+                                end = pat.find("}", idx + len(marker))
+                                if end != -1:
+                                    try:
+                                        self._digit_group = max(1, int(pat[idx + len(marker):end]))
+                                    except ValueError:
+                                        pass
+
+                # Read companion tokenizer_config.json for eos_token when present.
+                cfg_path = self.vocab_path.parent / "tokenizer_config.json"
+                if cfg_path.exists():
+                    try:
+                        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        eos_name = cfg.get("eos_token")
+                        if isinstance(eos_name, str):
+                            if eos_name in self._special_tokens:
+                                self.eos_token_id = self._special_tokens[eos_name]
+                                eos_from_config = True
+                            elif eos_name in self._vocab:
+                                self.eos_token_id = self._vocab[eos_name]
+                                eos_from_config = True
+                    except Exception:
+                        pass
+
+        if self._hf_tok is not None:
+            self.vocab_size = int(self._hf_tok.get_vocab_size())
+            for tok_str in M12_SPECIAL_TOKENS:
+                tid = self._hf_tok.token_to_id(tok_str)
+                if tid is not None:
+                    self._special_tokens[tok_str] = int(tid)
+                    self._id_to_special[int(tid)] = tok_str
+
+        if not eos_from_config:
+            if "<|im_end|>" in self._special_tokens:
+                self.eos_token_id = self._special_tokens["<|im_end|>"]
+            elif "<|endoftext|>" in self._special_tokens:
+                self.eos_token_id = self._special_tokens["<|endoftext|>"]
 
         if self.vocab_size > M12_VOCAB_SIZE:
             raise ValueError(
                 f"M12 tokenizer vocab_size {self.vocab_size} exceeds uint16 M12 ceiling {M12_VOCAB_SIZE}"
             )
 
+    @property
+    def special_tokens(self) -> dict[str, int]:
+        return dict(self._special_tokens)
+
     def __len__(self) -> int:
         return self.vocab_size
 
+    def _bpe_encode_pretoken(self, pretoken: str) -> List[int]:
+        b2u, _ = _get_gpt2_tables()
+        word = [b2u[b] for b in pretoken.encode("utf-8")]
+        if not word:
+            return []
+        ranks = self._merge_ranks
+        while len(word) >= 2:
+            best_rank = None
+            best_pos = -1
+            for idx in range(len(word) - 1):
+                r = ranks.get((word[idx], word[idx + 1]))
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_pos = idx
+            if best_pos < 0:
+                break
+            merged = word[best_pos] + word[best_pos + 1]
+            word[best_pos:best_pos + 2] = [merged]
+        return [self._vocab[t] for t in word if t in self._vocab]
+
+    def _encode_segment(self, segment: str) -> List[int]:
+        if not segment:
+            return []
+        if self._is_bytelevel_bpe:
+            out: List[int] = []
+            for pt in _pretokenize_option_a(segment, self._digit_group):
+                out.extend(self._bpe_encode_pretoken(pt))
+            return out
+        return list(segment.encode("utf-8"))
+
     def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        if not text:
+            return []
         if self._hf_tok is not None:
             return list(self._hf_tok.encode(text, add_special_tokens=add_special_tokens).ids)
         if not self._special_tokens:
-            return list(text.encode("utf-8"))
-        # Preserve registered special tokens as single IDs; UTF-8 bytes for remaining spans.
+            return self._encode_segment(text)
         out: List[int] = []
         i = 0
+        seg_start = 0
         n = len(text)
-        ordered = sorted(self._special_tokens.items(), key=lambda kv: -len(kv[0]))
+        ordered = sorted(self._special_tokens.items(), key=lambda kv: (-len(kv[0]), kv[1]))
         while i < n:
             matched = False
             for tok_str, tid in ordered:
                 if text.startswith(tok_str, i):
+                    if seg_start < i:
+                        out.extend(self._encode_segment(text[seg_start:i]))
                     out.append(tid)
                     i += len(tok_str)
+                    seg_start = i
                     matched = True
                     break
             if not matched:
-                out.extend(text[i].encode("utf-8"))
                 i += 1
+        if seg_start < n:
+            out.extend(self._encode_segment(text[seg_start:n]))
         return out
 
-    def decode(self, ids: Iterable[int]) -> str:
+    def decode(self, ids: Iterable[int], skip_special_tokens: bool = False) -> str:
+        id_list = [int(i) for i in ids]
+        if not id_list:
+            return ""
         if self._hf_tok is not None:
-            return self._hf_tok.decode(list(ids))
-        chunks: List[str] = []
+            valid = [i for i in id_list if 0 <= i < self.vocab_size]
+            return self._hf_tok.decode(valid, skip_special_tokens=skip_special_tokens)
+        if self._is_bytelevel_bpe:
+            _, u2b = _get_gpt2_tables()
+            chunks: List[str] = []
+            byte_buf = bytearray()
+            for tid in id_list:
+                if tid in self._id_to_special:
+                    if byte_buf:
+                        chunks.append(bytes(byte_buf).decode("utf-8", "replace"))
+                        byte_buf.clear()
+                    if not skip_special_tokens:
+                        chunks.append(self._id_to_special[tid])
+                    continue
+                tok = self._id_to_token.get(tid)
+                if tok is None:
+                    continue
+                for ch in tok:
+                    b = u2b.get(ch)
+                    if b is not None:
+                        byte_buf.append(b)
+            if byte_buf:
+                chunks.append(bytes(byte_buf).decode("utf-8", "replace"))
+            return "".join(chunks)
+        chunks = []
         byte_buf = bytearray()
-        for tid in ids:
-            tid_i = int(tid)
-            if tid_i in self._id_to_special:
+        for tid in id_list:
+            if tid in self._id_to_special:
                 if byte_buf:
                     chunks.append(bytes(byte_buf).decode("utf-8", "replace"))
                     byte_buf.clear()
-                chunks.append(self._id_to_special[tid_i])
+                if not skip_special_tokens:
+                    chunks.append(self._id_to_special[tid])
             else:
-                byte_buf.append(tid_i & 0xFF)
+                byte_buf.append(tid & 0xFF)
         if byte_buf:
             chunks.append(bytes(byte_buf).decode("utf-8", "replace"))
         return "".join(chunks)
 
 
-def load_m12_tokenizer(model_id: str | None = None) -> M12Tokenizer:
-    """Load the M12 49,152-vocab tokenizer from a vocab JSON path or default location (#469)."""
-    candidates = (Path(model_id),) if model_id else M12_TOKENIZER_CANDIDATES
+def load_m12_tokenizer(model_id: str | Path | None = None) -> M12Tokenizer:
+    """Load the M12 49,152-vocab HuggingFace `tokenizer.json` from a file, directory,
+    or default search location (#469/#543)."""
+    candidates = (_resolve_tokenizer_json_path(model_id),) if model_id else M12_TOKENIZER_CANDIDATES
     chosen: Path | None = None
     for cand in candidates:
-        if cand.exists():
-            chosen = cand
+        resolved = _resolve_tokenizer_json_path(cand)
+        if resolved.exists():
+            chosen = resolved
             break
     if chosen is None:
         if model_id is not None:
             raise FileNotFoundError(f"M12 tokenizer file not found: {model_id}")
         raise FileNotFoundError(
             f"No M12 49,152-vocab tokenizer found in {[str(c) for c in candidates]}; "
-            "pass --model-id / path to vocab-49152.json"
+            "pass --model-id / path to tokenizer.json"
         )
-    hf_tok = None
+    import json
     try:
-        from tokenizers import Tokenizer as _HFTokenizer  # optional fast backend
-        loaded = _HFTokenizer.from_file(str(chosen))
-    except Exception:
-        loaded = None
-    if loaded is not None:
-        if loaded.get_vocab_size() > M12_VOCAB_SIZE:
-            raise ValueError(
-                f"M12 tokenizer {chosen} vocab_size {loaded.get_vocab_size()} exceeds uint16 M12 ceiling {M12_VOCAB_SIZE}"
-            )
-        hf_tok = loaded
+        raw_meta = json.loads(chosen.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"invalid HF tokenizer {chosen}: {exc}") from exc
+    if not isinstance(raw_meta, dict):
+        raise ValueError(f"invalid HF tokenizer {chosen}: expected JSON object")
+    is_hf_schema = "model" in raw_meta or "version" in raw_meta
+
+    hf_tok = None
+    if is_hf_schema:
+        try:
+            from tokenizers import Tokenizer as _HFTokenizer  # optional fast backend
+        except ImportError:
+            _HFTokenizer = None
+        if _HFTokenizer is not None:
+            try:
+                loaded = _HFTokenizer.from_file(str(chosen))
+            except Exception as exc:
+                raise ValueError(f"invalid HF tokenizer {chosen}: {exc}") from exc
+            if loaded.get_vocab_size() > M12_VOCAB_SIZE:
+                raise ValueError(
+                    f"M12 tokenizer {chosen} vocab_size {loaded.get_vocab_size()} exceeds uint16 M12 ceiling {M12_VOCAB_SIZE}"
+                )
+            hf_tok = loaded
     return M12Tokenizer(
         vocab_path=chosen,
         vocab_size=hf_tok.get_vocab_size() if hf_tok is not None else M12_VOCAB_SIZE,

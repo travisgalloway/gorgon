@@ -148,16 +148,16 @@ in `src/data/datatrove_pipeline.py` + `scripts/build_corpus.py`. It reuses the p
 existing `src/data/shard.py` tokenizes them to the Qwen2.5 uint32 trainer shards.
 
 > **M12 code corpus differs.** The reserve build above tokenizes in Python (`src/data/shard.py`,
-> Qwen2.5). The **M12 code path** (`scripts/build_ts_clean_corpus.py`) instead stops at cleaned
-> text (`cleaned.jsonl`); the native Swift `gorgon-tokenize pack` (`swift/`, #191/#245) tokenizes
-> + packs it into the same uint16 shard layout. So for M12: **Python cleans → Swift
-> tokenizes+packs** — `src/data/shard.py`'s `--tokenizer code` path no longer exists.
-> `scripts/build_ts_clean_corpus.py` itself is unchanged by #247 (still emits `cleaned.jsonl`
-> directly, no Parquet stage). Separately, `src/data/corpus.py`'s `build_corpus`/`write_shards`
-> Parquet shards (the general pipeline used above) are now **directly** readable by
-> `gorgon-tokenize` (a minimal pure-Swift Parquet reader, #247) — no `cleaned.jsonl` round trip
-> needed for that path either, as long as the shards are written `compression="snappy"`
-> (`--compression snappy`; the pure-Swift reader has no zstd decoder).
+> Qwen2.5). The **M12 code path** cleans in Python and invokes the cross-platform Rust
+> `gorgon-tokenize pack` (`harness/crates/gorgon-tok`, `#468`/`#543`) with the 49,152-vocab
+> HuggingFace `tokenizer.json` (+ `tokenizer_config.json`) into the same uint16 shard layout:
+> **Python cleans → Rust tokenizes+packs** (`src/data/shard.py`'s `--tokenizer code` path no
+> longer exists). `scripts/build_corpus.py` supports `--fim-mode ast` with `--ast-node-rate`
+> (default `0.70`) and **fails fast** if `gorgon-tokenize` or a 49,152-vocab `tokenizer.json` is
+> missing (no `vocab-32768.json` or parity auto-train fallback). `scripts/build_ts_clean_corpus.py`
+> still emits `cleaned.jsonl` directly, while `src/data/corpus.py`'s Parquet shards are readable
+> directly by `gorgon-tokenize` (pure-Rust `SNAPPY`/`UNCOMPRESSED` reader, no zstd decoder) when
+> written with `compression="snappy"`.
 
 **Environment caveat.** datatrove supports Python ≤3.12 and pulls C-extension/`spacy` deps, so it
 runs in a **dedicated py3.11 venv** matching the RunPod `py3.11` images — *not* the main py3.14
@@ -208,8 +208,8 @@ the H100-capacity region is chosen, but subordinate to it.
 
 The pod-role split above says *which stage* runs where; this is *which tier*. Every CPU-bound
 stage — datatrove clean/dedup (`scripts/build_corpus.py`), the M12 TS corpus build
-(`scripts/build_ts_clean_corpus.py`), and BPE train/encode/pack via the native Swift
-`gorgon-tokenize` CLI (`swift/`, #191/#245) — is integer/CPU work with **no CUDA path at all** (no
+(`scripts/build_ts_clean_corpus.py`), and BPE train/encode/pack via the cross-platform Rust
+`gorgon-tokenize` CLI (`harness/crates/gorgon-tok`, `#468`/`#543`) — is integer/CPU work with **no CUDA path at all** (no
 MLX either — BPE is CPU/integer work). Run these on an **A40/4090-class** pod, or a plain CPU pod;
 an H100 there buys nothing and burns the most expensive hour on the menu.
 
