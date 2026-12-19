@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-**Status:** Proposed design (not yet implemented).
+**Status:** Phases 1–4 shipped (`#465`–`#468`); headless Candle local model server (`gorgon-serve`) specified in [26-local-candle-serving-harness.md](26-local-candle-serving-harness.md).
 
 This specification defines a platform-independent architecture for shipping Gorgon's coding agent harness across **Linux, Windows, and macOS** (x86_64 and ARM64) while keeping all training, data engineering, and LSP-based RLVR verifiers in the existing Python stack.
 
@@ -46,7 +46,7 @@ flowchart TB
 
     subgraph SERVERS["Pluggable Stateful Model Servers"]
         PY["Python ModelInterface Server (CUDA / MLX)"]
-        NAT["Native C++/Rust Engine Server (future)"]
+        NAT["gorgon-serve (Candle + mistralrs-quant: GenAI / Anthropic / OpenAI — design/26)"]
         OAI["Generic OpenAI-Compat Fallback (stateless)"]
     end
 

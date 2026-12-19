@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gorgon"
-version = "0.0.1"
+version = "0.1.0"
 description = "Mamba (selective SSM) LM proof-of-concept: develop on Apple Silicon (MLX), migrate to CUDA behind one seam."
 requires-python = ">=3.10"
 # Portable deps (run anywhere, incl. this Linux container).

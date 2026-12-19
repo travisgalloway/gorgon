@@ -111,6 +111,7 @@ flowchart LR
 2. **Full Benchmark Battery (`#426`, `#428`, `#436`, `#437`):**
    - **Code quality:** EvalPlus (`HumanEval+`/`MBPP+`), HumanEval-TS, `Multi-SWE-bench` (TS subset via `Inspect AI` / `Harbor`), RepoBench, FIM, `code_recall.py`, `code_needle.py` (64k–256k), and autonomous multi-turn agent harness tasks.
    - **Local hardware win (`docs/benchmarks.md`):** Measure real tok/s, TTFT, and peak RAM across Linux CUDA, Windows CUDA/CPU, and MLX backends under both FP16/BF16 and W4+KV8.
-3. **Cross-Platform Release Gate & Post-MVP Distribution (`#536`):**
+3. **Cross-Platform Release Gate & Local/Post-MVP Serving (`#536`, [26-local-candle-serving-harness.md](design/26-local-candle-serving-harness.md)):**
+   - Build headless Rust/Candle local model server (`harness/crates/gorgon-serve`) exposing Google GenAI (Antigravity/Gemini CLI first), Anthropic Messages (Claude Code), and OpenAI Chat Completions with turn-boundary SSM/KV prefix caching, `EngramBlock`, and W4 MoE quantization.
    - Rust `gorgon` binary passes E2E agent smoke tests against the live stateful server on Linux, Windows, and macOS.
-   - Evaluate post-MVP `llama.cpp` (GGUF with `--ctx-checkpoints`) and `vLLM v1` out-of-tree plugin paths for zero-Python local and high-concurrency CUDA serving (`#536`).
+   - Evaluate post-MVP `llama.cpp` (GGUF with `--ctx-checkpoints`) and `vLLM v1` out-of-tree plugin paths for high-concurrency CUDA serving (`#536`).

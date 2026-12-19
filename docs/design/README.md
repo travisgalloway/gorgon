@@ -107,6 +107,11 @@ Every claim here is sourced from a docstring or config comment in the code, with
     `Trackio`, `Inspect AI` / `EvalPlus` / `Multi-SWE-bench`, and optional `SkyPilot`; borrow async
     RLVR queue + TIS/R3 patterns and `mlx-lm` GDN/SwitchGLU kernels; defer `llama.cpp` / `vLLM v1`
     export plugins to post-MVP.
+26. [Local Candle model server (`gorgon-serve`)](26-local-candle-serving-harness.md) — headless,
+    high-performance Rust/Candle inference server (`harness/crates/gorgon-serve`) exposing Gorgon v2
+    directly to external coding agents (Antigravity/Gemini GenAI protocol first, then Claude
+    Anthropic `/v1/messages` and ChatGPT/OpenAI `/v1/chat/completions`) with a turn-boundary prefix
+    state cache, native `EngramBlock`, fused Mamba-2 kernels, and `mistralrs-quant` W4 MoE.
 
 > **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/gorgon/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a

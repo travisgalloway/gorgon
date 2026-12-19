@@ -1,0 +1,151 @@
+# Local Candle Model Server (`gorgon-serve`)
+
+[← Index](README.md)
+
+**Status:** Design specification (`v0.1.0` target — post-Stage 3/4 weights).
+
+This specification defines **`harness/crates/gorgon-serve`**, a minimal, high-performance local inference server built on **Candle** (`candle-core` + `mistralrs-quant`) that exposes Gorgon v2 directly to external coding agents (**Antigravity CLI / Gemini CLI**, **Claude Code**, and **ChatGPT / OpenAI-compatible clients**) over standard HTTP/SSE protocols.
+
+---
+
+## 1. Goals & Explicit Non-Goals
+
+### Goals
+1. **Zero-Python, single-binary local serving** across macOS (Metal), Linux (CUDA/CPU), and Windows (CUDA/CPU).
+2. **First-class external agent interoperability** with phased protocol rollout:
+   - **Phase 1 (Primary):** Google GenAI native protocol (Antigravity CLI / Gemini CLI, `google-genai`, `@google/genai`).
+   - **Phase 2:** Anthropic Messages API (Claude Code).
+   - **Phase 3:** OpenAI Chat Completions API (ChatGPT / OpenAI-compatible clients, Antigravity SDK `LocalOpenAIAgentConfig`).
+3. **Near-instant multi-turn TTFT** for stateless agent loops via a turn-boundary **Prefix State Cache** leveraging Gorgon's compact $O(1)$ Mamba-2 recurrent state and 4-layer GQA KV cache.
+4. **Maximum local decode throughput** via W4 quantized grouped MoE (`~0.57 GB` active weight read per token on Gorgon v2's `1.14B` active / `4.84B` total backbone) and fused Metal/CUDA Mamba-2 scan kernels.
+
+### Explicit Non-Goals
+- **No built-in chat UI or web frontend.**
+- **No redundant full-featured agent runtime or tool executor** inside `gorgon-serve` (tool execution lives in the external agent: Antigravity CLI, Claude Code, or `gorgon-agent`).
+- **No custom tokenizer format:** Consumes the standard frozen HuggingFace `tokenizer.json` + `tokenizer_config.json` (`#543`, `#545`) via the Rust `tokenizers` crate.
+
+---
+
+## 2. System Architecture
+
+```mermaid
+flowchart TB
+    subgraph CLIENTS["External Coding Agents (Stateless HTTP/SSE)"]
+        AGY["Antigravity CLI / Gemini CLI<br/>GOOGLE_GEMINI_BASE_URL<br/>/v1beta/models/{m}:streamGenerateContent"]
+        CC["Claude Code<br/>ANTHROPIC_BASE_URL<br/>/v1/messages"]
+        OAI["OpenAI / ChatGPT Clients<br/>Antigravity LocalOpenAIAgentConfig<br/>/v1/chat/completions"]
+    end
+
+    subgraph SERVE["gorgon-serve (Rust Binary — harness/crates/gorgon-serve)"]
+        API["Multi-Protocol HTTP/SSE Shim (axum)<br/>ChatML + Tool Formatter & Streaming FSM"]
+        CACHE["Turn-Boundary Prefix State Cache (LRU Tree)<br/>24x Mamba-2 + 4x GQA KV + 2x Engram"]
+        TOK["HF tokenizers Crate (tokenizer.json, 49,152)"]
+        ENGINE["Candle Gorgon v2 Engine<br/>EngramBlock + Mamba-2 + Gated GQA + W4 MoE"]
+        API --> TOK
+        API --> CACHE
+        CACHE --> ENGINE
+        TOK --> ENGINE
+    end
+
+    AGY --> API
+    CC --> API
+    OAI --> API
+```
+
+---
+
+## 3. Protocol Rollout & Wire Contracts
+
+All three protocol adapters share the same internal request representation (`ChatTurn[]`, `ToolSpec[]`, `SamplingParams`), the same ChatML + `<think>` + `<tool_call>` formatter ([src/data/chat_template.py](../../src/data/chat_template.py)), and the same incremental streaming tag FSM.
+
+### Phase 1 — Antigravity / Gemini Native GenAI Protocol (Build First)
+
+| Endpoint | Behavior |
+| :--- | :--- |
+| `POST /v1beta/models/{model}:generateContent` | Non-streaming completion returning `candidates[0].content.parts` + `usageMetadata`. |
+| `POST /v1beta/models/{model}:streamGenerateContent` | SSE stream (`?alt=sse`) or chunked JSON array of incremental `GenerateContentResponse` objects. |
+| `POST /v1beta/models/{model}:countTokens` | Exact token count via `tokenizers` (`totalTokens`). |
+| `GET /v1beta/models` | Lists the loaded Gorgon checkpoint metadata. |
+
+**Wire-to-Gorgon mapping:**
+- **Model-name aliasing:** Route any `{model}` path parameter (including hardcoded `gemini-*` slugs sent by CLI clients) to the active local Gorgon checkpoint rather than returning `404`.
+- **Request mapping:** `systemInstruction` + `tools[].functionDeclarations` → `<|im_start|>system`; `contents[]` (`user` / `model` + `functionCall` / `functionResponse`) → ChatML turns + `<tool_call>` / `<tool_response>` blocks.
+- **Streaming response parts:**
+  - `<think>...</think>` → `{"text": "...", "thought": true}`
+  - Normal text → `{"text": "..."}`
+  - `<tool_call>{"name": ..., "arguments": ...}</tool_call>` → `{"functionCall": {"name": ..., "args": ...}}`
+  - `<|im_end|>` → `finishReason: "STOP"` + `usageMetadata`.
+- **Edge-case compatibility:** Accept/echo opaque `thoughtSignature` fields on multi-turn `functionCall` parts; honor `generationConfig.responseMimeType == "application/json"` / `responseSchema` via JSON-constrained logit masking when set.
+- **Client configuration:**
+  ```bash
+  export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8080"
+  export GEMINI_API_KEY="local"
+  ```
+
+### Phase 2 — Claude / Anthropic Messages Protocol
+
+- `POST /v1/messages` (`ANTHROPIC_BASE_URL=http://127.0.0.1:8080` for Claude Code).
+- Maps `system`, `tools`, `messages`, `tool_use`, and `tool_result` blocks to ChatML.
+- Emits Anthropic SSE lifecycle events (`message_start`, `content_block_start` / `content_block_delta` / `content_block_stop` for `thinking`, `text`, and `tool_use`, `message_delta` with `stop_reason: "tool_use" | "end_turn"`, `message_stop`).
+
+### Phase 3 — ChatGPT / OpenAI Chat Completions Protocol
+
+- `POST /v1/chat/completions` and `GET /v1/models` (OpenAI clients and Antigravity SDK `LocalOpenAIAgentConfig(base_url="http://127.0.0.1:8080/v1")`).
+- Emits OpenAI SSE deltas (`delta.reasoning_content`, `delta.content`, `delta.tool_calls`, `finish_reason: "tool_calls" | "stop"`).
+
+---
+
+## 4. Turn-Boundary Prefix State Cache
+
+External coding agents are stateless HTTP clients that resend the full 10k–64k token conversation + tool definitions on every turn. Re-prefilling from token `0` on every turn destroys interactive latency.
+
+- **Cached state per checkpoint (`StateSnapshot`):**
+  - `24×` Mamba-2 recurrent states `(ssm_state, conv_state)` — fixed $O(1)$ size regardless of context length.
+  - `4×` Gated GQA KV caches (layers `6, 13, 20, 27`; `4` KV heads → 4× smaller than MHA).
+  - `2×` Engram states (`engram_token_history: [u32; 2]` + `conv_state: [1, 1536, 3]` for layers `2, 14`).
+- **Matching policy:** Hash token-ID blocks at turn boundaries (after `system` + tool declarations, and after each completed `assistant` / `tool_response` turn) in an LRU radix/prefix map.
+- **Execution:** On each incoming request, restore the longest matching `StateSnapshot`, prefill only the uncached suffix tokens (typically the latest tool output), stream generation, and snapshot the new turn boundary.
+
+---
+
+## 5. Candle Engine, Quantization & Kernel Strategy (Option A — Pure Rust)
+
+**Locked backend choice:** Pure Rust **`candle-core` + `mistralrs-quant`** across all three platforms (`--features cuda` on Linux/Windows NVIDIA, `--features metal` on macOS Apple Silicon, default SIMD CPU fallback everywhere), isolated behind a minimal Rust `Engine` trait (`prefill`, `verify_block`, `snapshot`, `restore`) so an optional macOS `mlx-c` backend can be plugged in later only if on-device M1 Pro benchmarks require it.
+
+Targets Gorgon v2 ([config/code-large-v2.yaml](../../config/code-large-v2.yaml): `28` paired `[Mixer + MoE]` layers, `d_model=1536`, `d_state=128`, `32 top-4 + 1 shared` SwiGLU MoE, `Engram` at `[2, 14]`, `vocab_size=49152` tied):
+
+| Component | Implementation | Rationale |
+| :--- | :--- | :--- |
+| **Core tensor runtime** | `candle-core` + `candle-nn` + static pre-allocated scratch buffers | Single Cargo workspace across Linux/macOS/Windows; static buffers avoid dynamic pool/sync overhead. |
+| **W4A16 Quantized Grouped MoE** | `mistralrs-quant` library crate (`routed_qmv.metal`, fused Q4K `SwitchGLU`, CUDA Marlin/Q4K/FP8; no `mistral.rs` server/UI) | Reuses battle-tested `F16`-activation W4 grouped MoE kernels instead of Candle's `F32`-only `indexed_moe_forward`. Cuts active weight read to `~0.64 GB/token` (`~3.0 GB` total resident). |
+| **Quantization floor** | **W4A16 (`4-bit, group_size=64`)** + Quamba2/MambaQuant rotations (`#462`); `dt`, `A_log`, `D`, `conv1d`, `h`, routers, and `shared_expert_gate` in FP16/FP32 (optional 6/8-bit tied `lm_head`) | Sub-4-bit (`3-bit`/`2-bit`) is explicitly rejected: 54% of active params cannot safely drop below 4 bits (`Mamba-2 out_proj` outliers), and 3-bit Metal `qmv` is ~4% slower than 4-bit on M1 due to unaligned 3-byte unpacking. |
+| **Mamba-2 SSD + `conv1d`** | Fused Metal (`scan.metal` / ported [src/model/metal_kernels.py](../../src/model/metal_kernels.py)) & CUDA kernels | Eliminates 3–5× kernel-launch overhead of unfused Candle op chains across 24 Mamba-2 layers. |
+| **Gated GQA (4 layers)** | FlashAttention (CUDA) / Metal SDPA + QK-Norm + sigmoid output gate | Standard attention fast path; only 4 of 28 layers. |
+| **Engram (`[2, 14]`)** | Native Rust `u64` SplitMix64 (`0x474F52474F4E5F45`) hash + Candle `Embedding` gather + RMSNorm gate + depthwise causal `Conv1d` | Exact parity with [src/model/engram.py](../../src/model/engram.py); `< 2%` decode overhead. |
+| **GPU Sampling** | Device-side `top1` / top-p reduction kernel | Avoids copying `49,152 × f32` (`196 KB`) logits to CPU every token. |
+| **Tokenizer** | `tokenizers` Rust crate (`tokenizer.json`, `#543`) | Bit-identical to Python training/evals across all 3 OSes. |
+
+---
+
+## 6. High-Throughput Speculative Decoding (Target: ≥250 tok/s on M1 Pro)
+
+On a 200 GB/s M1 Pro, W4A16 single-token (`M=1`) MoE Metal decode saturates around `~130–185 tok/s`. Breaking **250+ tok/s** without degrading MoE bandwidth requires four coordinated mechanisms inside `gorgon-serve`:
+
+1. **True Batched `verify_block` (`M = K+1`):** Verify `K` draft tokens in one `(1, K+1)` forward pass (never `K` serial `step()` calls), lifting Metal MoE bandwidth utilization from ~39% (`M=1`) toward ~60–70% (`M=4`).
+2. **ReplaySSM Input-Buffer Rollback (`arXiv:2610.13778`):** Cache only the `K` projected Mamba-2 inputs (`~0.58 MiB` in fp16 for `K=4`, vs `74–147 MiB` for `K` full SSM snapshots) in a ring buffer. Run output-only chunked verification from a single pre-round state checkpoint, advancing Mamba-2 and Engram conv states strictly over the `m+1` accepted tokens.
+3. **Cascaded Drafter (`SuffixDecoding` → `Soft-MTP`):**
+   - **Tier 1 — SuffixDecoding (`arXiv:2411.04975`):** Zero-GPU-weight suffix tree over the active prompt/file context + agent turn history; drafts `K = 4..8` on verbatim code edits, diffs, imports, and tool schemas (target: `300–450+ tok/s` on agentic edits).
+   - **Tier 2 — Sequential Soft-MTP (`#463`, `arXiv:2610.38331`):** Fallback on greenfield code at tight `K = 2..3` to prevent MoE expert-union explosion (target: `1.5×–1.8×` → `~225–330 tok/s`).
+4. **MoE-Spec Budgeting (`arXiv:2602.16052`) + Cascade Dynamic `K` (`arXiv:2506.20675`):** Cap unique verified routed experts per layer to `B = 8..10` for `K >= 3` (always keeping the shared expert) and dynamically back off `K = 3 → 2 → 1` when rolling acceptance falls below breakeven.
+
+---
+
+## 7. Verification Gates
+
+1. **Numerical parity:** fp32 forward/step logits from `gorgon-serve` match Python `src/model/` within `~1e-4` relative tolerance across dense, MoE, Gated GQA, and Engram layers.
+2. **Prefix-cache & ReplaySSM exactness:** Multi-turn requests restored from `StateSnapshot` and speculative `verify_block` rollbacks (both Mamba-2 and Engram conv states) match fresh full-prompt prefill within `~1e-4` rel fp32.
+3. **Protocol conformance:**
+   - Phase 1: Live multi-turn tool-calling smoke test against `gorgon-serve` via `GOOGLE_GEMINI_BASE_URL` (Gemini CLI / `agy` CLI) and `google-genai` SDK.
+   - Phase 2: Live multi-turn tool-calling smoke test via `ANTHROPIC_BASE_URL` (Claude Code).
+   - Phase 3: Live multi-turn tool-calling smoke test via OpenAI SDK / `LocalOpenAIAgentConfig`.
+4. **Throughput gate:** Measure `M=1` base decode, batched `Soft-MTP` (`K=2..3`), `SuffixDecoding` file-edit throughput, multi-turn cached TTFT, and peak RSS/VRAM on Apple Silicon M1 Pro (Metal) and Linux CUDA under W4A16.
