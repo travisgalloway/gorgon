@@ -17,12 +17,16 @@ This specification defines **`harness/crates/gorgon-serve`**, a minimal, high-pe
    - **Phase 2:** Anthropic Messages API (Claude Code).
    - **Phase 3:** OpenAI Chat Completions API (ChatGPT / OpenAI-compatible clients, Antigravity SDK `LocalOpenAIAgentConfig`).
 3. **Near-instant multi-turn TTFT** for stateless agent loops via a turn-boundary **Prefix State Cache** leveraging Gorgon's compact $O(1)$ Mamba-2 recurrent state and 4-layer GQA KV cache.
-4. **Maximum local decode throughput** via W4 quantized grouped MoE (`~0.57 GB` active weight read per token on Gorgon v2's `1.14B` active / `4.84B` total backbone) and fused Metal/CUDA Mamba-2 scan kernels.
+4. **Maximum local decode throughput** via W4A16 quantized grouped MoE (`~0.64 GB/token` effective active weight read including group scales and FP16/FP32 sensitive layers, vs `~0.57 GB` raw 4-bit payload on Gorgon v2's `1.14B` active / `4.84B` backbone, `5.11B` total including `271.6M` baseline Engram) and fused Metal/CUDA Mamba-2 scan kernels.
 
 ### Explicit Non-Goals
 - **No built-in chat UI or web frontend.**
 - **No redundant full-featured agent runtime or tool executor** inside `gorgon-serve` (tool execution lives in the external agent: Antigravity CLI, Claude Code, or `gorgon-agent`).
-- **No custom tokenizer format:** Consumes the standard frozen HuggingFace `tokenizer.json` + `tokenizer_config.json` (`#543`, `#545`) via the Rust `tokenizers` crate.
+- **No custom tokenizer format:** Consumes the standard frozen HuggingFace `tokenizer.json` + `tokenizer_config.json` via the Rust `tokenizers` crate (prerequisite: `#543` migrates `gorgon-tok` from its legacy `v1` JSON schema and `#545` freezes the production 49,152-vocab HF tokenizer).
+- **No NVMe/SSD MoE expert streaming or LRU expert caching ([27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md)):** Gorgon v2's W4A16 backbone fits wholly in `~3.0 GB` RAM, and Loss-Free/ID Balancing flattens expert access (yielding `0%` LRU hit rate below large cache knees and `~0.03–11.7 tok/s` under disk/PCIe offloading). Only deterministic **INT8 Engram** lookup tables may be `mmap`/host-RAM-prefetched.
+- **Relationship to `swift/engine/` ([14-inference-engine.md](14-inference-engine.md)) and `src/serve/server.py` ([20-cross-platform-harness.md](20-cross-platform-harness.md)):**
+  - `gorgon-serve` is the **cross-platform (macOS/Linux/Windows) zero-Python local serving binary** for external coding agents and `gorgon-client` (via Phase 3 OpenAI `/v1/chat/completions` + server-side prefix cache; optional 5-endpoint `/v1/sessions` parity can be added if explicit client-driven `rewind` is needed).
+  - `swift/engine/` remains the Apple-only M13 Swift/MLX engine and parity/training experiment artifact; `src/serve/server.py` remains the Python `ModelInterface` reference server for CUDA/MLX development and `snapshot`/`rewind` parity.
 
 ---
 
@@ -110,7 +114,7 @@ External coding agents are stateless HTTP clients that resend the full 10k–64k
 
 ## 5. Candle Engine, Quantization & Kernel Strategy (Option A — Pure Rust)
 
-**Locked backend choice:** Pure Rust **`candle-core` + `mistralrs-quant`** across all three platforms (`--features cuda` on Linux/Windows NVIDIA, `--features metal` on macOS Apple Silicon, default SIMD CPU fallback everywhere), isolated behind a minimal Rust `Engine` trait (`prefill`, `verify_block`, `snapshot`, `restore`) so an optional macOS `mlx-c` backend can be plugged in later only if on-device M1 Pro benchmarks require it.
+**Locked backend choice:** Pure Rust **`candle-core` + `mistralrs-quant`** across all three platforms (`--features cuda` on Linux/Windows NVIDIA, `--features metal` on macOS Apple Silicon, default SIMD CPU fallback everywhere), isolated behind a minimal Rust `Engine` trait (`prefill`, `verify_block`, `snapshot`, `restore`) so an optional macOS `mlx-c` backend can be plugged in later only if on-device M1 Pro benchmarks require it. `gorgon-serve` MUST preserve `harness/Cargo.toml`'s workspace `[workspace.lints.rust] unsafe_code = "forbid"` by consuming safe `candle-core` / `mistralrs-quant` APIs (never relaxing `forbid(unsafe_code)` for `gorgon-tools`, `gorgon-client`, `gorgon-agent`, or `gorgon-tok`).
 
 Targets Gorgon v2 ([config/code-large-v2.yaml](../../config/code-large-v2.yaml): `28` paired `[Mixer + MoE]` layers, `d_model=1536`, `d_state=128`, `32 top-4 + 1 shared` SwiGLU MoE, `Engram` at `[2, 14]`, `vocab_size=49152` tied):
 
@@ -118,10 +122,11 @@ Targets Gorgon v2 ([config/code-large-v2.yaml](../../config/code-large-v2.yaml):
 | :--- | :--- | :--- |
 | **Core tensor runtime** | `candle-core` + `candle-nn` + static pre-allocated scratch buffers | Single Cargo workspace across Linux/macOS/Windows; static buffers avoid dynamic pool/sync overhead. |
 | **W4A16 Quantized Grouped MoE** | `mistralrs-quant` library crate (`routed_qmv.metal`, fused Q4K `SwitchGLU`, CUDA Marlin/Q4K/FP8; no `mistral.rs` server/UI) | Reuses battle-tested `F16`-activation W4 grouped MoE kernels instead of Candle's `F32`-only `indexed_moe_forward`. Cuts active weight read to `~0.64 GB/token` (`~3.0 GB` total resident). |
-| **Quantization floor** | **W4A16 (`4-bit, group_size=64`)** + Quamba2/MambaQuant rotations (`#462`); `dt`, `A_log`, `D`, `conv1d`, `h`, routers, and `shared_expert_gate` in FP16/FP32 (optional 6/8-bit tied `lm_head`) | Sub-4-bit (`3-bit`/`2-bit`) is explicitly rejected: 54% of active params cannot safely drop below 4 bits (`Mamba-2 out_proj` outliers), and 3-bit Metal `qmv` is ~4% slower than 4-bit on M1 due to unaligned 3-byte unpacking. |
+| **Quantization floor** | **W4A16 (`4-bit, group_size=64`)** + Quamba2/MambaQuant rotations (`#462`); `dt`, `A_log`, `D`, `conv1d`, `h`, routers, and `shared_expert_gate` in FP16/FP32 (optional 6/8-bit tied `lm_head`; optional aligned 2-bit cold routed experts per [design/27](27-capacity-and-small-model-scaling.md)) | Uniform sub-4-bit (`3-bit`/`2-bit`) on the trunk is explicitly rejected: 54% of active params cannot safely drop below 4 bits (`Mamba-2 out_proj` outliers), and 3-bit Metal `qmv` is ~4% slower than 4-bit on M1 due to unaligned 3-byte unpacking. |
 | **Mamba-2 SSD + `conv1d`** | Fused Metal (`scan.metal` / ported [src/model/metal_kernels.py](../../src/model/metal_kernels.py)) & CUDA kernels | Eliminates 3–5× kernel-launch overhead of unfused Candle op chains across 24 Mamba-2 layers. |
 | **Gated GQA (4 layers)** | FlashAttention (CUDA) / Metal SDPA + QK-Norm + sigmoid output gate | Standard attention fast path; only 4 of 28 layers. |
-| **Engram (`[2, 14]`)** | Native Rust `u64` SplitMix64 (`0x474F52474F4E5F45`) hash + Candle `Embedding` gather + RMSNorm gate + depthwise causal `Conv1d` | Exact parity with [src/model/engram.py](../../src/model/engram.py); `< 2%` decode overhead. |
+| **Block AttnRes *(v2+ gated)*** | Inter-layer block softmax residual bank (`N = 7` layer blocks = 8 bank entries incl. embedding $h_0$; 1 pseudo-query vector per paired layer `~43K` or per sublayer `~86K`; [design/27](27-capacity-and-small-model-scaling.md)) | `< 2%` inference overhead; zero changes to Mamba-2 inner kernels. |
+| **Engram (`[2, 14]`)** | Native Rust `u64` SplitMix64 (`0x474F52474F4E5F45`) hash + Candle `Embedding` gather (INT8 host-RAM/`mmap`-prefetchable for scaled `~1.07B` tables) + RMSNorm gate + depthwise causal `Conv1d` | Exact parity with [src/model/engram.py](../../src/model/engram.py); `< 2–3%` decode overhead even when offloaded (`1.0 KB/token` INT8, `2.0 KB/token` BF16). |
 | **GPU Sampling** | Device-side `top1` / top-p reduction kernel | Avoids copying `49,152 × f32` (`196 KB`) logits to CPU every token. |
 | **Tokenizer** | `tokenizers` Rust crate (`tokenizer.json`, `#543`) | Bit-identical to Python training/evals across all 3 OSes. |
 

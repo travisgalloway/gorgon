@@ -7,20 +7,7 @@ a performant, native, **no-Python-runtime** engine for the Mamba-2 hybrid — *"
 tailored for our model"* — targeting **Apple Silicon first**, written in **Swift on MLX**. This
 document is #164; the issues it records are #165–#172 and #195–#197.
 
-> **Read this as the design record; much of it has since shipped.** As of 2026-08-19 the tree
-> holds both the **tokenizer** — `swift/Sources/GorgonTokenizer` + the `gorgon-tokenize` /
-> `gorgon-selfcheck` executables (#191/#245, `swift/Package.swift`) — and the **Swift engine**:
-> `swift/engine/Sources/GorgonEngine/` (`GorgonModel`, `MambaBlock`, `AttentionBlock`,
-> `SelectiveSSM`, `MoEBlock`, `Generator`, `Sampler`, `Checkpoint`, `Quantization`, `Bench`,
-> and `TrainStep`/`LossScaler`) plus the `gorgon-parity` / `gorgon-generate` / `gorgon-bench` /
-> `gorgon-train` runners, landed across #166/#169/#170/#195/#196/#197 and the #265–#267
-> MoE/parity work. The Swift **train step** shipped with #195 (PR #293) — see its detailed
-> record at the end of this document. Remaining unbuilt: the fused Metal kernel (#171) and
-> Swift speculative decoding (#172). On the Python side, `prefill` **landed via #165**
-> (on the seam, in both backends, gated by `src/conformance/prefill_decode_parity.py`);
-> `step_batch` still does not exist on `ModelInterface`, and `verify_block` exists on the MLX
-> backend **only**
-> (`src/model/mlx_backend.py:897`) — not on the seam, and with no CUDA equivalent.
+> **Read this as the historical M13 design record; cross-platform local serving has since expanded to Rust/Candle.** `swift/Sources/GorgonTokenizer` was retired in `#468` (replaced by the 3-OS Rust crate `harness/crates/gorgon-tok`), and `swift/Sources/GorgonLSP` was retired in `#467` (LSP stays strictly in Python RLVR). `swift/engine/` (`GorgonModel`, `MambaBlock`, `AttentionBlock`, `SelectiveSSM`, `MoEBlock`, `Generator`, `Sampler`, `Checkpoint`, `Quantization`, `Bench`, `TrainStep`/`LossScaler`, and `gorgon-parity`/`gorgon-generate`/`gorgon-bench`/`gorgon-train`) remains intact as the Apple-only Swift/MLX engine and invokes Rust `gorgon-tokenize`. For cross-platform (macOS/Linux/Windows) zero-Python local serving to external coding agents (Antigravity/Gemini CLI, Claude Code, OpenAI clients), see [26-local-candle-serving-harness.md](26-local-candle-serving-harness.md) (`gorgon-serve`). On the Python side, `prefill` landed via `#165` (gated by `src/conformance/prefill_decode_parity.py`); `step_batch` still does not exist on `ModelInterface`, and `verify_block` exists on the MLX backend only (`src/model/mlx_backend.py`) — not on the seam, and with no CUDA equivalent.
 
 The scope was **widened from inference-only to inference *and* training** when M12 landed: the
 Swift backend must train the M12 small rung natively (#195 train step, #196 checkpoint I/O) and

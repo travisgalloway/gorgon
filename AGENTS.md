@@ -22,6 +22,7 @@ cross-platform **Rust agent harness & BPE tokenizer** (`harness/` — Linux, Win
 - **Clean-license training data only:** Never feed Claude-generated text into pretrain, SFT, DPO, or RLVR corpora; flag and stop before crossing that boundary.
 - **Numerical & checkpoint contracts:** Compare `forward == step`, `prefill == decode`, `doc_boundary`, and `MLX == CUDA` in **fp32 at ~1e-4 rel**. Keep `config/*.yaml` as the single source of truth, keep `dt_bias` inverse-softplus per-head init intact, and keep portable weights (`safetensors`) separate from backend-local resume bundles (`src/train/checkpoint.py`).
 - **CI workflow split:** `.github/workflows/ci.yml` (PR/push/monthly) and `.github/workflows/scheduled-parity.yml` (weekly/manual heavy jobs) are contract-tested by `tests/test_workflow_triggers.py` — do not add `pull_request` triggers to `scheduled-parity.yml` or `if:` guards to `ci.yml` jobs.
+- **Semantic Versioning & lockstep (`CHANGELOG.md`):** Follow [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html) with Python (`pyproject.toml`, `src/__init__.py`) and Rust (`harness/Cargo.toml`) versions strictly in lockstep (`0.1.0` baseline). During pre-1.0 (`0.y.z`), bump `MINOR` (`0.2.0`, ...) for milestone, architecture, or API changes and `PATCH` (`0.1.1`, ...) for bug fixes and doc/tooling updates; reserve `1.0.0` for the first hardware-verified, end-to-end trained Gorgon v2 release, and record every version bump in `CHANGELOG.md`.
 - **Complete E2E slices & minimal diffs:** Do not leave stubs, TODOs, dead paths, or speculative abstractions. Reserve M10 distillation was dropped (`#189`; design record in `docs/reserve/10-distillation.md`) — do not treat it as active.
 
 ## Testing Summary
@@ -33,7 +34,8 @@ cross-platform **Rust agent harness & BPE tokenizer** (`harness/` — Linux, Win
 ## Scoped References (Read Before Touching These Areas)
 
 - **Roadmap & active milestones:** `docs/roadmap.md`
-- **Design specs & locked decisions (01–23):** `docs/design/README.md` (notably `13` MoE code model, `19` Engram, `20` cross-platform Rust harness, `21` P0/P1 upgrades, `22` Option C GDN-2, `23` model verification strategy)
+- **Design specs & locked decisions (01–27):** `docs/design/README.md` (notably `13` MoE code model, `19` Engram, `20` cross-platform Rust harness, `21` P0/P1 upgrades, `22` Option C GDN-2, `23` model verification strategy, `24` v2 architecture review, `25` frameworks audit, `26` `gorgon-serve` Candle local model server, `27` `v2+` capacity & low-parameter scaling plan)
+- **Versioning & changelog:** `CHANGELOG.md`
 - **Feature matrix & test plan:** `docs/feature-matrix.md`, `docs/test-plan.md`
 - **Benchmarks, usage & cloud runbook:** `docs/benchmarks.md`, `docs/usage.md`, `docs/infrastructure.md`
 - **OpenSpec workflow & active changes:** `openspec/config.yaml`, `openspec/changes/`

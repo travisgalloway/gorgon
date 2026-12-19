@@ -51,11 +51,12 @@ Every claim here is sourced from a docstring or config comment in the code, with
     clean-rate tool (0.887→0.962) that leaves functional pass@1 flat (0.503) — the recorded
     rationale for demoting the LSP signal to secondary.
 13. **[The M12 code model — Mamba-2 hybrid MoE + SSI](13-code-model-moe.md)** — the **live
-    program** (#198): the MHM spine (own BPE — **native Swift**, #191/#245 **done** →
-    Essential-Web + Stack-v2 corpus, #252 **the current blocker** → aux-loss-free MoE, #213
-    **done** → CUDA MoE backend, #214 **done** → FIM/curriculum/evals, #215/#216/#221 **done** →
-    ablation sweep #219 → small full run #222 → sparse-upcycled large run #223, **blocked on #252
-    (corpus) and #288**) and the secondary SSI structural-signal fold (#225/#226/#227/#230).
+    program** (#198): the MHM spine (49,152-vocab BPE — ported to Rust `gorgon-tok` in `#468`,
+    migrating to HF `tokenizer.json` in `#543`/`#545` → Essential-Web + Stack-v2 corpus `#544`/`#546`
+    → Loss-Free/ID Balancing MoE `#213`/`#491` **done** → CUDA MoE + FSDP2/EP `#214`/`#271`/`#288`/`#480`
+    **done** → AST-FIM/WSD curriculum/evals `#215`/`#216`/`#221`/`#490` **done** → paired v2 backbone
+    `config/code-large-v2.yaml` frozen in `#489`, see topic 24 & 27) and the secondary SSI
+    structural-signal fold (`#225`/`#226`/`#227`/`#230`).
 14. [The native inference + training engine (Swift + MLX)](14-inference-engine.md) — the M13
     engine (#163): prefill-via-scan, quantization, speculative decoding, the Swift train step +
     checkpoint I/O, and the B1–B4 investigation behind **Swift/MLX, Mac-first**. Results ledger:
@@ -75,11 +76,11 @@ Every claim here is sourced from a docstring or config comment in the code, with
     (Docker/Podman, #353): ephemeral container lifecycles, workspace filesystem mounting,
     resource/timeout limits, and seamless toggling between local subprocess and containerized
     execution for agent tools and RLVR verifiers.
-19. [Engram conditional memory](19-engram-conditional-memory.md) — proposed config-gated
+19. [Engram conditional memory](19-engram-conditional-memory.md) — **implemented (`#461`)**, config-gated
     (`use_engram`) $N$-gram hashed lookup memory adapted for Gorgon's Mamba-2 Hybrid MoE:
     deterministic `uint64` multi-head prime hashing, boundary-safe `reset_mask` handling,
-    context-aware RMSNorm gating, `forward`/`step` state parity, and AdamW/Muon routing.
-20. [Cross-platform harness & stateful model seam](20-cross-platform-harness.md) — proposed
+    context-aware RMSNorm gating, `forward`/`step` state parity, and AdamW/Muon routing (`v2+` `20%` scaling target in topic 27).
+20. [Cross-platform harness & stateful model seam](20-cross-platform-harness.md) — **shipped (Phases 1–4, `#465`–`#468`)**
     Linux/Windows/macOS Rust harness (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok`) decoupled
     from pluggable stateful model servers via streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`,
     keeping `src/lsp/` strictly in Python RLVR training.
@@ -96,11 +97,11 @@ Every claim here is sourced from a docstring or config comment in the code, with
     coordinate checks, Parity/$S_5$ state-tracking synthetics, 3-point IsoFLOP gates) paired with
     lightweight non-Lean formal tools (`Quint`, `Kani`, `jaxtyping`, `Hypothesis`, `Herbie`; `#480`–`#485`).
 24. [2024–2026 architecture research review & v2 recommendations](24-architecture-research-review.md) —
-    literature audit and pre-cloud revision plan (`#487`–`#491`, `#462`): exclude Mamba `in_proj`
+    **implemented (`#487`–`#491`, `#462`)** pre-cloud revision plan: exclude Mamba `in_proj`
     from Muon, fix GSPO clip bounds (`3e-4`–`4e-4`) + add Rollout Routing Replay (R3) & SAPO,
-    evaluate paired `[Mixer + MoE]` v2 (`d_model=1536`, `28L`, `d_state=128`, `32 top-4`, SDPA Output
-    Gating + QK-Norm, Engram `[2, 14]`), adopt Tree-sitter AST-FIM + 3-stage WSD annealing soup, and
-    forbid plain Hadamard rotations on Mamba-2 W4+KV8.
+    froze paired `[Mixer + MoE]` v2 (`config/code-large-v2.yaml`: `d_model=1536`, `28L`, `d_state=128`, `32 top-4`, SDPA Output
+    Gating + QK-Norm, Engram `[2, 14]`), adopted Tree-sitter AST-FIM + 3-stage WSD annealing soup, and
+    forbade plain Hadamard rotations on Mamba-2 W4+KV8.
 25. [2025–2026 training, RLVR & serving frameworks audit](25-training-and-serving-frameworks-audit.md) —
     build-vs-buy ecosystem audit (`#531`–`#536`, `#436`): keep Gorgon's core loop, RLVR trainer, and
     single hardware seam; adopt `flash-linear-attention` (FLA), `torchao`, benchmark-gated `SonicMoE`,
@@ -112,6 +113,13 @@ Every claim here is sourced from a docstring or config comment in the code, with
     directly to external coding agents (Antigravity/Gemini GenAI protocol first, then Claude
     Anthropic `/v1/messages` and ChatGPT/OpenAI `/v1/chat/completions`) with a turn-boundary prefix
     state cache, native `EngramBlock`, fused Mamba-2 kernels, and `mistralrs-quant` W4 MoE.
+27. [Capacity & low-parameter scaling plan (`v2+`)](27-capacity-and-small-model-scaling.md) —
+    adopted Stage 2 ablation gates and Stage 4/6 multipliers for scaling active/inactive capacity
+    without bloating local size: `Block AttnRes` (`~43K` params, `1.25×` compute efficiency),
+    `Engram 6% → ~20%` (`~1.07B` INT8 host-RAM/`mmap`), `Stable LatentMoE` (`d→d/2`, `64 top-8`
+    A/B), `Rho-1`/`ESLM` selective token loss, clean-license `AZR`/`SDPO` self-play, and `S*`
+    execution-grounded test-time selection (explicitly rejecting NVMe MoE streaming, expert
+    merging, and token-level early-exit `MoR` on Mamba-2).
 
 > **The live program is topic 13** (M12, [#198](https://github.com/travisgalloway/gorgon/issues/198)):
 > a from-scratch Mamba-2 hybrid **MoE code model** with the structural-signal (SSI) fold as a
@@ -128,7 +136,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Decision | Choice | Why | Source |
 |---|---|---|---|
 | Hardware isolation | one seam (`ModelInterface`) | clean MLX→CUDA migration | `src/model/interface.py` |
-| Token storage | uint16/uint32 packing (per vocab, #90) | uint16 when vocab < 65536, uint32 at/above it (the M12 code BPE is uint16; the reserve Qwen3 vocab 151,669 is uint32). The native Swift packer emits this same layout | `src/data/pack.py` (Python), `swift/` `gorgon-tokenize pack` (M12 code path) |
+| Token storage | uint16/uint32 packing (per vocab, #90) | uint16 when vocab < 65536, uint32 at/above it (the M12 code BPE is uint16; the reserve Qwen3 vocab 151,669 is uint32). The Rust `gorgon-tokenize pack` emits this same layout (`#468`) | `src/data/pack.py` (Python), `harness/crates/gorgon-tok` (M12 code path) |
 | Tokenizer (POC) | `allenai/OLMo-7B-hf` (vocab 50280) | fits uint16; matches AI2 for comparison | `src/data/tokenize.py` |
 | Embedding | tied (input = output) | ~38M of ~100M budget at POC scale | `config/poc.yaml` |
 | dt-bias init | inverse-softplus, log-uniform (per head) | **load-bearing** — model can't learn recall without it | `src/model/mlx_backend.py` |
@@ -142,12 +150,12 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Success metric | held-out val perplexity (Tier-1) | a smoothly decreasing curve *is* the POC goal | `src/eval/val_loss.py` |
 | OLMES / lm-eval | implemented (Tier-2); scores near chance at POC scale | loglikelihood + generative tasks run end-to-end | `src/eval/olmes_adapter.py` |
 | Build method (M12) | **from-scratch** Mamba-2 hybrid **MoE** code model (not distillation) | model quality is the primary axis; MoE = capability per active param | `docs/design/13-code-model-moe.md` |
-| Tokenizer (M12) | **own byte-level BPE — native Swift** (`swift/Sources/GorgonTokenizer`, #191/#245) | cross-platform (macOS + Linux/CUDA), bit-identical; own tiktoken-style format; o200k-style pretokenizer (digit-split ≤3, indentation merge); uint16; **MLX deliberately not used** (BPE is CPU/integer work). Python code-path retired | `docs/design/13-code-model-moe.md` (MHM-P1b) |
-| Model sizes (M12) | small ~120M-act/700M-tot; large "Large A" ~700M-act/3.5B-tot — **both at `d_model 768`** | large is **sparse-upcycled** from the small dense ckpt (#200); ablation sweep picks the layout (#219). **Resolved 2026-08-09 (#272):** Large A was re-shaped from `d_model 1536` to 768 (56 layers, `moe_every 3`, 64 experts top-8, `moe_d_ff = d_inner` → 3.88B/710M) so a single dense run seeds both rungs. **#271** (FSDP/expert-parallel) is **built** (`src/model/cuda_distributed.py`, `src/train/parallel.py`, `scripts/train_dist.py`); #288 — grad_checkpoint not composing with FSDP2 — is what now blocks the large run | `docs/design/13-code-model-moe.md` |
+| Tokenizer (M12) | **own byte-level BPE — Rust `gorgon-tok`** (`harness/crates/gorgon-tok`, `#468`; migrating to HF `tokenizer.json` in `#543`/`#545`) | 3-OS bit-identical (macOS, Linux, Windows), `#![forbid(unsafe_code)]`, uint16, 49,152 vocab; retired `swift/Sources/GorgonTokenizer` (`#468`) | `docs/design/13-code-model-moe.md`, `docs/design/20-cross-platform-harness.md` |
+| Model sizes (M12 / v2) | small ablation rungs (`code-small-dense` / `code-small-moe`) + **frozen v2 MVP `config/code-large-v2.yaml`**: paired `d_model=1536`, `28L`, `d_state=128`, `32 top-4 + 1 shared`, Engram `[2, 14]` → **`1.14B` active / `4.84B` backbone / `5.11B` total** | **Superseded v1 `768d/56L` Large A in `#489`:** from-scratch wider paired MoE beats Drop-Upcycled `768d/56L` at 50B–70B tokens (`D2/D1 = 25–35×`). FSDP2/EP (`#271`, `#288`, `#480`) are shipped; `v2+` capacity gates (`Block AttnRes`, `Engram ~20%`, `LatentMoE`) are tracked in topic 27 | `config/code-large-v2.yaml`, `docs/design/24-architecture-research-review.md`, `docs/design/27-capacity-and-small-model-scaling.md` |
 | Structural signal (M12, secondary) | LSP/opengrep as measurement + training signal (SSI) | validated clean-rate tool, functional ceiling found; #225/#226/#227/#230 | `docs/design/13-code-model-moe.md` |
 | SSI measurement contract | M1–M5: one variable/arm, ≥3 seeds + paired stats, repo-level split, null arms, ten-hatch lint gate | prevents confounded arms and reward hacking from reading as a win (#225) | `src/eval/ssi_contract.py`, `docs/design/15-ssi-measurement-contract.md` |
-| Data framework | `datatrove` + R2 + RunPod | builds the M12 corpus (Essential-Web + Stack-v2, #193) + reserve data. For the M12 code corpus, Python **cleans** (→ `cleaned.jsonl`); the native Swift `gorgon-tokenize pack` **tokenizes+packs** | `docs/design/08-corpus-pipeline.md` |
-| Native engine (M13) | **Swift + MLX, Mac-first** (B1); ggml/llama.cpp port deferred | reuses our MLX numerics/weights/quant and the native `swift/Sources/GorgonTokenizer`; parity-checkable against the Python seam at fp32 ~1e-4. Not Mac-locked (mlx-swift#320 CUDA build) but Apple Silicon first; ggml is gated on arch freeze + MoE-Mamba support and has no training path | `docs/design/14-inference-engine.md` |
+| Data framework | `datatrove` + R2 + RunPod | builds the M12 corpus (Essential-Web + Stack-v2, #193) + reserve data. For the M12 code corpus, Python **cleans** (→ `cleaned.jsonl`); Rust `gorgon-tokenize pack` **tokenizes+packs** (`#468`) | `docs/design/08-corpus-pipeline.md`, `docs/design/20-cross-platform-harness.md` |
+| Native engine (M13) | **Swift + MLX, Mac-first** (`swift/engine/`, B1) | Apple-only Swift/MLX engine invoking Rust `gorgon-tokenize`; parity-checkable against Python at fp32 ~1e-4. Cross-platform zero-Python local serving is specified separately in `gorgon-serve` (`design/26`) | `docs/design/14-inference-engine.md`, `docs/design/26-local-candle-serving-harness.md` |
 | Build method (reserve) | **distillation** from a frozen teacher — Qwen3 vocab, `Qwen/Qwen3-4B-Thinking-2507`, ~1B student | M10 program, **dropped 2026-07-19**; machinery built then pruned from the tree (#189/#248), design record kept as history | `docs/reserve/10-distillation.md` |
 | Sandboxed execution (M12) | Docker / Podman CLI with resource & timeout guards | environmental isolation for untrusted rollouts and verifiers (arXiv:2609.20804) | `src/runtime/sandbox.py`, `docs/design/18-container-sandbox.md` |
 | Live LSP vs. RLVR | **LSP strictly in RLVR training; tools for live ops** | LSP logit masking hit a flat pass@1 ceiling; removes live `tsserver`/`VocabTrie` from user-facing harness | `docs/design/12-lsp-in-the-loop.md`, `docs/design/20-cross-platform-harness.md` |
@@ -156,3 +164,7 @@ Every claim here is sourced from a docstring or config comment in the code, with
 | Future backbone candidate | **Option C: Phase-Rotated GDN-2 + MLA** | 2-mixer ablation candidate (`recurrent_mixer: "gdn2"`) gated on small-rung `code_needle.py` win over Mamba-2 | `docs/design/22-gdn2-phase-hybrid.md` |
 | Model verification | **4-stage empirical ladder + Quint / Kani / `jaxtyping` / Hypothesis / Herbie** (no continuous Lean CI mirror) | matches frontier LLM practice; closes autograd/FSDP2/GDN-2/protocol blind spots without theorem-prover CI tax (`#480`–`#485`) | `docs/design/23-model-verification-strategy.md` |
 | 2024–2026 research review (`v2` plan) | **Paired `1536d/28L` `d_state=128` + Gated GQA, Muon `out_proj`-only, R3+SAPO/GSPO (`3e-4`), AST-FIM, KLT+Smooth-Fused W4+KV8** | closes pre-cloud design risks caught against Granite 4.0, Nemotron-H/3, Qwen3-Next, GDN-2, Muon Meets Mamba, R3/SAPO, and MambaQuant (`#487`–`#491`, `#462`) | `docs/design/24-architecture-research-review.md` |
+| Ecosystem frameworks audit | **Keep custom core/seam + adopt leaf libs (`FLA`, `torchao`, `Trackio`, `SkyPilot`, `Inspect AI`, `mlx-lm` kernels)** | preserves custom hybrid SSM/MoE + dual CUDA/MLX parity while harvesting 2025–2026 kernel/RLVR/ops wins (`#531`–`#536`, `#436`) | `docs/design/25-training-and-serving-frameworks-audit.md` |
+| Local model server (`gorgon-serve`) | **Pure Rust `candle-core` + `mistralrs-quant` W4A16 (`harness/crates/gorgon-serve`, post-Stage 3/4)** | zero-Python 3-OS serving for Antigravity/Gemini CLI (GenAI first), Claude Code (Anthropic), and OpenAI clients with turn-boundary SSM/KV prefix cache + ReplaySSM + cascaded `SuffixDecoding`→`Soft-MTP` | `docs/design/26-local-candle-serving-harness.md` |
+| Capacity & small-model scaling (`v2+`) | **Block AttnRes + Engram `~20%` (INT8) + LatentMoE A/B + Rho-1/ESLM + AZR/SDPO + S\* selection** (no NVMe MoE streaming, no expert merging, no `MoR` on SSM) | increases active expressivity and inactive capacity within the `~3–4 GB` local footprint and 50B–70B token budget while preserving `>= 250 tok/s` decode | `docs/design/27-capacity-and-small-model-scaling.md` |
+| Versioning | **Semantic Versioning 2.0.0 (`0.1.0` baseline) in lockstep across Python & Rust** | `pyproject.toml`, `src/__init__.py`, and `harness/Cargo.toml` stay synchronized; pre-1.0 bumps `MINOR` for milestone/arch/API changes and `PATCH` for fixes/docs; `1.0.0` marks the first hardware-verified end-to-end trained Gorgon v2 release | `CHANGELOG.md` |

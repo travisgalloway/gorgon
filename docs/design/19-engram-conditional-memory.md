@@ -4,7 +4,7 @@
 
 **Status:** Implemented (`#461`, gated behind `use_engram: false` across `src/model/blocks.py`, `src/model/engram.py`, `src/model/mlx_backend.py`, `src/model/cuda_backend.py`, `src/model/backend.py`, and `src/model/cuda_distributed.py`). Local Apple Silicon decode overhead verified at **1.66%** (< 2% gate) on `config/code-small-dense.yaml` (`scripts/eval_engram_ablation.py`).
 
-This specification defines an optional **Engram conditional $N$-gram memory** module for Gorgon's SSM / Transformer MoE hybrid architecture, adapted from DeepSeek's Engram and the Nenya technical report (2026) for Gorgon's code model (`d_model = 768`).
+This specification defines an optional **Engram conditional $N$-gram memory** module for Gorgon's SSM / Transformer MoE hybrid architecture, adapted from DeepSeek's Engram (`arXiv:2601.07372`) for Gorgon's code model (`config/code-large-v2.yaml`, `d_model = 1536`, `engram_layers = [2, 14]`; originally prototyped on `d_model = 768`).
 
 ---
 
@@ -65,12 +65,12 @@ For an Engram-enabled layer receiving hidden state $h_t \in \mathbb{R}^{d_{\text
 Add to `MambaConfig` with `use_engram: bool = False` as the default:
 
 ```yaml
-# Engram conditional N-gram memory (default: off)
+# Engram conditional N-gram memory (default: off; values below match config/code-large-v2.yaml)
 use_engram: true
-engram_layers: [1, 15]          # 0-indexed layer positions where Engram is attached
+engram_layers: [2, 14]          # 0-indexed layer positions where Engram is attached (~7% and ~50% depth on 28L)
 engram_orders: [2, 3]           # N-gram suffix lengths (>= 2)
 engram_n_heads: 8               # independent hash heads per N-gram order
-engram_head_dim: 32             # embedding dim per head; d_engram = len(orders) * n_heads * head_dim
+engram_head_dim: 32             # embedding dim per head; d_engram = len(orders) * n_heads * head_dim = 512
 engram_table_size: 262139       # prime number of rows per (order, head) table
 engram_conv_width: 4            # causal depthwise conv kernel width (0 disables conv)
 ```
@@ -85,15 +85,18 @@ Validation rules in `MambaConfig.__post_init__`:
 
 ---
 
-## 4. Parameter & Bandwidth Sizing (`d_model = 768`)
+## 4. Parameter & Bandwidth Sizing (`v2` Baseline & `v2+` `20%` Target)
 
-| Config | `engram_layers` | `orders × heads × dim` | `table_size` | Added Params | Active Read / Token (BF16 / INT8) |
+> **`v2+` scaling target ([27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md)):** On `config/code-large-v2.yaml` (`engram_layers: [2, 14]`), `engram_table_size: 262139` yields `2 × 2 × 8 × 262,139 × 32 = 268.4M` table params (`271.6M` incl. `W_K`/`W_V`/conv/norms), which is only `6.0%` of the sparse parameter budget vs. DeepSeek's optimal `20–25%` U-shaped allocation (`arXiv:2601.07372`). Scaling `engram_table_size` toward `~1,048,573` prime (`~1.07B` inactive params, `~1.07 GB` INT8 host-RAM/`mmap`-prefetched in `gorgon-serve`) is gated on Stage 2 small-rung ablations while keeping per-token reads fixed at `16` rows/layer (`1,024` elements = **`1.0 KB/token` INT8**, `2.0 KB/token` BF16).
+
+| Config | `engram_layers` | `orders × heads × dim` | `table_size` | Table Params (Total incl. proj) | Active Read / Token (BF16 / INT8) |
 |---|---|---|---|---:|---:|
-| `config/code-small-dense.yaml` (~232M base) | `[1, 13]` (2 layers) | `2 × 4 × 32` (`d_engram=256`) | `131,071` | **~67.5M** | 1.0 KB / **0.5 KB** |
-| `config/code-large-a.yaml` (~3.88B / 710M active) | `[1, 15]` (2 layers) | `2 × 8 × 32` (`d_engram=512`) | `262,139` | **~538M** | 4.0 KB / **2.0 KB** |
+| `config/code-small-dense.yaml` (~232M base) | `[1, 13]` (2 layers) | `2 × 4 × 32` (`d_engram=256`) | `131,071` | **~67.1M** (~67.9M) | 1.0 KB / **0.5 KB** |
+| `config/code-large-v2.yaml` (~4.84B backbone) | `[2, 14]` (2 layers) | `2 × 8 × 32` (`d_engram=512`) | `262,139` | **~268.4M** (~271.6M) | 2.0 KB / **1.0 KB** |
+| `v2+` `20%` target ([design/27](27-capacity-and-small-model-scaling.md)) | `[2, 14]` (2 layers) | `2 × 8 × 32` (`d_engram=512`) | `1,048,573` | **~1.074B** (~1.077B) | 2.0 KB / **1.0 KB** |
 
-- **Inference memory:** At `code-large-a` scale, 538M Engram parameters occupy ~1.08 GB in BF16 or **~0.54 GB in INT8**. Because access is sparse index gathering, tables can be quantized to INT8 (or pinned in host CPU RAM with prefetching if VRAM is constrained) with negligible decode latency impact.
-- **Active FLOPs:** Two `512 × 768` matvecs + RMSNorm + width-4 depthwise conv per Engram layer adds **< 0.2%** active FLOPs to the 710M active backbone.
+- **Inference memory:** At `code-large-v2` baseline scale, `268.4M` Engram table parameters occupy `~0.54 GB` in BF16 or **`~0.27 GB` in INT8** (and `~1.07 GB` in INT8 at the `v2+` `20%` target). Because access is deterministic sparse index gathering (`1,024` elements/token total across 2 layers), tables can be quantized to INT8 and pinned in host CPU RAM / `mmap` with asynchronous prefetching at `< 3%` decode latency impact.
+- **Active FLOPs:** Two `512 × 1536` matvecs + RMSNorm + width-4 depthwise conv per Engram layer (`3.17M` active projection params across 2 layers) adds **< 0.2%** active FLOPs to the `1.14B` active v2 backbone.
 
 ---
 
