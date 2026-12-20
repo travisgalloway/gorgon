@@ -5,7 +5,7 @@ use std::pin::Pin;
 use futures_util::{Stream, StreamExt};
 use reqwest::{Client, Response};
 
-use crate::error::ClientError;
+use crate::error::{map_reqwest_error, ClientError, ClientTimeouts};
 use crate::protocol::{
     CreateSessionRequest, CreateSessionResponse, DeleteSessionResponse, DoneEventPayload,
     ModelInfo, RewindTarget, ServerErrorEnvelope, SnapshotResponse, StreamEvent, StreamRequest,
@@ -21,21 +21,33 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ClientError
 pub struct StatefulModelClient {
     base_url: String,
     http: Client,
+    timeouts: ClientTimeouts,
 }
 
 impl StatefulModelClient {
-    /// Creates a new client targeting `base_url` (e.g. `"http://127.0.0.1:8080"`).
+    /// Creates a new client targeting `base_url` (e.g. `"http://127.0.0.1:8080"`) with default timeouts.
     pub fn new(base_url: impl Into<String>) -> Result<Self, ClientError> {
+        Self::with_timeouts(base_url, ClientTimeouts::default())
+    }
+
+    /// Creates a new client targeting `base_url` with explicit connect, request, and stream-idle timeouts.
+    pub fn with_timeouts(
+        base_url: impl Into<String>,
+        timeouts: ClientTimeouts,
+    ) -> Result<Self, ClientError> {
         let trimmed = base_url.into().trim_end_matches('/').to_string();
         if trimmed.is_empty() {
             return Err(ClientError::InvalidRequest(
                 "base_url must not be empty".to_string(),
             ));
         }
-        let http = Client::builder().build()?;
+        let http = Client::builder()
+            .connect_timeout(timeouts.connect)
+            .build()?;
         Ok(Self {
             base_url: trimmed,
             http,
+            timeouts,
         })
     }
 
@@ -53,7 +65,13 @@ impl StatefulModelClient {
         Ok(Self {
             base_url: trimmed,
             http,
+            timeouts: ClientTimeouts::default(),
         })
+    }
+
+    /// Returns the configured timeouts.
+    pub fn timeouts(&self) -> ClientTimeouts {
+        self.timeouts
     }
 
     /// Returns the normalized base URL.
@@ -64,8 +82,8 @@ impl StatefulModelClient {
     /// Queries `GET /v1/model/info`.
     pub async fn model_info(&self) -> Result<ModelInfo, ClientError> {
         let url = format!("{}/v1/model/info", self.base_url);
-        let resp = self.http.get(url).send().await?;
-        Self::parse_json_response(resp).await
+        let resp = self.send_with_timeout(self.http.get(url)).await?;
+        Self::parse_json_response(resp, self.timeouts.request).await
     }
 
     /// Allocates a persistent session via `POST /v1/sessions`.
@@ -81,8 +99,10 @@ impl StatefulModelClient {
             }
         }
         let url = format!("{}/v1/sessions", self.base_url);
-        let resp = self.http.post(url).json(req).send().await?;
-        Self::parse_json_response(resp).await
+        let resp = self
+            .send_with_timeout(self.http.post(url).json(req))
+            .await?;
+        Self::parse_json_response(resp, self.timeouts.request).await
     }
 
     /// Releases a session via `DELETE /v1/sessions/{id}`.
@@ -92,8 +112,8 @@ impl StatefulModelClient {
     ) -> Result<DeleteSessionResponse, ClientError> {
         let encoded = encode_session_id(session_id)?;
         let url = format!("{}/v1/sessions/{encoded}", self.base_url);
-        let resp = self.http.delete(url).send().await?;
-        Self::parse_json_response(resp).await
+        let resp = self.send_with_timeout(self.http.delete(url)).await?;
+        Self::parse_json_response(resp, self.timeouts.request).await
     }
 
     /// Streams generated tokens via `POST /v1/sessions/{id}/stream` (SSE).
@@ -107,17 +127,19 @@ impl StatefulModelClient {
 
         let url = format!("{}/v1/sessions/{encoded}/stream", self.base_url);
         let resp = self
-            .http
-            .post(url)
-            .header("Accept", "text/event-stream")
-            .json(req)
-            .send()
+            .send_with_timeout(
+                self.http
+                    .post(url)
+                    .header("Accept", "text/event-stream")
+                    .json(req),
+            )
             .await?;
 
         if !resp.status().is_success() {
-            return Err(Self::parse_error_response(resp).await);
+            return Err(Self::parse_error_response(resp, self.timeouts.request).await);
         }
 
+        let stream_idle = self.timeouts.stream_idle;
         let byte_stream = resp.bytes_stream();
         let event_stream = futures_util::stream::unfold(
             (
@@ -125,17 +147,28 @@ impl StatefulModelClient {
                 SseDecoder::new(),
                 std::collections::VecDeque::new(),
                 false,
+                stream_idle,
             ),
-            |(mut bytes, mut decoder, mut pending, mut finished)| async move {
+            |(mut bytes, mut decoder, mut pending, mut finished, idle_limit)| async move {
                 loop {
                     if let Some(item) = pending.pop_front() {
-                        return Some((item, (bytes, decoder, pending, finished)));
+                        return Some((item, (bytes, decoder, pending, finished, idle_limit)));
                     }
                     if finished {
                         return None;
                     }
-                    match bytes.next().await {
-                        Some(Ok(chunk)) => match decoder.push(&chunk) {
+                    let next_chunk = tokio::time::timeout(idle_limit, bytes.next()).await;
+                    match next_chunk {
+                        Err(_) => {
+                            finished = true;
+                            return Some((
+                                Err(ClientError::StreamTimeout(format!(
+                                    "stateful SSE stream idle for more than {idle_limit:?}"
+                                ))),
+                                (bytes, decoder, pending, finished, idle_limit),
+                            ));
+                        }
+                        Ok(Some(Ok(chunk))) => match decoder.push(&chunk) {
                             Ok(frames) => {
                                 for frame in frames {
                                     pending.push_back(decode_sse_frame(frame));
@@ -143,17 +176,20 @@ impl StatefulModelClient {
                             }
                             Err(err) => {
                                 finished = true;
-                                return Some((Err(err), (bytes, decoder, pending, finished)));
+                                return Some((
+                                    Err(err),
+                                    (bytes, decoder, pending, finished, idle_limit),
+                                ));
                             }
                         },
-                        Some(Err(err)) => {
+                        Ok(Some(Err(err))) => {
                             finished = true;
                             return Some((
-                                Err(ClientError::Http(err)),
-                                (bytes, decoder, pending, finished),
+                                Err(map_reqwest_error(err)),
+                                (bytes, decoder, pending, finished, idle_limit),
                             ));
                         }
-                        None => {
+                        Ok(None) => {
                             finished = true;
                             match decoder.finish() {
                                 Ok(frames) => {
@@ -162,7 +198,10 @@ impl StatefulModelClient {
                                     }
                                 }
                                 Err(err) => {
-                                    return Some((Err(err), (bytes, decoder, pending, finished)));
+                                    return Some((
+                                        Err(err),
+                                        (bytes, decoder, pending, finished, idle_limit),
+                                    ));
                                 }
                             }
                         }
@@ -182,12 +221,9 @@ impl StatefulModelClient {
         let encoded = encode_session_id(session_id)?;
         let url = format!("{}/v1/sessions/{encoded}/snapshot", self.base_url);
         let resp = self
-            .http
-            .post(url)
-            .json(&serde_json::json!({}))
-            .send()
+            .send_with_timeout(self.http.post(url).json(&serde_json::json!({})))
             .await?;
-        Self::parse_json_response(resp).await
+        Self::parse_json_response(resp, self.timeouts.request).await
     }
 
     /// Restores a prior snapshot via `POST /v1/sessions/{id}/rewind`.
@@ -200,23 +236,59 @@ impl StatefulModelClient {
         target.validate()?;
 
         let url = format!("{}/v1/sessions/{encoded}/rewind", self.base_url);
-        let resp = self.http.post(url).json(&target).send().await?;
-        Self::parse_json_response(resp).await
+        let resp = self
+            .send_with_timeout(self.http.post(url).json(&target))
+            .await?;
+        Self::parse_json_response(resp, self.timeouts.request).await
+    }
+
+    async fn send_with_timeout(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<Response, ClientError> {
+        let limit = self.timeouts.request;
+        match tokio::time::timeout(limit, builder.send()).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(err)) => Err(map_reqwest_error(err)),
+            Err(_) => Err(ClientError::RequestTimeout(format!(
+                "stateful HTTP request exceeded {limit:?}"
+            ))),
+        }
     }
 
     async fn parse_json_response<T: serde::de::DeserializeOwned>(
         resp: Response,
+        body_timeout: std::time::Duration,
     ) -> Result<T, ClientError> {
         if !resp.status().is_success() {
-            return Err(Self::parse_error_response(resp).await);
+            return Err(Self::parse_error_response(resp, body_timeout).await);
         }
-        let body = resp.bytes().await?;
+        let body = match tokio::time::timeout(body_timeout, resp.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => return Err(map_reqwest_error(err)),
+            Err(_) => {
+                return Err(ClientError::RequestTimeout(format!(
+                    "stateful HTTP response body exceeded {body_timeout:?}"
+                )))
+            }
+        };
         Ok(serde_json::from_slice(&body)?)
     }
 
-    async fn parse_error_response(resp: Response) -> ClientError {
+    async fn parse_error_response(
+        resp: Response,
+        body_timeout: std::time::Duration,
+    ) -> ClientError {
         let status = resp.status().as_u16();
-        let body = resp.bytes().await.unwrap_or_default();
+        let body = match tokio::time::timeout(body_timeout, resp.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => return map_reqwest_error(err),
+            Err(_) => {
+                return ClientError::RequestTimeout(format!(
+                    "stateful HTTP error response body exceeded {body_timeout:?}"
+                ))
+            }
+        };
         if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(&body) {
             return ClientError::ServerError {
                 status,
@@ -595,5 +667,65 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_and_request_timeout_return_typed_errors() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Stalled SSE stream: sends HTTP 200 + 1 token frame, then goes silent.
+        let sse_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        let sse_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = sse_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let first_event =
+                    "event: token\ndata: {\"token_id\":1,\"text\":\"hi\",\"index\":0}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                    first_event.len(),
+                    first_event
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let timeouts = ClientTimeouts {
+            connect: Duration::from_secs(2),
+            request: Duration::from_millis(200),
+            stream_idle: Duration::from_millis(120),
+        };
+        let client =
+            StatefulModelClient::with_timeouts(format!("http://{sse_addr}"), timeouts).unwrap();
+        let mut stream = client
+            .stream_session("s1", &StreamRequest::from_token_ids(vec![1]))
+            .await
+            .unwrap();
+        // First token arrives cleanly.
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, StreamEvent::Token { token_id: 1, .. }));
+        // Subsequent read stalls and yields typed StreamTimeout.
+        let second = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(second, ClientError::StreamTimeout(_)));
+        sse_server.abort();
+
+        // 2. Unresponsive server accepting TCP but never replying -> RequestTimeout.
+        let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let hang_server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = hang_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let hang_client =
+            StatefulModelClient::with_timeouts(format!("http://{hang_addr}"), timeouts).unwrap();
+        let err = hang_client.model_info().await.unwrap_err();
+        assert!(matches!(err, ClientError::RequestTimeout(_)));
+        hang_server.abort();
     }
 }

@@ -15,6 +15,8 @@ pub mod error;
 pub mod planning;
 pub mod runtime;
 pub mod safety;
+pub mod telemetry;
+pub mod tts;
 
 pub use backend::{
     format_messages_prompt, AgentModelBackend, BoxFuture, GenerationOptions, ModelTurnOutput,
@@ -34,15 +36,22 @@ pub use planning::{
     parse_plan_markdown, resolve_planning_policy, PlanItem, PlanManager, PlanningPolicy,
 };
 pub use runtime::{
-    agent_tool_descriptors, canonical_call_bytes, AgentConfig, AgentRunResult, AgentRuntime,
-    AgentTurn, AntiSpinCircuitBreaker, CircuitBreakerAction, JsonlTrajectoryLogger, RunStatus,
-    ToolObservation, TrajectoryTelemetry, WorkspaceToolDispatcher, DEFAULT_MAX_GEN_TOKENS,
-    DEFAULT_MAX_TURNS, DEFAULT_REDIRECTION_THRESHOLD, DEFAULT_SYSTEM_PROMPT,
-    DEFAULT_TERMINATION_THRESHOLD,
+    agent_tool_descriptors, agent_tool_descriptors_with_command, canonical_call_bytes, AgentConfig,
+    AgentRunResult, AgentRuntime, AgentTurn, AntiSpinCircuitBreaker, CircuitBreakerAction,
+    JsonlTrajectoryLogger, RunStatus, ToolObservation, TrajectoryTelemetry,
+    WorkspaceToolDispatcher, DEFAULT_MAX_GEN_TOKENS, DEFAULT_MAX_TURNS,
+    DEFAULT_OSCILLATION_REDIRECT_CYCLES, DEFAULT_OSCILLATION_TERMINATE_CYCLES,
+    DEFAULT_REDIRECTION_THRESHOLD, DEFAULT_SYSTEM_PROMPT, DEFAULT_TERMINATION_THRESHOLD,
 };
 pub use safety::{
     resolve_contained_existing, resolve_contained_for_write, sha256_hex, FileReadRecord,
     FileReadRegistry,
+};
+pub use telemetry::{FailureCounters, FailureEvent, FailureMode};
+pub use tts::{
+    CriticRequest, CriticScorer, DistinguishingTest, HttpCriticScorer, NoopCriticScorer,
+    TtsCandidateSummary, TtsConfig, TtsOrchestrator, TtsRunResult, TtsTelemetry,
+    HARD_MAX_CANDIDATES, HARD_MAX_DEBUG_ROUNDS, HARD_MAX_DISTINGUISHING_TESTS,
 };
 
 #[cfg(test)]
@@ -52,7 +61,9 @@ mod zero_lsp_contract_tests {
     #[test]
     fn agent_tool_registry_strictly_excludes_live_lsp_primitives() {
         let descriptors = agent_tool_descriptors();
-        assert_eq!(descriptors.len(), 5);
+        assert_eq!(descriptors.len(), 6);
+        let with_cmd = agent_tool_descriptors_with_command(true);
+        assert_eq!(with_cmd.len(), 7);
 
         let forbidden = [
             "lsp",
@@ -62,7 +73,7 @@ mod zero_lsp_contract_tests {
             "vocabtrie",
             "completionmasker",
         ];
-        for desc in &descriptors {
+        for desc in &with_cmd {
             let lower_name = desc.name.to_ascii_lowercase();
             let lower_desc = desc.description.to_ascii_lowercase();
             for pat in &forbidden {

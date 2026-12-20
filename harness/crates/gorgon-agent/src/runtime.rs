@@ -1,16 +1,22 @@
 //! Autonomous multi-turn ReAct coding-agent loop, anti-spin circuit breaker,
 //! native workspace tool dispatcher, turn-boundary rewind-on-failure, and JSONL trajectory logging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gorgon_client::{ChatMessage, RewindTree, ToolCall};
+use gorgon_client::{
+    validate_call_against_tools, ChatMessage, ClientError, RewindTree, ToolCall, ToolSchema,
+};
 use gorgon_tools::{
-    edit_file, glob_files, grep_files, native_tool_descriptors, read_file, EditRequest,
-    GlobRequest, GrepRequest, ReadRequest, ToolDescriptor, WorkspaceRoot,
+    edit_file, glob_files, grep_files, native_tool_descriptors, read_file,
+    run_command_tool_descriptor, write_file, CommandExecutor, CommandRequest, EditRequest,
+    GlobRequest, GrepRequest, ReadRequest, ToolDescriptor, ToolError, WorkspaceRoot, WriteRequest,
+    DEFAULT_COMMAND_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,6 +28,7 @@ use crate::compaction::{
 use crate::error::AgentError;
 use crate::planning::{PlanManager, PlanningPolicy};
 use crate::safety::{resolve_contained_existing, FileReadRegistry};
+use crate::telemetry::{FailureCounters, FailureEvent, FailureMode};
 
 /// Default system prompt for the autonomous coding agent.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Gorgon, an autonomous coding agent. Solve the user's task by exploring the codebase and editing files using your tools. Think step-by-step before taking actions. When your task is complete or no further actions are needed, output your final response.";
@@ -34,12 +41,24 @@ pub const DEFAULT_MAX_GEN_TOKENS: usize = 512;
 pub const DEFAULT_REDIRECTION_THRESHOLD: usize = 5;
 /// Default consecutive identical calls/failures before terminating early.
 pub const DEFAULT_TERMINATION_THRESHOLD: usize = 8;
+/// Default number of repeated oscillation cycles (e.g. `A -> B -> A -> B`) before debounce redirection.
+pub const DEFAULT_OSCILLATION_REDIRECT_CYCLES: usize = 2;
+/// Default number of repeated oscillation cycles before early termination.
+pub const DEFAULT_OSCILLATION_TERMINATE_CYCLES: usize = 3;
 
-/// Returns the complete list of tool descriptors registered by `gorgon-agent`.
+const OSCILLATION_WINDOW_CAP: usize = 12;
+
+/// Returns the default list of tool descriptors registered by `gorgon-agent`.
 ///
-/// Includes `gorgon-tools` native workspace tools (`read`, `edit`, `glob`, `grep`) plus
-/// `update_plan`, and strictly excludes all live LSP tools.
+/// Includes `gorgon-tools` native workspace tools (`read`, `write`, `edit`, `glob`, `grep`)
+/// plus `update_plan`, and strictly excludes all live LSP tools.
 pub fn agent_tool_descriptors() -> Vec<ToolDescriptor> {
+    agent_tool_descriptors_with_command(false)
+}
+
+/// Returns the tool descriptors registered by `gorgon-agent`, optionally including
+/// sandboxed `run_command` when a [`CommandExecutor`] is configured.
+pub fn agent_tool_descriptors_with_command(include_run_command: bool) -> Vec<ToolDescriptor> {
     let mut tools = native_tool_descriptors();
     tools.push(ToolDescriptor {
         name: "update_plan".to_string(),
@@ -69,7 +88,21 @@ pub fn agent_tool_descriptors() -> Vec<ToolDescriptor> {
             }
         }),
     });
+    if include_run_command {
+        tools.push(run_command_tool_descriptor());
+    }
     tools
+}
+
+fn descriptors_to_schemas(descriptors: &[ToolDescriptor]) -> Vec<ToolSchema> {
+    descriptors
+        .iter()
+        .map(|d| ToolSchema {
+            name: d.name.clone(),
+            description: Some(d.description.clone()),
+            parameters: d.parameters.clone(),
+        })
+        .collect()
 }
 
 /// Recursively sorts all JSON object keys so semantically identical JSON values serialize identically.
@@ -114,14 +147,20 @@ pub enum CircuitBreakerAction {
     Terminate(String),
 }
 
-/// Monitors consecutive identical tool calls and failures to prevent infinite spin loops.
+/// Monitors consecutive identical tool calls and periodic multi-step oscillations
+/// (2-cycle `A -> B -> A -> B` and 3-cycle `A -> B -> C -> A -> B -> C`) to prevent
+/// infinite spin loops and apply debounce/settling redirection warnings.
 #[derive(Debug, Clone)]
 pub struct AntiSpinCircuitBreaker {
     pub redirection_threshold: usize,
     pub termination_threshold: usize,
+    pub oscillation_redirect_cycles: usize,
+    pub oscillation_terminate_cycles: usize,
     last_call: Option<Vec<u8>>,
     consecutive_identical: usize,
     consecutive_identical_failures: usize,
+    recent_calls: VecDeque<Vec<u8>>,
+    last_was_oscillation: bool,
 }
 
 impl Default for AntiSpinCircuitBreaker {
@@ -131,17 +170,86 @@ impl Default for AntiSpinCircuitBreaker {
 }
 
 impl AntiSpinCircuitBreaker {
-    /// Creates a circuit breaker with the given redirection and termination thresholds.
+    /// Creates a circuit breaker with the given consecutive redirection/termination thresholds
+    /// and default oscillation cycle thresholds (redirect at 2 cycles, terminate at 3 cycles).
     pub fn new(redirection_threshold: usize, termination_threshold: usize) -> Self {
         let redir = redirection_threshold.max(1);
         let term = termination_threshold.max(redir + 1);
         Self {
             redirection_threshold: redir,
             termination_threshold: term,
+            oscillation_redirect_cycles: DEFAULT_OSCILLATION_REDIRECT_CYCLES,
+            oscillation_terminate_cycles: DEFAULT_OSCILLATION_TERMINATE_CYCLES,
             last_call: None,
             consecutive_identical: 0,
             consecutive_identical_failures: 0,
+            recent_calls: VecDeque::with_capacity(OSCILLATION_WINDOW_CAP),
+            last_was_oscillation: false,
         }
+    }
+
+    /// Configures periodic oscillation cycle thresholds (set `redirect_cycles = 0` to disable).
+    pub fn with_oscillation_thresholds(
+        mut self,
+        redirect_cycles: usize,
+        terminate_cycles: usize,
+    ) -> Self {
+        self.oscillation_redirect_cycles = redirect_cycles;
+        self.oscillation_terminate_cycles = if redirect_cycles == 0 {
+            0
+        } else {
+            terminate_cycles.max(redirect_cycles + 1)
+        };
+        self
+    }
+
+    /// Returns `true` if the most recent [`Self::record_call`] action was triggered by
+    /// periodic oscillation detection.
+    pub fn last_action_was_oscillation(&self) -> bool {
+        self.last_was_oscillation
+    }
+
+    /// Detects the highest number of trailing exact repetitions for period `2` or `3`
+    /// where the cycle elements are not all identical.
+    fn detect_oscillation(&self) -> Option<(usize, usize)> {
+        if self.oscillation_redirect_cycles == 0 {
+            return None;
+        }
+        let len = self.recent_calls.len();
+        let mut best: Option<(usize, usize)> = None;
+        for period in [2usize, 3usize] {
+            if len < period * 2 {
+                continue;
+            }
+            let pattern_start = len - period;
+            // Ignore 1-cycles (all elements identical), which consecutive counters handle.
+            let first = &self.recent_calls[pattern_start];
+            if (1..period).all(|i| &self.recent_calls[pattern_start + i] == first) {
+                continue;
+            }
+            let mut cycles = 1usize;
+            while len >= period * (cycles + 1) {
+                let cmp_start = len - period * (cycles + 1);
+                let matches = (0..period).all(|i| {
+                    self.recent_calls[cmp_start + i] == self.recent_calls[pattern_start + i]
+                });
+                if matches {
+                    cycles += 1;
+                } else {
+                    break;
+                }
+            }
+            if cycles >= 2 {
+                match best {
+                    None => best = Some((period, cycles)),
+                    Some((_, best_cycles)) if cycles > best_cycles => {
+                        best = Some((period, cycles));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best
     }
 
     /// Records a tool call and its failure status, returning the required breaker action.
@@ -151,8 +259,11 @@ impl AntiSpinCircuitBreaker {
         arguments: &Value,
         is_error: bool,
     ) -> CircuitBreakerAction {
+        self.last_was_oscillation = false;
         let sig = canonical_call_bytes(name, arguments);
-        if self.last_call.as_deref() == Some(sig.as_slice()) {
+        let same_as_last = self.last_call.as_deref() == Some(sig.as_slice());
+
+        if same_as_last {
             self.consecutive_identical += 1;
             if is_error {
                 self.consecutive_identical_failures += 1;
@@ -160,10 +271,15 @@ impl AntiSpinCircuitBreaker {
                 self.consecutive_identical_failures = 0;
             }
         } else {
-            self.last_call = Some(sig);
+            self.last_call = Some(sig.clone());
             self.consecutive_identical = 1;
             self.consecutive_identical_failures = usize::from(is_error);
         }
+
+        if self.recent_calls.len() >= OSCILLATION_WINDOW_CAP {
+            self.recent_calls.pop_front();
+        }
+        self.recent_calls.push_back(sig.clone());
 
         if self.consecutive_identical_failures >= self.termination_threshold {
             return CircuitBreakerAction::Terminate(format!(
@@ -176,6 +292,28 @@ impl AntiSpinCircuitBreaker {
                 "anti-spin circuit breaker terminated execution after {} consecutive identical calls to `{name}`",
                 self.consecutive_identical
             ));
+        }
+
+        if let Some((period, cycles)) = self.detect_oscillation() {
+            if self.oscillation_terminate_cycles > 0 && cycles >= self.oscillation_terminate_cycles
+            {
+                self.last_was_oscillation = true;
+                return CircuitBreakerAction::Terminate(format!(
+                    "oscillation_loop_detected: circuit breaker terminated execution after {cycles} repeated {period}-step cycles ending with `{name}`"
+                ));
+            }
+            if cycles >= self.oscillation_redirect_cycles {
+                self.last_was_oscillation = true;
+                return CircuitBreakerAction::Redirect(format!(
+                    "[ANTI-SPIN DEBOUNCE: oscillation_loop_detected] Detected a repeating {period}-step tool oscillation ({cycles} cycles ending with `{name}`). Pause, re-examine the root error, and choose a different strategy before retrying."
+                ));
+            }
+        } else if !is_error && !same_as_last {
+            // Distinct succeeding call that does not continue a 2/3-cycle resets prior oscillation history.
+            if self.recent_calls.len() > 3 {
+                let keep_from = self.recent_calls.len() - 2;
+                self.recent_calls.drain(..keep_from);
+            }
         }
 
         if self.consecutive_identical >= self.redirection_threshold
@@ -195,16 +333,18 @@ impl AntiSpinCircuitBreaker {
         self.consecutive_identical
     }
 
-    /// Resets circuit breaker counters.
+    /// Resets circuit breaker counters and sliding oscillation window.
     pub fn reset(&mut self) {
         self.last_call = None;
         self.consecutive_identical = 0;
         self.consecutive_identical_failures = 0;
+        self.recent_calls.clear();
+        self.last_was_oscillation = false;
     }
 }
 
 /// Configuration for [`AgentRuntime`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentConfig {
     pub max_turns: usize,
     pub max_gen_tokens: usize,
@@ -219,6 +359,37 @@ pub struct AgentConfig {
     pub model_size_b: Option<f64>,
     pub compaction: CompactionConfig,
     pub transcript_path: Option<PathBuf>,
+    /// Optional per-turn generation wall-clock timeout.
+    pub turn_timeout: Option<Duration>,
+    /// Optional per-tool execution wall-clock timeout.
+    pub tool_timeout: Option<Duration>,
+    /// Optional overall per-run wall-clock timeout.
+    pub run_timeout: Option<Duration>,
+    /// Whether to close the backend session automatically on timeout (default `true`;
+    /// set to `false` when a caller owns a shared stateful backend session across runs).
+    pub close_backend_on_timeout: bool,
+    /// Optional sandboxed command executor enabling the `run_command` tool.
+    pub command_executor: Option<Arc<dyn CommandExecutor>>,
+}
+
+impl fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("max_turns", &self.max_turns)
+            .field("max_gen_tokens", &self.max_gen_tokens)
+            .field("temperature", &self.temperature)
+            .field("redirection_threshold", &self.redirection_threshold)
+            .field("termination_threshold", &self.termination_threshold)
+            .field("rewind_on_failure", &self.rewind_on_failure)
+            .field("max_rewinds", &self.max_rewinds)
+            .field("planning_policy", &self.planning_policy)
+            .field("turn_timeout", &self.turn_timeout)
+            .field("tool_timeout", &self.tool_timeout)
+            .field("run_timeout", &self.run_timeout)
+            .field("close_backend_on_timeout", &self.close_backend_on_timeout)
+            .field("has_command_executor", &self.command_executor.is_some())
+            .finish()
+    }
 }
 
 impl Default for AgentConfig {
@@ -237,6 +408,11 @@ impl Default for AgentConfig {
             model_size_b: None,
             compaction: CompactionConfig::default(),
             transcript_path: None,
+            turn_timeout: None,
+            tool_timeout: None,
+            run_timeout: None,
+            close_backend_on_timeout: true,
+            command_executor: None,
         }
     }
 }
@@ -250,6 +426,8 @@ pub struct ToolObservation {
     pub wall_s: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirection_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_mode: Option<FailureMode>,
 }
 
 /// Telemetry and content for a single turn of the ReAct loop.
@@ -283,6 +461,10 @@ pub struct TrajectoryTelemetry {
     pub compaction_events: usize,
     pub rewind_count: usize,
     pub redirection_warnings: usize,
+    #[serde(default)]
+    pub failure_counts: FailureCounters,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_events: Vec<FailureEvent>,
 }
 
 /// Terminal status of an [`AgentRuntime::run`] execution.
@@ -293,6 +475,7 @@ pub enum RunStatus {
     ExitGateCompleted,
     CircuitBreakerTerminated,
     MaxTurnsExceeded,
+    TimedOut,
 }
 
 /// Complete result returned by [`AgentRuntime::run`].
@@ -340,22 +523,55 @@ impl JsonlTrajectoryLogger {
     }
 }
 
-/// Native workspace tool dispatcher enforcing `WorkspaceRoot` containment and SHA-256 read-before-write.
-#[derive(Debug)]
+/// Native workspace tool dispatcher enforcing `WorkspaceRoot` containment, JSON Schema
+/// validation, SHA-256 read-before-write, and optional sandboxed `run_command`.
 pub struct WorkspaceToolDispatcher {
     workspace: WorkspaceRoot,
     read_registry: FileReadRegistry,
     plan_manager: PlanManager,
+    command_executor: Option<Arc<dyn CommandExecutor>>,
+    tool_timeout: Option<Duration>,
+    active_schemas: Vec<ToolSchema>,
+}
+
+impl fmt::Debug for WorkspaceToolDispatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceToolDispatcher")
+            .field("workspace", &self.workspace)
+            .field("read_registry", &self.read_registry)
+            .field("plan_manager", &self.plan_manager)
+            .field("has_command_executor", &self.command_executor.is_some())
+            .field("tool_timeout", &self.tool_timeout)
+            .finish()
+    }
 }
 
 impl WorkspaceToolDispatcher {
     /// Creates a new dispatcher rooted at `workspace`.
     pub fn new(workspace: WorkspaceRoot, plan_manager: PlanManager) -> Self {
+        let active_schemas = descriptors_to_schemas(&agent_tool_descriptors_with_command(false));
         Self {
             workspace,
             read_registry: FileReadRegistry::new(),
             plan_manager,
+            command_executor: None,
+            tool_timeout: None,
+            active_schemas,
         }
+    }
+
+    /// Attaches a sandboxed [`CommandExecutor`] enabling the `run_command` tool.
+    pub fn with_command_executor(mut self, executor: Option<Arc<dyn CommandExecutor>>) -> Self {
+        self.active_schemas =
+            descriptors_to_schemas(&agent_tool_descriptors_with_command(executor.is_some()));
+        self.command_executor = executor;
+        self
+    }
+
+    /// Configures an optional per-tool wall-clock timeout for `run_command`.
+    pub fn with_tool_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.tool_timeout = timeout;
+        self
     }
 
     /// Returns a reference to the session [`FileReadRegistry`].
@@ -373,11 +589,15 @@ impl WorkspaceToolDispatcher {
         &self.plan_manager
     }
 
-    /// Dispatches one parsed [`ToolCall`] and returns a [`ToolObservation`].
+    /// Dispatches one synchronous workspace [`ToolCall`] and returns a [`ToolObservation`].
     pub fn dispatch(&mut self, call: &ToolCall) -> ToolObservation {
         let start = Instant::now();
-        let (output, is_error) = match call.name.as_str() {
+        if let Some(schema_obs) = self.validate_schema(call, start) {
+            return schema_obs;
+        }
+        let (output, is_error, failure_mode) = match call.name.as_str() {
             "read" => self.exec_read(&call.arguments),
+            "write" => self.exec_write(&call.arguments),
             "edit" => self.exec_edit(&call.arguments),
             "glob" => self.exec_glob(&call.arguments),
             "grep" => self.exec_grep(&call.arguments),
@@ -387,14 +607,25 @@ impl WorkspaceToolDispatcher {
                     .get("is_error")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                (val, err)
+                (val, err, None)
             }
+            "run_command" => (
+                json!({
+                    "is_error": true,
+                    "error_code": "async_dispatch_required",
+                    "error": "`run_command` requires async dispatch via `dispatch_async`"
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            ),
             unknown => (
                 json!({
                     "is_error": true,
+                    "error_code": "unknown_tool",
                     "error": format!("unknown tool `{unknown}` (live LSP tools are intentionally excluded)")
                 }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
             ),
         };
 
@@ -404,20 +635,75 @@ impl WorkspaceToolDispatcher {
             is_error,
             wall_s: start.elapsed().as_secs_f64(),
             redirection_warning: None,
+            failure_mode,
         }
     }
 
-    fn exec_read(&mut self, args: &Value) -> (Value, bool) {
+    /// Dispatches one [`ToolCall`] asynchronously (supporting sandboxed `run_command` in
+    /// addition to all native workspace tools).
+    pub async fn dispatch_async(&mut self, call: &ToolCall) -> ToolObservation {
+        let start = Instant::now();
+        if let Some(schema_obs) = self.validate_schema(call, start) {
+            return schema_obs;
+        }
+        if call.name == "run_command" {
+            let (output, is_error, failure_mode) = self.exec_run_command(&call.arguments).await;
+            return ToolObservation {
+                name: call.name.clone(),
+                output,
+                is_error,
+                wall_s: start.elapsed().as_secs_f64(),
+                redirection_warning: None,
+                failure_mode,
+            };
+        }
+        self.dispatch(call)
+    }
+
+    fn validate_schema(&self, call: &ToolCall, start: Instant) -> Option<ToolObservation> {
+        let validation = validate_call_against_tools(call, &self.active_schemas);
+        if validation.is_error {
+            let output = serde_json::to_value(&validation).unwrap_or_else(|_| {
+                json!({
+                    "is_error": true,
+                    "error_code": "schema_validation_error",
+                    "error": "tool call failed schema validation"
+                })
+            });
+            return Some(ToolObservation {
+                name: call.name.clone(),
+                output,
+                is_error: true,
+                wall_s: start.elapsed().as_secs_f64(),
+                redirection_warning: None,
+                failure_mode: Some(FailureMode::ToolSchemaDivergence),
+            });
+        }
+        None
+    }
+
+    fn exec_read(&mut self, args: &Value) -> (Value, bool, Option<FailureMode>) {
         let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
             return (
-                json!({ "is_error": true, "error": "missing required string argument `path`" }),
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `path` must be a string",
+                    "hint": "Pass `path` as a workspace-relative string."
+                }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
             );
         };
         let (resolved, rel) = match resolve_contained_existing(&self.workspace, path) {
             Ok(pair) => pair,
             Err(err) => {
-                return (json!({ "is_error": true, "error": err.to_string() }), true);
+                let mode = classify_path_error(&err.to_string());
+                return (
+                    json!({ "is_error": true, "error": err.to_string() }),
+                    true,
+                    mode,
+                );
             }
         };
 
@@ -443,29 +729,119 @@ impl WorkspaceToolDispatcher {
                 (
                     serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                     false,
+                    None,
                 )
             }
-            Err(err) => (json!({ "is_error": true, "error": err.to_string() }), true),
+            Err(err) => {
+                let mode = classify_tool_error(&err);
+                (
+                    json!({ "is_error": true, "error": err.to_string() }),
+                    true,
+                    mode,
+                )
+            }
         }
     }
 
-    fn exec_edit(&mut self, args: &Value) -> (Value, bool) {
+    fn exec_write(&mut self, args: &Value) -> (Value, bool, Option<FailureMode>) {
         let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
             return (
-                json!({ "is_error": true, "error": "missing required string argument `path`" }),
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `path` must be a string",
+                    "hint": "Pass `path` as a workspace-relative string."
+                }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        };
+        let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `content` must be a string",
+                    "hint": "Pass `content` as a UTF-8 string."
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        };
+        let create_dirs = args
+            .get("create_dirs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let req = WriteRequest {
+            path: path.to_string(),
+            content: content.to_string(),
+            create_dirs,
+        };
+        match write_file(&self.workspace, &req) {
+            Ok(res) => {
+                self.read_registry
+                    .register_write(&res.path, content.as_bytes());
+                (
+                    serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                    false,
+                    None,
+                )
+            }
+            Err(err) => {
+                let mode = classify_tool_error(&err);
+                (
+                    json!({
+                        "is_error": true,
+                        "error_code": if matches!(err, ToolError::PathContainment { .. }) {
+                            "path_containment_violation"
+                        } else {
+                            "write_error"
+                        },
+                        "error": err.to_string()
+                    }),
+                    true,
+                    mode,
+                )
+            }
+        }
+    }
+
+    fn exec_edit(&mut self, args: &Value) -> (Value, bool, Option<FailureMode>) {
+        let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `path` must be a string",
+                    "hint": "Pass `path` as a workspace-relative string."
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
             );
         };
         let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()) else {
             return (
-                json!({ "is_error": true, "error": "missing required string argument `old_text`" }),
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `old_text` must be a string",
+                    "hint": "Pass exact text to replace in `old_text`."
+                }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
             );
         };
         let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
             return (
-                json!({ "is_error": true, "error": "missing required string argument `new_text`" }),
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `new_text` must be a string",
+                    "hint": "Pass replacement text in `new_text`."
+                }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
             );
         };
         let replace_all = args
@@ -476,7 +852,12 @@ impl WorkspaceToolDispatcher {
         let (resolved, rel) = match resolve_contained_existing(&self.workspace, path) {
             Ok(pair) => pair,
             Err(err) => {
-                return (json!({ "is_error": true, "error": err.to_string() }), true);
+                let mode = classify_path_error(&err.to_string());
+                return (
+                    json!({ "is_error": true, "error": err.to_string() }),
+                    true,
+                    mode,
+                );
             }
         };
 
@@ -485,9 +866,11 @@ impl WorkspaceToolDispatcher {
                 json!({
                     "is_error": true,
                     "error_code": "read_before_write_required",
-                    "error": err.to_string()
+                    "error": err.to_string(),
+                    "hint": format!("Call `read` on `{rel}` before calling `edit`.")
                 }),
                 true,
+                Some(FailureMode::ReadBeforeWriteViolation),
             );
         }
 
@@ -497,6 +880,7 @@ impl WorkspaceToolDispatcher {
                 return (
                     json!({ "is_error": true, "error": format!("failed to read `{rel}` before edit: {err}") }),
                     true,
+                    None,
                 );
             }
         };
@@ -508,9 +892,11 @@ impl WorkspaceToolDispatcher {
                 json!({
                     "is_error": true,
                     "error_code": "stale_file_hash",
-                    "error": err.to_string()
+                    "error": err.to_string(),
+                    "hint": format!("Re-read `{rel}` to refresh its SHA-256 digest before retrying `edit`.")
                 }),
                 true,
+                Some(FailureMode::ReadBeforeWriteViolation),
             );
         }
 
@@ -533,17 +919,53 @@ impl WorkspaceToolDispatcher {
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("sha256".to_string(), json!(new_hash));
                 }
-                (val, false)
+                (val, false, None)
             }
-            Err(err) => (json!({ "is_error": true, "error": err.to_string() }), true),
+            Err(ToolError::EditNotFound { path: err_path }) => (
+                json!({
+                    "is_error": true,
+                    "error_code": "edit_zero_matches",
+                    "error": format!("edit target text not found in {err_path}"),
+                    "hint": format!("Re-read `{err_path}` to verify exact lines, indentation, and whitespace before retrying `edit`.")
+                }),
+                true,
+                Some(FailureMode::EditMatchFailure),
+            ),
+            Err(ToolError::EditAmbiguous {
+                path: err_path,
+                count,
+            }) => (
+                json!({
+                    "is_error": true,
+                    "error_code": "edit_multiple_matches",
+                    "match_count": count,
+                    "error": format!("edit target text matched {count} times in {err_path}"),
+                    "hint": format!("Include more surrounding context in `old_text` to match uniquely in `{err_path}`, or set `replace_all: true`.")
+                }),
+                true,
+                Some(FailureMode::EditMatchFailure),
+            ),
+            Err(err) => {
+                let mode = classify_tool_error(&err);
+                (
+                    json!({ "is_error": true, "error": err.to_string() }),
+                    true,
+                    mode,
+                )
+            }
         }
     }
 
-    fn exec_glob(&self, args: &Value) -> (Value, bool) {
+    fn exec_glob(&self, args: &Value) -> (Value, bool, Option<FailureMode>) {
         let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
             return (
-                json!({ "is_error": true, "error": "missing required string argument `pattern`" }),
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `pattern` must be a string"
+                }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
             );
         };
         let req = GlobRequest {
@@ -561,16 +983,29 @@ impl WorkspaceToolDispatcher {
             Ok(res) => (
                 serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                 false,
+                None,
             ),
-            Err(err) => (json!({ "is_error": true, "error": err.to_string() }), true),
+            Err(err) => {
+                let mode = classify_tool_error(&err);
+                (
+                    json!({ "is_error": true, "error": err.to_string() }),
+                    true,
+                    mode,
+                )
+            }
         }
     }
 
-    fn exec_grep(&self, args: &Value) -> (Value, bool) {
+    fn exec_grep(&self, args: &Value) -> (Value, bool, Option<FailureMode>) {
         let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
             return (
-                json!({ "is_error": true, "error": "missing required string argument `pattern`" }),
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `pattern` must be a string"
+                }),
                 true,
+                Some(FailureMode::ToolSchemaDivergence),
             );
         };
         let req = GrepRequest {
@@ -596,9 +1031,133 @@ impl WorkspaceToolDispatcher {
             Ok(res) => (
                 serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                 false,
+                None,
             ),
-            Err(err) => (json!({ "is_error": true, "error": err.to_string() }), true),
+            Err(err) => {
+                let mode = classify_tool_error(&err);
+                (
+                    json!({ "is_error": true, "error": err.to_string() }),
+                    true,
+                    mode,
+                )
+            }
         }
+    }
+
+    async fn exec_run_command(&self, args: &Value) -> (Value, bool, Option<FailureMode>) {
+        let Some(executor) = &self.command_executor else {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "command_executor_disabled",
+                    "error": "sandboxed command execution is not enabled for this session"
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        };
+        let Some(cmd_arr) = args.get("cmd").and_then(|v| v.as_array()) else {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `cmd` must be a non-empty array of strings"
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        };
+        let mut cmd = Vec::with_capacity(cmd_arr.len());
+        for item in cmd_arr {
+            let Some(s) = item.as_str() else {
+                return (
+                    json!({
+                        "is_error": true,
+                        "error_code": "invalid_arguments",
+                        "error": "all elements of `cmd` must be strings"
+                    }),
+                    true,
+                    Some(FailureMode::ToolSchemaDivergence),
+                );
+            };
+            cmd.push(s.to_string());
+        }
+        if cmd.is_empty() {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `cmd` must not be empty"
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        }
+
+        let requested_timeout = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs);
+        let timeout = match (requested_timeout, self.tool_timeout) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => DEFAULT_COMMAND_TIMEOUT,
+        };
+
+        let req = CommandRequest::new(cmd).with_timeout(timeout);
+        match executor.exec(&self.workspace, &req).await {
+            Ok(out) => {
+                let is_err = out.exit_code != 0;
+                (
+                    serde_json::to_value(out).unwrap_or_else(|_| json!({})),
+                    is_err,
+                    None,
+                )
+            }
+            Err(ToolError::SandboxTimeout(msg)) => (
+                json!({
+                    "is_error": true,
+                    "error_code": "tool_timeout",
+                    "error": msg,
+                    "hint": "Command exceeded its wall-clock timeout and was terminated. Simplify or scope the command."
+                }),
+                true,
+                Some(FailureMode::ToolTimeout),
+            ),
+            Err(err) => {
+                let mode = classify_tool_error(&err);
+                (
+                    json!({
+                        "is_error": true,
+                        "error_code": "command_execution_error",
+                        "error": err.to_string()
+                    }),
+                    true,
+                    mode,
+                )
+            }
+        }
+    }
+}
+
+fn classify_tool_error(err: &ToolError) -> Option<FailureMode> {
+    match err {
+        ToolError::PathContainment { .. } => Some(FailureMode::PathContainmentViolation),
+        ToolError::EditNotFound { .. } | ToolError::EditAmbiguous { .. } => {
+            Some(FailureMode::EditMatchFailure)
+        }
+        ToolError::SandboxTimeout(_) => Some(FailureMode::ToolTimeout),
+        _ => None,
+    }
+}
+
+fn classify_path_error(msg: &str) -> Option<FailureMode> {
+    if msg.contains("escapes workspace root") || msg.contains("outside workspace") {
+        Some(FailureMode::PathContainmentViolation)
+    } else {
+        None
     }
 }
 
@@ -645,7 +1204,9 @@ impl AgentRuntime {
         plan_manager.model_size_b = self.config.model_size_b;
         let include_plan_slot = plan_manager.effective_policy() != PlanningPolicy::None;
 
-        let mut dispatcher = WorkspaceToolDispatcher::new(workspace, plan_manager);
+        let mut dispatcher = WorkspaceToolDispatcher::new(workspace, plan_manager)
+            .with_command_executor(self.config.command_executor.clone())
+            .with_tool_timeout(self.config.tool_timeout);
         let mut breaker = AntiSpinCircuitBreaker::new(
             self.config.redirection_threshold,
             self.config.termination_threshold,
@@ -658,7 +1219,10 @@ impl AgentRuntime {
             None => None,
         };
 
-        let tools_json = serde_json::to_string(&agent_tool_descriptors()).unwrap_or_default();
+        let tools_json = serde_json::to_string(&agent_tool_descriptors_with_command(
+            self.config.command_executor.is_some(),
+        ))
+        .unwrap_or_default();
         let system_content = if include_plan_slot {
             format!(
                 "{}\n\n<tools>\n{}\n</tools>\n\n{{PLAN}}",
@@ -695,6 +1259,32 @@ impl AgentRuntime {
         ));
 
         for turn_idx in 1..=self.config.max_turns {
+            // 0. Check overall run_timeout before starting a new turn
+            let remaining_run_budget = match self.config.run_timeout {
+                Some(limit) => match limit.checked_sub(run_start.elapsed()) {
+                    Some(rem) if !rem.is_zero() => Some(rem),
+                    _ => {
+                        let msg = format!(
+                            "run exceeded wall-clock run_timeout of {limit:?} before turn {turn_idx}"
+                        );
+                        record_failure(
+                            &mut telemetry,
+                            FailureMode::StallTimeout,
+                            turn_idx,
+                            None,
+                            &msg,
+                        );
+                        status = RunStatus::TimedOut;
+                        failure_reason = Some(msg);
+                        if self.config.close_backend_on_timeout {
+                            let _ = backend.close().await;
+                        }
+                        break;
+                    }
+                },
+                None => None,
+            };
+
             let turn_start = Instant::now();
 
             // 1. Staged context compaction before model invocation
@@ -710,7 +1300,10 @@ impl AgentRuntime {
                 match backend.snapshot().await {
                     Ok(sid) => Some(sid),
                     Err(_) if !backend.supports_rewind() => None,
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        let _ = backend.close().await;
+                        return Err(err);
+                    }
                 }
             } else {
                 None
@@ -723,23 +1316,81 @@ impl AgentRuntime {
             // 3. Inject out-of-history {PLAN} block without mutating raw history
             let conditioned = dispatcher.plan_manager().inject_plan(&messages);
 
-            // 4. Generate model turn (with graceful recovery on malformed `<tool_call>` syntax)
+            // 4. Generate model turn (with bounded timeout & graceful recovery on malformed `<tool_call>` syntax)
             let gen_start = Instant::now();
-            let model_out = match backend
-                .generate_turn(
-                    &conditioned,
-                    &pending_delta,
-                    GenerationOptions {
-                        max_new_tokens: self.config.max_gen_tokens,
-                        temperature: self.config.temperature,
-                    },
-                )
-                .await
-            {
+            let effective_turn_timeout = match (self.config.turn_timeout, remaining_run_budget) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let gen_fut = backend.generate_turn(
+                &conditioned,
+                &pending_delta,
+                GenerationOptions {
+                    max_new_tokens: self.config.max_gen_tokens,
+                    temperature: self.config.temperature,
+                },
+            );
+            let gen_outcome = match effective_turn_timeout {
+                Some(limit) => match tokio::time::timeout(limit, gen_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let gen_wall_s = gen_start.elapsed().as_secs_f64();
+                        telemetry.total_generation_wall_s += gen_wall_s;
+                        let msg =
+                            format!("turn {turn_idx} generation exceeded timeout of {limit:?}");
+                        record_failure(
+                            &mut telemetry,
+                            FailureMode::StallTimeout,
+                            turn_idx,
+                            None,
+                            &msg,
+                        );
+                        status = RunStatus::TimedOut;
+                        failure_reason = Some(msg);
+                        if self.config.close_backend_on_timeout {
+                            let _ = backend.close().await;
+                        }
+                        break;
+                    }
+                },
+                None => gen_fut.await,
+            };
+
+            let model_out = match gen_outcome {
                 Ok(out) => out,
-                Err(AgentError::Client(gorgon_client::ClientError::ToolCallParse(parse_err))) => {
+                Err(AgentError::Client(
+                    ClientError::StreamTimeout(msg)
+                    | ClientError::ConnectTimeout(msg)
+                    | ClientError::RequestTimeout(msg),
+                )) => {
                     let gen_wall_s = gen_start.elapsed().as_secs_f64();
                     telemetry.total_generation_wall_s += gen_wall_s;
+                    record_failure(
+                        &mut telemetry,
+                        FailureMode::StreamTimeout,
+                        turn_idx,
+                        None,
+                        &msg,
+                    );
+                    status = RunStatus::TimedOut;
+                    failure_reason = Some(msg);
+                    if self.config.close_backend_on_timeout {
+                        let _ = backend.close().await;
+                    }
+                    break;
+                }
+                Err(AgentError::Client(ClientError::ToolCallParse(parse_err))) => {
+                    let gen_wall_s = gen_start.elapsed().as_secs_f64();
+                    telemetry.total_generation_wall_s += gen_wall_s;
+                    record_failure(
+                        &mut telemetry,
+                        FailureMode::ToolCallParseFailure,
+                        turn_idx,
+                        Some("<tool_call_parse>"),
+                        &parse_err,
+                    );
 
                     let err_payload = json!({
                         "is_error": true,
@@ -753,6 +1404,7 @@ impl AgentRuntime {
                         is_error: true,
                         wall_s: 0.0,
                         redirection_warning: None,
+                        failure_mode: Some(FailureMode::ToolCallParseFailure),
                     };
                     let mut terminated_reason = None;
                     match breaker.record_call(
@@ -763,9 +1415,37 @@ impl AgentRuntime {
                         CircuitBreakerAction::Continue => {}
                         CircuitBreakerAction::Redirect(warning) => {
                             telemetry.redirection_warnings += 1;
+                            let mode = if breaker.last_action_was_oscillation() {
+                                FailureMode::OscillationLoopDetected
+                            } else {
+                                FailureMode::SpinLoopRedirect
+                            };
+                            record_failure(
+                                &mut telemetry,
+                                mode,
+                                turn_idx,
+                                Some("<tool_call_parse>"),
+                                &warning,
+                            );
                             obs.redirection_warning = Some(warning);
                         }
                         CircuitBreakerAction::Terminate(reason) => {
+                            if breaker.last_action_was_oscillation() {
+                                record_failure(
+                                    &mut telemetry,
+                                    FailureMode::OscillationLoopDetected,
+                                    turn_idx,
+                                    Some("<tool_call_parse>"),
+                                    &reason,
+                                );
+                            }
+                            record_failure(
+                                &mut telemetry,
+                                FailureMode::SpinLoopTerminated,
+                                turn_idx,
+                                Some("<tool_call_parse>"),
+                                &reason,
+                            );
                             terminated_reason = Some(reason);
                         }
                     }
@@ -789,7 +1469,10 @@ impl AgentRuntime {
                             let saved_snap = cp.backend_snapshot_id;
                             let saved_len = cp.message_len;
                             if let Some(sid) = saved_snap {
-                                backend.rewind(sid).await?;
+                                if let Err(err) = backend.rewind(sid).await {
+                                    let _ = backend.close().await;
+                                    return Err(err);
+                                }
                                 messages.truncate(saved_len);
                                 rewind_snapshot_ids.push(sid);
                                 telemetry.rewind_count += 1;
@@ -835,7 +1518,10 @@ impl AgentRuntime {
                     }
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    let _ = backend.close().await;
+                    return Err(err);
+                }
             };
             let gen_wall_s = gen_start.elapsed().as_secs_f64();
 
@@ -914,20 +1600,92 @@ impl AgentRuntime {
             let tool_start = Instant::now();
             let mut observations = Vec::with_capacity(model_out.tool_calls.len());
             let mut terminated_reason: Option<String> = None;
+            let mut timed_out_in_tool = false;
             let mut had_tool_error = false;
 
             for call in &model_out.tool_calls {
-                let mut obs = dispatcher.dispatch(call);
+                let mut obs = if let Some(limit) = self.config.run_timeout {
+                    let Some(rem) = limit.checked_sub(run_start.elapsed()) else {
+                        let msg = format!(
+                            "run exceeded wall-clock run_timeout of {limit:?} before tool `{}`",
+                            call.name
+                        );
+                        record_failure(
+                            &mut telemetry,
+                            FailureMode::StallTimeout,
+                            turn_idx,
+                            Some(&call.name),
+                            &msg,
+                        );
+                        status = RunStatus::TimedOut;
+                        failure_reason = Some(msg);
+                        timed_out_in_tool = true;
+                        break;
+                    };
+                    match tokio::time::timeout(rem, dispatcher.dispatch_async(call)).await {
+                        Ok(obs) => obs,
+                        Err(_) => {
+                            let msg = format!(
+                                "run exceeded wall-clock run_timeout of {limit:?} during tool `{}`",
+                                call.name
+                            );
+                            record_failure(
+                                &mut telemetry,
+                                FailureMode::StallTimeout,
+                                turn_idx,
+                                Some(&call.name),
+                                &msg,
+                            );
+                            status = RunStatus::TimedOut;
+                            failure_reason = Some(msg);
+                            timed_out_in_tool = true;
+                            break;
+                        }
+                    }
+                } else {
+                    dispatcher.dispatch_async(call).await
+                };
                 if obs.is_error {
                     had_tool_error = true;
+                }
+                if let Some(mode) = obs.failure_mode {
+                    let detail = obs
+                        .output
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool error")
+                        .to_string();
+                    record_failure(&mut telemetry, mode, turn_idx, Some(&call.name), &detail);
                 }
                 match breaker.record_call(&call.name, &call.arguments, obs.is_error) {
                     CircuitBreakerAction::Continue => {}
                     CircuitBreakerAction::Redirect(warning) => {
                         telemetry.redirection_warnings += 1;
+                        let mode = if breaker.last_action_was_oscillation() {
+                            FailureMode::OscillationLoopDetected
+                        } else {
+                            FailureMode::SpinLoopRedirect
+                        };
+                        record_failure(&mut telemetry, mode, turn_idx, Some(&call.name), &warning);
                         obs.redirection_warning = Some(warning);
                     }
                     CircuitBreakerAction::Terminate(reason) => {
+                        if breaker.last_action_was_oscillation() {
+                            record_failure(
+                                &mut telemetry,
+                                FailureMode::OscillationLoopDetected,
+                                turn_idx,
+                                Some(&call.name),
+                                &reason,
+                            );
+                        }
+                        record_failure(
+                            &mut telemetry,
+                            FailureMode::SpinLoopTerminated,
+                            turn_idx,
+                            Some(&call.name),
+                            &reason,
+                        );
                         terminated_reason = Some(reason);
                     }
                 }
@@ -938,6 +1696,13 @@ impl AgentRuntime {
             }
             let tool_wall_s = tool_start.elapsed().as_secs_f64();
             telemetry.total_tool_wall_s += tool_wall_s;
+
+            if timed_out_in_tool {
+                if self.config.close_backend_on_timeout {
+                    let _ = backend.close().await;
+                }
+                break;
+            }
 
             // Format tool responses into `<tool_response>...</tool_response>`
             let mut formatted_obs = String::new();
@@ -965,7 +1730,10 @@ impl AgentRuntime {
                     let saved_snap = cp.backend_snapshot_id;
                     let saved_len = cp.message_len;
                     if let Some(sid) = saved_snap {
-                        backend.rewind(sid).await?;
+                        if let Err(err) = backend.rewind(sid).await {
+                            let _ = backend.close().await;
+                            return Err(err);
+                        }
                         messages.truncate(saved_len);
                         rewind_snapshot_ids.push(sid);
                         telemetry.rewind_count += 1;
@@ -1026,6 +1794,17 @@ impl AgentRuntime {
         telemetry.total_turns = turns.len();
         telemetry.total_wall_s = run_start.elapsed().as_secs_f64();
 
+        if let Some(log) = &logger {
+            let summary = json!({
+                "record_type": "run_summary",
+                "status": status,
+                "failure_reason": &failure_reason,
+                "telemetry": &telemetry,
+                "plan_completed": dispatcher.plan_manager().is_complete(),
+            });
+            log.log_record(&summary)?;
+        }
+
         Ok(AgentRunResult {
             status,
             final_response,
@@ -1037,6 +1816,22 @@ impl AgentRuntime {
             rewind_snapshot_ids,
         })
     }
+}
+
+fn record_failure(
+    telemetry: &mut TrajectoryTelemetry,
+    mode: FailureMode,
+    turn_index: usize,
+    tool_name: Option<&str>,
+    detail: &str,
+) {
+    telemetry.failure_counts.record(mode);
+    telemetry.failure_events.push(FailureEvent {
+        mode,
+        turn_index,
+        tool_name: tool_name.map(ToString::to_string),
+        detail: detail.to_string(),
+    });
 }
 
 #[cfg(test)]
@@ -1384,7 +2179,7 @@ mod tests {
             seed
         };
 
-        let mut breaker = AntiSpinCircuitBreaker::new(5, 8);
+        let mut breaker = AntiSpinCircuitBreaker::new(5, 8).with_oscillation_thresholds(0, 0);
         let mut oracle_last: Option<(String, u64)> = None;
         let mut oracle_streak = 0usize;
 
@@ -1432,5 +2227,378 @@ mod tests {
                 _ => assert!(matches!(action, CircuitBreakerAction::Terminate(_))),
             }
         }
+    }
+
+    #[test]
+    fn oscillation_guard_detects_2_cycle_and_3_cycle_and_resets_on_progress() {
+        let mut breaker = AntiSpinCircuitBreaker::default();
+        let a = json!({"path": "a.rs"});
+        let b = json!({"path": "b.rs"});
+        let c = json!({"path": "c.rs"});
+
+        // 2-cycle: A, B, A, B -> Redirect at 4th call (2nd cycle); A, B -> Terminate at 6th call (3rd cycle).
+        assert_eq!(
+            breaker.record_call("read", &a, true),
+            CircuitBreakerAction::Continue
+        );
+        assert_eq!(
+            breaker.record_call("read", &b, true),
+            CircuitBreakerAction::Continue
+        );
+        assert_eq!(
+            breaker.record_call("read", &a, true),
+            CircuitBreakerAction::Continue
+        );
+        let r = breaker.record_call("read", &b, true);
+        assert!(
+            matches!(r, CircuitBreakerAction::Redirect(ref m) if m.contains("oscillation_loop_detected"))
+        );
+        assert!(breaker.last_action_was_oscillation());
+
+        // Distinct succeeding call breaks out of oscillation!
+        assert_eq!(
+            breaker.record_call("glob", &json!({"pattern": "*.rs"}), false),
+            CircuitBreakerAction::Continue
+        );
+        assert!(!breaker.last_action_was_oscillation());
+
+        // Full 3-cycle: A, B, C, A, B, C -> Redirect; A, B, C -> Terminate on 3rd cycle completion.
+        breaker.reset();
+        for cycle in 1..=3 {
+            let act_a = breaker.record_call("read", &a, true);
+            let act_b = breaker.record_call("read", &b, true);
+            let act_c = breaker.record_call("read", &c, true);
+            match cycle {
+                1 => {
+                    assert_eq!(act_a, CircuitBreakerAction::Continue);
+                    assert_eq!(act_b, CircuitBreakerAction::Continue);
+                    assert_eq!(act_c, CircuitBreakerAction::Continue);
+                }
+                2 => {
+                    assert_eq!(act_a, CircuitBreakerAction::Continue);
+                    assert_eq!(act_b, CircuitBreakerAction::Continue);
+                    assert!(matches!(act_c, CircuitBreakerAction::Redirect(_)));
+                }
+                3 => {
+                    assert!(matches!(act_a, CircuitBreakerAction::Redirect(_)));
+                    assert!(matches!(act_b, CircuitBreakerAction::Redirect(_)));
+                    assert!(matches!(act_c, CircuitBreakerAction::Terminate(_)));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn dispatcher_validates_schemas_gives_edit_hints_and_supports_write() {
+        let dir = TempDir::new().unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+        let mut dispatcher =
+            WorkspaceToolDispatcher::new(ws, PlanManager::new(PlanningPolicy::None));
+
+        // Missing required param `new_text` -> structured ToolSchemaDivergence envelope.
+        let bad_schema = dispatcher.dispatch(&ToolCall {
+            name: "edit".to_string(),
+            arguments: json!({"path": "a.rs", "old_text": "x"}),
+        });
+        assert!(bad_schema.is_error);
+        assert_eq!(
+            bad_schema.failure_mode,
+            Some(FailureMode::ToolSchemaDivergence)
+        );
+        assert_eq!(
+            bad_schema.output["error_code"],
+            "missing_required_parameters"
+        );
+        assert_eq!(bad_schema.output["missing_parameters"], json!(["new_text"]));
+        assert!(bad_schema.output["hint"]
+            .as_str()
+            .unwrap()
+            .contains("new_text"));
+
+        // `write` creates nested file and registers SHA-256 so `edit` works without an extra `read`.
+        let wrote = dispatcher.dispatch(&ToolCall {
+            name: "write".to_string(),
+            arguments: json!({"path": "src/new.rs", "content": "foo\nbar\nfoo\n"}),
+        });
+        assert!(!wrote.is_error);
+        assert_eq!(wrote.output["created"], true);
+
+        // Zero-match edit -> EditMatchFailure + actionable hint.
+        let zero = dispatcher.dispatch(&ToolCall {
+            name: "edit".to_string(),
+            arguments: json!({"path": "src/new.rs", "old_text": "nope", "new_text": "baz"}),
+        });
+        assert!(zero.is_error);
+        assert_eq!(zero.failure_mode, Some(FailureMode::EditMatchFailure));
+        assert_eq!(zero.output["error_code"], "edit_zero_matches");
+        assert!(zero.output["hint"].as_str().unwrap().contains("Re-read"));
+
+        // Ambiguous multi-match edit -> EditMatchFailure + replace_all hint.
+        let multi = dispatcher.dispatch(&ToolCall {
+            name: "edit".to_string(),
+            arguments: json!({"path": "src/new.rs", "old_text": "foo", "new_text": "baz"}),
+        });
+        assert!(multi.is_error);
+        assert_eq!(multi.failure_mode, Some(FailureMode::EditMatchFailure));
+        assert_eq!(multi.output["error_code"], "edit_multiple_matches");
+        assert_eq!(multi.output["match_count"], 2);
+        assert!(multi.output["hint"]
+            .as_str()
+            .unwrap()
+            .contains("replace_all"));
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_terminates_cleanly_with_timed_out_and_closes_backend() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HangingBackend {
+            closed: Arc<AtomicBool>,
+        }
+
+        impl AgentModelBackend for HangingBackend {
+            fn generate_turn<'a>(
+                &'a mut self,
+                _messages: &'a [ChatMessage],
+                _delta_prompt: &'a str,
+                _opts: GenerationOptions,
+            ) -> crate::backend::BoxFuture<'a, Result<crate::backend::ModelTurnOutput, AgentError>>
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    unreachable!()
+                })
+            }
+
+            fn snapshot<'a>(
+                &'a mut self,
+            ) -> crate::backend::BoxFuture<'a, Result<u64, AgentError>> {
+                Box::pin(async { Ok(0) })
+            }
+
+            fn rewind<'a>(
+                &'a mut self,
+                _snapshot_id: u64,
+            ) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn supports_rewind(&self) -> bool {
+                false
+            }
+
+            fn backend_name(&self) -> &str {
+                "hanging"
+            }
+
+            fn close<'a>(&'a mut self) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                self.closed.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut backend = HangingBackend {
+            closed: Arc::clone(&closed),
+        };
+        let runtime = AgentRuntime::new(AgentConfig {
+            turn_timeout: Some(Duration::from_millis(80)),
+            planning_policy: PlanningPolicy::None,
+            ..Default::default()
+        });
+        let res = runtime.run("hang", ws, &mut backend).await.unwrap();
+        assert_eq!(res.status, RunStatus::TimedOut);
+        assert_eq!(
+            res.telemetry
+                .failure_counts
+                .count(FailureMode::StallTimeout),
+            1
+        );
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_timeout_aborts_stalled_tool_execution_and_closes_backend() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct StallingExecutor;
+        impl CommandExecutor for StallingExecutor {
+            fn exec<'a>(
+                &'a self,
+                _workspace: &'a WorkspaceRoot,
+                _req: &'a CommandRequest,
+            ) -> gorgon_tools::sandbox::BoxFuture<'a, Result<gorgon_tools::CommandOutput, ToolError>>
+            {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    unreachable!()
+                })
+            }
+        }
+
+        struct CloseTrackingScripted {
+            inner: ScriptedBackend,
+            closed: Arc<AtomicBool>,
+        }
+        impl AgentModelBackend for CloseTrackingScripted {
+            fn generate_turn<'a>(
+                &'a mut self,
+                messages: &'a [ChatMessage],
+                delta_prompt: &'a str,
+                opts: GenerationOptions,
+            ) -> crate::backend::BoxFuture<'a, Result<crate::backend::ModelTurnOutput, AgentError>>
+            {
+                self.inner.generate_turn(messages, delta_prompt, opts)
+            }
+            fn snapshot<'a>(
+                &'a mut self,
+            ) -> crate::backend::BoxFuture<'a, Result<u64, AgentError>> {
+                self.inner.snapshot()
+            }
+            fn rewind<'a>(
+                &'a mut self,
+                snapshot_id: u64,
+            ) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                self.inner.rewind(snapshot_id)
+            }
+            fn supports_rewind(&self) -> bool {
+                false
+            }
+            fn backend_name(&self) -> &str {
+                "close-tracking"
+            }
+            fn close<'a>(&'a mut self) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                self.closed.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut backend = CloseTrackingScripted {
+            inner: ScriptedBackend::new(vec![
+                r#"<tool_call>{"name":"run_command","arguments":{"cmd":["hang"]}}</tool_call>"#
+                    .to_string(),
+            ]),
+            closed: Arc::clone(&closed),
+        };
+        let runtime = AgentRuntime::new(AgentConfig {
+            run_timeout: Some(Duration::from_millis(100)),
+            planning_policy: PlanningPolicy::None,
+            command_executor: Some(Arc::new(StallingExecutor)),
+            ..Default::default()
+        });
+        let started = Instant::now();
+        let res = runtime
+            .run("run slow tool", ws, &mut backend)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            res.telemetry
+                .failure_counts
+                .count(FailureMode::StallTimeout),
+            1
+        );
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn timeout_and_completed_runs_persist_run_summary_with_telemetry_to_jsonl() {
+        struct SlowBackend;
+        impl AgentModelBackend for SlowBackend {
+            fn generate_turn<'a>(
+                &'a mut self,
+                _messages: &'a [ChatMessage],
+                _delta_prompt: &'a str,
+                _opts: GenerationOptions,
+            ) -> crate::backend::BoxFuture<'a, Result<crate::backend::ModelTurnOutput, AgentError>>
+            {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    unreachable!()
+                })
+            }
+            fn snapshot<'a>(
+                &'a mut self,
+            ) -> crate::backend::BoxFuture<'a, Result<u64, AgentError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn rewind<'a>(
+                &'a mut self,
+                _id: u64,
+            ) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn supports_rewind(&self) -> bool {
+                false
+            }
+            fn backend_name(&self) -> &str {
+                "slow"
+            }
+        }
+
+        // 1. TimedOut exit (0 completed turns) still persists run_summary with failure telemetry.
+        let dir = TempDir::new().unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+        let log_dir = TempDir::new().unwrap();
+        let timeout_log = log_dir.path().join("timeout.jsonl");
+
+        let runtime = AgentRuntime::new(AgentConfig {
+            turn_timeout: Some(Duration::from_millis(60)),
+            planning_policy: PlanningPolicy::None,
+            transcript_path: Some(timeout_log.clone()),
+            ..Default::default()
+        });
+        let res = runtime
+            .run("hang", ws.clone(), &mut SlowBackend)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::TimedOut);
+
+        let lines: Vec<Value> = fs::read_to_string(&timeout_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["record_type"], "run_summary");
+        assert_eq!(lines[0]["status"], "timed_out");
+        assert!(lines[0]["failure_reason"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded timeout"));
+        assert_eq!(
+            lines[0]["telemetry"]["failure_counts"]["counts"]["stall_timeout"],
+            1
+        );
+
+        // 2. Normal completed exit persists turn record followed by run_summary.
+        let ok_log = log_dir.path().join("completed.jsonl");
+        let ok_runtime = AgentRuntime::new(AgentConfig {
+            planning_policy: PlanningPolicy::None,
+            transcript_path: Some(ok_log.clone()),
+            ..Default::default()
+        });
+        let mut scripted = ScriptedBackend::new(vec!["All done.".to_string()]);
+        let ok_res = ok_runtime.run("finish", ws, &mut scripted).await.unwrap();
+        assert_eq!(ok_res.status, RunStatus::Completed);
+
+        let ok_lines: Vec<Value> = fs::read_to_string(&ok_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ok_lines.len(), 2);
+        let summary = ok_lines.last().unwrap();
+        assert_eq!(summary["record_type"], "run_summary");
+        assert_eq!(summary["status"], "completed");
+        assert!(summary["failure_reason"].is_null());
+        assert_eq!(summary["telemetry"]["total_turns"], 1);
     }
 }

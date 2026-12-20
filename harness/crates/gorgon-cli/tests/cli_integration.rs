@@ -510,3 +510,181 @@ async fn cli_benchmark_exits_nonzero_on_task_failure_and_run_preserves_crlf() {
     let updated = fs::read_to_string(ws_dir.path().join("hello.txt")).unwrap();
     assert_eq!(updated, "line1\r\nhello gorgon\r\nline3\r\n");
 }
+
+#[test]
+fn cli_validates_serve_url_conflicts_timeouts_and_tts_caps() {
+    let bin = env!("CARGO_BIN_EXE_gorgon");
+    let ws = TempDir::new().unwrap();
+    let ws_str = ws.path().to_str().unwrap();
+
+    // 1. Conflicting --serve-url and --server rejected by clap.
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--prompt",
+            "hi",
+            "--workspace",
+            ws_str,
+            "--server",
+            "http://127.0.0.1:8080",
+            "--serve-url",
+            "http://127.0.0.1:8081",
+        ])
+        .output()
+        .expect("spawn gorgon");
+    assert!(!out.status.success());
+
+    // 2. --tts-candidates 0 rejected.
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--prompt",
+            "hi",
+            "--workspace",
+            ws_str,
+            "--tts-candidates",
+            "0",
+        ])
+        .output()
+        .expect("spawn gorgon");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tts candidates"));
+
+    // 3. --tts-candidates 99 exceeds hard cap.
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--prompt",
+            "hi",
+            "--workspace",
+            ws_str,
+            "--tts-candidates",
+            "99",
+        ])
+        .output()
+        .expect("spawn gorgon");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("max_candidates"));
+
+    // 4. --tts-debug-rounds 9 exceeds hard cap.
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--prompt",
+            "hi",
+            "--workspace",
+            ws_str,
+            "--tts-debug-rounds",
+            "9",
+        ])
+        .output()
+        .expect("spawn gorgon");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("max_debug_rounds"));
+
+    // 5. --turn-timeout-secs 0 rejected.
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--prompt",
+            "hi",
+            "--workspace",
+            ws_str,
+            "--turn-timeout-secs",
+            "0",
+        ])
+        .output()
+        .expect("spawn gorgon");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--turn-timeout-secs"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_run_with_serve_url_and_tts_candidates_2_succeeds_e2e() {
+    let bin = env!("CARGO_BIN_EXE_gorgon").to_string();
+
+    // Minimal OpenAI `/v1/chat/completions` loopback server emitting structured `delta.tool_calls`
+    // on turn 1 (`write`) and plain completion on turn 2.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|b| b.to_bytes())
+                        .unwrap_or_default();
+                    let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                    let msg_count = val["messages"].as_array().map(Vec::len).unwrap_or(0);
+                    let sse = if msg_count <= 2 {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"created.txt\\\",\\\"content\\\":\\\"from-serve-tts\\\\n\\\"}\"}}]}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Created created.txt via S*.\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    };
+                    Ok::<_, Infallible>(sse_resp(sse.to_string()))
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let ws_dir = TempDir::new().unwrap();
+    let ws_arg = ws_dir.path().to_str().unwrap().to_string();
+    let serve_url = format!("http://{addr}");
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--prompt",
+                "Create created.txt",
+                "--workspace",
+                &ws_arg,
+                "--serve-url",
+                &serve_url,
+                "--planning",
+                "none",
+                "--tts-candidates",
+                "2",
+                "--tts-debug-rounds",
+                "0",
+                "--turn-timeout-secs",
+                "10",
+                "--run-timeout-secs",
+                "30",
+                "--stream-idle-timeout-secs",
+                "10",
+            ])
+            .output()
+            .expect("spawn gorgon run --serve-url --tts-candidates 2")
+    })
+    .await
+    .unwrap();
+    handle.abort();
+
+    assert!(
+        out.status.success(),
+        "gorgon run --serve-url --tts-candidates 2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Created created.txt"));
+    assert_eq!(
+        fs::read_to_string(ws_dir.path().join("created.txt")).unwrap(),
+        "from-serve-tts\n"
+    );
+}
