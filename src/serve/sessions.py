@@ -79,6 +79,27 @@ def per_session_state_floats(config: MambaConfig) -> int:
     return config.n_layers * per_layer
 
 
+def engram_state_bytes(config: MambaConfig) -> int:
+    """Fixed per-session Engram state bytes (batch=1): int64 token history + fp32 conv states (#555).
+
+    Returns 0 when Engram is disabled (`use_engram=False` or no `engram_layers`).
+    """
+    if not getattr(config, "use_engram", False):
+        return 0
+    engram_layers = getattr(config, "engram_layers", None) or ()
+    if not engram_layers:
+        return 0
+    max_order = getattr(config, "engram_max_order", None)
+    if max_order is None:
+        orders = getattr(config, "engram_orders", (2, 3)) or ()
+        max_order = max(orders, default=1)
+    hist_bytes = max(int(max_order) - 1, 0) * 8
+    conv_width = int(getattr(config, "engram_conv_width", 0) or 0)
+    d_model = int(getattr(config, "d_model", 0) or 0)
+    conv_bytes = len(engram_layers) * max(conv_width - 1, 0) * d_model * 4
+    return hist_bytes + conv_bytes
+
+
 def kv_cache_elements_per_token(config: MambaConfig) -> int:
     """Number of elements stored in the key-value cache per token across all attention layers.
 
@@ -87,24 +108,25 @@ def kv_cache_elements_per_token(config: MambaConfig) -> int:
     Otherwise (MHA or GQA #489), each layer stores keys and values for `n_kv_heads_resolved`
     heads (2 * n_kv_heads_resolved * attn_head_dim).
     """
-    if not config.n_attention_layers:
+    n_attn = getattr(config, "n_attention_layers", 0)
+    if not n_attn:
         return 0
-    if config.use_mla:
+    if getattr(config, "use_mla", False):
         per_layer = config.mla_latent_dim_resolved + config.mla_rope_dim_resolved
     else:
         per_layer = 2 * config.n_kv_heads_resolved * config.attn_head_dim
-    return config.n_attention_layers * per_layer
+    return n_attn * per_layer
 
 
 def kv_cache_memory_bytes(config: MambaConfig, seq_len: int, *, precision: Optional[str] = None) -> int:
     """Key-value cache memory consumption in bytes at sequence length `seq_len`."""
-    prec = precision or config.precision
+    prec = precision or getattr(config, "precision", "fp32")
     bytes_per = 4 if prec == "fp32" else 2
     return kv_cache_elements_per_token(config) * seq_len * bytes_per
 
 
 def per_session_state_bytes(config: MambaConfig, *, conservative_fp32: bool = True) -> int:
-    """Bytes for one session's state. Defaults to a conservative fp32 upper bound.
+    """Fixed bytes for one session's recurrent + Engram state. Defaults to fp32 upper bound.
 
     `conservative_fp32=True` charges 4 bytes/element regardless of precision. This
     over-budgets slightly for fp16/bf16 conv state but never under-counts — the right
@@ -113,26 +135,32 @@ def per_session_state_bytes(config: MambaConfig, *, conservative_fp32: bool = Tr
     when reporting rather than gating.
     """
     bytes_per = 4 if conservative_fp32 else _BYTES_PER[config.precision]
-    return per_session_state_floats(config) * bytes_per
+    return per_session_state_floats(config) * bytes_per + engram_state_bytes(config)
 
 
 class SessionStore:
-    """A bounded, LRU-evicting map from session id to opaque recurrent state.
+    """A bounded, LRU-evicting map from session id to opaque recurrent + KV state.
 
-    Admission is gated either by an explicit `max_concurrent` or by a memory budget
-    divided by the per-session state size. When the live set would exceed the cap, the
-    least-recently-*stepped* session is evicted (its conversation is dropped).
+    Admission is gated either by an explicit `max_concurrent` or by a `memory_budget_bytes`
+    ceiling accounting for both fixed recurrent/Engram state and dynamic per-token
+    attention KV cache bytes (#555). When the live set would exceed the cap, the
+    least-recently-used other session(s) are evicted (never the currently active session).
     """
 
     def __init__(self, model: ModelInterface, memory_budget_bytes: Optional[int] = None,
                  max_concurrent: Optional[int] = None):
         self.model = model
         self._states: "OrderedDict[str, State]" = OrderedDict()
-        # Tokens consumed per session, tracked ONLY to enforce prefill's fresh-session-only
-        # contract (#165). `None` means "unknown" — a restored snapshot's position is not
-        # recoverable above the seam, and unknown must not be mistaken for fresh.
+        # Tokens consumed per session (used for prefill fresh vs suffix dispatch and
+        # dynamic attention KV cache byte accounting). `None` means unknown position.
         self._positions: "dict[str, Optional[int]]" = {}
+        self._pinned: "dict[str, int]" = {}
+        self.memory_budget_bytes: Optional[int] = memory_budget_bytes
         self._per_session_bytes = per_session_state_bytes(model.config)
+        self._kv_bytes_per_token = kv_cache_memory_bytes(model.config, 1, precision="fp32")
+        self._explicit_max_concurrent = max_concurrent is not None
+        self.last_evicted: list[str] = []
+        self.last_prefill_used_parallel: bool = False
 
         if max_concurrent is not None:
             if max_concurrent < 1:
@@ -155,43 +183,79 @@ class SessionStore:
             raise ValueError(f"session {session_id!r} already exists")
         self._states[session_id] = self.model.init_state(batch_size=1)
         self._positions[session_id] = 0
-        return self._maybe_evict()
+        return self._maybe_evict(protect=session_id)
 
     def remove(self, session_id: str) -> None:
         del self._states[session_id]  # KeyError if absent — explicit
         self._positions.pop(session_id, None)
+        self._pinned.pop(session_id, None)
+
+    def pin(self, session_id: str) -> None:
+        """Pin an active session so LRU eviction never drops it while streaming (#555)."""
+        if session_id not in self._states:
+            raise KeyError(session_id)
+        self._pinned[session_id] = self._pinned.get(session_id, 0) + 1
+
+    def unpin(self, session_id: str) -> None:
+        """Release one pin reference on `session_id` (no-op if already removed/unpinned)."""
+        count = self._pinned.get(session_id, 0)
+        if count <= 1:
+            self._pinned.pop(session_id, None)
+        else:
+            self._pinned[session_id] = count - 1
+
+    def is_pinned(self, session_id: str) -> bool:
+        """True if `session_id` currently has an active eviction pin."""
+        return self._pinned.get(session_id, 0) > 0
 
     # --- advance ---
     def prefill(self, session_id: str, prompt_ids: Sequence[int]) -> Array:
-        """Consume a whole prompt in ONE parallel scan; return the last position's logits.
+        """Consume a prompt/suffix in ONE parallel scan; return the last position's logits.
 
-        Equivalent to `step`-ing every id in `prompt_ids` — same state, same final logits
-        (gated by `src/conformance/prefill_decode_parity.py`) — but one parallel pass
-        instead of `len(prompt_ids)` sequential graph evaluations.
-
-        **Fresh sessions only.** The seam's `prefill` seeds attention RoPE from absolute
-        position 0, so it cannot extend a session that has already consumed tokens; a
-        session restored via `set_state` has an unknowable position and is refused too.
-        Raises `ValueError` in both cases rather than silently mis-positioning a prompt.
+        - Fresh session (`pos == 0`): dispatches to `model.prefill(ids, last_only=True)`.
+        - Live or rewound session (`pos != 0` or `pos is None`): dispatches to
+          `model.prefill_with_state(ids, state, last_only=True)` (#555). Falls back to
+          token-by-token `step()` only if a legacy model does not implement
+          `prefill_with_state`.
         """
         if len(prompt_ids) == 0:
             raise ValueError("prompt_ids must be non-empty")
-        pos = self._positions.get(session_id)
         if session_id not in self._states:
             raise KeyError(session_id)
-        if pos != 0:
-            raise ValueError(
-                f"session {session_id!r} is at position {pos!r}; prefill is fresh-session "
-                "only (the seam seeds attention RoPE positions from 0 — see "
-                "ModelInterface.prefill). Use `step` to extend a live session, or create a "
-                "fresh session and prefill the full context.")
+        pos = self._positions.get(session_id)
         ids = np.asarray(prompt_ids, dtype=np.int64)[None]                 # (1, L)
-        logits, state = self.model.prefill(ids, last_only=True)            # logits (1, V)
+        used_parallel = False
+        if pos == 0:
+            logits, state = self.model.prefill(ids, last_only=True)        # logits (1, V)
+            used_parallel = True
+        else:
+            pws = getattr(self.model, "prefill_with_state", None)
+            state = None
+            logits = None
+            if callable(pws):
+                try:
+                    logits, state = pws(ids, self._states[session_id], last_only=True)
+                    used_parallel = True
+                except NotImplementedError:
+                    used_parallel = False
+            if not used_parallel:
+                cur_state = self._states[session_id]
+                for tok_id in prompt_ids:
+                    tok = np.asarray([int(tok_id)], dtype=np.int64)
+                    logits, cur_state = self.model.step(tok, cur_state)
+                state = cur_state
+
+        self.last_prefill_used_parallel = used_parallel
         # Clone on the way in, mirroring `set_state`'s discipline: the store must own an
         # independent copy that a later in-place `step` cannot alias.
-        self._states[session_id] = self.model.clone_state(state)
+        cloned = self.model.clone_state(state)
+        self._states[session_id] = cloned
         self._states.move_to_end(session_id)
-        self._positions[session_id] = len(prompt_ids)
+        if pos is not None:
+            self._positions[session_id] = pos + len(prompt_ids)
+        else:
+            self._positions[session_id] = self._infer_kv_len(cloned)
+        self._maybe_evict(protect=session_id)
         return logits
 
     def step(self, session_id: str, token: int) -> Array:
@@ -203,6 +267,11 @@ class SessionStore:
         pos = self._positions.get(session_id)
         if pos is not None:
             self._positions[session_id] = pos + 1
+        else:
+            inferred = self._infer_kv_len(new_state)
+            if inferred is not None:
+                self._positions[session_id] = inferred
+        self._maybe_evict(protect=session_id)
         return logits
 
     # --- snapshot / restore (the bridge to serve.rewind) ---
@@ -214,24 +283,50 @@ class SessionStore:
         """
         return self.model.clone_state(self._states[session_id])
 
-    def set_state(self, session_id: str, state: State) -> None:
+    def set_state(
+        self,
+        session_id: str,
+        state: State,
+        *,
+        position: Optional[int] = None,
+    ) -> None:
         """Restore a session to a previously captured snapshot (e.g. a rewind target).
 
         Clones on the way in — symmetric with `get_state` — so the store owns an
-        independent copy. Without this, installing a `RewindTree.rewind(...)` result
-        (which aliases the tree node) lets a subsequent in-place `step` mutation on a
-        numpy/CUDA state silently corrupt the retained snapshot.
-
-        `SessionHistory.rewind_to` (below) is the caller: it pairs `RewindTree.rewind`
-        with this method, which is the whole of the rewind operation.
+        independent copy. When `position` is omitted, infers token position from any
+        attention KV cache leaf if present, else marks it `None`.
         """
-        self._states[session_id] = self.model.clone_state(state)
+        cloned = self.model.clone_state(state)
+        self._states[session_id] = cloned
         self._states.move_to_end(session_id)
-        # A restored snapshot's token position is unknowable above the seam, so mark it
-        # unknown — `prefill` must refuse it rather than assume a fresh RoPE origin.
-        self._positions[session_id] = None
+        if position is not None:
+            self._positions[session_id] = int(position)
+        else:
+            self._positions[session_id] = self._infer_kv_len(cloned)
+        self._maybe_evict(protect=session_id)
 
     # --- introspection ---
+    @property
+    def kv_cache_bytes_per_token(self) -> int:
+        return self._kv_bytes_per_token
+
+    def session_position(self, session_id: str) -> Optional[int]:
+        if session_id not in self._states:
+            raise KeyError(session_id)
+        return self._positions.get(session_id)
+
+    def session_memory_bytes(self, session_id: str) -> int:
+        """Live memory bytes for `session_id`: fixed recurrent/Engram state + attention KV."""
+        if session_id not in self._states:
+            raise KeyError(session_id)
+        pos = self._positions.get(session_id)
+        kv_len = pos if (pos is not None and pos > 0) else 0
+        return self._per_session_bytes + kv_len * self._kv_bytes_per_token
+
+    def total_memory_bytes(self) -> int:
+        """Total live memory bytes across all active sessions."""
+        return sum(self.session_memory_bytes(sid) for sid in self._states)
+
     def __contains__(self, session_id: str) -> bool:
         return session_id in self._states
 
@@ -243,14 +338,52 @@ class SessionStore:
         return list(self._states)
 
     # --- internal ---
-    def _maybe_evict(self) -> list[str]:
+    def _infer_kv_len(self, state: State) -> Optional[int]:
+        """Best-effort KV cache length inference from an opaque state for attention layers."""
+        if self._kv_bytes_per_token == 0:
+            return None
+        cfg = getattr(self.model, "config", None)
+        is_attn = getattr(cfg, "is_attention_layer", None)
+        if not callable(is_attn):
+            return None
+        layer_states = state
+        if getattr(cfg, "use_engram", False) and isinstance(state, tuple) and len(state) == 3:
+            layer_states = state[0]
+        if not isinstance(layer_states, (list, tuple)):
+            return None
+        for idx, st in enumerate(layer_states):
+            if is_attn(idx) and isinstance(st, (list, tuple)) and len(st) >= 1:
+                leaf = st[0]
+                shape = getattr(leaf, "shape", None)
+                if shape is not None and len(shape) == 4:
+                    return int(shape[2])
+        return None
+
+    def _maybe_evict(self, *, protect: Optional[str] = None) -> list[str]:
         evicted: list[str] = []
-        if self.max_concurrent is None:
-            return evicted
-        while len(self._states) > self.max_concurrent:
-            sid, _ = self._states.popitem(last=False)  # LRU front
-            self._positions.pop(sid, None)
-            evicted.append(sid)
+        while len(self._states) > 1:
+            over_count = (
+                self.max_concurrent is not None and len(self._states) > self.max_concurrent
+            )
+            over_mem = (
+                not self._explicit_max_concurrent
+                and self.memory_budget_bytes is not None
+                and self.total_memory_bytes() > self.memory_budget_bytes
+            )
+            if not over_count and not over_mem:
+                break
+            victim = None
+            for sid in self._states:
+                if sid != protect and self._pinned.get(sid, 0) == 0:
+                    victim = sid
+                    break
+            if victim is None:
+                break
+            del self._states[victim]
+            self._positions.pop(victim, None)
+            self._pinned.pop(victim, None)
+            evicted.append(victim)
+        self.last_evicted = evicted
         return evicted
 
 
@@ -289,10 +422,12 @@ class SessionHistory:
         # `retained_ids` filters it through the tree's own membership test rather than
         # reaching into `RewindTree._nodes`.
         self._committed: list[int] = []
+        self._node_positions: dict[int, Optional[int]] = {}
 
     # --- the composition ---
     def commit_turn(self) -> int:
         """Snapshot the live session as a turn boundary. Returns the new node id."""
+        pos = self.store.session_position(self.session_id)
         node_id = self.tree.commit(self.store.get_state(self.session_id))
         # Drop ids the tree has already evicted before appending the new one, so `_committed`
         # stays bounded by `max_depth` too. The tree is LRU-capped; without this the id list
@@ -301,6 +436,10 @@ class SessionHistory:
         # freed the stale entries themselves.
         self._committed = self.retained_ids()
         self._committed.append(node_id)
+        retained_set = set(self._committed)
+        for stale in [nid for nid in self._node_positions if nid not in retained_set]:
+            del self._node_positions[stale]
+        self._node_positions[node_id] = pos
         return node_id
 
     def rewind_turns(self, n: int) -> int:
@@ -338,7 +477,9 @@ class SessionHistory:
             raise LookupError(
                 f"node {node_id} is not retained by session {self.session_id!r}'s rewind "
                 f"tree (retained ids: {self.retained_ids()})") from None
-        self.store.set_state(self.session_id, state)
+        self.store.set_state(
+            self.session_id, state, position=self._node_positions.get(node_id)
+        )
         return node_id
 
     # --- introspection ---

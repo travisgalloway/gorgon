@@ -22,6 +22,7 @@ Hard boundaries preserved:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import math
@@ -34,7 +35,7 @@ import sys
 import threading
 import urllib.parse
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -197,10 +198,15 @@ class StatefulModelService:
         default_rewind_depth: int = 32,
         max_ctx: int | None = None,
         tokenizer: Any | None = None,
+        token_quantum: int = 6,
     ) -> None:
         if not _is_strict_int(default_rewind_depth) or default_rewind_depth < 0:
             raise ValueError(
                 f"default_rewind_depth must be an int >= 0 (got {default_rewind_depth!r})"
+            )
+        if not _is_strict_int(token_quantum) or token_quantum < 1:
+            raise ValueError(
+                f"token_quantum must be an int >= 1 (got {token_quantum!r})"
             )
         resolved_max_ctx = (
             int(getattr(model.config, "seq_len", 4096))
@@ -216,6 +222,7 @@ class StatefulModelService:
         self.default_rewind_depth = int(default_rewind_depth)
         self.max_ctx = int(resolved_max_ctx)
         self.tokenizer = tokenizer
+        self.token_quantum = int(token_quantum)
 
         self.store = SessionStore(
             model,
@@ -224,6 +231,7 @@ class StatefulModelService:
         )
         self._lock = threading.RLock()
         self._executor = _ModelAffinityExecutor()
+        self._session_locks: dict[str, threading.Lock] = {}
         self._histories: dict[str, SessionHistory | None] = {}
         self._rewind_depths: dict[str, int] = {}
         self._is_fresh: dict[str, bool] = {}
@@ -260,12 +268,43 @@ class StatefulModelService:
             return ""
         return str(self.tokenizer.decode([token_id]))
 
+    def _get_session_lock(self, session_id: str) -> threading.Lock:
+        with self._lock:
+            self._require_session(session_id)
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
+
+    @contextlib.contextmanager
+    def _session_guard(self, session_id: str) -> Iterator[None]:
+        lock = self._get_session_lock(session_id)
+        lock.acquire()
+        try:
+            with self._lock:
+                if self._session_locks.get(session_id) is not lock:
+                    raise ServerError(
+                        404,
+                        "session_not_found",
+                        f"session {session_id!r} does not exist",
+                    )
+            yield
+        finally:
+            lock.release()
+
+    def _cleanup_evicted(self) -> None:
+        """Drop service metadata for any sessions LRU-evicted by `SessionStore` (caller holds `self._lock`)."""
+        for ev_id in self.store.last_evicted:
+            self._drop_session_metadata(ev_id)
+
     def _drop_session_metadata(self, session_id: str) -> None:
         self._histories.pop(session_id, None)
         self._rewind_depths.pop(session_id, None)
         self._is_fresh.pop(session_id, None)
         self._session_tokens.pop(session_id, None)
         self._snapshot_tokens.pop(session_id, None)
+        self._session_locks.pop(session_id, None)
 
     def _require_session(self, session_id: str) -> None:
         if session_id not in self.store:
@@ -286,6 +325,10 @@ class StatefulModelService:
                 "supports_rewind": self.default_rewind_depth >= 1,
                 "backend": self.backend_name,
                 "per_session_state_bytes": per_session_state_bytes(self.model.config),
+                "kv_cache_bytes_per_token": self.store.kv_cache_bytes_per_token,
+                "active_memory_bytes": self.store.total_memory_bytes(),
+                "memory_budget_bytes": self.store.memory_budget_bytes,
+                "token_quantum": self.token_quantum,
                 "max_concurrent": self.store.max_concurrent,
                 "active_sessions": len(self.store),
                 "lsp_masking": False,
@@ -342,6 +385,7 @@ class StatefulModelService:
                 self._is_fresh[sid] = True
                 self._session_tokens[sid] = []
                 self._snapshot_tokens[sid] = {}
+                self._session_locks[sid] = threading.Lock()
 
                 return {
                     "session_id": sid,
@@ -362,7 +406,8 @@ class StatefulModelService:
                 self._drop_session_metadata(session_id)
                 return {"session_id": session_id, "deleted": True}
 
-        return self._executor.run(_delete)
+        with self._session_guard(session_id):
+            return self._executor.run(_delete)
 
     def validate_stream_request(
         self,
@@ -531,81 +576,99 @@ class StatefulModelService:
         *,
         on_token: Callable[[dict[str, Any]], bool | None] | None = None,
     ) -> StreamSummary:
-        """Consume delta tokens and stream generated tokens with zero live LSP masking.
+        """Consume delta tokens and stream generated tokens in interleaved token quanta (#555).
 
-        `on_token(event_dict)` is called synchronously for each emitted token. Returning
-        `False` (e.g. on client disconnect) cleanly halts further generation after the
-        current token is stepped into the session state.
+        Executes prefill (or `prefill_with_state` on subsequent/rewound turns) and decode
+        slices of at most `self.token_quantum` tokens on `_ModelAffinityExecutor`, yielding
+        the worker thread between quanta so concurrent clients make interleaved progress
+        without head-of-line blocking. `on_token(event_dict)` is invoked off the worker
+        thread; returning `False` cleanly halts generation after the current slice.
         """
-        def _stream() -> StreamSummary:
+        with self._session_guard(session_id):
             with self._lock:
                 self._require_session(session_id)
-                use_prefill = bool(self._is_fresh.get(session_id, False))
-                prior_tokens = list(self._session_tokens.get(session_id, ()))
+                self.store.pin(session_id)
+            try:
                 rng = np.random.default_rng(request.seed)
+                generated: list[int] = []
                 hit_eos = False
                 disconnected = False
-                emitted_index = 0
 
-                def _sampler(
-                    logits: np.ndarray,
-                    previous_tokens: Sequence[int] | None = None,
-                ) -> int:
-                    nonlocal hit_eos
-                    if previous_tokens is not None:
-                        context = prior_tokens + list(previous_tokens)
-                    else:
-                        context = prior_tokens
-                    tok = sampling.sample(
-                        logits,
-                        temperature=request.temperature,
-                        top_k=request.top_k,
-                        top_p=request.top_p,
-                        rng=rng,
-                        previous_tokens=context,
-                        repetition_penalty=request.repetition_penalty,
-                        no_repeat_ngram_size=request.no_repeat_ngram_size,
+                # 1) Prefill / stateful suffix prefill slice on affinity worker thread.
+                def _prefill_slice() -> tuple[np.ndarray, bool, list[int]]:
+                    with self._lock:
+                        self._require_session(session_id)
+                        prior = list(self._session_tokens.get(session_id, ()))
+                        logits = self.store.prefill(session_id, request.token_ids)
+                        used_parallel = bool(self.store.last_prefill_used_parallel)
+                        self._cleanup_evicted()
+                        self._is_fresh[session_id] = False
+                        self._session_tokens[session_id].extend(request.token_ids)
+                        logits_row = np.array(self.to_numpy(logits)[0], copy=True)
+                        return logits_row, used_parallel, prior + list(request.token_ids)
+
+                last_logits, prefill_used, context_tokens = self._executor.run(_prefill_slice)
+
+                # 2) Token-quantum decode loop: release worker thread & flush SSE between quanta.
+                while (
+                    len(generated) < request.max_new_tokens
+                    and not hit_eos
+                    and not disconnected
+                ):
+                    remaining = request.max_new_tokens - len(generated)
+                    quantum_budget = min(self.token_quantum, remaining)
+
+                    def _decode_quantum(
+                        budget: int = quantum_budget,
+                        cur_logits: np.ndarray = last_logits,
+                    ) -> tuple[list[dict[str, Any]], np.ndarray, bool]:
+                        with self._lock:
+                            self._require_session(session_id)
+                            slice_events: list[dict[str, Any]] = []
+                            logits_row = cur_logits
+                            eos_hit_here = False
+                            for _ in range(budget):
+                                tok = sampling.sample(
+                                    logits_row,
+                                    temperature=request.temperature,
+                                    top_k=request.top_k,
+                                    top_p=request.top_p,
+                                    rng=rng,
+                                    previous_tokens=context_tokens,
+                                    repetition_penalty=request.repetition_penalty,
+                                    no_repeat_ngram_size=request.no_repeat_ngram_size,
+                                )
+                                if request.eos_ids and tok in request.eos_ids:
+                                    eos_hit_here = True
+                                    break
+                                next_logits = self.store.step(session_id, tok)
+                                self._cleanup_evicted()
+                                self._session_tokens[session_id].append(tok)
+                                context_tokens.append(tok)
+                                generated.append(tok)
+                                slice_events.append(
+                                    {
+                                        "token_id": int(tok),
+                                        "text": self._decode_token(int(tok)),
+                                        "index": len(generated) - 1,
+                                    }
+                                )
+                                logits_row = np.array(
+                                    self.to_numpy(next_logits)[0], copy=True
+                                )
+                            return slice_events, logits_row, eos_hit_here
+
+                    slice_events, last_logits, eos_hit_here = self._executor.run(
+                        _decode_quantum
                     )
-                    if request.eos_ids and tok in request.eos_ids:
+                    if eos_hit_here:
                         hit_eos = True
-                    return tok
-
-                def _on_token(tok_id: int) -> None:
-                    nonlocal disconnected, emitted_index
-                    event = {
-                        "token_id": int(tok_id),
-                        "text": self._decode_token(int(tok_id)),
-                        "index": emitted_index,
-                    }
-                    emitted_index += 1
                     if on_token is not None:
-                        keep_going = on_token(event)
-                        if keep_going is False:
-                            disconnected = True
-
-                def _stop_fn(_generated: list[int]) -> bool:
-                    return disconnected
-
-                try:
-                    generated = generate(
-                        self.store,
-                        session_id,
-                        request.token_ids,
-                        sampler=_sampler,
-                        to_numpy=self.to_numpy,
-                        max_new_tokens=request.max_new_tokens,
-                        eos_id=request.eos_ids if request.eos_ids else None,
-                        stop_fn=_stop_fn,
-                        on_token=_on_token,
-                        pass_context=True,
-                        prefill=use_prefill,
-                        adaptive_reasoning=False,
-                    )
-                finally:
-                    self._is_fresh[session_id] = False
-
-                self._session_tokens[session_id].extend(request.token_ids)
-                self._session_tokens[session_id].extend(generated)
+                        for ev in slice_events:
+                            keep_going = on_token(ev)
+                            if keep_going is False:
+                                disconnected = True
+                                break
 
                 if disconnected:
                     finish_reason = "client_disconnect"
@@ -619,11 +682,12 @@ class StatefulModelService:
                     generated_tokens=len(generated),
                     finish_reason=finish_reason,
                     prompt_tokens=len(request.token_ids),
-                    prefill_used=use_prefill,
+                    prefill_used=prefill_used,
                     token_ids=list(generated),
                 )
-
-        return self._executor.run(_stream)
+            finally:
+                with self._lock:
+                    self.store.unpin(session_id)
 
     def snapshot_session(self, session_id: str) -> dict[str, Any]:
         """Commit an O(1) cloned turn-boundary snapshot into the session's `RewindTree`."""
@@ -652,7 +716,8 @@ class StatefulModelService:
                     "retained_snapshots": retained_list,
                 }
 
-        return self._executor.run(_snapshot)
+        with self._session_guard(session_id):
+            return self._executor.run(_snapshot)
 
     def rewind_session(
         self,
@@ -706,6 +771,7 @@ class StatefulModelService:
                     except ValueError as exc:
                         raise ServerError(400, "invalid_rewind", str(exc)) from None
 
+                self._cleanup_evicted()
                 self._is_fresh[session_id] = False
                 restored_tokens = self._snapshot_tokens[session_id].get(landed, [])
                 self._session_tokens[session_id] = list(restored_tokens)
@@ -716,7 +782,8 @@ class StatefulModelService:
                     "retained_snapshots": history.retained_ids(),
                 }
 
-        return self._executor.run(_rewind)
+        with self._session_guard(session_id):
+            return self._executor.run(_rewind)
 
 
 # --- HTTP / SSE transport -----------------------------------------------------------
@@ -1250,6 +1317,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="use ByteTokenizer for `prompt` encoding and token text decoding",
     )
     ap.add_argument(
+        "--token-quantum",
+        type=_positive_int,
+        default=6,
+        help="tokens decoded per worker quantum when interleaving concurrent streams (default: 6)",
+    )
+    ap.add_argument(
         "--seed",
         type=int,
         default=0,
@@ -1323,6 +1396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default_rewind_depth=args.rewind_depth,
         max_ctx=args.max_ctx,
         tokenizer=tok,
+        token_quantum=args.token_quantum,
     ) as service:
         server = create_server(
             service,

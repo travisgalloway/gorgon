@@ -216,7 +216,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
-| HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind | done | done | done | n/a | Shipped | #465 | design/20 |
+| HARNESS-1 | A person can serve a stateful model over HTTP/SSE with O(1) SSM snapshot/rewind, stateful suffix prefill (`prefill_with_state`), Tier 1 token-quantum interleaving with active-session pinning, and KV-aware session memory budgeting | done | done | done | n/a | Shipped | #465, #555 | design/14, design/20, design/26 |
 | HARNESS-2 | A person can run native cross-platform Rust tools and streaming model client on macOS, Linux, and Windows (`harness/crates/gorgon-tools`, `gorgon-client`) | done | n/a | n/a | n/a | Shipped | #466 | design/20 |
 | HARNESS-3 | A person can run the standalone Rust coding agent (`harness/crates/gorgon-agent`, `gorgon-cli`) with zero live LSP coupling across macOS, Linux, and Windows (retires Python `src/agent/` and Swift `GorgonLSP`) | done | n/a | n/a | n/a | Shipped | #467 | design/20 |
 | HARNESS-4 | A person can run cross-platform Rust BPE tokenization (standard HF `tokenizer.json` + `tokenizer_config.json`, Option A pretokenizer, 16 reserved special tokens, parallel heap-backed / Picky BPE trainer), pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS & Rust ↔ Python bit-identity | done | n/a | n/a | n/a | Shipped | #468, #543 | design/20 |
@@ -229,7 +229,7 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | CONF-1 | A person can prove forward and step agree | done | done | done | done | Shipped | — | design/03 |
 | CONF-2 | A person can prove MLX and CUDA agree numerically | done | done | done | n/a | Shipped | #303, #315, #322 | design/03 |
 | CONF-3 | A person can prove document boundaries are respected (chunk-aligned, unaligned mid-chunk, and `L % chunk_size != 0`) | done | done | done | n/a | Shipped | #68, #482 | design/03, design/23 |
-| CONF-4 | A person can prove prefill and decode agree | done | done | done | done | Shipped | — | design/03 |
+| CONF-4 | A person can prove fresh `prefill` and stateful `prefill_with_state` agree with decode | done | done | done | done | Shipped | #165, #555 | design/03 |
 | CONF-5 | A person can prove a quantized model stays in tolerance | done | done | n/a | done | Shipped | #196 | design/03 |
 | CONF-6 | A person can prove backward Jacobian causality, cross-doc backward isolation, `grad_checkpoint` `p.grad` exactness, and CUDA↔MLX backward parity | done | done | done | n/a | Shipped | #481 | design/23 |
 | CONF-7 | A person can prove Stage 2 step-0 init health, CUDA `dt_bias` timescales, overfit-one-batch convergence across all active toggles, and μP width-sweep / Wortsman LR-sensitivity telemetry | done | done | done | n/a | Shipped | #483 | design/23 |

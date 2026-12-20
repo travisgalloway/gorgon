@@ -48,6 +48,16 @@ class CounterModel:
             rows.append(logits)
         return (rows[-1] if last_only else np.stack(rows, axis=1)), state
 
+    def prefill_with_state(self, token_batch, state, *, last_only=False):
+        """Seam `prefill_with_state` stand-in (#555): continues from `state`."""
+        token_batch = np.asarray(token_batch)
+        cur = self.clone_state(state)
+        rows = []
+        for t in range(token_batch.shape[1]):
+            logits, cur = self.step(token_batch[:, t], cur)
+            rows.append(logits)
+        return (rows[-1] if last_only else np.stack(rows, axis=1)), cur
+
     def clone_state(self, state):
         return np.array(state, copy=True)
 
@@ -218,15 +228,19 @@ def test_prefill_false_matches_prefill_true_on_a_fresh_session():
                           np.asarray(stepped.get_state("s")))
 
 
-def test_prefill_false_extends_a_live_session_that_prefill_would_refuse():
-    """After one generation the session is at a non-zero position: prefill must refuse it
-    and `prefill=False` must continue it (the second-turn case in the REPL)."""
-    store = _store()
-    generate(store, "s", [1, 2], sampler=_greedy, max_new_tokens=3)
-    with pytest.raises(ValueError, match="fresh-session"):
-        generate(store, "s", [4], sampler=_greedy, max_new_tokens=3)
-    assert generate(store, "s", [4], sampler=_greedy, max_new_tokens=3,
-                    prefill=False) == [5, 6, 7]
+def test_prefill_true_and_false_both_extend_live_session():
+    """After one generation, `prefill=True` (via `prefill_with_state`) and `prefill=False`
+    (via `step`) produce identical continuations and states (#555)."""
+    store_par = _store()
+    store_seq = _store()
+    generate(store_par, "s", [1, 2], sampler=_greedy, max_new_tokens=3)
+    generate(store_seq, "s", [1, 2], sampler=_greedy, max_new_tokens=3)
+
+    out_par = generate(store_par, "s", [4, 5], sampler=_greedy, max_new_tokens=3, prefill=True)
+    out_seq = generate(store_seq, "s", [4, 5], sampler=_greedy, max_new_tokens=3, prefill=False)
+    assert out_par == out_seq == [6, 7, 8]
+    assert store_par.last_prefill_used_parallel is True
+    assert np.array_equal(np.asarray(store_par.get_state("s")), np.asarray(store_seq.get_state("s")))
 
 
 def test_prefill_false_still_rejects_an_empty_prompt():

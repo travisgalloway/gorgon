@@ -82,7 +82,7 @@ this section — three of the four are further along than they look.
 
 | Lever | Seam method | Status today | Gate |
 |---|---|---|---|
-| **Prefill via parallel scan** (#165 → Swift #169) | `prefill(token_batch, seg_ids=None, *, last_only=False) -> (logits, State)` — **genuinely new** to `ModelInterface` | The scan **already computes the carry-out state and throws it away**: `new_states` is `(B, nc+1, H, P, N)` at `src/model/mlx_backend.py:252`, and `S_enter = new_states[:, :-1]` at `:253` drops the last entry. CUDA does exactly the same. **Shipped in #165**: `parallel(..., return_state=True)` surfaces the carry-out (the CUDA fused path passes `return_final_states=True`), `forward_prefill` on each block class pairs it with the conv window and the attention KV, and `prefill` is on the seam in both backends. `seg_ids` and continuing a non-fresh session are explicit non-goals in v1 (the packing-aware scan masks the carry-out row to zeros; RoPE positions are seeded from 0). `src/serve/generate.py` now prefills the prompt in one call | `src/conformance/prefill_decode_parity.py` (shipped): prefill-then-decode logits == pure step-by-step decode, **and** the extracted `State` == the step-produced state, element-wise, fp32 ~1e-4 |
+| **Prefill via parallel scan** (#165 → Swift #169, stateful #555) | `prefill(token_batch, seg_ids=None, *, last_only=False)` & `prefill_with_state(token_batch, state, *, last_only=False) -> (logits, State)` on `ModelInterface` | **Shipped in #165 + #555**: `parallel(..., return_state=True, initial_state=...)` surfaces the carry-out and threads existing SSM/GDN-2 state; `forward_prefill(..., state=...)` threads conv windows, attention KV/MLA caches with RoPE offset and explicit `(L, t0+L)` causal masking, Engram history/conv, PairedBlock, Block AttnRes, and LatentMoE on both CUDA/CPU and MLX (`metal_kernels.fused_chunked_ssd_scan`). `seg_ids` remains training-only (`forward`). `SessionStore.prefill`, `src/serve/generate.py`, and `src/serve/server.py` now consume both fresh prompts and multi-turn/post-rewind suffixes in one parallel scan | `src/conformance/prefill_decode_parity.py` (shipped): `check_prefill_decode_parity` and `check_prefill_with_state_parity` verify prefill/suffix logits and carry-out `State` element-wise in fp32 ~1e-4 (`atol=1e-5`) across both backends |
 | **Quantization** (#168 — **done**, see below) | quantized `load` — `Checkpoint.load` decodes an optional `quant` block from the `.config.json` sidecar (`mode`, `group_size`, `targets: {module_path: bits}`) and applies `MLXNN.quantize` before loading. Absence of the block = an fp checkpoint, byte-identical to before | `src/eval/quantize.py`'s `mlx_affine_quantize`/`mlx_affine_dequantize` (the ACTUAL `mx.quantize`-compatible format — see below; `quantize_dequantize` is a DIFFERENT, older variant, #51's measurement contract only) + `scripts/quantize_checkpoint.py` driver, weight-only W8/W4/W2 | `src/conformance/quant_parity.py`: top-1 agreement + KL vs the fp model, bits-dependent thresholds. The fp32 gates stay on the fp model, unchanged |
 | **Speculative decoding** (#172) | `verify_block(tokens, state) -> (logits_list, state_list)` — implemented on **MLX only, both languages now** (`src/model/mlx_backend.py:897` / `swift/engine/Sources/GorgonEngine/GorgonModel.swift`'s `verifyBlock`, #264). It is **not** on `ModelInterface` and CUDA has no equivalent; promoting it to the seam is still the open work — #264 was a Swift-only port of the existing MLX-only shape, not a seam change | Drafter + accept rule are already portable: `src/serve/spec_decode.py` (`propose:27`, a prompt-lookup drafter needing no second model; `first_mismatch:53`). Driver: `scripts/spec_decode.py`, which calls `verify_block` at `:127`. **Greedy-only by construction** — `first_mismatch` compares against the verifier's *argmax*, stated in the module docstring | output **byte-identical to greedy decode** — what `tests/test_spec_decode.py:85` already asserts on MLX — plus accept-rate and speedup reported by the bench (#170). The Swift port is gated by `gorgon-parity` (row-0 logits vs `step_logits`, final state vs `prefill.safetensors`, an in-process rollback identity) — no new checked-in fixture |
 | **Continuous batching** (**deferred**, per #163) | `step_batch` | `step` already takes a `(B,)` token array against a `(B, …)` state (`init_state(batch_size)`, `src/model/mlx_backend.py:681`), so **uniform** batching works today. What is missing is per-sequence admission / eviction / ragged lengths layered on `SessionStore`'s LRU (`src/serve/sessions.py:65`) | batched decode == per-sequence decode for the same inputs, fp32 ~1e-4. Specify the gate now; the lever stays **deferred** until the single-stream Mac path works |
@@ -95,16 +95,22 @@ the state is the last `d_conv-1` positions of the post-`in_proj` stream, matchin
 RoPE'd K/V produced by the sequence forward; MoE layers contribute the stateless placeholder pair
 (`src/model/mlx_backend.py:692-694`).
 
-> **The constant-size state is what makes all four levers cheap.** No paged attention, no radix
-> cache, and turn-boundary snapshot/undo rides the same opaque blob — `RewindTree`
-> (`src/serve/rewind.py:42`) snapshots a **fixed-size** `State`, not a cache that grows with the
-> conversation. **Composition point and entry point (#305):** `SessionHistory`
-> (`src/serve/sessions.py`) joins `SessionStore` to `RewindTree` — `commit_turn` is
-> `tree.commit(store.get_state(...))`, `rewind_to` is `store.set_state(..., tree.rewind(...))` —
-> and `scripts/generate.py --interactive` is the stateful continuation REPL a person types
-> (`/rewind`, `/tree`, `/help`, sized by `--rewind-depth`). Turns after the first, and every turn
-> after a rewind, call `serve.generate.generate(..., prefill=False)`, because `SessionStore.prefill`
-> is fresh-session-only and a restored snapshot's position is unknowable above the seam.
+> **The constant-size recurrent state + KV-aware budgeting (#555):** `SessionStore`
+> (`src/serve/sessions.py`) tracks both fixed per-session recurrent + Engram state bytes
+> (`per_session_state_bytes` + `engram_state_bytes`) and dynamic per-token attention KV cache
+> bytes (`kv_cache_memory_bytes`), evicting LRU idle (unpinned) sessions under
+> `memory_budget_bytes` as hybrid attention caches grow; `GET /v1/model/info` exposes
+> `per_session_state_bytes`, `kv_cache_bytes_per_token`, `active_memory_bytes`,
+> `memory_budget_bytes`, and `token_quantum`. **Composition point and entry point (#305, #555):**
+> `SessionHistory` (`src/serve/sessions.py`) joins `SessionStore` to `RewindTree` — `commit_turn`
+> is `tree.commit(store.get_state(...))`, `rewind_to` is
+> `store.set_state(..., tree.rewind(...), position=...)` — and `scripts/generate.py --interactive`
+> is the stateful continuation REPL (`/rewind`, `/tree`, `/help`). Multi-turn and post-rewind
+> turns now dispatch through `SessionStore.prefill` -> `ModelInterface.prefill_with_state`
+> (falling back to `step` only on legacy fakes without `prefill_with_state`), while
+> `StatefulModelService.stream_session` (`src/serve/server.py`) implements Tier 1 token-quantum
+> SSE interleaving (`--token-quantum`, default `6`) on `_ModelAffinityExecutor` with
+> active-session pinning (`SessionStore.pin`/`unpin`) so in-flight streams are never evicted.
 
 ## Quantization (#168)
 

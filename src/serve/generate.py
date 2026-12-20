@@ -434,26 +434,17 @@ def generate(
 ) -> list[int]:
     """Generate up to `max_new_tokens` continuation ids for `session_id`.
 
-    Prefill: `store.prefill` consumes the whole prompt in ONE parallel scan and returns
-    the last position's logits, which seed the first sample (#165) — replacing the old
-    one-`step`-per-prompt-token loop. That makes `session_id` a **fresh** session's id:
-    prefill seeds attention RoPE from position 0, so it may not extend a session that has
-    already consumed tokens (every caller in the tree already does `store.create(sid)`
-    immediately before). Then loop: sample the next id, record/stream it, feed it back
-    through `store.step`, and stop on `eos_id`, on reaching `max_new_tokens`, or when
-    `stop_fn(generated)` is True. `prompt_ids` must be non-empty (the recurrence needs a
-    token to advance on). Returns only the generated ids (not the prompt).
+    Prefill: `store.prefill` consumes the whole prompt (or multi-token suffix on a live
+    or rewound session via `ModelInterface.prefill_with_state`, #555) in ONE parallel
+    scan and returns the last position's logits, which seed the first sample (#165).
+    Then loop: sample the next id, record/stream it, feed it back through `store.step`,
+    and stop on `eos_id`, on reaching `max_new_tokens`, or when `stop_fn(generated)` is
+    True. `prompt_ids` must be non-empty (the recurrence needs a token to advance on).
+    Returns only the generated ids (not the prompt).
 
     `prefill=False` seeds the loop by `step`-ing each prompt id instead. The two paths are
     equivalent by construction — same state, same final logits, gated by
-    `src/conformance/prefill_decode_parity.py` — so the default is byte-identical to the
-    single-scan path and no existing caller changes behavior. The option exists because a
-    **live** session cannot be prefilled: `SessionStore.prefill` is fresh-session-only
-    (`src/serve/sessions.py:111`), and a session restored from a rewind snapshot has an
-    unknowable token position above the seam (`set_state` marks it `None`), so prefill
-    refuses it rather than mis-seeding attention RoPE from position 0. The stateful
-    continuation REPL (`scripts/generate.py --interactive`) uses `prefill=False` for every
-    turn after the first and after every rewind.
+    `src/conformance/prefill_decode_parity.py`.
 
     `pass_context=True` calls `sampler(logits, previous_tokens=prompt + generated)` so a
     repetition-aware sampler can penalize already-emitted tokens; the default keeps the

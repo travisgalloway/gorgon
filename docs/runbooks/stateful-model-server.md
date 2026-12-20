@@ -98,11 +98,12 @@ If `/tmp/gorgon.sock` already exists from an earlier run, `create_server` unlink
 | `--port PORT` | `8080` | TCP bind port (`0` selects an ephemeral OS port; `0`–`65535`) |
 | `--unix-socket PATH` | `None` | POSIX Unix domain socket path instead of TCP (`AF_UNIX` hosts only) |
 | `--max-concurrent N` | `None` | Explicit live session cap (`N >= 1`); overrides `--memory-budget-mb` |
-| `--memory-budget-mb N` | `None` | Session state memory budget in MiB (`N >= 1`), divided by `per_session_state_bytes` |
+| `--memory-budget-mb N` | `None` | Session state memory budget in MiB (`N >= 1`), accounting for fixed recurrent/Engram state plus dynamic per-token attention KV cache bytes |
 | `--rewind-depth N` | `32` | Default per-session `RewindTree` LRU depth (`0` disables rewind) |
 | `--max-ctx N` | `config.seq_len` | Maximum context length advertised in `/v1/model/info` (`N >= 1`) |
 | `--tokenizer {qwen3,qwen25,olmo}` | `None` | Optional tokenizer for `prompt` encoding and SSE token `text` decoding |
 | `--byte-fallback` | `False` | Use `ByteTokenizer` (256-vocab) for `prompt` encoding and `text` decoding |
+| `--token-quantum N` | `6` | Tokens decoded per `_ModelAffinityExecutor` worker quantum when interleaving concurrent SSE streams (`N >= 1`) |
 | `--seed N` | `0` | Backend RNG seed applied before model initialization |
 
 ### Expected outcome
@@ -154,6 +155,10 @@ HTTP `200 OK` (`Content-Type: application/json; charset=utf-8`):
   "supports_rewind": true,
   "backend": "mlx",
   "per_session_state_bytes": 19456,
+  "kv_cache_bytes_per_token": 0,
+  "active_memory_bytes": 0,
+  "memory_budget_bytes": null,
+  "token_quantum": 6,
   "max_concurrent": 8,
   "active_sessions": 0,
   "lsp_masking": false
@@ -163,7 +168,11 @@ HTTP `200 OK` (`Content-Type: application/json; charset=utf-8`):
 Field notes:
 - `supports_rewind`: `true` when the server's `default_rewind_depth >= 1`; `false` when started with `--rewind-depth 0`.
 - `max_concurrent`: integer cap from `--max-concurrent` or `--memory-budget-mb`, or `null` if unbounded.
-- `per_session_state_bytes`: conservative fp32 upper bound for one session's recurrent state from `per_session_state_bytes(model.config)`.
+- `per_session_state_bytes`: conservative fp32 upper bound for one session's fixed recurrent + Engram state from `per_session_state_bytes(model.config)`.
+- `kv_cache_bytes_per_token`: conservative fp32 attention KV cache bytes added per consumed token across hybrid attention layers (`0` for pure-SSM models).
+- `active_memory_bytes`: live sum across all active sessions of fixed recurrent/Engram state plus dynamic attention KV cache bytes (`SessionStore.total_memory_bytes()`).
+- `memory_budget_bytes`: configured byte budget from `--memory-budget-mb` (`null` when unset).
+- `token_quantum`: configured Tier 1 decode quantum (`--token-quantum`, default `6`) for interleaving concurrent SSE streams.
 - `lsp_masking`: always `false` (LSP verification lives strictly in Python RLVR training, never in live serving).
 
 ### Common errors & recovery
@@ -218,7 +227,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/sessions/agent-1
     "evicted_session_ids": []
   }
   ```
-  When creating a new session exceeds `max_concurrent`, the least-recently-used session(s) are automatically evicted and listed in `evicted_session_ids` (e.g., `["s1"]`). Subsequent requests targeting an evicted ID return `404 session_not_found`.
+  When creating a new session or growing hybrid attention KV caches exceeds `max_concurrent` or `memory_budget_bytes`, the least-recently-used **idle** (unpinned) session(s) are automatically evicted and listed in `evicted_session_ids` (e.g., `["s1"]`). Active streaming sessions are pinned (`SessionStore.pin`/`unpin`) so they are never evicted mid-stream. Subsequent requests targeting an evicted ID return `404 session_not_found`.
 - `DELETE /v1/sessions/agent-1` returns HTTP `200 OK`:
   ```json
   {
@@ -238,7 +247,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/sessions/agent-1
 ## Workflow 4: Multi-Turn Streaming Delta Decode over SSE (`POST /v1/sessions/{id}/stream`)
 
 ### Goal / When to use
-Feed new prompt or tool-output tokens into a persistent session and stream generated tokens in real time over Server-Sent Events (`text/event-stream`). Turn 1 uses parallel `prefill`; subsequent turns (and post-rewind turns) extend the live recurrent state via per-token `step` without re-prefilling history.
+Feed new prompt or tool-output tokens into a persistent session and stream generated tokens in real time over Server-Sent Events (`text/event-stream`). Turn 1 uses parallel `prefill`; subsequent turns (and post-rewind turns) extend the live recurrent + KV state in one parallel scan via `prefill_with_state` without re-prefilling history (falling back to per-token `step` only on legacy models that do not implement `prefill_with_state`). Concurrent streams across distinct sessions share `_ModelAffinityExecutor` in bounded `--token-quantum` slices (default `6`) with active-session pinning so clients make interleaved progress without head-of-line blocking or mid-stream eviction.
 
 ### Prerequisites
 - An active session (e.g., `agent-1` from Workflow 3).
@@ -269,7 +278,7 @@ curl -sS -N -X POST http://127.0.0.1:8080/v1/sessions/agent-1/stream \
   -d '{"prompt":"hello","max_new_tokens":4,"temperature":0.0}'
 ```
 
-#### 2. Turn 2 on the same live session (delta `step`, no re-prefill)
+#### 2. Turn 2 on the same live session (stateful `prefill_with_state`, no history re-prefill)
 
 Send **only the new delta tokens** (e.g., the user's follow-up or tool output):
 
@@ -333,7 +342,7 @@ data: {"session_id":"agent-1","generated_tokens":4,"finish_reason":"length","pro
 ```
 
 - When no tokenizer is configured, `"text"` is `""` (empty string) and clients decode `"token_id"` locally (e.g., via `gorgon-tok`).
-- Turn 2 emits `"prefill_used": false`.
+- Turn 2+ and post-rewind turns also emit `"prefill_used": true` when `prefill_with_state` runs (`"prefill_used": false` only on legacy models falling back to per-token `step`).
 - `max_new_tokens: 0` emits zero `event: token` frames and one `event: done` frame with `"generated_tokens": 0` and `"finish_reason": "length"`.
 - If a generated token matches `eos_ids`, the EOS token is **not** emitted and `event: done` reports `"finish_reason": "eos"`.
 - If the client closes the socket mid-stream, generation halts cleanly after the current token (`finish_reason: "client_disconnect"` internally) and leaves the session consistent.

@@ -907,8 +907,12 @@ For programmatic clients and the cross-platform Rust harness (`gorgon-client`), 
 ```bash
 .venv/bin/python -m src.serve.server \
     --config config/toy.yaml --byte-fallback \
-    --host 127.0.0.1 --port 8080 --max-concurrent 8 --rewind-depth 32
+    --host 127.0.0.1 --port 8080 --max-concurrent 8 --rewind-depth 32 --token-quantum 6
 ```
+
+- **Multi-turn & post-rewind suffix prefill (`prefill_with_state`):** Fresh sessions call `ModelInterface.prefill`, while subsequent turns and post-rewind continuations call `ModelInterface.prefill_with_state` to ingest delta tokens in one parallel scan (falling back to token-by-token `step` only on legacy models without `prefill_with_state`).
+- **Tier 1 token-quantum SSE interleaving & active-session pinning:** Concurrent SSE streams share `_ModelAffinityExecutor` in bounded `--token-quantum` slices (default `6`, `--token-quantum N` with `N >= 1`), releasing the worker thread between quanta so clients interleave without head-of-line blocking. Active streaming sessions are pinned (`SessionStore.pin`/`unpin`) so LRU eviction never drops an in-flight stream.
+- **KV-aware memory budgeting (`GET /v1/model/info`):** Under `--memory-budget-mb`, `SessionStore` budgets both fixed per-session recurrent/Engram state and dynamic per-token attention KV cache bytes, evicting idle LRU sessions as KV caches grow. `GET /v1/model/info` reports `per_session_state_bytes`, `kv_cache_bytes_per_token`, `active_memory_bytes`, `memory_budget_bytes`, and `token_quantum`.
 
 For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1/model/info` discovery, `POST`/`DELETE /v1/sessions`, multi-turn SSE `stream`, `snapshot`/`rewind` branching, and structured JSON error recovery — see [`runbooks/stateful-model-server.md`](runbooks/stateful-model-server.md).
 

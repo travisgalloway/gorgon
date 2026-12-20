@@ -552,7 +552,7 @@ class SelectiveSSM(nn.Module):
         return delta, a, B, C
 
     def parallel(self, x: Array, seg_ids: Array = None, *,
-                 return_state: bool = False) -> Array | Tuple[Array, Array]:
+                 return_state: bool = False, initial_state: Optional[Array] = None) -> Array | Tuple[Array, Array]:
         """SSD chunked-matmul scan. x: (B, L, d_inner) -> (B, L, d_inner).
 
         Dispatches to `mamba_chunk_scan_combined` (#40) when the tensor is on CUDA and
@@ -568,11 +568,14 @@ class SelectiveSSM(nn.Module):
         `return_state` (keyword-only, prefill #165) additionally returns the end-of-sequence
         SSM state (B, H, P, N) — the fused kernel's `return_final_states`, or the
         `new_states[:, -1]` entry the fallback normally discards. Exact under padding:
-        padded steps have `delta = 0`, so they contribute no input and apply identity decay."""
+        padded steps have `delta = 0`, so they contribute no input and apply identity decay.
+
+        `initial_state` (optional `(B, H, P, N)` fp32, #555) seeds the scan from an
+        existing SSM state for stateful suffix prefill."""
         B_, L, d_inner = x.shape
-        if return_state and seg_ids is not None:
+        if (return_state or initial_state is not None) and seg_ids is not None:
             raise NotImplementedError(
-                "parallel(..., return_state=True) does not support seg_ids: "
+                "parallel(..., return_state=True / initial_state!=None) does not support seg_ids: "
                 "_chunk_seg_mask leaves row nc (the carry-out row) of decay_chunk "
                 "masked to all zeros — precisely because S_enter drops it — so the "
                 "carry-out would silently read as zeros. See ModelInterface.prefill.")
@@ -607,7 +610,14 @@ class SelectiveSSM(nn.Module):
                     dt_in = delta
                     B_in = Bm[:, :, None, :]
                     C_in = Cm[:, :, None, :]
-                if return_state:
+                if initial_state is not None:
+                    if "initial_states" in params:
+                        fla_kwargs["initial_states"] = _f32(initial_state)
+                    elif "initial_state" in params:
+                        fla_kwargs["initial_state"] = _f32(initial_state)
+                    else:
+                        fla_m2 = None
+                if fla_m2 is not None and return_state:
                     if "return_final_states" in params:
                         fla_kwargs["return_final_states"] = True
                     elif "output_final_state" in params:
@@ -632,28 +642,33 @@ class SelectiveSSM(nn.Module):
         # --- fused CUDA fast path (#40) -------------------------------------------
         fn = _fused_scan()
         if fn is not None and _is_cuda_tensor(x):
-            # mamba_chunk_scan_combined expects:
-            #   x    (B,L,H,P) fp32    — raw head-shaped input (kernel handles dt*x)
-            #   dt   (B,L,H)   fp32    — softplus(dt_proj(dt_pre)), already computed
-            #   A    (H,)      fp32    — negative scalar decay (-exp(A_log))
-            #   B    (B,L,G,N) fp32    — G=ngroups=1
-            #   C    (B,L,G,N) fp32
-            #   D    (H,)             — per-head skip (added inside kernel)
-            #   seq_idx (B,L) int32   — maps each position to its document id (#68)
-            X = _f32(x).reshape(B_, L, H, P)
-            si = (seg_ids.to(torch.int32) if seg_ids is not None else None)
-            if return_state:
-                # `return_final_states=True` makes the kernel return (out, final_states)
-                # with final_states (B,H,P,N) — the same carry-out the fallback reads off
-                # new_states[:, -1]. Kept off the no-state call so that shape is unchanged.
-                Y, final = fn(X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                              D=self.D, seq_idx=si, dt_softplus=False,
-                              return_final_states=True)
-                final = _f32(final).reshape(B_, H, P, N)
-                return _cast(Y.reshape(B_, L, d_inner), cd), final
-            Y = fn(X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                   D=self.D, seq_idx=si, dt_softplus=False)    # (B,L,H,P) fp32
-            return _cast(Y.reshape(B_, L, d_inner), cd)
+            fn_params = _fn_params(fn)
+            if initial_state is None or "initial_states" in fn_params:
+                # mamba_chunk_scan_combined expects:
+                #   x    (B,L,H,P) fp32    — raw head-shaped input (kernel handles dt*x)
+                #   dt   (B,L,H)   fp32    — softplus(dt_proj(dt_pre)), already computed
+                #   A    (H,)      fp32    — negative scalar decay (-exp(A_log))
+                #   B    (B,L,G,N) fp32    — G=ngroups=1
+                #   C    (B,L,G,N) fp32
+                #   D    (H,)             — per-head skip (added inside kernel)
+                #   seq_idx (B,L) int32   — maps each position to its document id (#68)
+                X = _f32(x).reshape(B_, L, H, P)
+                si = (seg_ids.to(torch.int32) if seg_ids is not None else None)
+                extra_kw: Dict[str, Any] = {}
+                if initial_state is not None:
+                    extra_kw["initial_states"] = _f32(initial_state)
+                if return_state:
+                    # `return_final_states=True` makes the kernel return (out, final_states)
+                    # with final_states (B,H,P,N) — the same carry-out the fallback reads off
+                    # new_states[:, -1]. Kept off the no-state call so that shape is unchanged.
+                    Y, final = fn(X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
+                                  D=self.D, seq_idx=si, dt_softplus=False,
+                                  return_final_states=True, **extra_kw)
+                    final = _f32(final).reshape(B_, H, P, N)
+                    return _cast(Y.reshape(B_, L, d_inner), cd), final
+                Y = fn(X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
+                       D=self.D, seq_idx=si, dt_softplus=False, **extra_kw)    # (B,L,H,P) fp32
+                return _cast(Y.reshape(B_, L, d_inner), cd)
 
         # --- pure-PyTorch fallback ------------------------------------------------
         X = _f32(x).reshape(B_, L, H, P)             # whole scan runs in fp32
@@ -691,8 +706,12 @@ class SelectiveSSM(nn.Module):
         states = torch.einsum("bhcj,bcjhp,bcjn->bchpn", decay_end, Xc, Bc)
         # 3) inter-chunk recurrence over the nc chunk-states, as a matmul against an
         # (nc+1, nc+1) decay matrix (Dao & Gu SSD form): O(nc^2) but nc is small.
-        states = torch.cat(
-            [states.new_zeros((B_, 1, H, P, N)), states], dim=1)
+        init_s = (
+            _f32(initial_state)[:, None]
+            if initial_state is not None
+            else states.new_zeros((B_, 1, H, P, N))
+        )
+        states = torch.cat([init_s, states], dim=1)
         chunk_tot = F.pad(Acum[..., -1], (1, 0))             # (B,H,nc+1)
         decay_chunk = torch.exp(_segsum(chunk_tot))          # (B,H,nc+1,nc+1)
         if seg_ids is not None:                              # #68/#482: cross-doc reset
@@ -845,19 +864,38 @@ class MambaBlock(nn.Module):
     def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
         return self.forward(x, seg_ids, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
-        """`forward_seq` plus the (conv_state, ssm_state) pair `step` would have left (#165)
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
+        """`forward_seq` plus the (conv_state, ssm_state) pair `step` would have left (#165, #555)
         — torch port of `mlx_backend.MambaBlock.forward_prefill`."""
         L = x.shape[1]
         cd = _DTYPES[self.config.precision]
         xn = self.norm(x)
         x_main, z = torch.chunk(_linear(self.in_proj, xn, cd), 2, dim=-1)   # (B,L,di) each
-        xc = _silu(self._conv_seq(x_main, cd)[:, :L])
-        y, ssm_state = self.ssm.parallel(xc, seg_ids, return_state=True)
+        if state is not None:
+            conv_state, ssm_state = state
+            k = self.config.d_conv
+            if k > 1:
+                x_ext = torch.cat([conv_state.to(cd), x_main.to(cd)], dim=1)
+                c = self.conv
+                xc_raw = F.conv1d(
+                    x_ext.transpose(1, 2), c.weight.to(cd), c.bias.to(cd),
+                    c.stride, 0, c.dilation, c.groups
+                ).transpose(1, 2)
+                new_conv = _f32(x_ext[:, -(k - 1):])
+            else:
+                xc_raw = self._conv_seq(x_main, cd)[:, :L]
+                new_conv = _conv_window(x_main, k)
+            xc = _silu(xc_raw)
+            y, new_ssm = self.ssm.parallel(xc, seg_ids, return_state=True, initial_state=ssm_state)
+        else:
+            xc = _silu(self._conv_seq(x_main, cd)[:, :L])
+            y, new_ssm = self.ssm.parallel(xc, seg_ids, return_state=True)
+            new_conv = _conv_window(x_main, self.config.d_conv)
         y = y * _silu(z)
         delta = _linear(self.out_proj, y, cd)
         out = delta if return_delta else (x + delta)
-        return out, (_conv_window(x_main, self.config.d_conv), ssm_state)
+        return out, (new_conv, new_ssm)
 
     def mixing_matrix(self, x: Array) -> Array:
         """This block's head-split SSM mixing matrix (B, H, L, L), for distillation
@@ -1085,13 +1123,16 @@ class GDN2Block(nn.Module):
         seg: Array = None,
         *,
         return_state: bool = False,
+        initial_state: Optional[Array] = None,
     ) -> Tuple[Array, Array]:
         """Chunkwise WY parallel GDN-2 scan in fp32 (with lazy FLA CUDA fast path #531)."""
         fla_fn = _fla_chunk_gdn() if _is_cuda_tensor(q) else None
         if fla_fn is not None and b.numel() > 0 and bool((b >= 1e-2).all().item()):
             params = _fn_params(fla_fn)
             use_varlen = seg is not None
-            if not use_varlen or "cu_seqlens" in params:
+            if (not use_varlen or "cu_seqlens" in params) and (
+                initial_state is None or "initial_state" in params
+            ):
                 B_, L, H, D = q.shape
                 g_log = torch.log(alpha.clamp(1e-6, 1.0))
                 v_scaled = (w / b)[..., None] * v_bar
@@ -1101,6 +1142,8 @@ class GDN2Block(nn.Module):
                     "scale": 1.0,
                     "output_final_state": return_state,
                 }
+                if initial_state is not None:
+                    fla_kwargs["initial_state"] = _f32(initial_state)
                 if "head_first" in params:
                     fla_kwargs["head_first"] = False
                 if use_varlen:
@@ -1181,7 +1224,11 @@ class GDN2Block(nn.Module):
             q_scaled = q_c * exp_Gamma[..., :, None]
             chunk_decay = torch.exp(Gamma[..., -1])
 
-            S = torch.zeros((B_, H, D, D), dtype=torch.float32, device=dev)
+            S = (
+                _f32(initial_state).clone()
+                if initial_state is not None
+                else torch.zeros((B_, H, D, D), dtype=torch.float32, device=dev)
+            )
             ys = []
             for c_idx in range(n_chunks):
                 U = Uv_all[:, :, c_idx] - torch.matmul(Wk_all[:, :, c_idx], S)
@@ -1242,8 +1289,9 @@ class GDN2Block(nn.Module):
         y_out = y_out.permute(0, 2, 3, 1, 4).reshape(B_, L_pad, H, D)[:, :L]
         return y_out, S
 
-    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False, return_delta: bool = False):
-        if return_state and seg_ids is not None:
+    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False,
+                 state: Optional[State] = None, return_delta: bool = False):
+        if (return_state or state is not None) and seg_ids is not None:
             raise NotImplementedError("GDN2Block.forward_prefill does not support seg_ids")
         B_, L, _ = x.shape
         H, D = self.n_heads, self.head_dim
@@ -1260,10 +1308,28 @@ class GDN2Block(nn.Module):
             torch.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
         )
 
-        if seg_ids is None:
-            qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+        if state is not None:
+            conv_state_in, S_in, prev_v_in, pos_offset_in = state
+            if self.conv_width > 1:
+                qkv_ext = torch.cat([conv_state_in.to(cd), qkv_pre.to(cd)], dim=1)
+                c = self.conv
+                qkv_conv = F.conv1d(
+                    qkv_ext.transpose(1, 2), c.weight.to(cd), c.bias.to(cd),
+                    c.stride, 0, c.dilation, c.groups
+                ).transpose(1, 2)
+                new_conv_state = _f32(qkv_ext[:, -(self.conv_width - 1):])
+            else:
+                qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+                new_conv_state = _conv_window(qkv_pre, self.conv_width)
         else:
-            qkv_conv = self._conv_seq_seg(qkv_pre, cd, seg_ids)
+            S_in = None
+            prev_v_in = None
+            pos_offset_in = None
+            if seg_ids is None:
+                qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+            else:
+                qkv_conv = self._conv_seq_seg(qkv_pre, cd, seg_ids)
+            new_conv_state = _conv_window(qkv_pre, self.conv_width) if return_state else None
         qkv = _f32(_silu(qkv_conv))
         q, k, v = torch.chunk(qkv, 3, dim=-1)
         q = q.reshape(B_, L, H, D)
@@ -1275,7 +1341,9 @@ class GDN2Block(nn.Module):
 
         if self.use_rope:
             idx = torch.arange(L, dtype=torch.int32, device=dev)[None, :].expand(B_, L)
-            if seg_ids is None:
+            if pos_offset_in is not None:
+                pos = pos_offset_in.to(torch.int32)[:, None] + idx
+            elif seg_ids is None:
                 pos = idx
             else:
                 is_start = torch.cat(
@@ -1293,19 +1361,22 @@ class GDN2Block(nn.Module):
             k = k * cos + _rotate_half(k) * sin
 
         if self.use_trapezoidal:
-            v_prev = F.pad(v[:, :-1], (0, 0, 0, 0, 1, 0))
-            if seg_ids is not None:
-                same_prev = torch.cat(
-                    [torch.zeros((B_, 1), dtype=torch.bool, device=dev), seg_ids[:, 1:] == seg_ids[:, :-1]],
-                    dim=1,
-                )
-                v_prev = v_prev * same_prev[:, :, None, None].to(torch.float32)
+            if prev_v_in is not None:
+                v_prev = torch.cat([_f32(prev_v_in)[:, None], v[:, :-1]], dim=1)
+            else:
+                v_prev = F.pad(v[:, :-1], (0, 0, 0, 0, 1, 0))
+                if seg_ids is not None:
+                    same_prev = torch.cat(
+                        [torch.zeros((B_, 1), dtype=torch.bool, device=dev), seg_ids[:, 1:] == seg_ids[:, :-1]],
+                        dim=1,
+                    )
+                    v_prev = v_prev * same_prev[:, :, None, None].to(torch.float32)
             v_bar = (1.0 - gamma[..., None]) * v + gamma[..., None] * v_prev
         else:
             v_bar = v
 
         y, S_last = self._chunkwise_scan(
-            q, k, v_bar, alpha, b, w, seg=seg_ids, return_state=return_state
+            q, k, v_bar, alpha, b, w, seg=seg_ids, return_state=return_state, initial_state=S_in
         )
         y = self.out_norm(y).reshape(B_, L, self.d_gdn)
         y = _cast(y, cd) * _silu(g_gate)
@@ -1313,12 +1384,15 @@ class GDN2Block(nn.Module):
         out = delta if return_delta else (x + delta)
         if not return_state:
             return out
-        conv_state = _conv_window(qkv_pre, self.conv_width)
         prev_v_state = (
             v[:, -1] if self.use_trapezoidal else torch.zeros((B_, 0), dtype=torch.float32, device=dev)
         )
-        pos_state = torch.full((B_,), L, dtype=torch.int32, device=dev)
-        return out, (conv_state, S_last, prev_v_state, pos_state)
+        pos_state = (
+            pos_offset_in.to(torch.int32) + L
+            if pos_offset_in is not None
+            else torch.full((B_,), L, dtype=torch.int32, device=dev)
+        )
+        return out, (new_conv_state, S_last, prev_v_state, pos_state)
 
     def forward(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         return self._run_seq(x, seg_ids, return_state=False, return_delta=return_delta)
@@ -1328,8 +1402,9 @@ class GDN2Block(nn.Module):
     def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
         return self._run_seq(x, seg_ids, return_state=False, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
-        return self._run_seq(x, seg_ids, return_state=True, return_delta=return_delta)
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
+        return self._run_seq(x, seg_ids, return_state=True, state=state, return_delta=return_delta)
 
     def step(self, x: Array, state: State, *, reset_mask: Array = None, return_delta: bool = False) -> Tuple[Array, State]:
         conv_state, S_state, prev_v, pos_offset = state
@@ -1616,25 +1691,27 @@ class AttentionBlock(nn.Module):
         delta = _linear(self.o_proj, _cast(out, cd), cd)
         return delta if return_delta else (x + delta)
 
-    def _forward_prefill_mla(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+    def _forward_prefill_mla(self, x: Array, seg_ids: Array = None, *,
+                             state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
         cd = _DTYPES[self.config.precision]
         B, L, _ = x.shape
+        t0 = 0
+        c_kv_prev = k_r_prev = None
+        if state is not None:
+            c_kv_prev, k_r_prev = state
+            t0 = int(c_kv_prev.shape[2])
         xn = self.norm(x)
         qc = _linear(self.q_proj, xn, cd)
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).permute(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr, base=self.rope_base)
+        cos, sin = _rope_cos_sin(torch.arange(t0, t0 + L, device=x.device), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
         if self.kv_cache_bits == 8:
             c_kv = _cast(_quantize_kv8(c_kv), cd)
         c_kv_f32 = _f32(c_kv).reshape(B, 1, L, self.dc)
-        kc = _linear(self.w_uk, c_kv, cd)
-        kc = _f32(kc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
-        v = _linear(self.w_uv, c_kv, cd)
-        v = _f32(v).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
 
         kr = _linear(self.w_kr, xn, cd)
         kr = _f32(kr).reshape(B, 1, L, self.dr)
@@ -1642,15 +1719,36 @@ class AttentionBlock(nn.Module):
         if self.kv_cache_bits == 8:
             kr = _quantize_kv8(kr)
 
+        if c_kv_prev is not None:
+            c_kv_cache = torch.cat([c_kv_prev, c_kv_f32], dim=2)
+            k_r_cache = torch.cat([k_r_prev, kr], dim=2)
+        else:
+            c_kv_cache = c_kv_f32
+            k_r_cache = kr
+
+        total_len = t0 + L
+        c_kv_flat = c_kv_cache.reshape(B, total_len, self.dc)
+        kc = _linear(self.w_uk, c_kv_flat, cd)
+        kc = _f32(kc).reshape(B, total_len, self.H, self.Dh).permute(0, 2, 1, 3)
+        v = _linear(self.w_uv, c_kv_flat, cd)
+        v = _f32(v).reshape(B, total_len, self.H, self.Dh).permute(0, 2, 1, 3)
+
         q_full = torch.cat([qc, qr], dim=-1).to(cd)
-        k_full = torch.cat([kc, kr.expand(-1, self.H, -1, -1)], dim=-1).to(cd)
+        k_full = torch.cat([kc, k_r_cache.expand(-1, self.H, -1, -1)], dim=-1).to(cd)
         scale = 1.0 / math.sqrt(self.Dh + self.dr)
-        out = F.scaled_dot_product_attention(
-            q_full, k_full, v.to(cd), is_causal=True, scale=scale)
+        if t0 == 0:
+            out = F.scaled_dot_product_attention(
+                q_full, k_full, v.to(cd), is_causal=True, scale=scale)
+        else:
+            qi = torch.arange(L, device=x.device)[:, None]
+            kj = torch.arange(total_len, device=x.device)[None, :]
+            allow = kj <= (t0 + qi)
+            out = F.scaled_dot_product_attention(
+                q_full, k_full, v.to(cd), attn_mask=allow[None, None], scale=scale)
         out = out.permute(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
-        return (delta if return_delta else (x + delta)), (c_kv_f32, kr)
+        return (delta if return_delta else (x + delta)), (c_kv_cache, k_r_cache)
 
     def _step_mla(self, x: Array, state: State, *, return_delta: bool = False) -> Tuple[Array, State]:
         cd = _DTYPES[self.config.precision]
@@ -1739,28 +1837,47 @@ class AttentionBlock(nn.Module):
     def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
         return self.forward(x, seg_ids, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
-        """`forward_seq` plus the (k_cache, v_cache) pair `step` would have built (#165).
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
+        """`forward_seq` plus the (k_cache, v_cache) pair `step` would have built (#165, #555).
 
         `k` is captured POST-QK-Norm and POST-RoPE but BEFORE head repetition and the
         `to(cd)` SDPA cast, and `v` likewise, so both stay fp32 (B, H_kv, L, Dh) — the
-        exact shape and dtype `step` keeps its caches in. RoPE positions run from 0, so
-        this is valid only from a fresh cache; see `ModelInterface.prefill`."""
+        exact shape and dtype `step` keeps its caches in. When `state` is provided, RoPE
+        positions start at `t0 = k_cache.shape[2]` and new K/V are concatenated onto the
+        prior cache with an explicit `(L, t0 + L)` causal offset mask."""
         if self.use_mla:
-            return self._forward_prefill_mla(x, seg_ids, return_delta=return_delta)
+            return self._forward_prefill_mla(x, seg_ids, state=state, return_delta=return_delta)
         cd = _DTYPES[self.config.precision]
         L = x.shape[1]
+        t0 = 0
+        k_prev = v_prev = None
+        if state is not None:
+            k_prev, v_prev = state
+            t0 = int(k_prev.shape[2])
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh, base=self.rope_base)
+        cos, sin = _rope_cos_sin(torch.arange(t0, t0 + L, device=x.device), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
-        k_cache, v_cache = k, v                              # fp32 caches, pre-repeat & pre-cast
-        k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
-        v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
-        out = F.scaled_dot_product_attention(
-            q.to(cd), k_attn.to(cd), v_attn.to(cd), is_causal=True, scale=1.0 / math.sqrt(self.Dh))
+        if k_prev is not None:
+            k_cache = torch.cat([k_prev, k], dim=2)
+            v_cache = torch.cat([v_prev, v], dim=2)
+        else:
+            k_cache, v_cache = k, v                          # fp32 caches, pre-repeat & pre-cast
+        k_attn = k_cache.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cache
+        v_attn = v_cache.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cache
+        if t0 == 0:
+            out = F.scaled_dot_product_attention(
+                q.to(cd), k_attn.to(cd), v_attn.to(cd), is_causal=True, scale=1.0 / math.sqrt(self.Dh))
+        else:
+            qi = torch.arange(L, device=x.device)[:, None]
+            kj = torch.arange(t0 + L, device=x.device)[None, :]
+            allow = kj <= (t0 + qi)
+            out = F.scaled_dot_product_attention(
+                q.to(cd), k_attn.to(cd), v_attn.to(cd), attn_mask=allow[None, None],
+                scale=1.0 / math.sqrt(self.Dh))
         out = out.permute(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
@@ -2368,7 +2485,8 @@ class MoEBlock(nn.Module):
 
     forward_seq = forward
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
         # Stateless: emit the SAME placeholder pair `init_state` builds for a MoE layer.
         B_ = x.shape[0]
         z = x.new_zeros((B_, 0))
@@ -2428,12 +2546,13 @@ class PairedBlock(nn.Module):
 
     forward_seq = forward
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
         if return_delta:
-            d_mix, mixer_state = self.mixer.forward_prefill(x, seg_ids, return_delta=True)
+            d_mix, mixer_state = self.mixer.forward_prefill(x, seg_ids, state=state, return_delta=True)
             d_moe, _ = self.moe.forward_prefill(x + d_mix, seg_ids, return_delta=True)
             return d_mix + d_moe, mixer_state
-        h, mixer_state = self.mixer.forward_prefill(x, seg_ids)
+        h, mixer_state = self.mixer.forward_prefill(x, seg_ids, state=state)
         h, _ = self.moe.forward_prefill(h, seg_ids)
         return h, mixer_state
 
@@ -2893,7 +3012,8 @@ class EngramBlock(nn.Module):
     def forward_delta(self, h: Array, indices: Array, seg_ids: Array = None) -> Array:
         return self.forward(h, indices, seg_ids, return_delta=True)
 
-    def forward_prefill(self, h: Array, indices: Array, *, return_delta: bool = False) -> Tuple[Array, Array]:
+    def forward_prefill(self, h: Array, indices: Array, *,
+                        conv_state: Optional[Array] = None, return_delta: bool = False) -> Tuple[Array, Array]:
         cd = _DTYPES[self.config.precision]
         e = self._gather(indices, cd)
         u = self._gate_and_mul(h, e, cd)
@@ -2901,9 +3021,19 @@ class EngramBlock(nn.Module):
             return (u if return_delta else (h + u)), torch.zeros((h.shape[0], 0), dtype=torch.float32, device=h.device)
         L = h.shape[1]
         un = self.norm_u(u)
-        uc = self._conv_seq(un, cd)[:, :L]
+        if conv_state is not None and self.conv_width > 1:
+            un_ext = torch.cat([conv_state.to(cd), un.to(cd)], dim=1)
+            c = self.conv
+            uc = F.conv1d(
+                un_ext.transpose(1, 2), c.weight.to(cd), c.bias.to(cd),
+                c.stride, 0, c.dilation, c.groups
+            ).transpose(1, 2)
+            new_conv = _f32(un_ext[:, -(self.conv_width - 1):])
+        else:
+            uc = self._conv_seq(un, cd)[:, :L]
+            new_conv = _conv_window(un, self.conv_width)
         delta = u + _silu(uc)
-        return (delta if return_delta else (h + delta)), _conv_window(un, self.conv_width)
+        return (delta if return_delta else (h + delta)), new_conv
 
     def step(
         self,
@@ -3163,23 +3293,31 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return _checkpoint(layer, h, seg_ids, True, use_reentrant=False)
         return layer(h, seg_ids, True)
 
-    def _engram_indices_seq(self, ids: Array, seg: Array = None) -> Array:
+    def _engram_indices_seq(self, ids: Array, seg: Array = None, *, history: Optional[Array] = None) -> Array:
         """Compute boundary-safe uint64 multi-head hash indices `(n_tables, B, L)` in int64."""
         B_, L = ids.shape
         toks = ids.to(torch.int64)
         max_order = self.config.engram_max_order
-        lags = [toks]
-        zero = torch.zeros((), dtype=torch.int64, device=ids.device)
-        for m in range(1, max_order):
-            if m >= L:
-                lags.append(torch.zeros((B_, L), dtype=torch.int64, device=ids.device))
-            else:
-                shifted = F.pad(toks[:, :L - m], (m, 0))
-                if seg is not None:
-                    same = seg[:, m:] == seg[:, :-m]
-                    valid = F.pad(same, (m, 0))
-                    shifted = torch.where(valid, shifted, zero)
-                lags.append(shifted)
+        if history is not None:
+            hist = history.to(torch.int64)
+            full_toks = torch.cat([hist, toks], dim=1)                   # (B, M - 1 + L)
+            lags = [
+                full_toks[:, (max_order - 1 - m):(max_order - 1 - m + L)]
+                for m in range(max_order)
+            ]
+        else:
+            lags = [toks]
+            zero = torch.zeros((), dtype=torch.int64, device=ids.device)
+            for m in range(1, max_order):
+                if m >= L:
+                    lags.append(torch.zeros((B_, L), dtype=torch.int64, device=ids.device))
+                else:
+                    shifted = F.pad(toks[:, :L - m], (m, 0))
+                    if seg is not None:
+                        same = seg[:, m:] == seg[:, :-m]
+                        valid = F.pad(same, (m, 0))
+                        shifted = torch.where(valid, shifted, zero)
+                    lags.append(shifted)
         lags_t = torch.stack(lags, dim=0)                                # (M, B, L)
         prod = lags_t[None, :, :, :] * self._engram_mult[:, :, None, None]  # (K, M, B, L)
         order_hashes = []
@@ -3523,59 +3661,114 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 "to zeros under the packing-aware scan, the conv window can straddle a "
                 "document boundary, and AttentionBlock.step has no per-document masking. "
                 "Use forward(token_batch, seg_ids) for packed training sequences.")
+        return self._prefill_impl(token_batch, state=None, last_only=last_only)
+
+    def prefill_with_state(
+        self,
+        token_batch: Array,
+        state: State,
+        *,
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
+        """Consume a multi-token suffix in one parallel scan starting from `state` (#555)."""
+        return self._prefill_impl(token_batch, state=state, last_only=last_only)
+
+    def _prefill_impl(
+        self,
+        token_batch: Array,
+        *,
+        state: Optional[State],
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
         ids = torch.as_tensor(np.asarray(token_batch), dtype=torch.long, device=self._device)
+        if ids.shape[1] < 1:
+            raise ValueError("prefill requires seq_len >= 1 (got 0)")
         h = _cast(self.embedding(ids), self._cd)
         if self._use_block_attn_res:
-            return self._prefill_attn_res(ids, h, last_only=last_only)
-        state = []
+            return self._prefill_attn_res(ids, h, state=state, last_only=last_only)
+        new_state = []
         if not self._use_engram:
             # Raw layers, NOT _forward_compute: that is the torch.compile region and returns
             # logits only; compiling a state-returning traversal is deliberate follow-up work.
             # Grad checkpointing is skipped too — prefill is inference.
-            for layer in self.layers:
+            layer_states = state if state is not None else [None] * len(self.layers)
+            for layer, st_in in zip(self.layers, layer_states):
                 self._fsdp_unshard(layer)     # see _fsdp_unshard's docstring (#271)
-                h, st = layer.forward_prefill(h)
-                state.append(st)
+                h, st = layer.forward_prefill(h, state=st_in)
+                new_state.append(st)
             h = self.norm_f(h)
             if last_only:
                 h = h[:, -1]                                 # (B, d_model) -> logits (B, V)
-            return self._head(h), state
+            return self._head(h), new_state
 
-        engram_indices = self._engram_indices_seq(ids, None)
+        if state is not None:
+            layer_states, engram_hist_in, engram_convs_in = state
+        else:
+            layer_states = [None] * len(self.layers)
+            engram_hist_in = None
+            engram_convs_in = None
+        engram_indices = self._engram_indices_seq(ids, None, history=engram_hist_in)
         engram_conv_states = []
-        for i, layer in enumerate(self.layers):
+        for i, (layer, st_in) in enumerate(zip(self.layers, layer_states)):
             e_idx = self._engram_layer_map.get(i)
             if e_idx is not None:
                 eblk = self.engram_blocks[e_idx]
                 self._fsdp_unshard(eblk)
-                h, est = eblk.forward_prefill(h, engram_indices)
+                est_in = engram_convs_in[e_idx] if engram_convs_in is not None else None
+                h, est = eblk.forward_prefill(h, engram_indices, conv_state=est_in)
                 engram_conv_states.append(est)
             self._fsdp_unshard(layer)
-            h, st = layer.forward_prefill(h)
-            state.append(st)
+            h, st = layer.forward_prefill(h, state=st_in)
+            new_state.append(st)
         B_, L = ids.shape
         hist_len = self.config.engram_max_order - 1
-        if L >= hist_len:
+        if engram_hist_in is not None:
+            if hist_len > 0:
+                engram_hist = torch.cat(
+                    [engram_hist_in.to(torch.int64), ids.to(torch.int64)], dim=1
+                )[:, -hist_len:]
+            else:
+                engram_hist = ids.new_zeros((B_, 0), dtype=torch.int64)
+        elif L >= hist_len:
             engram_hist = ids[:, -hist_len:].to(torch.int64)
         else:
             engram_hist = F.pad(ids.to(torch.int64), (hist_len - L, 0))
         h = self.norm_f(h)
         if last_only:
             h = h[:, -1]
-        return self._head(h), (state, engram_hist, engram_conv_states)
+        return self._head(h), (new_state, engram_hist, engram_conv_states)
 
-    def _prefill_attn_res(self, ids: Array, h0: Array, *, last_only: bool = False) -> Tuple[Array, State]:
+    def _prefill_attn_res(
+        self,
+        ids: Array,
+        h0: Array,
+        *,
+        state: Optional[State] = None,
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
         self._fsdp_unshard(self.attn_res)
         bank: List[Array] = [h0]
         partial: Optional[Array] = None
         block_size = self.config.attn_res_block_size
         n_layers = len(self.layers)
-        state = []
-        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
+        new_state = []
+        if self._use_engram:
+            if state is not None:
+                layer_states, engram_hist_in, engram_convs_in = state
+            else:
+                layer_states = [None] * n_layers
+                engram_hist_in = None
+                engram_convs_in = None
+            engram_indices = self._engram_indices_seq(ids, None, history=engram_hist_in)
+        else:
+            layer_states = state if state is not None else [None] * n_layers
+            engram_hist_in = None
+            engram_convs_in = None
+            engram_indices = None
         engram_conv_states = []
 
         if self.config.attn_res_granularity == "sublayer":
-            for i, layer in enumerate(self.layers):
+            for i, (layer, st_in) in enumerate(zip(self.layers, layer_states)):
                 h_mix = self.attn_res.read(2 * i, bank, partial, self._cd)
                 e_delta = None
                 if engram_indices is not None:
@@ -3583,12 +3776,15 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     if e_idx is not None:
                         eblk = self.engram_blocks[e_idx]
                         self._fsdp_unshard(eblk)
-                        e_delta, est = eblk.forward_prefill(h_mix, engram_indices, return_delta=True)
+                        est_in = engram_convs_in[e_idx] if engram_convs_in is not None else None
+                        e_delta, est = eblk.forward_prefill(
+                            h_mix, engram_indices, conv_state=est_in, return_delta=True
+                        )
                         engram_conv_states.append(est)
                         h_mix = h_mix + e_delta
                 self._fsdp_unshard(layer)
-                d_mix, st = layer.mixer.forward_prefill(h_mix, return_delta=True)
-                state.append(st)
+                d_mix, st = layer.mixer.forward_prefill(h_mix, state=st_in, return_delta=True)
+                new_state.append(st)
                 if e_delta is not None:
                     d_mix = e_delta + d_mix
                 partial = d_mix if partial is None else (partial + d_mix)
@@ -3602,7 +3798,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     partial = None
             h_out = self.attn_res.read(2 * n_layers, bank, partial, self._cd)
         else:
-            for i, layer in enumerate(self.layers):
+            for i, (layer, st_in) in enumerate(zip(self.layers, layer_states)):
                 h_in = self.attn_res.read(i, bank, partial, self._cd)
                 e_delta = None
                 if engram_indices is not None:
@@ -3610,12 +3806,15 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     if e_idx is not None:
                         eblk = self.engram_blocks[e_idx]
                         self._fsdp_unshard(eblk)
-                        e_delta, est = eblk.forward_prefill(h_in, engram_indices, return_delta=True)
+                        est_in = engram_convs_in[e_idx] if engram_convs_in is not None else None
+                        e_delta, est = eblk.forward_prefill(
+                            h_in, engram_indices, conv_state=est_in, return_delta=True
+                        )
                         engram_conv_states.append(est)
                         h_in = h_in + e_delta
                 self._fsdp_unshard(layer)
-                delta, st = layer.forward_prefill(h_in, return_delta=True)
-                state.append(st)
+                delta, st = layer.forward_prefill(h_in, state=st_in, return_delta=True)
+                new_state.append(st)
                 if e_delta is not None:
                     delta = e_delta + delta
                 partial = delta if partial is None else (partial + delta)
@@ -3628,14 +3827,21 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if last_only:
             h_out = h_out[:, -1]
         if not self._use_engram:
-            return self._head(h_out), state
-        L = ids.shape[1]
+            return self._head(h_out), new_state
+        B_, L = ids.shape
         hist_len = self.config.engram_max_order - 1
-        if L >= hist_len:
+        if engram_hist_in is not None:
+            if hist_len > 0:
+                engram_hist = torch.cat(
+                    [engram_hist_in.to(torch.int64), ids.to(torch.int64)], dim=1
+                )[:, -hist_len:]
+            else:
+                engram_hist = ids.new_zeros((B_, 0), dtype=torch.int64)
+        elif L >= hist_len:
             engram_hist = ids[:, -hist_len:].to(torch.int64)
         else:
             engram_hist = F.pad(ids.to(torch.int64), (hist_len - L, 0))
-        return self._head(h_out), (state, engram_hist, engram_conv_states)
+        return self._head(h_out), (new_state, engram_hist, engram_conv_states)
 
     def _step_attn_res(
         self, ids: Array, h0: Array, state: State, *, return_hidden: bool = False, reset_mask: Array = None

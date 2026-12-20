@@ -334,6 +334,7 @@ def fused_chunked_ssd_scan(
     seg_mask: Optional[Array] = None,
     return_state: bool = False,
     segsum_fn = None,
+    initial_state: Optional[Array] = None,
 ) -> Array | Tuple[Array, Array]:
     """Execute the fused chunked SSD scan replacing the generic einsum chain.
 
@@ -365,7 +366,12 @@ def fused_chunked_ssd_scan(
     )[0]
 
     # 2. Inter-chunk recurrence over the nc chunk-states
-    states_cat = mx.concatenate([mx.zeros((B, 1, H, P, N), dtype=states_out.dtype), states_out], axis=1)
+    init_s = (
+        initial_state.astype(states_out.dtype)[:, None]
+        if initial_state is not None
+        else mx.zeros((B, 1, H, P, N), dtype=states_out.dtype)
+    )
+    states_cat = mx.concatenate([init_s, states_out], axis=1)
     chunk_tot = mx.pad(Acum[..., -1], [(0, 0), (0, 0), (1, 0)])
     decay_chunk = mx.exp(segsum_fn(chunk_tot))
     if seg_mask is not None:
