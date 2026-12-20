@@ -7,8 +7,9 @@ use std::pin::Pin;
 
 use futures_util::StreamExt;
 use gorgon_client::{
-    ChatMessage, CreateSessionRequest, IncrementalToolCallParser, OpenAiCompatClient, RewindTarget,
-    RewindTree, StatefulModelClient, StreamEvent, StreamRequest, ToolCall, ToolStreamEvent,
+    ChatMessage, ClientTimeouts, CreateSessionRequest, IncrementalToolCallParser,
+    OpenAiCompatClient, RewindTarget, RewindTree, StatefulModelClient, StreamEvent, StreamRequest,
+    ToolCall, ToolStreamEvent,
 };
 
 use crate::compaction::estimate_text_tokens;
@@ -129,10 +130,19 @@ pub struct StatefulBackend {
 }
 
 impl StatefulBackend {
-    /// Creates a new [`StatefulBackend`] targeting `base_url`.
+    /// Creates a new [`StatefulBackend`] targeting `base_url` with default timeouts.
     pub fn new(base_url: impl Into<String>, rewind_depth: usize) -> Result<Self, AgentError> {
+        Self::with_timeouts(base_url, rewind_depth, ClientTimeouts::default())
+    }
+
+    /// Creates a new [`StatefulBackend`] targeting `base_url` with explicit client timeouts.
+    pub fn with_timeouts(
+        base_url: impl Into<String>,
+        rewind_depth: usize,
+        timeouts: ClientTimeouts,
+    ) -> Result<Self, AgentError> {
         let validated = validate_http_url(&base_url.into(), "server URL")?;
-        let client = StatefulModelClient::new(validated)?;
+        let client = StatefulModelClient::with_timeouts(validated, timeouts)?;
         Ok(Self {
             client,
             session_id: None,
@@ -320,9 +330,37 @@ impl OpenAiBackend {
         api_key: Option<String>,
         max_rewind_depth: usize,
     ) -> Result<Self, AgentError> {
+        Self::with_timeouts(
+            base_url,
+            model,
+            api_key,
+            max_rewind_depth,
+            ClientTimeouts::default(),
+        )
+    }
+
+    /// Creates a new [`OpenAiBackend`] with explicit connect, request, and stream-idle timeouts.
+    pub fn with_timeouts(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<String>,
+        max_rewind_depth: usize,
+        timeouts: ClientTimeouts,
+    ) -> Result<Self, AgentError> {
         let validated = validate_http_url(&base_url.into(), "OpenAI base URL")?;
-        let client = OpenAiCompatClient::new(validated, model, api_key, max_rewind_depth.max(1))?;
+        let client = OpenAiCompatClient::with_timeouts(
+            validated,
+            model,
+            api_key,
+            max_rewind_depth.max(1),
+            timeouts,
+        )?;
         Ok(Self { client })
+    }
+
+    /// Sets OpenAI `tools` declarations transmitted on each `/v1/chat/completions` request.
+    pub fn set_tools(&mut self, tools: Vec<serde_json::Value>) {
+        self.client.set_tools(tools);
     }
 
     /// Returns a slice of the client's local conversation history.
@@ -346,7 +384,7 @@ impl AgentModelBackend for OpenAiBackend {
                 delta_prompt.to_string()
             };
 
-            let prompt_tokens = estimate_text_tokens(&user_turn);
+            let estimated_prompt = crate::compaction::estimate_tokens(messages);
             let turn = self
                 .client
                 .send_user_message(
@@ -357,11 +395,40 @@ impl AgentModelBackend for OpenAiBackend {
                 )
                 .await?;
 
-            let (plain_text, tool_calls) = gorgon_client::parse_tool_calls(&turn.content)?;
-            let completion_tokens = estimate_text_tokens(&turn.content);
+            // Merge structured OpenAI `delta.tool_calls` (as emitted by `gorgon-serve`)
+            // with any inline `<tool_call>` blocks in `turn.content`.
+            let (plain_text, inline_calls) = gorgon_client::parse_tool_calls(&turn.content)?;
+            let mut tool_calls = turn.tool_calls;
+            for call in inline_calls {
+                if !tool_calls.contains(&call) {
+                    tool_calls.push(call);
+                }
+            }
+
+            let raw_text = if !turn.content.is_empty() {
+                turn.content
+            } else if !tool_calls.is_empty() {
+                tool_calls
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "<tool_call>{}</tool_call>",
+                            serde_json::json!({"name": c.name, "arguments": c.arguments})
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::new()
+            };
+
+            let (prompt_tokens, completion_tokens) = match turn.usage {
+                Some(u) => (u.prompt_tokens, u.completion_tokens),
+                None => (estimated_prompt, estimate_text_tokens(&raw_text)),
+            };
 
             Ok(ModelTurnOutput {
-                raw_text: turn.content,
+                raw_text,
                 plain_text,
                 tool_calls,
                 prompt_tokens,

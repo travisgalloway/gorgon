@@ -982,10 +982,61 @@ For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1
 
 ### Cross-Platform Rust Harness & `gorgon` CLI (`harness/`)
 
-- **Coding Agent & `gorgon` CLI (`gorgon-agent`, `gorgon-cli`):** For running one-shot coding tasks (`gorgon run`), interactive sessions (`gorgon repl`), and headless POC/MVP benchmarks (`gorgon benchmark --stage poc|mvp|all`) against `src/serve/server.py` or `--openai-url`, plus SHA-256 read-before-write, anti-spin, compaction, planning, rewind-on-failure, and the legacy `src/agent/` + `GorgonLSP` retirement note, see [`runbooks/rust-agent-cli.md`](runbooks/rust-agent-cli.md).
+- **Coding Agent & `gorgon` CLI (`gorgon-agent`, `gorgon-cli`):** For running one-shot coding tasks (`gorgon run`), interactive sessions (`gorgon repl`), and headless POC/MVP benchmarks (`gorgon benchmark --stage poc|mvp|all`) against `src/serve/server.py` (`--server`), local `gorgon-serve` (`--serve-url`), or `--openai-url`, plus SHA-256 read-before-write, atomic `write`, sandboxed `run_command`, anti-spin/oscillation debounce, compaction, planning, rewind-on-failure, `S*` test-time scaling, and the legacy `src/agent/` + `GorgonLSP` retirement note, see [`runbooks/rust-agent-cli.md`](runbooks/rust-agent-cli.md).
 - **BPE Tokenizer & Shard Packer (`gorgon-tok` / `gorgon-tokenize`):** For building `gorgon-tokenize`, training 49,152-vocab standard HuggingFace `tokenizer.json` + `tokenizer_config.json` artifacts (`train` with Option A pretokenizer, 16 reserved special tokens including ChatML/reasoning/tool-call, `<|im_end|>` chat EOS, and optional `--picky-ios <float>`), encoding/decoding (`encode`/`decode`), measuring corpus stats (`stats`), packing `uint16` shards with FIM (`off`/`psm`/`spm`/`joint`) or repo-DAG manifests (`--repo-manifest`) from JSONL/text/Snappy Parquet, running the 3-OS golden SHA-256 parity gate, and the `GorgonTokenizer` retirement note, see [`runbooks/rust-tokenizer-packer.md`](runbooks/rust-tokenizer-packer.md).
 - **Foundation Crates (`gorgon-tools`, `gorgon-client`):** For building, linting, and testing the native Rust workspace across Linux, macOS, and Windows — including `WorkspaceRoot` file tools, direct Docker/Podman Engine API & optional `--features wasi` sandboxes, `StatefulModelClient` SSE streaming, `IncrementalToolCallParser`, `RewindTree<T>`, and `OpenAiCompatClient` fallback — see [`runbooks/rust-harness-foundation.md`](runbooks/rust-harness-foundation.md).
 - **Formal Protocol Verification & Kani Proofs (`CONF-9`):** For running Quint/Apalache bounded model checking on `harness/specs/stateful_serving.qnt`, replaying checked-in and live ITF traces against `src/serve/server.py` (`tests/test_quint_trace_replay.py`), running `cargo kani` on `gorgon-tools` and `gorgon-client`, and troubleshooting the `formal-verification` CI gate, see [`runbooks/formal-verification.md`](runbooks/formal-verification.md).
+
+#### Running `gorgon` against `gorgon-serve` or `src/serve/server.py` (`#427`, `#429`, `#553`)
+
+The `gorgon` binary (`harness/crates/gorgon-cli`) runs end-to-end coding sessions against either the local Rust/Candle server (`gorgon-serve` via `--serve-url`, OpenAI `/v1/chat/completions` + `delta.tool_calls` + prefix cache) or the stateful 5-endpoint Python server (`src/serve/server.py` via `--server`, default `http://127.0.0.1:8080`). `--server`, `--serve-url`, and `--openai-url` are mutually exclusive:
+
+```bash
+# 1. Against local `gorgon-serve` (`--serve-url`) with bounded timeouts:
+(cd harness && cargo run --release -p gorgon-cli -- run \
+    --prompt "Fix the off-by-one bug in src/lib.rs and verify with tests." \
+    --workspace /path/to/repo \
+    --serve-url http://127.0.0.1:8080 --model gorgon-v2 \
+    --turn-timeout-secs 60 --run-timeout-secs 300 --stream-idle-timeout-secs 30 \
+    --transcript runs/agent-transcript.jsonl)
+
+# 2. Against Python stateful server (`src/serve/server.py`, `--server`) with turn-boundary rewind:
+(cd harness && cargo run --release -p gorgon-cli -- run \
+    --prompt "Fix the off-by-one bug in src/lib.rs and verify with tests." \
+    --workspace /path/to/repo \
+    --server http://127.0.0.1:8080 --rewind-depth 16 \
+    --turn-timeout-secs 60 --run-timeout-secs 300 --stream-idle-timeout-secs 30 \
+    --transcript runs/agent-transcript.jsonl)
+
+# 3. Enable `S*` execution-grounded test-time scaling on `gorgon run` (`--tts-candidates N`):
+(cd harness && cargo run --release -p gorgon-cli -- run \
+    --prompt "Fix the off-by-one bug in src/lib.rs and verify with tests." \
+    --workspace /path/to/repo \
+    --serve-url http://127.0.0.1:8080 --model gorgon-v2 \
+    --turn-timeout-secs 60 --run-timeout-secs 300 --stream-idle-timeout-secs 30 \
+    --tts-candidates 4 --tts-debug-rounds 2 --tts-timeout-secs 300 \
+    --tts-test-cmd "cargo test --quiet" \
+    --tts-critic-url http://127.0.0.1:8081 \
+    --transcript runs/tts-telemetry.jsonl)
+```
+
+Key CLI flags (`harness/crates/gorgon-cli/src/main.rs`):
+
+| Flag | Scope | Default | Notes |
+|---|---|---|---|
+| `--server <URL>` | `run`, `repl`, `benchmark` | `http://127.0.0.1:8080` (implicit) | Stateful `src/serve/server.py` base URL; conflicts with `--serve-url` and `--openai-url` |
+| `--serve-url <URL>` | `run`, `repl`, `benchmark` | none | Local `gorgon-serve` base URL (`/v1/chat/completions` + prefix cache); conflicts with `--server` and `--openai-url` |
+| `--openai-url <URL>` | `run`, `repl`, `benchmark` | none | Stateless OpenAI-compatible base URL (fallback); conflicts with `--server` and `--serve-url` |
+| `--turn-timeout-secs <SECS>` | `run`, `repl`, `benchmark` | none | Optional per-turn generation wall-clock timeout (`>= 1`) |
+| `--run-timeout-secs <SECS>` | `run`, `repl`, `benchmark` | none | Optional overall per-run wall-clock timeout (`>= 1`) |
+| `--stream-idle-timeout-secs <SECS>` | `run`, `repl`, `benchmark` | `30` (client default) | Optional SSE stream-idle timeout (`>= 1`; alongside `10s` connect and `120s` request timeouts) |
+| `--tts-candidates <N>` | `run` | `1` | Parallel `S*` candidates (`1` = disabled single-shot default; `4..=8` recommended; hard cap `8`) |
+| `--tts-debug-rounds <N>` | `run` | `2` | Bounded compiler/test-guided iterative debugging rounds per `S*` candidate (`0..=3`) |
+| `--tts-timeout-secs <SECS>` | `run` | `300` | Hard per-task wall-clock timeout in seconds for `S*` test-time scaling |
+| `--tts-test-cmd <CMD>` | `run` | none | Optional public verification command executed inside each `S*` candidate sandbox (whitespace-separated argv) |
+| `--tts-critic-url <URL>` | `run` | none | Optional `MODEL-11` auxiliary critic endpoint URL (`SERVE-6`, falls back gracefully if unavailable) |
+
+- **Zero live LSP & exit codes:** `gorgon` registers `read`, `edit`, `write`, `glob`, `grep`, `run_command`, and `update_plan` (zero live LSP primitives). `gorgon run` exits `0` on completion, `2` on circuit-breaker / max-turns / timeout termination (`RunStatus::TimedOut`), and `1` on config/I/O error. When `--tts-candidates > 1`, `--transcript` appends structured `S*` JSONL telemetry and only the winning candidate's patch is applied atomically to `--workspace`.
 
 ### Embedding it in an app
 

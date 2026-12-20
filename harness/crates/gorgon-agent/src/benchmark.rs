@@ -3,12 +3,14 @@
 //! aggregation, and JSON/JSONL artifact writers.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gorgon_client::ChatMessage;
-use gorgon_tools::WorkspaceRoot;
+use gorgon_client::{ChatMessage, ClientError};
+use gorgon_tools::{CommandExecutor, WorkspaceRoot};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -19,6 +21,7 @@ use crate::planning::{PlanManager, PlanningPolicy};
 use crate::runtime::{
     agent_tool_descriptors, AgentConfig, AgentRuntime, JsonlTrajectoryLogger, RunStatus,
 };
+use crate::telemetry::{FailureCounters, FailureMode};
 
 /// Benchmark stage selector (`poc`, `mvp`, or `all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +136,8 @@ pub struct TaskExecutionResult {
     pub total_wall_s: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub failure_counts: FailureCounters,
 }
 
 /// Aggregate summary emitted by [`run_benchmark`].
@@ -152,6 +157,8 @@ pub struct BenchmarkRunSummary {
     pub total_tokens: usize,
     pub mean_turns: f64,
     pub total_wall_s: f64,
+    #[serde(default)]
+    pub failure_counts: FailureCounters,
 }
 
 impl BenchmarkRunSummary {
@@ -438,7 +445,7 @@ pub async fn run_poc_stress_checks() -> Result<Vec<PocCheckResult>, AgentError> 
 }
 
 /// Options controlling [`run_benchmark`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BenchmarkOptions {
     pub stage: BenchmarkStage,
     pub suites: Vec<String>,
@@ -447,6 +454,34 @@ pub struct BenchmarkOptions {
     pub transcript_path: Option<PathBuf>,
     pub max_turns: usize,
     pub planning_policy: PlanningPolicy,
+    pub turn_timeout: Option<Duration>,
+    pub tool_timeout: Option<Duration>,
+    pub run_timeout: Option<Duration>,
+    pub command_executor: Option<Arc<dyn CommandExecutor>>,
+    /// Optional custom task list replacing [`default_mvp_tasks`] when executing MVP trials.
+    pub custom_tasks: Option<Vec<BenchmarkTask>>,
+}
+
+impl fmt::Debug for BenchmarkOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BenchmarkOptions")
+            .field("stage", &self.stage)
+            .field("suites", &self.suites)
+            .field("limit", &self.limit)
+            .field("output_path", &self.output_path)
+            .field("transcript_path", &self.transcript_path)
+            .field("max_turns", &self.max_turns)
+            .field("planning_policy", &self.planning_policy)
+            .field("turn_timeout", &self.turn_timeout)
+            .field("tool_timeout", &self.tool_timeout)
+            .field("run_timeout", &self.run_timeout)
+            .field("has_command_executor", &self.command_executor.is_some())
+            .field(
+                "custom_tasks_len",
+                &self.custom_tasks.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
 }
 
 impl Default for BenchmarkOptions {
@@ -459,6 +494,11 @@ impl Default for BenchmarkOptions {
             transcript_path: None,
             max_turns: 20,
             planning_policy: PlanningPolicy::None,
+            turn_timeout: None,
+            tool_timeout: None,
+            run_timeout: None,
+            command_executor: None,
+            custom_tasks: None,
         }
     }
 }
@@ -493,7 +533,10 @@ where
     }
 
     if matches!(options.stage, BenchmarkStage::Mvp | BenchmarkStage::All) {
-        let all_tasks = default_mvp_tasks();
+        let all_tasks = options
+            .custom_tasks
+            .clone()
+            .unwrap_or_else(default_mvp_tasks);
         if !options.suites.is_empty() {
             for requested in &options.suites {
                 let exists = all_tasks
@@ -524,6 +567,10 @@ where
             max_turns: options.max_turns,
             planning_policy: options.planning_policy,
             rewind_on_failure: false,
+            turn_timeout: options.turn_timeout,
+            tool_timeout: options.tool_timeout,
+            run_timeout: options.run_timeout,
+            command_executor: options.command_executor.clone(),
             ..Default::default()
         });
 
@@ -533,34 +580,89 @@ where
             task.setup_workspace(dir.path())?;
             let ws = WorkspaceRoot::new(dir.path())?;
 
-            let mut backend = backend_factory(task)?;
-            backend_label = backend.backend_name().to_string();
-
-            let run_res = runtime.run(&task.instruction, ws, backend.as_mut()).await;
-            let _ = backend.close().await;
-            let run = run_res?;
-            let (verified, verify_err) = task.verify_workspace(dir.path());
-            let success = verified
-                && matches!(
-                    run.status,
-                    RunStatus::Completed | RunStatus::ExitGateCompleted
-                );
-
-            let res = TaskExecutionResult {
-                task_id: task.task_id.clone(),
-                suite: task.suite.clone(),
-                name: task.name.clone(),
-                success,
-                status: run.status,
-                reward: if success { 1.0 } else { 0.0 },
-                turns: run.telemetry.total_turns,
-                prompt_tokens: run.telemetry.total_prompt_tokens,
-                completion_tokens: run.telemetry.total_completion_tokens,
-                total_tokens: run.telemetry.total_tokens,
-                generation_wall_s: run.telemetry.total_generation_wall_s,
-                tool_wall_s: run.telemetry.total_tool_wall_s,
-                total_wall_s: task_start.elapsed().as_secs_f64(),
-                failure_reason: verify_err.or(run.failure_reason),
+            let res = match backend_factory(task) {
+                Ok(mut backend) => {
+                    backend_label = backend.backend_name().to_string();
+                    let run_res = runtime.run(&task.instruction, ws, backend.as_mut()).await;
+                    let _ = backend.close().await;
+                    match run_res {
+                        Ok(run) => {
+                            let (verified, verify_err) = task.verify_workspace(dir.path());
+                            let success = verified
+                                && matches!(
+                                    run.status,
+                                    RunStatus::Completed | RunStatus::ExitGateCompleted
+                                );
+                            TaskExecutionResult {
+                                task_id: task.task_id.clone(),
+                                suite: task.suite.clone(),
+                                name: task.name.clone(),
+                                success,
+                                status: run.status,
+                                reward: if success { 1.0 } else { 0.0 },
+                                turns: run.telemetry.total_turns,
+                                prompt_tokens: run.telemetry.total_prompt_tokens,
+                                completion_tokens: run.telemetry.total_completion_tokens,
+                                total_tokens: run.telemetry.total_tokens,
+                                generation_wall_s: run.telemetry.total_generation_wall_s,
+                                tool_wall_s: run.telemetry.total_tool_wall_s,
+                                total_wall_s: task_start.elapsed().as_secs_f64(),
+                                failure_reason: verify_err.or(run.failure_reason),
+                                failure_counts: run.telemetry.failure_counts,
+                            }
+                        }
+                        Err(err) => {
+                            let mut failure_counts = FailureCounters::new();
+                            let (status, mode) = match &err {
+                                AgentError::Client(
+                                    ClientError::StreamTimeout(_)
+                                    | ClientError::ConnectTimeout(_)
+                                    | ClientError::RequestTimeout(_),
+                                ) => (RunStatus::TimedOut, FailureMode::StreamTimeout),
+                                _ => (RunStatus::MaxTurnsExceeded, FailureMode::BackendHttpError),
+                            };
+                            failure_counts.record(mode);
+                            TaskExecutionResult {
+                                task_id: task.task_id.clone(),
+                                suite: task.suite.clone(),
+                                name: task.name.clone(),
+                                success: false,
+                                status,
+                                reward: 0.0,
+                                turns: 0,
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                total_tokens: 0,
+                                generation_wall_s: 0.0,
+                                tool_wall_s: 0.0,
+                                total_wall_s: task_start.elapsed().as_secs_f64(),
+                                failure_reason: Some(err.to_string()),
+                                failure_counts,
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mut failure_counts = FailureCounters::new();
+                    failure_counts.record(FailureMode::BackendHttpError);
+                    TaskExecutionResult {
+                        task_id: task.task_id.clone(),
+                        suite: task.suite.clone(),
+                        name: task.name.clone(),
+                        success: false,
+                        status: RunStatus::MaxTurnsExceeded,
+                        reward: 0.0,
+                        turns: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        generation_wall_s: 0.0,
+                        tool_wall_s: 0.0,
+                        total_wall_s: task_start.elapsed().as_secs_f64(),
+                        failure_reason: Some(err.to_string()),
+                        failure_counts,
+                    }
+                }
             };
             if let Some(log) = &logger {
                 log.log_record(&res)?;
@@ -576,6 +678,10 @@ where
     let total_completion_tokens: usize = tasks_out.iter().map(|t| t.completion_tokens).sum();
     let total_tokens: usize = tasks_out.iter().map(|t| t.total_tokens).sum();
     let total_turns: usize = tasks_out.iter().map(|t| t.turns).sum();
+    let mut aggregate_failures = FailureCounters::new();
+    for task_res in &tasks_out {
+        aggregate_failures.merge(&task_res.failure_counts);
+    }
     let mean_turns = if total_tasks > 0 {
         total_turns as f64 / total_tasks as f64
     } else {
@@ -599,6 +705,7 @@ where
         total_tokens,
         mean_turns,
         total_wall_s: start.elapsed().as_secs_f64(),
+        failure_counts: aggregate_failures,
     };
 
     if let Some(path) = &options.output_path {

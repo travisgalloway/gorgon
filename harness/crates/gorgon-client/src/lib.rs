@@ -9,10 +9,10 @@ pub mod sse;
 pub mod stateful;
 pub mod tool_call;
 
-pub use error::ClientError;
+pub use error::{ClientError, ClientTimeouts};
 pub use openai::{
     ChatMessage, OpenAiCompatClient, OpenAiFunctionDelta, OpenAiStreamChunk, OpenAiToolCallDelta,
-    OpenAiTurnResult,
+    OpenAiTurnResult, OpenAiUsage,
 };
 pub use protocol::{
     CreateSessionRequest, CreateSessionResponse, DeleteSessionResponse, ModelInfo, RewindTarget,

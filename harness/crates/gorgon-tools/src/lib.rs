@@ -11,6 +11,7 @@ pub mod grep;
 pub mod path;
 pub mod read;
 pub mod sandbox;
+pub mod write;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,7 +24,12 @@ pub use path::{check_lexical_relative_containment, normalize_verbatim_prefix, Wo
 pub use read::{read_file, ReadLine, ReadRequest, ReadResult};
 pub use sandbox::docker::{demux_docker_stream, DockerEndpoint, DockerSandboxClient};
 pub use sandbox::wasi::{WasiExecResult, WasiExecSpec, WasiSandboxRunner};
-pub use sandbox::{ExecResult, ExecSpec, MountMode, MountSpec};
+pub use sandbox::{
+    CommandExecutor, CommandOutput, CommandRequest, DockerCommandExecutor, ExecResult, ExecSpec,
+    LocalProcessCommandExecutor, MountMode, MountSpec, DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_MAX_OUTPUT_BYTES,
+};
+pub use write::{write_file, WriteRequest, WriteResult};
 
 /// JSON Schema descriptor for a native workspace tool exposed to the coding agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +58,19 @@ pub fn native_tool_descriptors() -> Vec<ToolDescriptor> {
                     "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to return" }
                 },
                 "required": ["path"]
+            }),
+        },
+        ToolDescriptor {
+            name: "write".to_string(),
+            description: "Atomically create or overwrite a UTF-8 file inside the workspace root.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative file path" },
+                    "content": { "type": "string", "description": "Full UTF-8 file content" },
+                    "create_dirs": { "type": "boolean", "description": "Create missing parent directories inside workspace (default true)" }
+                },
+                "required": ["path", "content"]
             }),
         },
         ToolDescriptor {
@@ -99,14 +118,40 @@ pub fn native_tool_descriptors() -> Vec<ToolDescriptor> {
     ]
 }
 
+/// Returns the tool descriptor for sandboxed command execution (`run_command`).
+pub fn run_command_tool_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        name: "run_command".to_string(),
+        description: "Execute a command argv array inside the configured workspace sandbox with strict wall-clock timeout and output bounds.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "cmd": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "description": "Executable and argument list (argv)"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional wall-clock timeout in seconds"
+                }
+            },
+            "required": ["cmd"]
+        }),
+    }
+}
+
 #[cfg(test)]
 mod registry_tests {
     use super::*;
 
     #[test]
     fn registry_excludes_all_live_lsp_primitives() {
-        let descriptors = native_tool_descriptors();
-        assert_eq!(descriptors.len(), 4);
+        let mut descriptors = native_tool_descriptors();
+        assert_eq!(descriptors.len(), 5);
+        descriptors.push(run_command_tool_descriptor());
 
         let forbidden_fragments = [
             "lsp",

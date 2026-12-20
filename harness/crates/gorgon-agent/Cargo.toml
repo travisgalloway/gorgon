@@ -11,6 +11,7 @@ futures-util.workspace = true
 gorgon-client = { path = "../gorgon-client" }
 gorgon-tools = { path = "../gorgon-tools" }
 regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -19,7 +20,10 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 bytes.workspace = true
+candle-core.workspace = true
+gorgon-serve = { path = "../gorgon-serve" }
 http.workspace = true
 http-body-util.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
