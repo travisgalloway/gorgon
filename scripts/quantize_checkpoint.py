@@ -31,8 +31,11 @@ from src.eval.quant_rotations import (
     validate_rotation_method,
 )
 from src.eval.quantize import (
+    dequantize_engram_int8_rowwise,
+    engram_int8_targets,
     quant_error,
     quant_targets,
+    quantize_engram_int8_state_dict,
     quantize_portable_state_dict,
     w4_kv8_quant_targets,
 )
@@ -62,6 +65,15 @@ def _parse_args(argv=None) -> argparse.Namespace:
                          "(plain Hadamard/QuaRot is explicitly forbidden on Mamba-2)")
     ap.add_argument("--smooth-alpha", type=float, default=0.5,
                     help="Smooth-Fused migration strength in [0.0, 1.0] (default: 0.5)")
+    ap.add_argument("--engram-int8", action="store_true",
+                    help="quantize Engram tables to per-row symmetric INT8 (#550) "
+                         "alongside standard affine quantization")
+    ap.add_argument("--engram-int8-only", action="store_true",
+                    help="quantize ONLY Engram tables to per-row symmetric INT8 (#550), "
+                         "leaving all other weights untouched")
+    ap.add_argument("--engram-scale-dtype", type=str, default="float16",
+                    choices=("float16", "float32"),
+                    help="dtype for per-row Engram INT8 scales (default: float16)")
     args = ap.parse_args(argv)
     try:
         args.rotation_method = validate_rotation_method(args.rotation_method)
@@ -73,7 +85,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
     elif args.head_bits is None and args.bits == 4:
         args.head_bits = 8
     if args.out is None:
-        args.out = args.weights.with_suffix(f".q{args.bits}.safetensors")
+        if args.engram_int8_only:
+            args.out = args.weights.with_suffix(".engram_i8.safetensors")
+        else:
+            args.out = args.weights.with_suffix(f".q{args.bits}.safetensors")
     return args
 
 
@@ -94,27 +109,55 @@ def main(argv=None) -> None:
             sd, config, method=args.rotation_method, alpha=args.smooth_alpha
         )
 
-    if args.w4_kv8_policy:
-        targets = w4_kv8_quant_targets(sd, group_size=args.group_size)
+    want_engram_int8 = bool(args.engram_int8 or args.engram_int8_only)
+    e_targets = engram_int8_targets(sd) if want_engram_int8 else []
+    if args.engram_int8_only:
+        targets = {}
+        if not e_targets:
+            raise SystemExit(
+                "no Engram tables found in checkpoint for --engram-int8-only"
+            )
+        qsd, engram_block = quantize_engram_int8_state_dict(
+            sd, targets=e_targets, scale_dtype=args.engram_scale_dtype
+        )
+        quant_block = {
+            "mode": "affine",
+            "group_size": args.group_size,
+            "targets": {},
+            "engram_int8": engram_block,
+        }
     else:
-        targets = quant_targets(sd, group_size=args.group_size, bits=args.bits,
-                                head_bits=args.head_bits)
-    if not targets:
-        raise SystemExit(
-            f"no quantizable tensors found for group_size={args.group_size} "
-            f"(check the weights actually have 2-D GEMM/embedding weights whose last "
-            f"axis divides {args.group_size})")
-
-    qsd, quant_block = quantize_portable_state_dict(sd, targets, group_size=args.group_size)
+        if args.w4_kv8_policy:
+            targets = w4_kv8_quant_targets(sd, group_size=args.group_size)
+        else:
+            targets = quant_targets(sd, group_size=args.group_size, bits=args.bits,
+                                    head_bits=args.head_bits)
+        if want_engram_int8 and e_targets:
+            # Avoid double-quantizing Engram tables with affine group_size if head_dim divides group_size.
+            for ep in e_targets:
+                targets.pop(ep, None)
+        if not targets and not e_targets:
+            raise SystemExit(
+                f"no quantizable tensors found for group_size={args.group_size} "
+                f"(check the weights actually have 2-D GEMM/embedding weights whose last "
+                f"axis divides {args.group_size})")
+        qsd, quant_block = quantize_portable_state_dict(sd, targets, group_size=args.group_size)
+        if want_engram_int8 and e_targets:
+            qsd, engram_block = quantize_engram_int8_state_dict(
+                qsd, targets=e_targets, scale_dtype=args.engram_scale_dtype
+            )
+            quant_block["engram_int8"] = engram_block
 
     print(f"[quantize_checkpoint] {args.weights} -> {args.out}")
     print(f"[quantize_checkpoint] bits={args.bits} group_size={args.group_size} "
           f"head_bits={args.head_bits} rotation={args.rotation_method} "
-          f"w4_kv8={args.w4_kv8_policy}  {len(targets)} targets")
+          f"w4_kv8={args.w4_kv8_policy} engram_int8={want_engram_int8} "
+          f"targets={len(targets)} engram_tables={len(e_targets)}")
 
     orig_bytes = 0
     packed_bytes_total = 0
     per_tensor = []
+    e_target_set = set(e_targets)
     for name, arr in sd.items():
         arr = np.asarray(arr)
         orig_bytes += arr.nbytes
@@ -127,6 +170,15 @@ def main(argv=None) -> None:
             from src.eval.quantize import mlx_affine_dequantize, unpack_uint32_codes
             codes = unpack_uint32_codes(qsd[w_key], targets[module_path], arr.shape[-1])
             deq = mlx_affine_dequantize(codes, qsd[s_key], qsd[b_key], args.group_size)
+            err = quant_error(arr, deq)
+            per_tensor.append({"name": name, "shape": arr.shape,
+                               "orig_bytes": arr.nbytes, "packed_bytes": packed_size,
+                               **err})
+        elif module_path is not None and module_path in e_target_set:
+            w_key, s_key = f"{module_path}.weight", f"{module_path}.scales"
+            packed_size = qsd[w_key].nbytes + qsd[s_key].nbytes
+            packed_bytes_total += packed_size
+            deq = dequantize_engram_int8_rowwise(qsd[w_key], qsd[s_key])
             err = quant_error(arr, deq)
             per_tensor.append({"name": name, "shape": arr.shape,
                                "orig_bytes": arr.nbytes, "packed_bytes": packed_size,

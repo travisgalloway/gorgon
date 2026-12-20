@@ -26,6 +26,7 @@ from ..model.interface import ModelInterface
 from ..data.loader import PackedLoader
 from .curriculum import LengthCurriculum
 from .schedule import make_schedule
+from .selective_loss import SelectiveLossConfig, SelectiveLossController
 from .stream import MicroBatchStream
 
 
@@ -47,10 +48,18 @@ class TrainConfig:
     decay_shape: str = "sqrt"  # #432: "sqrt" (WSD default) or "cosine"
     freeze_router_bias_at_decay: bool = False  # #430/#223: freeze MoE bias updates during WSD decay
     moe_diag_every: int = 0  # #217: steps between MoE routing diagnostic passes, 0 = off.
+                             # Like eval_every, only fires on a step that is also a
+                             # log_every step — pick a multiple of log_every.
     decay_replay_ratio: float = 0.0  # #364: WSD decay-phase replay ratio (0.0 = off)
     replay_data_dir: Optional[str] = None  # #364: directory with replay shards
-                              # Like eval_every, only fires on a step that is also a
-                              # log_every step — pick a multiple of log_every.
+    # #549: portable selective token loss weighting (disabled by default: byte-identical).
+    selective_loss_mode: str = "off"
+    selective_loss_keep_ratio: float = 0.6
+    selective_loss_min_weight: float = 0.0
+    selective_loss_weighting: str = "hard"
+    selective_loss_temperature: float = 1.0
+    selective_loss_ema_decay: float = 0.99
+    selective_loss_warmup_steps: int = 0
 
 
 # A backend-provided step: (model, micro_batches, lr) -> dict(loss=, grad_norm=, ...).
@@ -94,6 +103,8 @@ def train(
     ignore_data_state: bool = False,
     balancer: Optional[Any] = None,
     stop_guard: Optional[Any] = None,
+    ref_scorer: Optional[Callable[[Any, Any], Any]] = None,
+    start_selective_loss_state: Optional[dict] = None,
 ) -> dict:
     """Run the training loop. `train_step` and the optimizer live in the backend.
 
@@ -135,6 +146,33 @@ def train(
     step = start_step
     log = logger or (lambda payload: print(payload))
 
+    # Selective token loss (#549): validate config up-front; leave disabled path untouched.
+    sl_cfg = SelectiveLossConfig(
+        mode=cfg.selective_loss_mode,
+        keep_ratio=cfg.selective_loss_keep_ratio,
+        min_weight=cfg.selective_loss_min_weight,
+        weighting=cfg.selective_loss_weighting,
+        temperature=cfg.selective_loss_temperature,
+        ema_decay=cfg.selective_loss_ema_decay,
+        warmup_steps=cfg.selective_loss_warmup_steps,
+    )
+    sl_ctrl: Optional[SelectiveLossController] = None
+    if sl_cfg.mode != "off":
+        if sl_cfg.mode == "rho1" and ref_scorer is None:
+            raise ValueError(
+                "selective_loss_mode='rho1' requires ref_scorer=(inputs, targets) -> ref_ce"
+            )
+        sl_ctrl = SelectiveLossController(sl_cfg)
+        if start_selective_loss_state is not None:
+            sl_ctrl.load_state_dict(start_selective_loss_state)
+        elif (
+            start_data_state is not None
+            and not ignore_data_state
+            and isinstance(start_data_state, dict)
+            and "selective_loss_state" in start_data_state
+        ):
+            sl_ctrl.load_state_dict(start_data_state["selective_loss_state"])
+
     if replay_loader is not None and replay_loader_factory is None:
         replay_loader_factory = lambda sl, bs: replay_loader
     elif replay_loader_factory is None and cfg.replay_data_dir is not None:
@@ -146,7 +184,12 @@ def train(
                               decay_replay_ratio=cfg.decay_replay_ratio,
                               schedule=schedule)
     if start_data_state is not None and not ignore_data_state:
-        stream.load_state_dict(start_data_state)
+        stream_state = (
+            {k: v for k, v in start_data_state.items() if k != "selective_loss_state"}
+            if isinstance(start_data_state, dict) and "selective_loss_state" in start_data_state
+            else start_data_state
+        )
+        stream.load_state_dict(stream_state)
         want = curriculum.stage_index_at(start_step)
         if want != stream.stage_idx:
             raise ValueError(
@@ -169,6 +212,12 @@ def train(
     last_stage = None
     stopped_early = False
     stop_reason: Optional[str] = None
+
+    def _current_data_state() -> dict:
+        state = stream.state_dict()
+        if sl_ctrl is not None:
+            state = {**state, "selective_loss_state": sl_ctrl.state_dict()}
+        return state
 
     while step < cfg.total_steps:
         stage = curriculum.stage_at(step)
@@ -199,8 +248,40 @@ def train(
         micro = list(islice(stream, cfg.grad_accum))
         if not micro:
             break
+        sl_metrics: Optional[dict] = None
+        if sl_ctrl is not None:
+            weighted_micro = []
+            kept_fracs = []
+            mean_weights = []
+            excess_means = []
+            last_ema_loss = None
+            for mb in micro:
+                if len(mb) == 2:
+                    x_mb, y_mb = mb
+                    train_ce = model.eval_token_ce(x_mb, y_mb)
+                    ref_ce = ref_scorer(x_mb, y_mb) if sl_cfg.mode == "rho1" else None
+                    w_mb, st_mb = sl_ctrl.compute_weights(train_ce, ref_ce=ref_ce, step=step)
+                    weighted_micro.append((x_mb, y_mb, w_mb))
+                    kept_fracs.append(float(st_mb["selective_kept_frac"]))
+                    mean_weights.append(float(st_mb["selective_mean_weight"]))
+                    excess_means.append(float(st_mb["selective_excess_mean"]))
+                    if "selective_ema_loss" in st_mb:
+                        last_ema_loss = float(st_mb["selective_ema_loss"])
+                else:
+                    weighted_micro.append(mb)
+            micro = weighted_micro
+            if kept_fracs:
+                sl_metrics = {
+                    "selective_kept_frac": sum(kept_fracs) / len(kept_fracs),
+                    "selective_mean_weight": sum(mean_weights) / len(mean_weights),
+                    "selective_excess_mean": sum(excess_means) / len(excess_means),
+                }
+                if last_ema_loss is not None:
+                    sl_metrics["selective_ema_loss"] = last_ema_loss
         lr = schedule.lr_at(step)
         metrics = train_step(model, micro, lr)            # backend: fwd+bwd+opt
+        if sl_metrics is not None:
+            metrics = {**metrics, **sl_metrics}
         tokens_per_step = stage.tokens_per_step(cfg.grad_accum) * dp_scale
         tokens_since_log += tokens_per_step
         tokens_seen += tokens_per_step
@@ -257,13 +338,13 @@ def train(
             # Fired after the increment, when the stream has consumed exactly
             # step*grad_accum micro-batches — i.e. it is positioned at the START of
             # step `step`, matching the `step` written into the same bundle.
-            on_checkpoint(step, stream.state_dict())
+            on_checkpoint(step, _current_data_state())
             saved_this_step = True
         if stop_guard is not None and stop_guard.should_stop():
             stopped_early = True
             stop_reason = stop_guard.stop_reason
             if on_checkpoint and not saved_this_step:
-                on_checkpoint(step, stream.state_dict())
+                on_checkpoint(step, _current_data_state())
             stop_guard.heartbeat(step=step, tokens_seen=tokens_seen, status="preempted")
             break
         if step >= cfg.total_steps:
@@ -274,7 +355,7 @@ def train(
 
     return {
         "step": step,
-        "data_state": stream.state_dict(),
+        "data_state": _current_data_state(),
         "tokens_seen": tokens_seen,
         "stopped_early": stopped_early,
         "stop_reason": stop_reason,

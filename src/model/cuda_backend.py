@@ -2788,8 +2788,44 @@ class EngramBlock(nn.Module):
                 padding=self.conv_width - 1,
             )
             nn.init.zeros_(self.conv.bias)
+        self._use_int8_tables: bool = False
+        for t in range(self.n_tables):
+            self.register_buffer(f"_int8_w_{t}", None, persistent=False)
+            self.register_buffer(f"_int8_s_{t}", None, persistent=False)
+
+    def load_int8_tables(self, int8_weights: Sequence[Any], scales: Sequence[Any]) -> None:
+        """Load per-row symmetric INT8 Engram tables + per-row scales for serving (#550)."""
+        if len(int8_weights) != self.n_tables or len(scales) != self.n_tables:
+            raise ValueError(
+                f"expected {self.n_tables} INT8 tables and scales, "
+                f"got {len(int8_weights)} and {len(scales)}"
+            )
+        device = self.w_k.weight.device
+        for t, (w, s) in enumerate(zip(int8_weights, scales)):
+            w_t = torch.as_tensor(np.asarray(w, dtype=np.int8), dtype=torch.int8, device=device)
+            s_t = torch.as_tensor(np.asarray(s), device=device)
+            self.register_buffer(f"_int8_w_{t}", w_t, persistent=False)
+            self.register_buffer(f"_int8_s_{t}", s_t, persistent=False)
+        self._use_int8_tables = True
+
+    def clear_int8_tables(self) -> None:
+        """Disable INT8 table serving and revert to float `engram_tables`."""
+        self._use_int8_tables = False
+        for t in range(self.n_tables):
+            self.register_buffer(f"_int8_w_{t}", None, persistent=False)
+            self.register_buffer(f"_int8_s_{t}", None, persistent=False)
 
     def _gather(self, indices: Array, cd) -> Array:
+        if self._use_int8_tables:
+            parts = []
+            for t in range(self.n_tables):
+                idx_t = indices[t]
+                w_t = getattr(self, f"_int8_w_{t}")
+                s_t = getattr(self, f"_int8_s_{t}")
+                q = w_t[idx_t].to(torch.float32)
+                s = s_t[idx_t].to(torch.float32).unsqueeze(-1)
+                parts.append(q * s)
+            return _cast(torch.cat(parts, dim=-1), cd)
         parts = [tbl(indices[t]) for t, tbl in enumerate(self.engram_tables)]
         return _cast(torch.cat(parts, dim=-1), cd)
 
@@ -3778,6 +3814,25 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             ce = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
             return float(ce.item())
 
+    def eval_token_ce(
+        self, token_batch: Array, targets: Array, seg_ids: Array = None
+    ) -> np.ndarray:
+        """No-grad per-token fp32 cross-entropy returning `(B, L)` `float32` NumPy (#549)."""
+        with torch.no_grad():
+            logits = self.forward(token_batch, seg_ids)
+            # Drain transient forward-pass stats so scoring never pollutes a subsequent train step.
+            self.pop_moe_routing_stats()
+            self.pop_moe_seq_aux_loss()
+            self.pop_attention_max_logits()
+            B, L, V = logits.shape
+            t = torch.as_tensor(
+                np.asarray(targets), dtype=torch.long, device=logits.device
+            ).reshape(-1)
+            ce = F.cross_entropy(
+                logits.reshape(-1, V).float(), t, reduction="none"
+            ).reshape(B, L)
+            return ce.detach().cpu().numpy().astype(np.float32, copy=False)
+
     def eval_masked_batch_ce(self, inputs: Array, targets: Array, mask: Array) -> Tuple[float, float]:
         """Fast on-device masked cross-entropy evaluation: returns (total_weighted_ce, total_mask_weight)."""
         with torch.no_grad():
@@ -4036,14 +4091,19 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 out[f"{self._MOE_BIAS_PREFIX}{i}"] = moe_blk._route_bias.detach().cpu().numpy()
         return out
 
-    def _load_portable(self, weights: dict) -> None:
+    def _load_portable(self, weights: dict, *, skip_keys: Optional[set] = None) -> None:
         # Pop the non-parameter route-bias keys FIRST — they must never reach
         # `load_state_dict`, which only knows about the real parameter/buffer tree and
         # would raise (strict=True) on an unexpected key. Absent keys (an old checkpoint,
         # balancing off, a dense model) simply leave every block inactive. Mirrors
         # `mlx_backend.py:1005-1028`.
+        if not skip_keys and getattr(self, "engram_blocks", None):
+            for blk in self.engram_blocks:
+                blk.clear_int8_tables()
         biases, tensors = {}, {}
         for k, v in weights.items():
+            if skip_keys and k in skip_keys:
+                continue
             if k.startswith(self._MOE_BIAS_PREFIX):
                 biases[int(k[len(self._MOE_BIAS_PREFIX):])] = v
                 continue
@@ -4071,7 +4131,16 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             if p is not None and hasattr(p, "device_mesh"):
                 from torch.distributed.tensor import distribute_tensor
                 tensors[k] = distribute_tensor(t.to(p.dtype), p.device_mesh, p.placements)
-        self.load_state_dict(tensors, strict=True)
+        if skip_keys:
+            incompatible = self.load_state_dict(tensors, strict=False)
+            extra_missing = set(incompatible.missing_keys) - set(skip_keys)
+            if extra_missing or incompatible.unexpected_keys:
+                raise RuntimeError(
+                    f"load_state_dict mismatch (skip_keys={sorted(skip_keys)}): "
+                    f"missing={sorted(extra_missing)}, unexpected={sorted(incompatible.unexpected_keys)}"
+                )
+        else:
+            self.load_state_dict(tensors, strict=True)
         if not any(hasattr(p, "device_mesh") for p in self.parameters()):
             self.to(self._device)   # FSDP2 params already live on their mesh's device
         for i, vec in biases.items():
@@ -4088,3 +4157,17 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     "about the MoE interleave."
                 )
             moe_blk.set_route_bias(np.asarray(vec).reshape(-1).tolist())
+
+    def _load_engram_int8_tables(self, engram_int8_map: dict) -> None:
+        """Install per-row symmetric INT8 Engram tables on each `EngramBlock` (#550)."""
+        engram_blocks = getattr(self, "engram_blocks", None) or []
+        for e_idx, blk in enumerate(engram_blocks):
+            q_list, s_list = [], []
+            for t in range(blk.n_tables):
+                key = f"engram_blocks.{e_idx}.engram_tables.{t}"
+                if key not in engram_int8_map:
+                    raise ValueError(f"missing INT8 Engram table key {key!r}")
+                q, s = engram_int8_map[key]
+                q_list.append(q)
+                s_list.append(s)
+            blk.load_int8_tables(q_list, s_list)

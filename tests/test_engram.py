@@ -209,6 +209,12 @@ try:
 except ImportError:
     HAVE_MLX = False
 
+try:
+    import torch  # noqa: F401
+    HAVE_TORCH = True
+except ImportError:
+    HAVE_TORCH = False
+
 
 def _activate_engram_weights_mlx(model, seed: int = 123):
     """Populate non-zero w_v and conv.bias so Engram actively perturbs hidden states."""
@@ -543,3 +549,228 @@ def test_engram_mlx_indices_seq_and_step_large_tokens_pbt():
         np.testing.assert_array_equal(got_step, expected)
 
     _check_indices()
+
+
+# --------------------------------------------------------------------------- #
+# 3. Scaled prime Engram tables (1,048,573), INT8 quantization & mmap store (#550)
+# --------------------------------------------------------------------------- #
+def test_engram_1048573_parameter_breakdown_and_prod_default_unchanged():
+    base_v2 = load_config("config/code-large-v2.yaml")
+    # Production config MUST stay at baseline 262,139 until Stage 2 gate passes.
+    assert base_v2.engram_table_size == 262139
+
+    scaled = dataclasses.replace(base_v2, engram_table_size=1048573)
+    scaled.validate()
+
+    # 2 layers * 16 tables * 1,048,573 rows * 32 head_dim = 1,073,738,752 table params
+    expected_table_params = len(scaled.engram_layers) * len(scaled.engram_orders) * scaled.engram_n_heads * 1048573 * scaled.engram_head_dim
+    assert expected_table_params == 1_073_738_752
+    bd_base = base_v2.parameter_breakdown()
+    bd_scaled = scaled.parameter_breakdown()
+    base_table_params = len(base_v2.engram_layers) * len(base_v2.engram_orders) * base_v2.engram_n_heads * 262139 * base_v2.engram_head_dim
+    assert bd_scaled["engram"] - bd_base["engram"] == expected_table_params - base_table_params
+    assert bd_scaled["engram"] >= expected_table_params
+    # Active parameters per token MUST remain unchanged when scaling table size.
+    assert scaled.active_num_parameters() == base_v2.active_num_parameters()
+
+
+def test_engram_1048573_splitmix64_hashing_and_int64_mod():
+    prime = 1_048_573
+    rng = np.random.default_rng(123)
+    toks = rng.integers(0, 50_000, size=(2, 24), dtype=np.int64)
+    reset_mask = np.zeros((2, 24), dtype=bool)
+    reset_mask[0, 11] = True
+    reset_mask[1, 7] = True
+    seg_ids = reset_mask_to_seg_ids(reset_mask)
+
+    seq_idx = compute_engram_indices_np(toks, [2, 3], 8, prime, seg_ids=seg_ids)
+    assert seq_idx.shape == (16, 2, 24)
+    assert seq_idx.min() >= 0 and seq_idx.max() < prime
+
+    # Step-vs-seq parity at prime=1,048,573
+    hist = np.zeros((2, 2), dtype=np.int64)
+    step_cols = []
+    for t in range(24):
+        idx_t, hist = compute_engram_step_indices_np(
+            toks[:, t], hist, [2, 3], 8, prime, reset_mask=reset_mask[:, t]
+        )
+        step_cols.append(idx_t)
+    np.testing.assert_array_equal(np.stack(step_cols, axis=-1), seq_idx)
+
+    # Signed int64 unsigned-mod bit-exactness at 1,048,573
+    u64_vals = rng.integers(0, np.iinfo(np.uint64).max, size=1024, dtype=np.uint64)
+    expected = (u64_vals % np.uint64(prime)).astype(np.int64)
+    got = uint64_mod_via_int64_np(u64_vals.view(np.int64), prime)
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_engram_int8_rowwise_compression_error_and_bytes_per_token():
+    from src.eval.quantize import (
+        dequantize_engram_int8_rowwise,
+        quant_error,
+        quantize_engram_int8_rowwise,
+    )
+    from src.model.engram import MmapEngramTableStore
+
+    rng = np.random.default_rng(77)
+    w = (rng.standard_normal((1031, 32)) * 0.02).astype(np.float32)
+    w[0] = 0.0  # all-zero row safety
+
+    q, scales = quantize_engram_int8_rowwise(w, scale_dtype="float16")
+    assert q.dtype == np.int8 and q.shape == (1031, 32)
+    assert scales.dtype == np.float16 and scales.shape == (1031,)
+    assert np.isfinite(scales).all()
+
+    deq = dequantize_engram_int8_rowwise(q, scales)
+    assert deq.dtype == np.float32 and deq.shape == w.shape
+    np.testing.assert_array_equal(deq[0], np.zeros(32, dtype=np.float32))
+    err = quant_error(w, deq)
+    assert err["rel_rms"] < 0.01, f"INT8 Engram rel_rms too high: {err}"
+
+    # Extreme outlier rows (float16 overflow and underflow) must stay finite (zero NaN/Inf).
+    w_ext = np.zeros((3, 32), dtype=np.float32)
+    w_ext[0, 0] = 1e9      # absmax / 127 > float16.max -> clamped finite scale, saturated int8
+    w_ext[0, 1] = -1e9
+    w_ext[1, 0] = 1e-10    # underflows float16 scale to 0.0 -> zero dequant, no div-by-zero
+    w_ext[2, :] = 0.0
+    q_ext, s_ext = quantize_engram_int8_rowwise(w_ext, scale_dtype="float16")
+    deq_ext = dequantize_engram_int8_rowwise(q_ext, s_ext)
+    assert np.isfinite(s_ext).all() and np.isfinite(deq_ext).all()
+    assert q_ext[0, 0] == 127 and q_ext[0, 1] == -127
+    np.testing.assert_array_equal(deq_ext[2], np.zeros(32, dtype=np.float32))
+
+    # Footprint: ~2x vs BF16 (2 B/elem) and ~4x vs FP32 (4 B/elem)
+    int8_bytes = q.nbytes + scales.nbytes
+    bf16_bytes = w.size * 2
+    fp32_bytes = w.size * 4
+    assert bf16_bytes / int8_bytes > 1.85
+    assert fp32_bytes / int8_bytes > 3.70
+
+    # Constant 1.0 KB/token INT8 read contract for Gorgon v2 (2 layers * 16 tables * 32B)
+    assert MmapEngramTableStore.int8_bytes_per_token(16, 32, n_layers=2) == 1024
+    assert MmapEngramTableStore.int8_bytes_per_token(16, 32, n_layers=2, include_scales=True) == 1088
+
+
+def test_engram_int8_mmap_store_and_cli_checkpoint_roundtrip(tmp_path):
+    from scripts.quantize_checkpoint import main as quant_cli
+    from src.eval.quantize import (
+        dequantize_engram_int8_state_dict,
+        dequantize_portable_state_dict,
+        engram_int8_targets,
+        quantize_engram_int8_state_dict,
+    )
+    from src.model.engram import MmapEngramTableStore
+    from src.train.checkpoint import load_quant_sidecar, load_weights_dict, save_weights
+
+    cfg = _toy_engram_cfg(engram_table_size=101, engram_head_dim=32, engram_n_heads=4, engram_orders=[2, 3])
+    rng = np.random.default_rng(99)
+    sd = {
+        "embedding.weight": (rng.standard_normal((cfg.vocab_size, 64)) * 0.02).astype(np.float32),
+        "layers.0.mamba.in_proj.weight": (rng.standard_normal((128, 64)) * 0.02).astype(np.float32),
+    }
+    for e_idx in range(len(cfg.engram_layers)):
+        for t in range(len(cfg.engram_orders) * cfg.engram_n_heads):
+            sd[f"engram_blocks.{e_idx}.engram_tables.{t}.weight"] = (
+                rng.standard_normal((cfg.engram_table_size, cfg.engram_head_dim)) * 0.02
+            ).astype(np.float32)
+
+    fp_path = tmp_path / "engram_fp.safetensors"
+    save_weights(sd, str(fp_path), config=cfg)
+
+    # 1. --engram-int8-only CLI export
+    i8_only_path = tmp_path / "engram_i8_only.safetensors"
+    quant_cli(["--weights", str(fp_path), "--engram-int8-only", "--out", str(i8_only_path)])
+    qblock = load_quant_sidecar(str(i8_only_path))
+    assert qblock is not None
+    assert qblock["targets"] == {}
+    assert qblock["engram_int8"]["mode"] == "symmetric_row_int8"
+    assert len(qblock["engram_int8"]["targets"]) == len(engram_int8_targets(sd))
+
+    qsd = load_weights_dict(str(i8_only_path))
+    full_deq = dequantize_engram_int8_state_dict(qsd, qblock["engram_int8"])
+
+    # Verify MmapEngramTableStore gathers exact dequantized rows on demand
+    toks = rng.integers(0, cfg.vocab_size, size=(2, 12), dtype=np.int64)
+    indices = compute_engram_indices_np(
+        toks, cfg.engram_orders, cfg.engram_n_heads, cfg.engram_table_size
+    )
+    with MmapEngramTableStore(str(i8_only_path)) as store:
+        assert store.is_int8_table("engram_blocks.0.engram_tables.0")
+        got_block = store.gather_block("engram_blocks.0", indices)
+        # Empty index array returns empty float32 array with matching trailing head_dim.
+        empty_rows = store.gather_table_rows(
+            "engram_blocks.0.engram_tables.0", np.empty((2, 0), dtype=np.int64)
+        )
+        assert empty_rows.shape == (2, 0, cfg.engram_head_dim)
+        assert empty_rows.dtype == np.float32
+        # Missing table key raises KeyError cleanly.
+        with pytest.raises(KeyError, match="not found"):
+            store.gather_table_rows("engram_blocks.0.engram_tables.99", np.array([0]))
+    # Reading after context exit raises RuntimeError.
+    with pytest.raises(RuntimeError, match="closed"):
+        store.gather_table_rows("engram_blocks.0.engram_tables.0", np.array([0]))
+    ref_parts = [
+        full_deq[f"engram_blocks.0.engram_tables.{t}.weight"][indices[t]]
+        for t in range(indices.shape[0])
+    ]
+    ref_block = np.concatenate(ref_parts, axis=-1)
+    np.testing.assert_allclose(got_block, ref_block, rtol=1e-6, atol=1e-6)
+
+    # 2. Combined --w4-kv8-policy --engram-int8 CLI export
+    combo_path = tmp_path / "engram_combo.safetensors"
+    quant_cli(["--weights", str(fp_path), "--w4-kv8-policy", "--engram-int8", "--out", str(combo_path)])
+    combo_qb = load_quant_sidecar(str(combo_path))
+    assert combo_qb["targets"] and combo_qb["engram_int8"]["targets"]
+    combo_deq = dequantize_portable_state_dict(load_weights_dict(str(combo_path)), combo_qb)
+    assert set(combo_deq.keys()) == set(sd.keys())
+    for k, v in combo_deq.items():
+        assert v.shape == sd[k].shape and v.dtype == np.float32
+
+
+@pytest.mark.skipif(not (HAVE_MLX or HAVE_TORCH), reason="no backend available")
+@pytest.mark.parametrize(
+    "backend_name",
+    [b for b, ok in (("mlx", HAVE_MLX), ("cuda", HAVE_TORCH)) if ok],
+)
+def test_engram_int8_checkpoint_load_and_keep_int8_serving(backend_name, tmp_path):
+    from scripts.quantize_checkpoint import main as quant_cli
+    from src.model.backend import get_backend
+    from src.train.checkpoint import load_weights
+
+    backend = get_backend(backend_name)
+    cfg = _toy_engram_cfg(engram_table_size=101, engram_head_dim=32, engram_n_heads=4, engram_orders=[2, 3])
+    src = backend.model_cls(cfg)
+    # Give w_v non-zero weights so Engram residual is active (not step-0 zero-init identity).
+    sd = src._portable_state_dict()
+    rng = np.random.default_rng(31)
+    for k in list(sd.keys()):
+        if k.endswith(".w_v.weight"):
+            sd[k] = (rng.standard_normal(sd[k].shape) * 0.05).astype(np.float32)
+    src._load_portable(sd)
+
+    fp_path = tmp_path / f"engram_{backend_name}.safetensors"
+    src.save(str(fp_path))
+
+    i8_path = tmp_path / f"engram_{backend_name}_i8.safetensors"
+    quant_cli(["--weights", str(fp_path), "--engram-int8-only", "--out", str(i8_path)])
+
+    m_deq = backend.model_cls(cfg)
+    load_weights(m_deq, str(i8_path), keep_engram_int8=False)
+
+    m_i8 = backend.model_cls(cfg)
+    load_weights(m_i8, str(i8_path), keep_engram_int8=True)
+    assert all(blk._use_int8_tables for blk in m_i8.engram_blocks)
+
+    toks = rng.integers(0, cfg.vocab_size, size=(2, 12), dtype=np.int32)
+    out_deq = backend.to_numpy(m_deq.forward(toks))
+    out_i8 = backend.to_numpy(m_i8.forward(toks))
+    np.testing.assert_allclose(out_i8, out_deq, rtol=1e-5, atol=1e-5)
+
+    # Also verify prefill + step match between dequantized and live INT8 serving.
+    pf_deq, st_deq = m_deq.prefill(toks[:, :-1], last_only=True)
+    pf_i8, st_i8 = m_i8.prefill(toks[:, :-1], last_only=True)
+    np.testing.assert_allclose(backend.to_numpy(pf_i8), backend.to_numpy(pf_deq), rtol=1e-5, atol=1e-5)
+    step_deq, _ = m_deq.step(toks[:, -1], st_deq)
+    step_i8, _ = m_i8.step(toks[:, -1], st_i8)
+    np.testing.assert_allclose(backend.to_numpy(step_i8), backend.to_numpy(step_deq), rtol=1e-5, atol=1e-5)
+

@@ -196,3 +196,124 @@ def compute_engram_step_indices_np(
                 t_idx += 1
     new_history = window[:, 1:].astype(np.int64)
     return out, new_history
+
+
+# --------------------------------------------------------------------------- #
+# Portable mmap-friendly INT8 / FP Engram table store (#550)
+# --------------------------------------------------------------------------- #
+class MmapEngramTableStore:
+    """Host-RAM / OS-`mmap` on-demand Engram table reader over `.safetensors` (#550).
+
+    Uses `safetensors.safe_open(..., framework="numpy")` and `get_slice(key)` to gather
+    only the requested `len(orders) * n_heads` rows per token without loading the full
+    table into memory. Supports both per-row symmetric INT8 tables (`int8` weight +
+    per-row `scales` tensor, `1.0 KB/token` INT8 contract for `gorgon-serve`) and
+    unquantized FP32/FP16 tables.
+    """
+
+    def __init__(self, weights_path: str):
+        from safetensors import safe_open  # lazy: keeps import lightweight
+
+        self.weights_path = str(weights_path)
+        self._reader = safe_open(self.weights_path, framework="numpy")
+        self._keys = set(self._reader.keys())
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.__exit__(None, None, None)
+            self._reader = None
+
+    def __enter__(self) -> "MmapEngramTableStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def is_int8_table(self, module_path: str) -> bool:
+        """Return True if `module_path` (e.g. `engram_blocks.2.engram_tables.0`) is INT8."""
+        base = module_path[: -len(".weight")] if module_path.endswith(".weight") else module_path
+        return f"{base}.scales" in self._keys and f"{base}.weight" in self._keys
+
+    def gather_table_rows(self, module_path: str, row_indices: np.ndarray) -> np.ndarray:
+        """Gather and (if INT8) dequantize only the requested rows via `mmap` slicing.
+
+        Args:
+            module_path: Table module path (with or without trailing `.weight`).
+            row_indices: Integer array of arbitrary shape `(*pos_shape,)` with entries
+                in `[0, table_size - 1]`.
+
+        Returns:
+            `float32` array of shape `(*pos_shape, head_dim)`.
+        """
+        if self._reader is None:
+            raise RuntimeError("MmapEngramTableStore is closed")
+        base = module_path[: -len(".weight")] if module_path.endswith(".weight") else module_path
+        w_key = f"{base}.weight"
+        s_key = f"{base}.scales"
+        if w_key not in self._keys:
+            raise KeyError(
+                f"Engram table tensor {w_key!r} not found in {self.weights_path}"
+            )
+        idx = np.asarray(row_indices, dtype=np.int64)
+        orig_shape = idx.shape
+        flat_idx = idx.reshape(-1)
+        w_slice = self._reader.get_slice(w_key)
+        if flat_idx.size == 0:
+            head_dim = int(w_slice.get_shape()[-1])
+            return np.empty((*orig_shape, head_dim), dtype=np.float32)
+        unique_rows, inv = np.unique(flat_idx, return_inverse=True)
+
+        # Slice one row at a time via safetensors' mmap PySafeSlice so only requested
+        # pages are faulted in, never materializing the full [P, D] table.
+        rows = np.stack([np.asarray(w_slice[int(r)]) for r in unique_rows], axis=0)
+        if s_key in self._keys:
+            s_slice = self._reader.get_slice(s_key)
+            scales = np.array([float(s_slice[int(r)]) for r in unique_rows], dtype=np.float32)
+            deq = rows.astype(np.float32) * scales[:, None]
+        else:
+            deq = rows.astype(np.float32)
+        gathered = deq[inv]
+        return gathered.reshape(*orig_shape, deq.shape[-1])
+
+    def gather_block(self, block_prefix: str, indices: np.ndarray) -> np.ndarray:
+        """Gather all `n_tables` for an Engram block and concatenate along the last axis.
+
+        Args:
+            block_prefix: e.g. `"engram_blocks.2"`.
+            indices: `(n_tables, *pos_shape)` integer indices from `compute_engram_indices_np`
+                or `compute_engram_step_indices_np`.
+
+        Returns:
+            `float32` array of shape `(*pos_shape, n_tables * head_dim)`.
+        """
+        idx = np.asarray(indices, dtype=np.int64)
+        if idx.ndim < 2:
+            raise ValueError(
+                f"indices must have shape (n_tables, *pos_shape), got {idx.shape}"
+            )
+        n_tables = idx.shape[0]
+        parts = [
+            self.gather_table_rows(f"{block_prefix}.engram_tables.{t}", idx[t])
+            for t in range(n_tables)
+        ]
+        return np.concatenate(parts, axis=-1)
+
+    @staticmethod
+    def int8_bytes_per_token(
+        n_tables_per_layer: int,
+        head_dim: int,
+        n_layers: int = 1,
+        *,
+        include_scales: bool = False,
+        scale_bytes: int = 2,
+    ) -> int:
+        """Exact INT8 host-RAM read footprint per token (bytes).
+
+        For Gorgon v2 (`n_layers=2`, `n_tables_per_layer=16`, `head_dim=32`):
+          - INT8 weights only: `2 * 16 * 32 = 1024 B/token` (`1.0 KB/token` vs `2.0 KB/token` BF16).
+          - With float16 per-row scales: `+ 2 * 16 * 2 = 64 B/token` (`1088 B/token`).
+        """
+        base = int(n_layers) * int(n_tables_per_layer) * int(head_dim)
+        if include_scales:
+            return base + int(n_layers) * int(n_tables_per_layer) * int(scale_bytes)
+        return base

@@ -119,7 +119,9 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     scaler=None, balancer=None) -> Callable:
     """Build a `train_step(model, micro_batches, lr) -> dict` (pretraining CE).
 
-    `micro_batches` is a list of `(inputs, targets)`. `scaler` (a `DynamicLossScaler`,
+    `micro_batches` is a list of `(inputs, targets)` or optional 3-tuples
+    `(inputs, targets, loss_weights)` for selective token loss (#549). The 2-tuple
+    path is unchanged and byte-identical. `scaler` (a `DynamicLossScaler`,
     fp16 path) scales the loss before backprop and unscales grads after; on a non-finite
     gradient the optimizer step is SKIPPED and the scale is backed off (see
     `_accumulate_and_step`). Pass None for fp32 (toy/smoke). `balancer` (a `MoEBalancer`,
@@ -128,27 +130,46 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     """
     step_seq_aux: list[mx.array] = []
 
-    def loss_fn(model, inputs, targets):
+    def _weighted_ce(logits_flat: mx.array, targets_flat: mx.array, weights_arr: mx.array) -> mx.array:
+        ce_tok = nn.losses.cross_entropy(
+            logits_flat.astype(mx.float32), targets_flat, reduction="none"
+        )
+        w = weights_arr.reshape(-1).astype(mx.float32)
+        wsum = w.sum()
+        denom = mx.maximum(wsum, 1e-8)
+        return mx.where(wsum > 0.0, (ce_tok * w).sum() / denom, 0.0 * ce_tok.sum())
+
+    def loss_fn(model, inputs, targets, loss_weights=None):
         if getattr(model.config, "mtp_depth", 0) > 0:
             logits, aux_logits = model.forward_with_mtp(inputs)
             V = logits.shape[-1]
             t = mx.array(targets).reshape(-1).astype(mx.int32)
-            ce_next = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32),
-                                             t, reduction="mean")
+            if loss_weights is None:
+                ce_next = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32),
+                                                 t, reduction="mean")
+            else:
+                w_all = mx.array(loss_weights).astype(mx.float32)
+                ce_next = _weighted_ce(logits.reshape(-1, V), t, w_all)
             mtp_loss = mx.zeros(())
             targets_arr = mx.array(targets)
             for k, aux_logit in enumerate(aux_logits, start=1):
                 t_k = targets_arr[:, k:].reshape(-1).astype(mx.int32)
-                ce_k = nn.losses.cross_entropy(aux_logit.reshape(-1, V).astype(mx.float32),
-                                              t_k, reduction="mean")
+                if loss_weights is None:
+                    ce_k = nn.losses.cross_entropy(aux_logit.reshape(-1, V).astype(mx.float32),
+                                                  t_k, reduction="mean")
+                else:
+                    ce_k = _weighted_ce(aux_logit.reshape(-1, V), t_k, w_all[:, k:])
                 mtp_loss = mtp_loss + ce_k
             ce = ce_next + float(model.config.mtp_loss_weight) * mtp_loss
         else:
             logits = model.forward(inputs)                      # (B, L, V)
             V = logits.shape[-1]
             t = mx.array(targets).reshape(-1).astype(mx.int32)
-            ce = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32),
-                                         t, reduction="mean")
+            if loss_weights is None:
+                ce = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32),
+                                             t, reduction="mean")
+            else:
+                ce = _weighted_ce(logits.reshape(-1, V), t, mx.array(loss_weights))
         if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
             aux = pop_aux() if pop_aux is not None else None
@@ -160,8 +181,11 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     value_and_grad = nn.value_and_grad(model, loss_fn)
 
     def loss_and_grad(model, mb):
-        inputs, targets = mb
-        return value_and_grad(model, inputs, targets)
+        if len(mb) == 2:
+            inputs, targets = mb
+            return value_and_grad(model, inputs, targets, None)
+        inputs, targets, loss_weights = mb
+        return value_and_grad(model, inputs, targets, loss_weights)
 
     def train_step(model, micro_batches, lr: float) -> dict:
         step_seq_aux.clear()

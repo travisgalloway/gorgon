@@ -74,6 +74,9 @@ CROSS_BACKEND_TESTS = (
     "test_backend_parity_latent_moe",
     "test_backend_grad_parity_latent_moe",
     "test_backend_parity_block_attn_res_plus_latent_moe",
+    "test_backend_grad_parity_selective_loss",
+    "test_backend_parity_engram_1048573_hash",
+    "test_backend_parity_engram_int8_checkpoint",
 )
 
 
@@ -1162,6 +1165,190 @@ def test_grad_parity_harness_torch_self(tmp_path):
         context="grad-parity/torch-self",
     )
     assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_grad_parity_selective_loss(tmp_path):
+    """Selective token loss (#549): MLX and CUDA agree in fp32 on eval_token_ce,
+    weighted CE scalar loss, and parameter gradients under a sparse per-token weight mask."""
+    import mlx.core as mx
+    import mlx.nn as mx_nn
+    from mlx.utils import tree_flatten
+    import torch.nn.functional as F
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+    from src.train.selective_loss import SelectiveLossConfig, SelectiveLossController
+
+    cfg = load_config(CFG)
+    torch.manual_seed(0)
+    src = CUDAMambaModel(cfg)
+    path = str(tmp_path / "selective_loss_parity.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    rng = np.random.default_rng(23)
+    inputs = rng.integers(0, cfg.vocab_size, size=(2, 16), dtype=np.int32)
+    targets = rng.integers(0, cfg.vocab_size, size=(2, 16), dtype=np.int32)
+
+    # 1. Per-token CE parity
+    ce_mlx = mlx_m.eval_token_ce(inputs, targets)
+    ce_cuda = cuda_m.eval_token_ce(inputs, targets)
+    np.testing.assert_allclose(ce_mlx, ce_cuda, rtol=1e-4, atol=1e-5)
+
+    # 2. Sparse per-token weights via portable ESLM controller
+    ctrl = SelectiveLossController(
+        SelectiveLossConfig(mode="eslm", keep_ratio=0.5, min_weight=0.0, weighting="hard")
+    )
+    weights, _ = ctrl.compute_weights(ce_mlx, step=0)
+
+    # MLX weighted CE grads
+    def mlx_loss_fn(m):
+        logits = m.forward(mx.array(inputs))
+        V = logits.shape[-1]
+        t = mx.array(targets).reshape(-1).astype(mx.int32)
+        ce = mx_nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="none")
+        w = mx.array(weights).reshape(-1).astype(mx.float32)
+        return (ce * w).sum() / mx.maximum(w.sum(), 1e-8)
+
+    mlx_loss, mlx_grads_tree = mx_nn.value_and_grad(mlx_m, mlx_loss_fn)(mlx_m)
+    mx.eval(mlx_loss, mlx_grads_tree)
+    mlx_grads = {k: np.array(v) for k, v in tree_flatten(mlx_grads_tree)}
+
+    # CUDA weighted CE grads
+    cuda_m.zero_grad(set_to_none=True)
+    logits_c = cuda_m.forward(inputs)
+    V = logits_c.shape[-1]
+    t_c = torch.as_tensor(targets, dtype=torch.long, device=logits_c.device).reshape(-1)
+    ce_c = F.cross_entropy(logits_c.reshape(-1, V).float(), t_c, reduction="none")
+    w_c = torch.as_tensor(weights, dtype=torch.float32, device=logits_c.device).reshape(-1)
+    cuda_loss = (ce_c * w_c).sum() / torch.clamp(w_c.sum(), min=1e-8)
+    cuda_loss.backward()
+    cuda_grads = {}
+    for name, p in cuda_m.named_parameters():
+        if not p.requires_grad:
+            continue
+        g = p.grad.detach().cpu().numpy() if p.grad is not None else np.zeros_like(p.detach().cpu().numpy())
+        if name.endswith(".conv.weight") and g.ndim == 3:
+            g = g.transpose(0, 2, 1)
+        cuda_grads[name] = g
+
+    assert float(mlx_loss) == pytest.approx(float(cuda_loss.detach()), rel=1e-4, abs=1e-5)
+    res = compare_param_grads(mlx_grads, cuda_grads, context="grad-parity/selective-loss")
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_parity_engram_1048573_hash():
+    """Scaled prime Engram table (#550): SplitMix64 uint64 hashing at table_size=1,048,573
+    matches bit-identically across Python NumPy, MLX, and CUDA without allocating 1B params."""
+    import dataclasses
+    import mlx.core as mx
+    from src.model.engram import compute_engram_indices_np, reset_mask_to_seg_ids
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    # Build lightweight models with small table_size, then override engram_table_size to 1,048,573
+    # strictly for hashing parity (avoids allocating 1.07B-param tables in CI).
+    cfg = dataclasses.replace(
+        load_config(CFG),
+        n_layers=2,
+        use_engram=True,
+        engram_layers=[1],
+        engram_orders=[2, 3],
+        engram_n_heads=8,
+        engram_head_dim=4,
+        engram_table_size=31,
+        engram_conv_width=4,
+    )
+    cfg.validate()
+    mlx_m = MLXMambaModel(cfg)
+    cuda_m = CUDAMambaModel(cfg)
+    scaled_cfg = dataclasses.replace(cfg, engram_table_size=1_048_573)
+    mlx_m.config = scaled_cfg
+    mlx_m._engram_prime = mx.array(np.uint64(1_048_573))
+    cuda_m.config = scaled_cfg
+
+    rng = np.random.default_rng(550)
+    toks = rng.integers(0, 65_536, size=(2, 24), dtype=np.int64)
+    reset_mask = np.zeros((2, 24), dtype=bool)
+    reset_mask[0, 12] = True
+    reset_mask[1, 8] = True
+    seg_ids = reset_mask_to_seg_ids(reset_mask)
+
+    ref = compute_engram_indices_np(toks, [2, 3], 8, 1_048_573, seg_ids=seg_ids)
+    got_mlx = np.array(
+        mlx_m._engram_indices_seq(mx.array(toks, dtype=mx.int64), mx.array(seg_ids, dtype=mx.int64))
+    )
+    got_cuda = (
+        cuda_m._engram_indices_seq(
+            torch.as_tensor(toks, dtype=torch.long),
+            torch.as_tensor(seg_ids, dtype=torch.long),
+        )
+        .detach()
+        .cpu()
+        .numpy()
+    )
+    np.testing.assert_array_equal(got_mlx, ref)
+    np.testing.assert_array_equal(got_cuda, ref)
+
+
+@requires_both_backends
+def test_backend_parity_engram_int8_checkpoint(tmp_path):
+    """INT8 Engram checkpoint (#550): MLX and CUDA load an INT8 Engram checkpoint with
+    `keep_engram_int8=True` and agree on forward, prefill, and step within fp32 tolerance."""
+    import dataclasses
+    from scripts.quantize_checkpoint import main as quant_cli
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+    from src.train.checkpoint import load_weights
+
+    cfg = dataclasses.replace(
+        load_config(CFG),
+        n_layers=2,
+        use_engram=True,
+        engram_layers=[1],
+        engram_orders=[2, 3],
+        engram_n_heads=4,
+        engram_head_dim=32,
+        engram_table_size=101,
+        engram_conv_width=4,
+    )
+    cfg.validate()
+
+    torch.manual_seed(0)
+    src = CUDAMambaModel(cfg)
+    # Make Engram residual active (non-zero w_v).
+    with torch.no_grad():
+        for blk in src.engram_blocks:
+            blk.w_v.weight.normal_(mean=0.0, std=0.05)
+    fp_path = str(tmp_path / "engram_fp.safetensors")
+    src.save(fp_path)
+
+    i8_path = str(tmp_path / "engram_i8.safetensors")
+    quant_cli(["--weights", fp_path, "--engram-int8-only", "--out", i8_path])
+
+    mlx_m = MLXMambaModel(cfg)
+    load_weights(mlx_m, i8_path, keep_engram_int8=True)
+    cuda_m = CUDAMambaModel(cfg)
+    load_weights(cuda_m, i8_path, keep_engram_int8=True)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=7)
+    with torch.no_grad():
+        res = check_backend_parity(
+            mlx_m, cuda_m, tokens, to_numpy_a=_mlx_np, to_numpy_b=_torch_np,
+            rtol=1e-4, atol=1e-5,
+        )
+        assert res["ok"], res
+
+        pf_mlx, st_mlx = mlx_m.prefill(tokens[:, :-1], last_only=True)
+        pf_cuda, st_cuda = cuda_m.prefill(tokens[:, :-1], last_only=True)
+        np.testing.assert_allclose(_mlx_np(pf_mlx), _torch_np(pf_cuda), rtol=1e-4, atol=1e-5)
+
+        step_mlx, _ = mlx_m.step(tokens[:, -1], st_mlx)
+        step_cuda, _ = cuda_m.step(tokens[:, -1], st_cuda)
+        np.testing.assert_allclose(_mlx_np(step_mlx), _torch_np(step_cuda), rtol=1e-4, atol=1e-5)
 
 
 # ── #303 guards: the gate must be observable, not merely present ──────────────
