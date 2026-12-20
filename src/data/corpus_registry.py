@@ -14,7 +14,7 @@ ABOVE THE SEAM — pure Python stdlib only, zero `mlx`/`torch` or heavy data dep
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Mapping, Sequence, Tuple
+from typing import Dict, Mapping, Sequence, Tuple, Union
 
 
 #: Hard-excluded dataset identifiers (lowercased) mapped to exclusion category + reason.
@@ -281,6 +281,25 @@ STACK_V2_LANGUAGES: Tuple[Tuple[str, str], ...] = (
 
 STACK_V2_CONFIG_TO_LANG: Dict[str, str] = dict(STACK_V2_LANGUAGES)
 
+#: All 15 language configs on `HuggingFaceTB/stack-edu`.
+STACK_EDU_LANGUAGES: Tuple[str, ...] = (
+    "Python",
+    "TypeScript",
+    "JavaScript",
+    "Rust",
+    "Go",
+    "Cpp",
+    "C",
+    "Java",
+    "CSharp",
+    "Shell",
+    "SQL",
+    "Markdown",
+    "PHP",
+    "Ruby",
+    "Swift",
+)
+
 #: Canonical uint8 domain IDs written into `.domains` shard sidecars and `manifest.json`.
 DOMAIN_IDS: Dict[str, int] = {
     "unknown": 0,
@@ -356,10 +375,13 @@ class SourceSpec:
     subset: str | None = None
     split: str = "train"
     is_code: bool = False
+    data_files: Union[str, Tuple[str, ...], None] = None
+    subsets: Tuple[str, ...] | None = None
+    splits: Tuple[str, ...] | None = None
 
 
-#: Default 2026 Common Crawl snapshot for `HuggingFaceFW/fineweb`.
-FINEWEB_DEFAULT_SNAPSHOT: str = "CC-MAIN-2026-04"
+#: Verified latest Common Crawl snapshot on `HuggingFaceFW/fineweb`.
+FINEWEB_DEFAULT_SNAPSHOT: str = "CC-MAIN-2025-26"
 
 #: Stage A — Base Pretraining (~85-88% of tokens).
 #: Slice weights sum to 1.0:
@@ -373,7 +395,16 @@ BASE_PRETRAIN_SLICE_WEIGHTS: Dict[str, float] = {
 
 BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
     # Filtered & Repo Code (45%) — full-dataset all-language permissive-filtered Stack v3
-    SourceSpec("stack-edu", "HuggingFaceTB/stack-edu", "odc-by", "code", "filtered_repo_code", 0.22, is_code=True),
+    SourceSpec(
+        "stack-edu",
+        "HuggingFaceTB/stack-edu",
+        "odc-by",
+        "code",
+        "filtered_repo_code",
+        0.22,
+        is_code=True,
+        subsets=STACK_EDU_LANGUAGES,
+    ),
     SourceSpec("stack-v3-train", "HuggingFaceCode/stack-v3-train", "odc-by", "code", "filtered_repo_code", 0.18, is_code=True),
     SourceSpec("common-pile-stackv2-edu", "common-pile/stackv2_edu_filtered", "odc-by", "code", "filtered_repo_code", 0.05, is_code=True),
     # Code Web, Docs & Architecture (10%)
@@ -385,17 +416,50 @@ BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
     # Recent Web & English Prose (28%)
     SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.08, subset=FINEWEB_DEFAULT_SNAPSHOT),
     SourceSpec("fineweb-edu", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "recent_web_prose", 0.07),
-    SourceSpec("essential-web", "EssentialAI/essential-web-v1.0", "odc-by", "web_prose", "recent_web_prose", 0.05),
+    SourceSpec(
+        "essential-web",
+        "EssentialAI/essential-web-v1.0",
+        "odc-by",
+        "web_prose",
+        "recent_web_prose",
+        0.05,
+        data_files="data/crawl=CC-MAIN-2024-38/*.parquet",
+    ),
     SourceSpec("finewiki", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "recent_web_prose", 0.02),
-    SourceSpec("dolma3", "allenai/dolma3_mix-6T-1025", "odc-by", "web_prose", "recent_web_prose", 0.04),
+    SourceSpec(
+        "dolma3",
+        "allenai/dolma3_mix-6T-1025",
+        "odc-by",
+        "web_prose",
+        "recent_web_prose",
+        0.04,
+        data_files="data/common_crawl-education_and_jobs-0015/*.jsonl.zst",
+    ),
     SourceSpec("common-pile-comma", "common-pile/comma_v0.1_training_dataset", "odc-by", "web_prose", "recent_web_prose", 0.02),
     # Math, Logic & English Reasoning (17%)
     SourceSpec("finemath", "HuggingFaceTB/finemath", "odc-by", "math_reasoning", "math_logic", 0.06, subset="finemath-3plus"),
-    SourceSpec("megamath", "LLM360/MegaMath", "odc-by", "math_reasoning", "math_logic", 0.05),
-    SourceSpec("cosmopedia-v2", "HuggingFaceTB/cosmopedia-v2", "apache-2.0", "math_reasoning", "math_logic", 0.03),
+    SourceSpec(
+        "megamath",
+        "LLM360/MegaMath",
+        "odc-by",
+        "math_reasoning",
+        "math_logic",
+        0.05,
+        data_files="megamath-web-pro/*.parquet",
+    ),
+    SourceSpec("cosmopedia-v2", "HuggingFaceTB/cosmopedia-v2", "apache-2.0", "math_reasoning", "math_logic", 0.03, subset="cosmopedia-v2"),
     SourceSpec("folio", "yale-nlp/FOLIO", "mit", "math_reasoning", "math_logic", 0.01),
     SourceSpec("proofwriter", "tasksource/proofwriter", "cc-by-4.0", "math_reasoning", "math_logic", 0.01),
-    SourceSpec("musr", "TAUR-Lab/MuSR", "cc-by-4.0", "math_reasoning", "math_logic", 0.01),
+    SourceSpec(
+        "musr",
+        "TAUR-Lab/MuSR",
+        "cc-by-4.0",
+        "math_reasoning",
+        "math_logic",
+        0.01,
+        split="murder_mysteries",
+        splits=("murder_mysteries", "object_placements", "team_allocation"),
+    ),
 )
 
 #: Stage B — WSD Mid-Training / Annealing (final 12-15% of tokens).
@@ -410,14 +474,41 @@ WSD_ANNEAL_SLICE_WEIGHTS: Dict[str, float] = {
 
 WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
     # Top-tier repo-DAG packed code + permissive SkillMD docs (45%)
-    SourceSpec("stack-edu-anneal", "HuggingFaceTB/stack-edu", "odc-by", "code", "anneal_code", 0.22, is_code=True),
+    SourceSpec(
+        "stack-edu-anneal",
+        "HuggingFaceTB/stack-edu",
+        "odc-by",
+        "code",
+        "anneal_code",
+        0.22,
+        is_code=True,
+        subsets=STACK_EDU_LANGUAGES,
+    ),
     SourceSpec("official-docs-anneal", "upstream/official-docs", "per-source", "official_docs", "anneal_code", 0.10, is_code=False),
-    SourceSpec("opc-annealing", "OpenCoder-LLM/opc-annealing-corpus", "odc-by", "code", "anneal_code", 0.10, is_code=True),
+    SourceSpec(
+        "opc-annealing",
+        "OpenCoder-LLM/opc-annealing-corpus",
+        "odc-by",
+        "code",
+        "anneal_code",
+        0.10,
+        subset="synthetic_code_snippet",
+        is_code=True,
+        subsets=("synthetic_code_snippet", "synthetic_qa", "algorithmic_corpus"),
+    ),
     SourceSpec("skillmd-138k", "FayeZC/SkillMD-138K", "cc-by-4.0", "code_docs", "anneal_code", 0.03, is_code=False),
     # High-purity web & docs forgetting anchor (20%)
     SourceSpec("fineweb-edu-anneal", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "anneal_web_anchor", 0.08),
     SourceSpec("finewiki-anneal", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "anneal_web_anchor", 0.06),
-    SourceSpec("essential-web-stem", "EssentialAI/essential-web-v1.0", "odc-by", "web_prose", "anneal_web_anchor", 0.06),
+    SourceSpec(
+        "essential-web-stem",
+        "EssentialAI/essential-web-v1.0",
+        "odc-by",
+        "web_prose",
+        "anneal_web_anchor",
+        0.06,
+        data_files="data/crawl=CC-MAIN-2024-38/*.parquet",
+    ),
     # FineMath-4+ + open non-Claude reasoning traces (20%)
     SourceSpec("finemath-4plus", "HuggingFaceTB/finemath", "odc-by", "math_reasoning", "anneal_math_reasoning", 0.08, subset="finemath-4plus"),
     SourceSpec("openr1-math-220k", "open-r1/OpenR1-Math-220k", "apache-2.0", "math_reasoning", "anneal_math_reasoning", 0.06),
@@ -432,7 +523,7 @@ WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
         "anneal_sft_qa",
         0.05,
         subset="SFT",
-        split="smoltalk-everyday-convs-reasoning-Qwen3-32B",
+        split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think",
     ),
     SourceSpec("dolci-instruct-sft", "allenai/Dolci-Instruct-SFT", "odc-by", "sft_qa", "anneal_sft_qa", 0.04),
 )

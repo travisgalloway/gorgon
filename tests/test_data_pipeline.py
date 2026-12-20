@@ -426,3 +426,201 @@ def test_2026_web_search_rlvr_sources(monkeypatch):
     with pytest.raises(ValueError, match="license_restricted"):
         list(iter_rlvr_sources(["Salesforce/APIGen-MT-5k"]))
 
+
+def test_stack_v3_repo_files_unpacking_and_stack_edu_swh_resolution(monkeypatch):
+    """Verify repo-level `files` unpacking on stack-v3-train and SWH blob resolution on stack-edu."""
+    from src.data.corpus_registry import BASE_PRETRAIN_BLEND
+    from src.data import datatrove_pipeline as dt
+
+    base_by_name = {s.name: s for s in BASE_PRETRAIN_BLEND}
+    v3_spec = base_by_name["stack-v3-train"]
+
+    repo_rows = [
+        {
+            "repo_path": "acme/widget",
+            "github_metadata": {"repo_name": "acme/widget"},
+            "num_files": 6,
+            "files": [
+                {
+                    "content": "fn main() { println!(\"ok\"); }\n",
+                    "file_path": "src/main.rs",
+                    "language": "Rust",
+                    "is_vendor": False,
+                    "license_type": "permissive",
+                    "detected_licenses": ["MIT"],
+                },
+                {
+                    "content": "export const x = 1;\n",
+                    "file_path": "vendor/lib.ts",
+                    "language": "TypeScript",
+                    "is_vendor": True,
+                    "license_type": "permissive",
+                    "detected_licenses": ["MIT"],
+                },
+                {
+                    "content": "def gpl_only(): pass\n",
+                    "file_path": "src/gpl.py",
+                    "language": "Python",
+                    "is_vendor": False,
+                    "license_type": "permissive",
+                    "detected_licenses": ["GPL-3.0"],
+                },
+                {
+                    "content": "package main\nfunc main() {}\n",
+                    "file_path": "cmd/app.go",
+                    "language": "Go",
+                    "is_vendor": False,
+                    "license_type": "permissive",
+                    "detected_licenses": [],
+                },
+                {
+                    "content": "   \n",
+                    "file_path": "empty.py",
+                    "language": "Python",
+                    "is_vendor": False,
+                    "license_type": "permissive",
+                    "detected_licenses": ["MIT"],
+                },
+                {
+                    "content": "int secret() { return 0; }\n",
+                    "file_path": "src/unlicensed.c",
+                    "language": "C",
+                    "is_vendor": False,
+                    "license_type": "non-permissive",
+                    "detected_licenses": [],
+                },
+            ],
+        }
+    ]
+    v3_recs = list(dt.iter_source_records(v3_spec, rows=repo_rows))
+    assert len(v3_recs) == 2
+    assert [(r.lang, r.license, r.meta["repo"], r.meta["path"]) for r in v3_recs] == [
+        ("rust", "mit", "acme/widget", "src/main.rs"),
+        ("go", "odc-by", "acme/widget", "cmd/app.go"),
+    ]
+    # Limit is enforced within unpacked repo files.
+    assert len(list(dt.iter_source_records(v3_spec, rows=repo_rows, limit=1))) == 1
+
+    # Stack-Edu SWH blob resolution (skips failed/empty downloads cleanly).
+    blob_map = {
+        ("blob-ok", "utf-8"): "def add(a, b):\n    return a + b\n",
+        ("blob-empty", "utf-8"): "   ",
+    }
+
+    def _fake_download(blob_id: str, src_encoding: str = "utf-8", **_kw) -> str:
+        if blob_id == "blob-fail":
+            raise OSError("404 not found")
+        return blob_map[(blob_id, src_encoding)]
+
+    monkeypatch.setattr(dt, "_download_swh_blob", _fake_download)
+    edu_spec = base_by_name["stack-edu"]
+    edu_rows = [
+        {"blob_id": "blob-ok", "src_encoding": "utf-8", "language": "Python", "repo_name": "org/py"},
+        {"blob_id": "blob-fail", "src_encoding": "utf-8", "language": "Python"},
+        {"blob_id": "blob-empty", "src_encoding": "utf-8", "language": "Python"},
+    ]
+    edu_recs = list(dt.iter_source_records(edu_spec, rows=edu_rows))
+    assert len(edu_recs) == 1
+    assert edu_recs[0].text.startswith("def add")
+    assert edu_recs[0].lang == "python"
+    assert edu_recs[0].meta["blob_id"] == "blob-ok"
+    assert edu_recs[0].meta["repo"] == "org/py"
+
+
+def test_iter_source_records_data_files_multiconfig_and_row_extraction(monkeypatch):
+    """Verify data_files, multi-config/split loading, and 2026 QA/reasoning row text extraction."""
+    import sys
+    import types
+    from src.data.corpus_registry import BASE_PRETRAIN_BLEND, STACK_EDU_LANGUAGES, SourceSpec
+    from src.data import datatrove_pipeline as dt
+
+    # Row extraction across MuSR, OpenR1-Math, OpenThoughts3, OpenCodeInstruct, Dolci-Instruct-SFT.
+    musr_text = dt._extract_text_from_row({
+        "narrative": "Detective Alice inspected the locked room.",
+        "question": "Who took the key?",
+        "answer_choice": "Bob",
+    })
+    assert "Detective Alice" in musr_text and "Who took the key?" in musr_text and "Bob" in musr_text
+
+    r1_text = dt._extract_text_from_row({"problem": "Solve 2x = 6", "solution": "x = 3"})
+    assert r1_text == "Solve 2x = 6\n\nx = 3"
+
+    ot3_text = dt._extract_text_from_row({
+        "conversations": [{"from": "human", "value": "Prove P"}, {"from": "gpt", "value": "QED"}]
+    })
+    assert "<|im_start|>human\nProve P<|im_end|>" in ot3_text
+    assert "<|im_start|>gpt\nQED<|im_end|>" in ot3_text
+
+    oci_text = dt._extract_text_from_row({"input": "Write a sort function", "output": "def sort(xs): return sorted(xs)"})
+    assert oci_text == "Write a sort function\n\ndef sort(xs): return sorted(xs)"
+
+    dolci_text = dt._extract_text_from_row({
+        "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+    })
+    assert "<|im_start|>user\nHi<|im_end|>" in dolci_text and "<|im_start|>assistant\nHello<|im_end|>" in dolci_text
+
+    # Mocked load_dataset verifies data_files + multi-config + multi-split dispatch.
+    calls = []
+
+    def _fake_load_dataset(dataset, config=None, *, split="train", streaming=True, data_files=None):
+        calls.append((dataset, config, split, streaming, data_files))
+        return [{"text": f"doc from {dataset}:{config}:{split}"}]
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_fake_load_dataset))
+
+    base_by_name = {s.name: s for s in BASE_PRETRAIN_BLEND}
+    mega_recs = list(dt.iter_source_records(base_by_name["megamath"]))
+    assert len(mega_recs) == 1
+    assert calls[-1] == ("LLM360/MegaMath", None, "train", True, "megamath-web-pro/*.parquet")
+
+    calls.clear()
+    musr_recs = list(dt.iter_source_records(base_by_name["musr"]))
+    assert len(musr_recs) == 3
+    assert [c[2] for c in calls] == ["murder_mysteries", "object_placements", "team_allocation"]
+
+    # stack-edu with subset=None iterates all 15 STACK_EDU_LANGUAGES and infers lang from config name.
+    calls.clear()
+    bare_stack_edu = SourceSpec("stack-edu", "HuggingFaceTB/stack-edu", "odc-by", "code", "filtered_repo_code", 1.0, is_code=True)
+    edu_recs = list(dt.iter_source_records(bare_stack_edu))
+    assert len(edu_recs) == len(STACK_EDU_LANGUAGES)
+    assert [c[1] for c in calls] == list(STACK_EDU_LANGUAGES)
+    assert edu_recs[0].lang == "python"
+    assert edu_recs[3].lang == "rust"
+
+
+def test_build_stage_blend_records_skips_unavailable_live_source_and_fails_if_all_fail(monkeypatch, caplog):
+    """Verify live HF blend skips single gated/broken source but raises if all live sources fail."""
+    import logging
+    import sys
+    import types
+    import pytest
+    from src.data import datatrove_pipeline as dt
+
+    def _partial_load_dataset(dataset, config=None, *, split="train", streaming=True, data_files=None):
+        if dataset == "yale-nlp/FOLIO":
+            raise PermissionError("401 gated dataset")
+        if dataset == "common-pile/comma_v0.1_training_dataset":
+            def _broken_stream():
+                raise EOFError("broken gzip stream")
+                yield  # pragma: no cover
+            return _broken_stream()
+        return [{"text": f"valid document from {dataset}", "detected_licenses": ["MIT"]}]
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_partial_load_dataset))
+    with caplog.at_level(logging.WARNING):
+        recs = list(dt.build_stage_blend_records("base", skip_official_docs=True, limit=10, seed=42))
+    assert len(recs) == 10
+    assert all(r.source != "folio" for r in recs)
+
+    # If ALL live HF sources fail, raise RuntimeError immediately instead of returning empty.
+    def _always_fail(dataset, config=None, *, split="train", streaming=True, data_files=None):
+        raise RuntimeError(f"404 unavailable: {dataset}")
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_always_fail))
+    with pytest.raises(RuntimeError, match="All .* live HF sources failed"):
+        list(dt.build_stage_blend_records("base", skip_official_docs=True, limit=5, seed=42))
+
+    # Misconfigured official-docs still fails fast with ValueError.
+    with pytest.raises(ValueError, match="--official-docs-dir"):
+        list(dt.build_stage_blend_records("base"))
+

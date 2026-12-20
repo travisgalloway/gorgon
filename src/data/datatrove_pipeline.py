@@ -2340,7 +2340,18 @@ def _extract_text_from_row(row: Dict[str, Any]) -> str:
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val
-    # Reasoning / QA / instruction schemas (e.g. FOLIO, ProofWriter, MuSR, OpenCodeInstruct, SmolTalk2)
+    # MuSR narrative reasoning schema (`narrative` + `question` + `answer_choice`)
+    narrative = row.get("narrative")
+    if isinstance(narrative, str) and narrative.strip():
+        musr_parts = [narrative.strip()]
+        q = row.get("question")
+        if isinstance(q, str) and q.strip():
+            musr_parts.append(f"Question: {q.strip()}")
+        ans = row.get("answer_choice") or row.get("answer") or row.get("solution")
+        if isinstance(ans, str) and ans.strip():
+            musr_parts.append(f"Answer: {ans.strip()}")
+        return "\n\n".join(musr_parts)
+    # Chat / reasoning / instruction schemas (SmolTalk2, OpenThoughts3, OpenR1-Math, Dolci-Instruct-SFT)
     messages = row.get("messages") or row.get("conversations")
     if isinstance(messages, list) and messages:
         parts = []
@@ -2352,8 +2363,23 @@ def _extract_text_from_row(row: Dict[str, Any]) -> str:
                     parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
         if parts:
             return "\n".join(parts)
-    prompt = row.get("prompt") or row.get("question") or row.get("problem") or row.get("premises") or ""
-    answer = row.get("response") or row.get("solution") or row.get("answer") or row.get("output") or row.get("conclusion") or ""
+    # Prompt/answer schemas (FOLIO, ProofWriter, OpenR1-Math-220k, OpenCodeInstruct)
+    prompt = (
+        row.get("prompt")
+        or row.get("question")
+        or row.get("problem")
+        or row.get("input")
+        or row.get("premises")
+        or ""
+    )
+    answer = (
+        row.get("response")
+        or row.get("solution")
+        or row.get("answer")
+        or row.get("output")
+        or row.get("conclusion")
+        or ""
+    )
     if prompt and answer:
         return f"{prompt}\n\n{answer}"
     return str(prompt or answer or "")
@@ -2590,6 +2616,43 @@ def iter_official_docs_records(
             count += 1
 
 
+def _resolve_stack_v3_file_license(
+    file_dict: Dict[str, Any],
+    fallback_license: str,
+) -> Optional[str]:
+    """Validate permissive license on a `stack-v3-train` file dict.
+
+    Enforces `_extract_permissive_license` strictly whenever `detected_licenses` or
+    other explicit license fields are populated. Only accepts `license_type == "permissive"`
+    as a fallback when `detected_licenses` is empty/absent and no explicit license field
+    was provided, returning `fallback_license` (e.g. `"odc-by"`).
+    """
+    from .stack_v2 import _extract_permissive_license
+
+    lic = _extract_permissive_license(
+        file_dict,
+        keys=("detected_licenses", "repo_license", "repository_license", "license"),
+    )
+    if lic is not None:
+        return lic
+    raw_detected = file_dict.get("detected_licenses")
+    has_nonempty_detected = (
+        isinstance(raw_detected, (list, tuple, set))
+        and any(str(x or "").strip() for x in raw_detected)
+    ) or (isinstance(raw_detected, str) and bool(raw_detected.strip()))
+    has_other_lic = any(
+        bool(str(file_dict.get(k) or "").strip())
+        for k in ("repo_license", "repository_license", "license")
+    )
+    if (
+        not has_nonempty_detected
+        and not has_other_lic
+        and str(file_dict.get("license_type") or "").strip().lower() == "permissive"
+    ):
+        return fallback_license.lower()
+    return None
+
+
 def iter_source_records(
     spec,
     *,
@@ -2609,14 +2672,22 @@ def iter_source_records(
 
     All-language coding datasets (`HuggingFaceCode/stack-v3-train`, `HuggingFaceTB/stack-edu`,
     `common-pile/stackv2_edu_filtered`) preserve arbitrary language tags without any
-    8-language restriction, and apply permissive license filtering whenever
-    `detected_licenses` / `repo_license` / `repository_license` is present (and always for
-    `HuggingFaceCode/stack-v3-train` and `FayeZC/SkillMD-138K`).
+    8-language restriction, unpack repo-level `files` lists on `stack-v3-train`, resolve
+    Software Heritage S3 blobs on `stack-edu` when `blob_id` is present without inline text,
+    and apply permissive license filtering whenever `detected_licenses` / `repo_license` /
+    `repository_license` is present (and always for `HuggingFaceCode/stack-v3-train` and
+    `FayeZC/SkillMD-138K`).
     """
-    from .corpus_registry import assert_dataset_allowed
+    import logging
+
+    from .corpus_registry import STACK_EDU_LANGUAGES, assert_dataset_allowed
     from .stack_v2 import _extract_permissive_license
 
+    logger = logging.getLogger(__name__)
     assert_dataset_allowed(spec.dataset)
+
+    sharded_upstream = False
+    tagged_rows: Iterable[Tuple[Optional[str], Dict[str, Any]]]
 
     if rows is None:
         if spec.dataset == "upstream/official-docs":
@@ -2634,19 +2705,84 @@ def iter_source_records(
                 world_size=world_size,
             )
             return
-        from datasets import load_dataset
-        if spec.subset:
-            rows = load_dataset(spec.dataset, spec.subset, split=spec.split, streaming=streaming)
-        else:
-            rows = load_dataset(spec.dataset, split=spec.split, streaming=streaming)
 
-    sharded_upstream = False
-    if world_size > 1 and hasattr(rows, "shard"):
-        try:
-            rows = rows.shard(num_shards=world_size, index=rank)
-            sharded_upstream = True
-        except Exception:
-            sharded_upstream = False
+        from datasets import load_dataset
+
+        load_kwargs: Dict[str, Any] = {"streaming": streaming}
+        data_files = getattr(spec, "data_files", None)
+        if data_files is not None:
+            load_kwargs["data_files"] = data_files
+
+        spec_subsets = getattr(spec, "subsets", None)
+        if spec_subsets:
+            configs: List[Optional[str]] = list(spec_subsets)
+        elif spec.subset:
+            configs = [spec.subset]
+        elif spec.dataset == "HuggingFaceTB/stack-edu":
+            configs = list(STACK_EDU_LANGUAGES)
+        else:
+            configs = [None]
+
+        spec_splits = getattr(spec, "splits", None)
+        splits: List[str] = list(spec_splits) if spec_splits else [spec.split]
+        pairs: List[Tuple[Optional[str], str]] = [(cfg, sp) for cfg in configs for sp in splits]
+
+        if len(pairs) == 1:
+            cfg, sp = pairs[0]
+            ds = (
+                load_dataset(spec.dataset, cfg, split=sp, **load_kwargs)
+                if cfg is not None
+                else load_dataset(spec.dataset, split=sp, **load_kwargs)
+            )
+            if world_size > 1 and hasattr(ds, "shard"):
+                try:
+                    ds = ds.shard(num_shards=world_size, index=rank)
+                    sharded_upstream = True
+                except Exception:
+                    sharded_upstream = False
+            tagged_rows = ((cfg, r) for r in ds)
+        else:
+            if world_size > 1 and len(pairs) >= world_size:
+                active_pairs = pairs[rank::world_size]
+                sharded_upstream = True
+            else:
+                active_pairs = pairs
+
+            def _iter_multi_pairs() -> Iterator[Tuple[Optional[str], Dict[str, Any]]]:
+                last_exc: Optional[Exception] = None
+                succeeded = 0
+                for cfg, sp in active_pairs:
+                    try:
+                        ds = (
+                            load_dataset(spec.dataset, cfg, split=sp, **load_kwargs)
+                            if cfg is not None
+                            else load_dataset(spec.dataset, split=sp, **load_kwargs)
+                        )
+                        succeeded += 1
+                        for r in ds:
+                            yield (cfg, r)
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        logger.warning(
+                            "Skipping failed config/split (%s, %s) for %s (%s): %s",
+                            cfg,
+                            sp,
+                            spec.name,
+                            spec.dataset,
+                            exc,
+                        )
+                if succeeded == 0 and last_exc is not None:
+                    raise last_exc
+
+            tagged_rows = _iter_multi_pairs()
+    else:
+        if world_size > 1 and hasattr(rows, "shard"):
+            try:
+                rows = rows.shard(num_shards=world_size, index=rank)
+                sharded_upstream = True
+            except Exception:
+                sharded_upstream = False
+        tagged_rows = ((spec.subset, r) for r in rows)
 
     require_permissive_skillmd = spec.dataset == "FayeZC/SkillMD-138K"
     require_permissive_stack_v3 = spec.dataset == "HuggingFaceCode/stack-v3-train"
@@ -2655,14 +2791,74 @@ def iter_source_records(
         "HuggingFaceTB/stack-edu",
         "common-pile/stackv2_edu_filtered",
     )
+    stack_edu_lang_set = frozenset(lang.lower() for lang in STACK_EDU_LANGUAGES)
 
     count = 0
-    for row_idx, row in enumerate(rows):
+    for row_idx, (active_cfg, row) in enumerate(tagged_rows):
         if world_size > 1 and not sharded_upstream and (row_idx % world_size) != rank:
             continue
         if limit >= 0 and count >= limit:
             break
+
+        # Repo-level `files` unpacking (live `HuggingFaceCode/stack-v3-train` schema)
+        has_top_level_text = any(
+            isinstance(row.get(k), str) and row[k].strip()
+            for k in ("text", "content", "code", "body")
+        )
+        raw_files = row.get("files")
+        if not has_top_level_text and isinstance(raw_files, list) and raw_files:
+            gh_meta = row.get("github_metadata")
+            gh_repo = gh_meta.get("repo_name") if isinstance(gh_meta, dict) else None
+            row_repo = row.get("repo_path") or row.get("repo_name") or row.get("repo") or gh_repo or ""
+            for fdict in raw_files:
+                if limit >= 0 and count >= limit:
+                    break
+                if not isinstance(fdict, dict):
+                    continue
+                if fdict.get("is_vendor") or fdict.get("is_generated"):
+                    continue
+                ftext = fdict.get("content") or fdict.get("text") or ""
+                if not isinstance(ftext, str) or not ftext.strip():
+                    continue
+                if require_permissive_stack_v3 or all_lang_code_dataset:
+                    flic = _resolve_stack_v3_file_license(fdict, spec.license)
+                    if flic is None:
+                        continue
+                else:
+                    flic = str(fdict.get("license") or spec.license).lower()
+
+                raw_flang = (
+                    fdict.get("language")
+                    or fdict.get("lang")
+                    or fdict.get("programming_language")
+                )
+                flang = str(raw_flang).strip().lower() if raw_flang else "code"
+                fmeta: Dict[str, Any] = {
+                    "domain": spec.domain,
+                    "slice": spec.slice_name,
+                    "dataset": spec.dataset,
+                    "is_code": spec.is_code,
+                }
+                frepo = fdict.get("repo_name") or fdict.get("repo") or row_repo
+                if frepo:
+                    fmeta["repo"] = frepo
+                fpath = fdict.get("file_path") or fdict.get("path")
+                if fpath:
+                    fmeta["path"] = fpath
+                yield Record(text=ftext, source=spec.name, lang=flang, license=flic, meta=fmeta)
+                count += 1
+            continue
+
         text = _extract_text_from_row(row)
+        # SWH blob resolution (live `HuggingFaceTB/stack-edu` schema: `blob_id` + `src_encoding`)
+        if (not text or not text.strip()) and row.get("blob_id"):
+            try:
+                text = _download_swh_blob(
+                    str(row["blob_id"]),
+                    str(row.get("src_encoding") or "utf-8"),
+                )
+            except Exception:  # noqa: BLE001
+                continue
         if not text or not text.strip():
             continue
 
@@ -2689,6 +2885,12 @@ def iter_source_records(
         raw_lang = row.get("lang") or row.get("language") or row.get("programming_language")
         if raw_lang:
             lang = str(raw_lang).strip().lower()
+        elif (
+            spec.dataset == "HuggingFaceTB/stack-edu"
+            and active_cfg
+            and active_cfg.lower() in stack_edu_lang_set
+        ):
+            lang = active_cfg.lower()
         elif all_lang_code_dataset:
             lang = "code"
         elif require_permissive_skillmd:
@@ -2706,10 +2908,14 @@ def iter_source_records(
             meta["repo"] = row["repo_name"]
         elif "repo" in row:
             meta["repo"] = row["repo"]
+        elif "repo_path" in row:
+            meta["repo"] = row["repo_path"]
         if "path" in row:
             meta["path"] = row["path"]
         elif "file_path" in row:
             meta["path"] = row["file_path"]
+        if "blob_id" in row and row["blob_id"]:
+            meta["blob_id"] = row["blob_id"]
         yield Record(text=text, source=spec.name, lang=lang, license=lic, meta=meta)
         count += 1
 
@@ -2727,12 +2933,36 @@ def build_stage_blend_records(
     world_size: int = 1,
 ) -> Iterator[Record]:
     """Yield weighted `Record`s for Stage A (`base`) or Stage B (`anneal`) (#469, #544)."""
+    import logging
+
+    logger = logging.getLogger(__name__)
     active_specs, _ = resolve_stage_blend(
         stage,
         official_docs_uri=official_docs_uri,
         skip_official_docs=skip_official_docs,
         rows_by_source=rows_by_source,
     )
+
+    failed_live_sources: List[Tuple[str, Exception]] = []
+    live_hf_source_count = 0
+
+    def _resilient_live_source(spec) -> Iterator[Record]:
+        try:
+            yield from iter_source_records(
+                spec,
+                streaming=streaming,
+                official_docs_uri=official_docs_uri,
+                rank=rank,
+                world_size=world_size,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Skipping unavailable live HF source %s (%s): %s",
+                spec.name,
+                spec.dataset,
+                exc,
+            )
+            failed_live_sources.append((spec.name, exc))
 
     weighted_iters: List[Tuple[float, Iterable[Record]]] = []
     for spec in active_specs:
@@ -2759,21 +2989,26 @@ def build_stage_blend_records(
                 )
             )
         else:
-            weighted_iters.append(
-                (
-                    spec.weight,
-                    iter_source_records(
-                        spec,
-                        streaming=streaming,
-                        official_docs_uri=official_docs_uri,
-                        rank=rank,
-                        world_size=world_size,
-                    ),
-                )
-            )
+            live_hf_source_count += 1
+            weighted_iters.append((spec.weight, _resilient_live_source(spec)))
 
     blend_seed = seed + rank if world_size > 1 else seed
-    yield from iter_weighted_blend(weighted_iters, seed=blend_seed, limit=limit)
+    yielded = 0
+    for rec in iter_weighted_blend(weighted_iters, seed=blend_seed, limit=limit):
+        yielded += 1
+        yield rec
+
+    if (
+        rows_by_source is None
+        and live_hf_source_count > 0
+        and len(failed_live_sources) == live_hf_source_count
+        and yielded == 0
+    ):
+        last_name, last_exc = failed_live_sources[-1]
+        raise RuntimeError(
+            f"All {live_hf_source_count} live HF sources failed for stage {stage!r} "
+            f"(last error from {last_name!r}: {last_exc})"
+        ) from last_exc
 
 
 def weighted_blend_reader(

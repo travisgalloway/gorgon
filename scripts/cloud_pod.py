@@ -608,6 +608,8 @@ class RunPodClient:
                     "ports": ports,
                     "env": env_dict,
                 }
+                if volume_in_gb > 0:
+                    sdk_kwargs["volume_mount_path"] = "/workspace"
                 if clean_network_volume_id:
                     sdk_kwargs["network_volume_id"] = clean_network_volume_id
                 return runpod.create_pod(**sdk_kwargs)
@@ -626,6 +628,8 @@ class RunPodClient:
                 "ports": ports,
                 "env": env_dict,
             }
+            if volume_in_gb > 0:
+                body["volumeMountPath"] = "/workspace"
             if clean_network_volume_id:
                 body["networkVolumeId"] = clean_network_volume_id
             return self.execute_rest("v1/pods", method="POST", body=body)
@@ -654,6 +658,8 @@ class RunPodClient:
             "ports": ports,
             "env": env_list,
         }
+        if volume_in_gb > 0:
+            input_vars["volumeMountPath"] = "/workspace"
         if clean_network_volume_id:
             input_vars["networkVolumeId"] = clean_network_volume_id
         variables = {"input": input_vars}

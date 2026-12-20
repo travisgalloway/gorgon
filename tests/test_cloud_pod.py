@@ -1396,3 +1396,56 @@ def test_watch_pod_remote_heartbeat_ignores_stale_corrupt_and_does_not_regress(t
         assert rc == 0
         assert tracker.get_pod("pod-adv")["last_heartbeat"] == pytest.approx(recent_hb)
 
+
+def test_create_pod_sets_volume_mount_path_when_volume_positive() -> None:
+    """Verify volumeMountPath / volume_mount_path is '/workspace' iff volume_in_gb > 0 across GraphQL, REST, and SDK."""
+    # 1. GraphQL mode
+    gql_calls: list[dict] = []
+
+    def gql_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        gql_calls.append(dict((variables or {}).get("input", {})))
+        return {"data": {"podFindAndDeployOnDemand": {"id": "pod-gql", "name": "test", "costPerHr": 0.44}}}
+
+    gql_client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=gql_transport)
+    gql_client.create_pod(name="with-vol", image_name="img", gpu_type_id="GPU", volume_in_gb=100)
+    gql_client.create_pod(name="no-vol", image_name="img", gpu_type_id="GPU", volume_in_gb=0)
+    assert gql_calls[0]["volumeInGb"] == 100
+    assert gql_calls[0]["volumeMountPath"] == "/workspace"
+    assert gql_calls[1]["volumeInGb"] == 0
+    assert "volumeMountPath" not in gql_calls[1]
+
+    # 2. REST mode
+    rest_calls: list[dict] = []
+
+    def rest_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        rest_calls.append(dict(body or {}))
+        return {"id": "pod-rest", "name": "test"}
+
+    rest_client = RunPodClient(api_key="mock_key", api_mode="rest", transport=rest_transport)
+    rest_client.create_pod(name="with-vol", image_name="img", gpu_type_id="GPU", volume_in_gb=200)
+    rest_client.create_pod(name="no-vol", image_name="img", gpu_type_id="GPU", volume_in_gb=0)
+    assert rest_calls[0]["volumeInGb"] == 200
+    assert rest_calls[0]["volumeMountPath"] == "/workspace"
+    assert rest_calls[1]["volumeInGb"] == 0
+    assert "volumeMountPath" not in rest_calls[1]
+
+    # 3. SDK mode
+    sdk_calls: list[dict] = []
+
+    class _FakeRunPodSDK:
+        api_key = ""
+
+        @staticmethod
+        def create_pod(**kwargs):
+            sdk_calls.append(kwargs)
+            return {"id": "pod-sdk"}
+
+    sdk_client = RunPodClient(api_key="mock_key", api_mode="sdk")
+    with mock.patch.dict(sys.modules, {"runpod": _FakeRunPodSDK}):
+        sdk_client.create_pod(name="with-vol", image_name="img", gpu_type_id="GPU", volume_in_gb=50)
+        sdk_client.create_pod(name="no-vol", image_name="img", gpu_type_id="GPU", volume_in_gb=0)
+    assert sdk_calls[0]["volume_in_gb"] == 50
+    assert sdk_calls[0]["volume_mount_path"] == "/workspace"
+    assert sdk_calls[1]["volume_in_gb"] == 0
+    assert "volume_mount_path" not in sdk_calls[1]
+
