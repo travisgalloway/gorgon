@@ -462,9 +462,7 @@ def test_block_attn_res_checkpoint_resume_and_fsdp_module_call_hooks(tmp_path):
 # ── Stage 2 A/B gate script smoke test ────────────────────────────────────────
 
 
-def test_attnres_ablation_gate_configs_and_report():
-    from scripts.eval_attnres_ablation import run_ablation
-
+def test_attnres_ablation_gate_configs():
     for name in (
         "config/ablation-v2-attnres-baseline.yaml",
         "config/ablation-v2-attnres-layer.yaml",
@@ -472,6 +470,11 @@ def test_attnres_ablation_gate_configs_and_report():
     ):
         cfg = load_config(name)
         cfg.validate()
+
+
+@pytest.mark.skipif(not (HAVE_MLX or HAVE_TORCH), reason="no hardware backend (torch/mlx) installed")
+def test_attnres_ablation_gate_report():
+    from scripts.eval_attnres_ablation import run_ablation
 
     report = run_ablation(steps=2, seq_len=32, prompt_len=16, decode_tokens=4, trials=1, seed=0)
     assert report["gate"] == "stage2_block_attn_res"

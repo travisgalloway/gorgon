@@ -302,15 +302,18 @@ def test_latent_moe_norm_position_shared_isolation_and_edge_dims():
 # ── Stage 2 A/B gate script smoke test ────────────────────────────────────────
 
 
-def test_latent_moe_ablation_gate_configs_and_report():
-    from scripts.eval_latent_moe_ablation import run_ablation
-
+def test_latent_moe_ablation_gate_configs():
     for name in (
         "config/ablation-v2-latent-moe-baseline.yaml",
         "config/ablation-v2-latent-moe-64top8.yaml",
     ):
         cfg = load_config(name)
         cfg.validate()
+
+
+@pytest.mark.skipif(not (HAVE_MLX or HAVE_TORCH), reason="no hardware backend (torch/mlx) installed")
+def test_latent_moe_ablation_gate_report():
+    from scripts.eval_latent_moe_ablation import run_ablation
 
     report = run_ablation(steps=2, seq_len=32, prompt_len=16, decode_tokens=4, trials=1, seed=0)
     assert report["gate"] == "stage2_stable_latent_moe"
