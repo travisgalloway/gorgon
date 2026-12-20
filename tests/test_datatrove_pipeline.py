@@ -774,3 +774,421 @@ def test_run_tokenization_packing_ast_fim_language_only_code_doc(tmp_path):
     assert doms is not None
     assert set(int(x) for x in doms) == {DOMAIN_IDS["code"]}
 
+
+def test_official_docs_snapshot_ingestion_licenses_and_skip_renormalization(tmp_path):
+    """Verify upstream/official-docs snapshot ingestion, --skip-official-docs renormalization, and fail-fast (#544)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from src.data.corpus_registry import BASE_PRETRAIN_BLEND, UPSTREAM_OFFICIAL_DOCS_LICENSES
+
+    docs_dir = tmp_path / "official_docs_snapshots"
+    (docs_dir / "mcp-spec").mkdir(parents=True)
+    (docs_dir / "rust-book").mkdir(parents=True)
+
+    # 1. Markdown file under mcp-spec/
+    (docs_dir / "mcp-spec" / "protocol.md").write_text(
+        "# Model Context Protocol\nJSON-RPC 2.0 transport and tool schema specification for agents.\n" * 4,
+        encoding="utf-8",
+    )
+    # 2. Plain text file under rust-book/
+    (docs_dir / "rust-book" / "ownership.txt").write_text(
+        "Ownership is Rust's most unique feature and enables memory safety without garbage collection.\n" * 4,
+        encoding="utf-8",
+    )
+    # 3. Gzipped JSONL with explicit doc_source metadata
+    with gzip.open(docs_dir / "agent-skills-spec.jsonl.gz", "wt", encoding="utf-8") as gz:
+        gz.write(
+            json.dumps({
+                "text": "Agent Skills specify portable SKILL.md bundles with YAML frontmatter and tool contracts.\n" * 4,
+                "doc_source": "agent-skills-spec",
+            }) + "\n"
+        )
+    # 4. Parquet file under firecrawl-docs
+    tbl = pa.table({
+        "text": ["Firecrawl API transforms websites into clean markdown and structured JSON payloads.\n" * 4],
+        "doc_source": ["firecrawl-docs"],
+    })
+    pq.write_table(tbl, docs_dir / "firecrawl-docs.parquet")
+
+    recs = list(dt.iter_official_docs_records(docs_dir))
+    assert len(recs) == 4
+    by_src = {r.meta["doc_source"]: r for r in recs}
+    assert set(by_src) == {"mcp-spec", "rust-book", "agent-skills-spec", "firecrawl-docs"}
+    for src_name, rec in by_src.items():
+        assert rec.meta["domain"] == "official_docs"
+        assert rec.meta["is_code"] is False
+        assert rec.license == UPSTREAM_OFFICIAL_DOCS_LICENSES[src_name]
+
+    # 5. iter_source_records with official_docs_uri streams snapshots; without it fails fast
+    official_spec = next(s for s in BASE_PRETRAIN_BLEND if s.dataset == "upstream/official-docs")
+    streamed = list(dt.iter_source_records(official_spec, official_docs_uri=docs_dir))
+    assert len(streamed) == 4
+    with pytest.raises(ValueError, match="official-docs"):
+        list(dt.iter_source_records(official_spec))
+
+    # 6. resolve_stage_blend fail-fast when neither official_docs_uri nor skip_official_docs
+    with pytest.raises(ValueError, match="--official-docs-dir.*--skip-official-docs"):
+        dt.resolve_stage_blend("base")
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        dt.resolve_stage_blend("base", official_docs_uri=docs_dir, skip_official_docs=True)
+
+    # 7. skip_official_docs=True drops upstream/official-docs and renormalizes weights to 1.0
+    active_specs, prov = dt.resolve_stage_blend("base", skip_official_docs=True)
+    assert all(s.dataset != "upstream/official-docs" for s in active_specs)
+    assert sum(s.weight for s in active_specs) == pytest.approx(1.0, abs=1e-6)
+    assert prov["official_docs"]["skipped"] is True
+    assert "official-docs" in prov["official_docs"]["dropped_sources"]
+    assert sum(prov["official_docs"]["renormalized_weights"].values()) == pytest.approx(1.0, abs=1e-6)
+
+    # Stage B (anneal) drops the 10% official-docs-anneal weight and renormalizes remaining 90% to 1.0
+    anneal_specs, anneal_prov = dt.resolve_stage_blend("anneal", skip_official_docs=True)
+    assert all(s.dataset != "upstream/official-docs" for s in anneal_specs)
+    assert sum(s.weight for s in anneal_specs) == pytest.approx(1.0, abs=1e-6)
+    assert "official-docs-anneal" in anneal_prov["official_docs"]["dropped_sources"]
+    orig_stack_w = anneal_prov["official_docs"]["original_weights"]["stack-edu-anneal"]
+    renorm_stack_w = anneal_prov["official_docs"]["renormalized_weights"]["stack-edu-anneal"]
+    assert renorm_stack_w == pytest.approx(orig_stack_w / 0.90, rel=1e-6)
+
+
+def test_stage_extract_raw_and_pretokenization_with_canaries_and_provenance(tmp_path):
+    """Verify --stage base/anneal composition with run_raw_extraction and run_pretokenization (#544)."""
+    from src.data.dedup import DEFAULT_CANARY_STRINGS
+
+    canary_marker = DEFAULT_CANARY_STRINGS[0]
+    base_fixtures = {
+        "stack-edu": [
+            {
+                "text": "export function computeSum(values: number[]): number {\n  return values.reduce((a, b) => a + b, 0);\n}\n" * 4,
+                "lang": "typescript",
+                "license": "mit",
+            },
+            {
+                "text": f"export function leakedCanary(): string {{ return '{canary_marker}'; }}\n" * 3,
+                "lang": "typescript",
+                "license": "mit",
+            },
+        ],
+        "fineweb-v1.4": [
+            {
+                "text": "Distributed consensus protocols ensure deterministic state replication across independent nodes even under network partitions. " * 4,
+                "lang": "en",
+                "license": "odc-by",
+            },
+        ],
+    }
+
+    # 1. Stage raw extraction (partitioned jsonl.gz + skip_official_docs provenance)
+    raw_dir = tmp_path / "stage_base_raw"
+    raw_manifest = dt.run_raw_extraction(
+        out_uri=str(raw_dir),
+        stage="base",
+        rows_by_source=base_fixtures,
+        skip_official_docs=True,
+        output_format="jsonl.gz",
+        tasks=2,
+        workers=1,
+        logging_dir=str(tmp_path / "raw_logs"),
+    )
+    assert raw_manifest["stage"] == "base"
+    assert raw_manifest["document_count"] == 3
+    assert raw_manifest["format"] == "jsonl.gz"
+    assert raw_manifest["official_docs"]["skipped"] is True
+    assert sum(raw_manifest["blend_weights"].values()) == pytest.approx(1.0, abs=1e-6)
+    assert len(list(raw_dir.glob("*.jsonl.gz"))) >= 1
+
+    # 2. Stage pretokenization from raw partitions (default-on #498 canary decontamination, no full cleaned.jsonl)
+    pretok_dir = tmp_path / "stage_base_pretok"
+    pretok_manifest = dt.run_pretokenization(
+        input_uri=str(raw_dir),
+        out_uri=str(pretok_dir),
+        stage="base",
+        decontam=False,  # default-on enforce_canaries=True must still strip #498 canary docs
+        dedup=False,
+        prettier=False,
+        scrub=True,
+        quality=True,
+        license_filter=True,
+        output_format="jsonl.gz",
+        logging_dir=str(tmp_path / "pretok_logs"),
+    )
+    assert pretok_manifest["stage"] == "base"
+    assert pretok_manifest["decontamination"]["applied"] is True
+    assert pretok_manifest["decontamination"]["zero_overlap_verified"] is True
+    assert pretok_manifest["decontamination"]["overlap_count"] == 0
+    # Canary doc dropped; 2 clean docs survive
+    assert pretok_manifest["document_count"] == 2
+    assert pretok_manifest["official_docs"]["skipped"] is True
+    assert pretok_manifest["cleaned_jsonl"] is None
+    assert not (pretok_dir / "cleaned.jsonl").exists()
+    assert len(list((pretok_dir / "cleaned").glob("*.jsonl.gz"))) >= 1
+
+    # 3. Stage anneal pretokenization directly to Parquet partitions
+    anneal_fixtures = {
+        "stack-edu-anneal": [
+            {
+                "text": "def merge_sorted(a: list[int], b: list[int]) -> list[int]:\n    return sorted(a + b)\n" * 4,
+                "lang": "python",
+                "license": "mit",
+            },
+        ],
+        "fineweb-edu-anneal": [
+            {
+                "text": "Modern compilers lower high-level syntax trees into static single assignment form before performing register allocation and instruction scheduling. " * 4,
+                "lang": "en",
+                "license": "odc-by",
+            },
+        ],
+    }
+    anneal_pretok_dir = tmp_path / "stage_anneal_parquet"
+    anneal_manifest = dt.run_pretokenization(
+        out_uri=str(anneal_pretok_dir),
+        stage="anneal",
+        rows_by_source=anneal_fixtures,
+        skip_official_docs=True,
+        decontam=False,
+        dedup=False,
+        prettier=False,
+        output_format="parquet",
+        logging_dir=str(tmp_path / "anneal_logs"),
+    )
+    assert anneal_manifest["stage"] == "anneal"
+    assert anneal_manifest["output_format"] == "parquet"
+    assert anneal_manifest["document_count"] == 2
+    assert anneal_manifest["decontamination"]["zero_overlap_verified"] is True
+    assert len(list((anneal_pretok_dir / "cleaned").glob("*.parquet"))) >= 1
+
+
+def test_build_stage_shards_bounded_chunks_and_skip_official_docs_manifest(tmp_path):
+    """Verify build_stage_shards streams in bounded chunks with canary decontam and skip provenance (#544)."""
+    from src.data.dedup import DEFAULT_CANARY_STRINGS
+    from src.data.shard import open_shard, open_shard_domains
+
+    fixtures = {
+        "stack-edu": [
+            {"text": f"export function fn_{i}(x: number): number {{ return x + {i}; }}\n" * 5, "lang": "typescript", "license": "mit"}
+            for i in range(6)
+        ] + [
+            {"text": f"export const bad = '{DEFAULT_CANARY_STRINGS[0]}';\n" * 5, "lang": "typescript", "license": "mit"}
+        ],
+        "fineweb-v1.4": [
+            {"text": f"Structured logging and distributed tracing make production microservices observable across regions ({i}). " * 4, "lang": "en", "license": "odc-by"}
+            for i in range(4)
+        ],
+    }
+
+    out_dir = tmp_path / "stage_chunked_shards"
+    m = dt.build_stage_shards(
+        "base",
+        out_dir,
+        rows_by_source=fixtures,
+        skip_official_docs=True,
+        seq_len=32,
+        pack_chunk_docs=3,
+    )
+    assert m["stage"] == "base"
+    assert m["has_domains"] is True
+    assert m["dropped_decontam"] == 1
+    assert m["decontamination"]["zero_overlap_verified"] is True
+    assert m["official_docs"]["skipped"] is True
+    assert sum(m["blend_weights"].values()) == pytest.approx(1.0, abs=1e-6)
+    assert len(m["shards"]) >= 2
+    for idx, entry in enumerate(m["shards"]):
+        assert entry["name"] == f"part-{idx:05d}"
+        assert entry["bytes"] == entry["size_bytes"]
+        assert len(entry["sha256"]) == 64
+        assert len(entry["bounds_sha256"]) == 64
+        assert len(entry["domains_sha256"]) == 64
+        toks, bnds = open_shard(out_dir, entry["name"])
+        doms = open_shard_domains(out_dir, entry["name"])
+        assert doms is not None and len(doms) == len(toks) == len(bnds) == entry["n_tokens"]
+
+
+def test_cli_stage_pretokenize_defaults_hygiene_and_parquet_schema_stability(tmp_path):
+    """CLI --stage base --pretokenize enables license/quality/scrub/decontam by default and writes
+    schema-stable Parquet partitions even when metadata keys vary across documents (#544)."""
+    import subprocess
+    import sys
+    from src.data.dedup import DEFAULT_CANARY_STRINGS
+
+    raw_dir = tmp_path / "raw_in"
+    raw_dir.mkdir()
+    valid_ts = "export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n" * 6
+    gpl_ts = "export function gplFunc(x: number): number {\n  return x + 1;\n}\n" * 6
+    secret_ts = 'export function getKey(): string {\n  const AWS_KEY = "AKIA1234567890123456";\n  return AWS_KEY;\n}\n' * 4
+    canary_doc = f"Benchmark canary leak: {DEFAULT_CANARY_STRINGS[0]}\n" + valid_ts
+
+    (raw_dir / "part-00000.jsonl").write_text(
+        "\n".join([
+            json.dumps({"text": valid_ts, "id": "d1", "metadata": {"lang": "typescript", "license": "mit", "is_code": True, "source": "stack-v3"}}),
+            json.dumps({"text": gpl_ts, "id": "d2", "metadata": {"lang": "typescript", "license": "gpl-3.0", "is_code": True, "source": "stack-v3"}}),
+            json.dumps({"text": secret_ts, "id": "d3", "metadata": {"lang": "typescript", "license": "mit", "is_code": True, "source": "stack-v3"}}),
+            json.dumps({"text": canary_doc, "id": "d4", "metadata": {"lang": "typescript", "license": "mit", "is_code": True, "source": "stack-v3"}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "pretok_out"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parent.parent / "scripts" / "build_corpus.py"),
+            "--stage", "base",
+            "--pretokenize",
+            "--from-raw", str(raw_dir),
+            "--out", str(out_dir),
+            "--no-prettier",
+            "--no-dedup",
+            "--output-format", "parquet",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"CLI failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["pii_scrubbing"]["applied"] is True
+    assert manifest["pii_scrubbing"]["docs_scrubbed"] == 1
+    assert manifest["pii_scrubbing"]["secrets_scrubbed"] == 4
+    assert manifest["decontamination"]["zero_overlap_verified"] is True
+    assert manifest["document_count"] == 2
+
+    from src.data.r2_sync import _fs_for
+    fs, pq_files, _ = dt._discover_cleaned_partitions(out_dir)
+    rows = list(dt._iter_partition_records(fs, pq_files))
+    ids = {r["id"] for r in rows}
+    assert ids == {"d1", "d3"}
+    assert all("AKIA1234567890123456" not in r["text"] for r in rows)
+    assert any("[AWS_KEY]" in r["text"] for r in rows)
+    # Deserialized metadata dict preserved through Parquet round-trip
+    d3_row = [r for r in rows if r["id"] == "d3"][0]
+    assert isinstance(d3_row["metadata"], dict)
+    assert d3_row["metadata"].get("secrets_scrubbed") == 4
+
+
+def test_jsonl_reader_preserves_s3_folder_tuple(monkeypatch):
+    """jsonl_reader(_folder('s3://...')) must preserve the (uri, fs_opts) tuple and set glob_pattern (#544)."""
+    monkeypatch.setenv("R2_ENDPOINT", "https://example.r2.cloudflarestorage.com")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "auto")
+
+    folder_spec = dt._folder("s3://gorgon-training/data/raw")
+    assert isinstance(folder_spec, tuple)
+
+    reader = dt.jsonl_reader(folder_spec)
+    assert reader.glob_pattern == "*.jsonl*"
+    assert reader.data_folder.path == "gorgon-training/data/raw"
+    assert reader.data_folder.fs.client_kwargs.get("endpoint_url") == "https://example.r2.cloudflarestorage.com"
+
+    file_spec = dt._folder("s3://gorgon-training/data/raw/part-00000.jsonl.gz")
+    file_reader = dt.jsonl_reader(file_spec)
+    assert file_reader.glob_pattern is None
+
+
+def test_raw_extraction_parquet_to_pretokenization_with_manifest_present(tmp_path):
+    """E2E: run_raw_extraction(output_format='parquet') writes manifest.json alongside .parquet files,
+    and run_pretokenization(input_uri=raw_dir, output_format='parquet') reads only *.parquet cleanly."""
+    fixtures = {
+        "stack-edu": [
+            {
+                "text": "export function clamp(v: number, lo: number, hi: number): number {\n  return Math.max(lo, Math.min(hi, v));\n}\n" * 4,
+                "lang": "typescript",
+                "license": "mit",
+            },
+        ],
+        "fineweb-v1.4": [
+            {
+                "text": "Deterministic sharded data pipelines keep ingestion, cleaning, and tokenization decoupled so each stage can be audited and resumed independently. " * 4,
+                "lang": "en",
+                "license": "odc-by",
+            },
+        ],
+    }
+
+    raw_dir = tmp_path / "raw_parquet"
+    raw_manifest = dt.run_raw_extraction(
+        out_uri=str(raw_dir),
+        stage="base",
+        rows_by_source=fixtures,
+        skip_official_docs=True,
+        output_format="parquet",
+        logging_dir=str(tmp_path / "raw_pq_logs"),
+    )
+    assert raw_manifest["document_count"] == 2
+    assert (raw_dir / "manifest.json").exists()
+    assert len(list(raw_dir.glob("*.parquet"))) >= 1
+
+    pretok_dir = tmp_path / "pretok_parquet"
+    pretok_manifest = dt.run_pretokenization(
+        input_uri=str(raw_dir),
+        out_uri=str(pretok_dir),
+        stage="base",
+        skip_official_docs=True,
+        decontam=False,
+        dedup=False,
+        prettier=False,
+        output_format="parquet",
+        logging_dir=str(tmp_path / "pretok_pq_logs"),
+    )
+    assert pretok_manifest["document_count"] == 2
+    assert pretok_manifest["output_format"] == "parquet"
+    assert len(list((pretok_dir / "cleaned").glob("*.parquet"))) >= 1
+
+
+def test_stage_blend_reader_upstream_sharding_disjoint_and_zero_duplicates(tmp_path):
+    """stage_blend_reader pushes rank/world_size sharding upstream across shardable datasets,
+    official-docs files, and in-memory iterables with zero duplicates across ranks."""
+    docs_dir = tmp_path / "official_docs"
+    docs_dir.mkdir()
+    for i in range(4):
+        (docs_dir / f"python-doc-{i}.md").write_text(
+            f"# Python Guide {i}\nOfficial reference documentation chapter {i} covering typing and async I/O.\n" * 3,
+            encoding="utf-8",
+        )
+
+    class _ShardableRows:
+        def __init__(self, items):
+            self._items = list(items)
+            self.shard_calls = []
+
+        def shard(self, *, num_shards: int, index: int):
+            self.shard_calls.append((num_shards, index))
+            return _ShardableRows(self._items[index::num_shards])
+
+        def __iter__(self):
+            return iter(self._items)
+
+    shardable_code = _ShardableRows([
+        {"text": f"export function f{i}(x: number): number {{ return x + {i}; }}\n" * 3, "lang": "typescript", "license": "mit"}
+        for i in range(6)
+    ])
+    plain_text = [
+        {"text": f"Paragraph {i}: Distributed data loaders shard upstream sources so parallel workers avoid redundant network reads. " * 3, "lang": "en", "license": "odc-by"}
+        for i in range(6)
+    ]
+    rows_by_source = {
+        "stack-edu": shardable_code,
+        "fineweb-v1.4": plain_text,
+    }
+
+    reader = dt.stage_blend_reader(
+        "base",
+        rows_by_source=rows_by_source,
+        official_docs_uri=docs_dir,
+        seed=42,
+    )
+    single_texts = [d.text for d in reader.run(rank=0, world_size=1)]
+    assert len(single_texts) == 16  # 6 code + 6 text + 4 official_docs
+
+    r0_docs = list(reader.run(rank=0, world_size=2))
+    r1_docs = list(reader.run(rank=1, world_size=2))
+    assert len(shardable_code.shard_calls) == 2
+    assert (2, 0) in shardable_code.shard_calls and (2, 1) in shardable_code.shard_calls
+
+    r0_texts = [d.text for d in r0_docs]
+    r1_texts = [d.text for d in r1_docs]
+    assert len(r0_texts) > 0 and len(r1_texts) > 0
+    assert set(r0_texts).isdisjoint(set(r1_texts))
+    assert set(r0_texts) | set(r1_texts) == set(single_texts)
+    assert len(r0_texts) + len(r1_texts) == len(single_texts)
+
+
+

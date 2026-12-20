@@ -147,15 +147,24 @@ in `src/data/datatrove_pipeline.py` + `scripts/build_corpus.py`. It reuses the p
 *logic* (`filters.py`/`dedup.py`) as datatrove blocks and writes **cleaned text shards**; the
 existing `src/data/shard.py` tokenizes them to the Qwen2.5 uint32 trainer shards.
 
-> **M12 code corpus differs.** The reserve build above tokenizes in Python (`src/data/shard.py`,
-> Qwen2.5). The **M12 code path** cleans in Python and invokes the cross-platform Rust
-> `gorgon-tokenize pack` (`harness/crates/gorgon-tok`, `#468`/`#543`) with the 49,152-vocab
+> **M12 code corpus differs (`#468`/`#543`/`#544`).** The reserve build above tokenizes in Python
+> (`src/data/shard.py`, Qwen2.5). The **M12 code path** cleans in Python and invokes the
+> cross-platform Rust `gorgon-tokenize pack` (`harness/crates/gorgon-tok`) with the 49,152-vocab
 > HuggingFace `tokenizer.json` (+ `tokenizer_config.json`) into the same uint16 shard layout:
 > **Python cleans → Rust tokenizes+packs** (`src/data/shard.py`'s `--tokenizer code` path no
-> longer exists). `scripts/build_corpus.py` supports `--fim-mode ast` with `--ast-node-rate`
-> (default `0.70`) and **fails fast** if `gorgon-tokenize` or a 49,152-vocab `tokenizer.json` is
-> missing (no `vocab-32768.json` or parity auto-train fallback). `scripts/build_ts_clean_corpus.py`
-> still emits `cleaned.jsonl` directly, while `src/data/corpus.py`'s Parquet shards are readable
+> longer exists). `scripts/build_corpus.py` composes `--stage {base,anneal,both}` with
+> `--extract-raw`, `--pretokenize`, and `--tokenize-pack` (default-on hygiene filters
+> `--[no-]quality`, `--[no-]license-filter`, `--[no-]drop-minified`, `--[no-]drop-autogen`,
+> `--[no-]scrub` plus default-on `#498` canary decontamination), requires either
+> `--official-docs-dir <path_or_uri>` or `--skip-official-docs` (failing fast if neither is
+> provided), writes partitioned `--output-format {jsonl.gz,parquet}` shards, and streams
+> bounded chunks (`--pack-chunk-docs` default `50000`, `--pack-chunk-bytes` default `268435456` /
+> 256 MiB) through AST-FIM (`--fim-mode ast`, `--ast-node-rate 0.70`) + Rust packing with aligned
+> `.domains` sidecars, per-shard `sha256`/`bytes` in `manifest.json`, and atomic manifest-last R2
+> publication (ready for `scripts/train_dist.py --stream-r2-shards --verify-manifest`). It
+> **fails fast** if `gorgon-tokenize` or a 49,152-vocab `tokenizer.json` is missing (no
+> `vocab-32768.json` or parity auto-train fallback). `scripts/build_ts_clean_corpus.py` still
+> emits `cleaned.jsonl` directly, while `src/data/corpus.py`'s Parquet shards are readable
 > directly by `gorgon-tokenize` (pure-Rust `SNAPPY`/`UNCOMPRESSED` reader, no zstd decoder) when
 > written with `compression="snappy"`.
 
@@ -166,11 +175,20 @@ runs in a **dedicated py3.11 venv** matching the RunPod `py3.11` images — *not
 ```bash
 python3.11 -m venv .venv-dt && .venv-dt/bin/pip install -e ".[dev,data,datatrove]" && .venv-dt/bin/pip install spacy
 set -a; . ./.env; set +a
-# CPU pod: clean + cross-source MinHash dedup straight to R2 (cleaned/ and dedup/deduplicated/):
+# CPU pod (M12 stream-partitioned Stage A/B build + bounded AST-FIM + manifest-last R2 upload, #544):
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage base --extract-raw --pretokenize --tokenize-pack \
+    --official-docs-dir s3://gorgon-training/official-docs-snapshots \
+    --output-format jsonl.gz --tasks 64 --workers 16 \
+    --fim-mode ast --ast-node-rate 0.70 \
+    --pack-chunk-docs 50000 --pack-chunk-bytes 268435456 \
+    --tokenizer data/tokenizer/tokenizer.json \
+    --out s3://gorgon-training/stage-a
+
+# Reserve FineWeb-Edu path: clean + cross-source MinHash dedup straight to R2, then Python shard:
 .venv-dt/bin/python scripts/build_corpus.py --source fineweb-edu \
     --out s3://gorgon-training/reserve-pretrain --executor slurm --tasks 200 \
     --quality --license-filter --scrub --dedup
-# then tokenize the cleaned shards (trainer format unchanged):
 .venv-dt/bin/python -m src.data.shard --in <out>/dedup/deduplicated \
     --out <out>/tokenized/v1-qwen25-8k --tokenizer qwen25 --seq-len 8192
 ```

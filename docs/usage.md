@@ -117,12 +117,28 @@ otherwise uint32 (`packing_dtype_for` in [`src/data/pack.py`](../src/data/pack.p
 For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus.py) cleans/dedups in Python and invokes Rust `gorgon-tokenize pack` with the 49,152-vocab HuggingFace `tokenizer.json` (`data/tokenizer/tokenizer.json` or `--tokenizer <path>`). It supports `--fim-mode ast` with `--ast-node-rate` (default `0.70`, alongside `psm`/`spm`/`joint`) for Tree-sitter AST-boundary FIM masking, and **fails fast** if `gorgon-tokenize` or a 49,152-vocab `tokenizer.json` is missing (no legacy `vocab-32768.json` or parity-fixture auto-train fallback):
 
 ```bash
-# Pack already-cleaned JSONL with AST-FIM (--tokenize-pack):
+# Pack partitioned cleaned shards with bounded streaming AST-FIM and atomic manifest-last R2 upload (#544):
 .venv/bin/python scripts/build_corpus.py \
-    --tokenize-pack --from-cleaned data/pretrain_clean/cleaned.jsonl \
-    --out data/m12-corpus \
+    --tokenize-pack --from-cleaned s3://gorgon-training/stage-a/cleaned \
+    --out data/m12-corpus --shards-out s3://gorgon-training/stage-a/shards \
     --tokenizer data/tokenizer/tokenizer.json \
-    --fim-mode ast --fim-rate 0.5 --ast-node-rate 0.70 --fim-seed 42
+    --fim-mode ast --fim-rate 0.5 --ast-node-rate 0.70 --fim-seed 42 \
+    --pack-chunk-docs 50000 --pack-chunk-bytes 268435456
+
+# Compose --stage {base,anneal,both} with --extract-raw / --pretokenize / --tokenize-pack
+# (requires --official-docs-dir <path_or_uri> OR --skip-official-docs; supports --output-format {jsonl.gz,parquet}):
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage base --extract-raw --pretokenize --tokenize-pack \
+    --official-docs-dir s3://gorgon-training/official-docs-snapshots \
+    --output-format jsonl.gz --tasks 64 --workers 16 \
+    --quality --license-filter --scrub --decontam --dedup \
+    --fim-mode ast --ast-node-rate 0.70 \
+    --out s3://gorgon-training/stage-a
+
+# Or omit upstream/official-docs explicitly (renormalizes remaining blend weights to 1.0 in manifest.json):
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage anneal --extract-raw --skip-official-docs \
+    --output-format parquet --tasks 32 --out s3://gorgon-training/stage-b/raw
 
 # Or clean + pack in one pass (--pack):
 .venv/bin/python scripts/build_corpus.py \
@@ -131,6 +147,25 @@ For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus
     --tokenizer data/tokenizer/tokenizer.json \
     --fim-mode ast --fim-rate 0.5 --ast-node-rate 0.70 --fim-seed 42
 ```
+
+**Stage & streaming packing invariants (`#544`):**
+
+- **Stage composition & default-on hygiene:** `--stage {base,anneal,both}` composes with
+  `--extract-raw`, `--pretokenize`, and `--tokenize-pack`. Under `--stage` and `--pretokenize`,
+  hygiene filters default **on** (`--[no-]quality`, `--[no-]license-filter`,
+  `--[no-]drop-minified`, `--[no-]drop-autogen`, `--[no-]scrub`), alongside default-on `#498`
+  canary decontamination (`decontamination.zero_overlap_verified` in `manifest.json`).
+- **Explicit official-docs handling:** `--stage` requires either
+  `--official-docs-dir <path_or_uri>` (staged local/R2 `upstream/official-docs` snapshots) or
+  `--skip-official-docs` (omits official docs and renormalizes remaining blend weights to `1.0`);
+  passing neither fails fast.
+- **Partitioned output & bounded streaming packing:** `--extract-raw` and `--pretokenize` write
+  partitioned `--output-format {jsonl.gz,parquet}` shards (default `jsonl.gz`). `--tokenize-pack`
+  streams partitions in bounded chunks (`--pack-chunk-docs` default `50000`, `--pack-chunk-bytes`
+  default `268435456` / 256 MiB), applies chunk-invariant AST-FIM + Rust `gorgon-tokenize pack`,
+  emits aligned uint8 `.domains` sidecars alongside `.bin`/`.bounds`, records per-shard `sha256`
+  and `bytes` in `manifest.json`, and uploads shards to R2 atomically with `manifest.json` written
+  strictly last.
 
 ---
 

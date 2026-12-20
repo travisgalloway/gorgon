@@ -40,8 +40,8 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-11 | A person can sweep vocab size against a sample | done | n/a | n/a | n/a | Shipped | #251 | design/08 |
 | DATA-12 | A person can train with FIM and a length curriculum | done | done | done | done | Shipped | #216 | design/13 |
 | DATA-13 | A person can pack repository context by import-graph topological sort (Python + Rust `gorgon-tok`; Swift retired `#468`) | done | n/a | n/a | retired | Shipped | #359, #468 | design/13, design/20 |
-| DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus | done | n/a | n/a | n/a | Shipped | #469 | design/08 |
-| DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with line-level structural fallback, `--fim-mode ast` / `--ast-node-rate` CLI flags, fail-fast tokenizer/binary guards, and shard manifest provenance | done | n/a | n/a | n/a | Shipped | #490, #543 | design/24 |
+| DATA-14 | A person can ingest the 2026 clean-license rounded coding corpus (`--stage {base,anneal,both}` composed with `--extract-raw`/`--pretokenize`/`--tokenize-pack`, default-on hygiene filters and `#498` canary decontamination, explicit `--official-docs-dir` snapshot ingestion or `--skip-official-docs` weight renormalization, and partitioned `.jsonl.gz`/Parquet output) | done | n/a | n/a | n/a | Shipped | #469, #544 | design/08 |
+| DATA-15 | A person can apply deterministic Tree-sitter AST-FIM span masking with bounded streaming chunked packing (`--pack-chunk-docs` / `--pack-chunk-bytes`), aligned `.domains` sidecars, fail-fast tokenizer/binary guards, and atomic manifest-last R2 publication with per-shard SHA-256 checksums | done | n/a | n/a | n/a | Shipped | #490, #543, #544 | design/24 |
 | DATA-16 | A person can generate, verify, and ingest clean-license multi-lab OpenRouter synthetic Agent Skills (`SKILL.md`) and Firecrawl/web-search research-to-code SFT trajectories with hard budget caps and auditable provenance | done | n/a | n/a | n/a | Shipped | #495 | design/11, design/17 |
 
 ## Native tokenizer (`harness/crates/gorgon-tok`, retired `swift/Sources/GorgonTokenizer` in `#468`)
