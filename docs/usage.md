@@ -1044,6 +1044,80 @@ Recorded toy-rung Apple Silicon baselines and gate verdicts live in
 ([`scripts/eval_attnres_ablation.py`](../scripts/eval_attnres_ablation.py),
 [`scripts/eval_latent_moe_ablation.py`](../scripts/eval_latent_moe_ablation.py)).
 
+### Stage 2 v2+ Selective Token Loss (`#549`) & Scaled INT8 Engram (`#550`)
+
+Both Stage 2 Phase 2 capabilities are implemented behind the portable seam across MLX and CUDA
+(design: [`design/27-capacity-and-small-model-scaling.md`](design/27-capacity-and-small-model-scaling.md),
+[`design/19-engram-conditional-memory.md`](design/19-engram-conditional-memory.md)). Production
+`config/code-large-v2.yaml` remains **unchanged** (`engram_table_size: 262139`, selective token
+loss disabled by default) pending Stage 2 GPU/M1 Pro full small-rung A/B sign-off.
+
+- **Selective Token Loss (`#549`):**
+  - Config dataclass: `SelectiveLossConfig` (`src/train/selective_loss.py`, wired via
+    `TrainConfig.selective_loss_*` fields in `src/train/loop.py`: `selective_loss_mode`,
+    `selective_loss_keep_ratio`, `selective_loss_min_weight`, `selective_loss_weighting`,
+    `selective_loss_temperature`, `selective_loss_ema_decay`, and `selective_loss_warmup_steps`)
+    with `mode` (`"off"` default byte-identical, `"eslm"` online reference-free EMA excess loss,
+    or `"rho1"` reference-scored excess loss), `keep_ratio` (default `0.6`), `weighting`
+    (`"hard"` | `"soft"`), `min_weight`, `temperature`, `ema_decay`, and `warmup_steps`.
+    Full-sequence Mamba-2 forward recurrence runs with zero token skipping, and controller state
+    round-trips through exact checkpoint resume.
+  - Run the 3-arm Stage 2 stability gate (`off` vs. `eslm` vs. `rho1`, using
+    `config/ablation-v2-attnres-baseline.yaml` by default):
+    ```bash
+    .venv/bin/python scripts/eval_selective_loss_gate.py \
+        --backend auto --steps 30 --seq-len 128 --batch-size 2 \
+        --keep-ratio 0.6 --warmup-steps 3 --ema-decay 0.9 --seed 0 \
+        --out runs/selective_loss_gate.json
+    ```
+  - Emits a structured JSON `promote:<arm>` / `reject:keep_off` verdict checking held-out
+    TypeScript val BPB, `src/eval/code_recall.py` MRR, finite loss, gradient-norm stability,
+    effective kept-token fraction, and step-time overhead without modifying
+    `config/code-large-v2.yaml`.
+
+- **Scaled Engram (`6% -> ~20%`) & Per-Row INT8 Table Export/Serving (`#550`):**
+  - Export Engram tables to per-row symmetric INT8 (`--engram-scale-dtype float16|float32`,
+    default `float16`) via [`scripts/quantize_checkpoint.py`](../scripts/quantize_checkpoint.py):
+    ```bash
+    # Quantize ONLY Engram tables to per-row symmetric INT8 (writes <weights>.engram_i8.safetensors by default):
+    .venv/bin/python scripts/quantize_checkpoint.py \
+        --weights runs/poc/weights.safetensors --engram-int8-only \
+        --out runs/poc/weights.engram_i8.safetensors
+
+    # Or combine per-row INT8 Engram tables with standard affine weight quantization:
+    .venv/bin/python scripts/quantize_checkpoint.py \
+        --weights runs/poc/weights.safetensors --bits 4 --head-bits 8 --engram-int8 \
+        --out runs/poc/weights.q4_engram_i8.safetensors
+    ```
+  - Load and serve INT8 Engram tables without expanding them to FP32 in RAM on MLX or CUDA via
+    `load_weights(..., keep_engram_int8=True)` (`src/train/checkpoint.py`):
+    ```python
+    from src.model.backend import get_backend
+    from src.model.blocks import load_config
+    from src.train.checkpoint import load_weights
+
+    cfg = load_config("config/ablation-v2-engram-20pct.yaml")
+    model = get_backend("auto").model_cls(cfg)
+    load_weights(model, "runs/poc/weights.engram_i8.safetensors", keep_engram_int8=True)
+    ```
+  - Run the 3-arm Stage 2 Engram scaling & INT8 serving A/B gate (`engram_6pct` vs.
+    `engram_20pct` vs. `engram_20pct_int8`, using `config/ablation-v2-engram-{6pct,20pct}.yaml`
+    plus `1,048,573` scale accounting):
+    ```bash
+    .venv/bin/python scripts/eval_engram_scale_ablation.py \
+        --backend auto --steps 30 --seq-len 128 --batch-size 2 \
+        --trials 5 --decode-tokens 32 --seed 0 --out runs/engram_scale_gate.json
+    ```
+  - Emits a structured JSON `promote:engram_20pct_int8` / `reject:keep_6pct_baseline` verdict
+    checking held-out TypeScript val BPB, `src/eval/code_recall.py`, INT8 vs. FP32 quality delta
+    (`<= 2%` rel), and batch-1 decode latency overhead (`< 3.0%`) without modifying
+    `config/code-large-v2.yaml`.
+
+Recorded smoke-rung Apple Silicon baselines and gate verdicts live in
+[`benchmarks.md`](benchmarks.md#stage-2-small-rung-selective-token-loss--scaled-int8-engram-ab-gates-549-550)
+([`scripts/eval_selective_loss_gate.py`](../scripts/eval_selective_loss_gate.py),
+[`scripts/eval_engram_scale_ablation.py`](../scripts/eval_engram_scale_ablation.py)).
+
 ---
 
 ## Troubleshooting

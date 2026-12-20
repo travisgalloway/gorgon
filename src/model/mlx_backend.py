@@ -2252,8 +2252,37 @@ class EngramBlock(nn.Module):
                 padding=self.conv_width - 1,
             )
             self.conv.bias = mx.zeros_like(self.conv.bias)
+        self._use_int8_tables: bool = False
+        self._int8_weights: Optional[List[Array]] = None
+        self._int8_scales: Optional[List[Array]] = None
+
+    def load_int8_tables(self, int8_weights: Sequence[Any], scales: Sequence[Any]) -> None:
+        """Load per-row symmetric INT8 Engram tables + per-row scales for serving (#550)."""
+        if len(int8_weights) != self.n_tables or len(scales) != self.n_tables:
+            raise ValueError(
+                f"expected {self.n_tables} INT8 tables and scales, "
+                f"got {len(int8_weights)} and {len(scales)}"
+            )
+        self._int8_weights = [mx.array(np.asarray(w, dtype=np.int8)) for w in int8_weights]
+        self._int8_scales = [mx.array(np.asarray(s)) for s in scales]
+        self._use_int8_tables = True
+        mx.eval(*self._int8_weights, *self._int8_scales)
+
+    def clear_int8_tables(self) -> None:
+        """Disable INT8 table serving and revert to float `engram_tables`."""
+        self._use_int8_tables = False
+        self._int8_weights = None
+        self._int8_scales = None
 
     def _gather(self, indices: Array, cd) -> Array:
+        if self._use_int8_tables and self._int8_weights is not None and self._int8_scales is not None:
+            parts = []
+            for t in range(self.n_tables):
+                idx_t = mx.stop_gradient(indices[t])
+                q = self._int8_weights[t][idx_t].astype(mx.float32)
+                s = self._int8_scales[t][idx_t].astype(mx.float32)[..., None]
+                parts.append(q * s)
+            return _cast(mx.concatenate(parts, axis=-1), cd)
         if isinstance(indices, list):
             parts = [tbl(mx.stop_gradient(idx)) for tbl, idx in zip(self.engram_tables, indices)]
         else:
@@ -3074,6 +3103,23 @@ class MLXMambaModel(ModelInterface, nn.Module):
         ce = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32), t, reduction="mean")
         return float(ce.item())
 
+    def eval_token_ce(
+        self, token_batch: Array, targets: Array, seg_ids: Array = None
+    ) -> np.ndarray:
+        """No-grad per-token fp32 cross-entropy returning `(B, L)` `float32` NumPy (#549)."""
+        logits = mx.stop_gradient(self.forward(token_batch, seg_ids))
+        # Drain transient forward-pass stats so scoring never pollutes a subsequent train step.
+        self.pop_moe_routing_stats()
+        self.pop_moe_seq_aux_loss()
+        self.pop_attention_max_logits()
+        B, L, V = logits.shape
+        t = mx.array(targets).reshape(-1).astype(mx.int32)
+        ce = nn.losses.cross_entropy(
+            logits.reshape(-1, V).astype(mx.float32), t, reduction="none"
+        ).reshape(B, L)
+        mx.eval(ce)
+        return np.array(ce, dtype=np.float32)
+
     def eval_masked_batch_ce(self, inputs: Array, targets: Array, mask: Array) -> Tuple[float, float]:
         """Fast on-device masked cross-entropy evaluation: returns (total_weighted_ce, total_mask_weight)."""
         logits = self.forward(inputs)
@@ -3368,12 +3414,17 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 out[f"{self._MOE_BIAS_PREFIX}{i}"] = np.array(moe_blk._route_bias)
         return out
 
-    def _load_portable(self, weights: dict) -> None:
+    def _load_portable(self, weights: dict, *, skip_keys: Optional[set] = None) -> None:
         # Pop the non-parameter route-bias keys first — they must never reach
         # `Module.update`, which only knows about the parameter tree. Absent keys (an old
         # checkpoint, balancing off, a dense model) simply leave every block inactive.
+        if not skip_keys and getattr(self, "engram_blocks", None):
+            for blk in self.engram_blocks:
+                blk.clear_int8_tables()
         biases, params = {}, []
         for k, v in weights.items():
+            if skip_keys and k in skip_keys:
+                continue
             if k.startswith(self._MOE_BIAS_PREFIX):
                 biases[int(k[len(self._MOE_BIAS_PREFIX):])] = v
             else:
@@ -3395,3 +3446,17 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 )
             moe_blk.set_route_bias(np.asarray(vec).reshape(-1).tolist())
         mx.eval(self.parameters())
+
+    def _load_engram_int8_tables(self, engram_int8_map: dict) -> None:
+        """Install per-row symmetric INT8 Engram tables on each `EngramBlock` (#550)."""
+        engram_blocks = getattr(self, "engram_blocks", None) or []
+        for e_idx, blk in enumerate(engram_blocks):
+            q_list, s_list = [], []
+            for t in range(blk.n_tables):
+                key = f"engram_blocks.{e_idx}.engram_tables.{t}"
+                if key not in engram_int8_map:
+                    raise ValueError(f"missing INT8 Engram table key {key!r}")
+                q, s = engram_int8_map[key]
+                q_list.append(q)
+                s_list.append(s)
+            blk.load_int8_tables(q_list, s_list)

@@ -1,0 +1,48 @@
+# Small-rung Stage 2 Engram sparse-share A/B ablation — ~20% scaled Engram (#550).
+# Paired [Mamba-2 + MoE] with Gated GQA and Engram scaled to 20.0% of sparse budget
+# (mirrors config/code-large-v2.yaml scaled to engram_table_size: 1048573 -> ~20% share).
+
+block_mode: paired
+recurrent_mixer: mamba2
+
+d_model: 192
+n_layers: 8
+d_state: 64
+expand: 2
+d_conv: 4
+head_dim: 32
+dt_rank: auto
+
+attn_every: 4
+n_attn_heads: 6
+n_kv_heads: 2
+attn_qk_norm: true
+attn_output_gate: true
+
+n_experts: 8
+top_k: 2
+n_shared_experts: 1
+moe_d_ff: 192
+moe_balance_rate: 0.001
+moe_balance_mode: id
+
+use_engram: true
+engram_layers: [1, 5]
+engram_orders: [2, 3]
+engram_n_heads: 4
+engram_head_dim: 32
+engram_table_size: 3457
+engram_conv_width: 4
+engram_lr_scale: 4.0
+
+vocab_size: 256
+seq_len: 128
+tie_embeddings: true
+
+precision: fp32
+chunk_size: null
+grad_checkpoint: false
+
+dt_min: 0.001
+dt_max: 0.1
+dt_init_floor: 0.0001

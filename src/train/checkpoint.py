@@ -126,18 +126,56 @@ def load_weights_dict(path: str) -> Dict[str, np.ndarray]:
     return load_file(str(path))
 
 
-def load_weights(model: Any, path: str) -> None:
-    """Load portable weights into a backend model via its `_load_portable` hook."""
+def load_weights(model: Any, path: str, *, keep_engram_int8: bool = False) -> None:
+    """Load portable weights into a backend model via its `_load_portable` hook.
+
+    When `keep_engram_int8=True` and the checkpoint sidecar carries a `quant.engram_int8`
+    block (and the backend implements `_load_engram_int8_tables`), Engram tables stay in
+    per-row symmetric INT8 + per-row scales for low-memory serving instead of being
+    dequantized to full fp32 tables in RAM (#550).
+    """
     weights = load_weights_dict(path)
     quant_block = load_quant_sidecar(path)
+    engram_int8_map: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None
+    skip_keys: Optional[set] = None
+
     if quant_block is not None:
         from ..eval.quantize import dequantize_portable_state_dict
-        weights = dequantize_portable_state_dict(weights, quant_block)
+
+        engram_block = quant_block.get("engram_int8")
+        if (
+            keep_engram_int8
+            and engram_block
+            and engram_block.get("targets")
+            and hasattr(model, "_load_engram_int8_tables")
+        ):
+            weights = dequantize_portable_state_dict(
+                weights, quant_block, dequantize_engram_int8=False
+            )
+            engram_int8_map = {}
+            skip_keys = set()
+            for module_path in engram_block["targets"]:
+                w_key = f"{module_path}.weight"
+                s_key = f"{module_path}.scales"
+                engram_int8_map[module_path] = (
+                    np.asarray(weights.pop(w_key)),
+                    np.asarray(weights.pop(s_key)),
+                )
+                skip_keys.add(w_key)
+        else:
+            weights = dequantize_portable_state_dict(
+                weights, quant_block, dequantize_engram_int8=True
+            )
+
     if not hasattr(model, "_load_portable"):
         raise NotImplementedError(
             "Backend must implement `_load_portable(dict)` to map portable weights."
         )
-    model._load_portable(weights)
+    if skip_keys:
+        model._load_portable(weights, skip_keys=skip_keys)
+        model._load_engram_int8_tables(engram_int8_map)
+    else:
+        model._load_portable(weights)
 
 
 def load_config_sidecar(weights_path: str) -> Optional[Any]:

@@ -43,6 +43,7 @@ All Tier 1 upgrades live behind config flags in `src/model/blocks.py` / `src/tra
 - **Design:** Scale `engram_table_size` from `262,139` (`268.4M`, `6.0%` of sparse budget) toward `~1,048,573` prime (`~1.07B`, `~20%` of sparse budget) across `engram_layers: [2, 14]`.
 - **Serving contract:** Quantize Engram tables to **INT8** (`~1.07 GB` total) and prefetch deterministic token-ID rows asynchronously from host RAM / `mmap` ahead of layers `2` and `14` in `gorgon-serve` (constant `16` rows/layer = `1,024` elements = **`1.0 KB/token` INT8** / `2.0 KB/token` BF16, `< 0.2%` active FLOPs, `< 3%` latency overhead).
 - **Touchpoints:** [19-engram-conditional-memory.md](19-engram-conditional-memory.md), `config/code-large-v2.yaml`, [26-local-candle-serving-harness.md](26-local-candle-serving-harness.md).
+- **Implementation & Stage 2 gate (`#550`):** Implemented per-row symmetric INT8 export (`src/eval/quantize.py`, `scripts/quantize_checkpoint.py --engram-int8` / `--engram-int8-only`), portable `MmapEngramTableStore` (`src/model/engram.py`, `1,024 B/token`), live MLX/CUDA INT8 table serving (`load_weights(..., keep_engram_int8=True)`), `1,048,573` SplitMix64 cross-backend parity, and `scripts/eval_engram_scale_ablation.py` (`config/ablation-v2-engram-{6pct,20pct}.yaml`). 15-step MLX smoke run confirmed `3.765×` FP32 (`1.882×` BF16) compression and `7.5e-5` relative BPB delta for INT8 tables, returning `reject:keep_6pct_baseline` pending full-budget Stage 2 cloud runs; `config/code-large-v2.yaml` remains at `262,139`.
 
 ### 2.3 Stable LatentMoE (`d_model → d_model / 2`, `64 top-8`) A/B Gate
 - **Primary sources:** NVIDIA *LatentMoE* ([arXiv:2601.18089](https://arxiv.org/abs/2601.18089), Nemotron-3); *MoLAE* ([arXiv:2503.23100](https://arxiv.org/abs/2503.23100)); Moonshot Kimi K3 *Stable LatentMoE*.
@@ -55,7 +56,8 @@ All Tier 1 upgrades live behind config flags in `src/model/blocks.py` / `src/tra
 - **Primary source:** *Rho-1: Not All Tokens Are What You Need* ([arXiv:2404.07965](https://arxiv.org/abs/2404.07965), NeurIPS 2024 Oral) and online reference-free follow-ups (`ESLM`).
 - **Design:** Mask pretraining cross-entropy loss on low-excess-loss tokens (noisy/boilerplate or already-mastered tokens) to concentrate Gorgon's fixed **50B–70B** token budget on high-signal code/reasoning tokens (`+6.8%` general accuracy on 80B tokens; up to `~33×` domain CPT efficiency).
 - **Gate:** Validate loss-masking stability alongside Muon + ID Balancing on the small rung before enabling in Stage 3.
-- **Touchpoints:** `src/train/loop.py` (portable token-loss mask hook above the hardware seam).
+- **Touchpoints:** `src/train/selective_loss.py`, `src/train/loop.py` (portable token-loss mask hook above the hardware seam), `src/model/{interface,mlx_backend,cuda_backend,mlx_train_step,cuda_train_step}.py`, `scripts/eval_selective_loss_gate.py`.
+- **Implementation & Stage 2 gate (`#549`):** Implemented config-gated `SelectiveLossController` (`off` | `rho1` | `eslm`, default `off` byte-identical, full-sequence Mamba-2 forward with zero token skipping, exact checkpoint resume via `state_dict()`, and fp32 MLX/CUDA gradient parity). 10-step MLX paired-MoE + ID Balancing smoke gate (`scripts/eval_selective_loss_gate.py --steps 10`) confirmed `all_finite=true` and `grad_norm_ratio=1.0` for both `eslm` and `rho1`, returning `reject:keep_off` on 10-step smoke BPB pending full-budget Stage 2 runs; `config/code-large-v2.yaml` remains disabled by default.
 
 ---
 

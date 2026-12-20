@@ -303,17 +303,18 @@ def quantize_portable_state_dict(
 
 
 def dequantize_portable_state_dict(
-    state_dict: Dict[str, np.ndarray], quant_block: dict,
+    state_dict: Dict[str, np.ndarray],
+    quant_block: dict,
+    *,
+    dequantize_engram_int8: bool = True,
 ) -> Dict[str, np.ndarray]:
-    """Invert `quantize_portable_state_dict`: reconstruct a plain fp32 state dict from a
-    quantized one + its `quant` sidecar block. This is the FAKE-QUANT reference path —
-    load the result into the unmodified `MLXMambaModel` (no change to `mlx_backend.py`)
-    to get a Python reference whose weights are numerically identical to what Swift's
-    true quantized GEMM operates on, isolating the comparison to
-    accumulation-order/precision inside `quantizedMM` rather than the weights
-    themselves."""
-    group_size = quant_block["group_size"]
-    targets: Dict[str, int] = quant_block["targets"]
+    """Invert `quantize_portable_state_dict` (and optional `engram_int8` block):
+    reconstruct a plain fp32 state dict from a quantized one + its `quant` sidecar block.
+    This is the FAKE-QUANT reference path — load the result into the unmodified
+    `MLXMambaModel` / `CUDAMambaModel` to get a Python reference whose weights are
+    numerically identical to what true quantized kernels operate on."""
+    group_size = quant_block.get("group_size", 64)
+    targets: Dict[str, int] = quant_block.get("targets") or {}
     out: Dict[str, np.ndarray] = {}
     consumed = set()
     for module_path, bits in targets.items():
@@ -326,6 +327,117 @@ def dequantize_portable_state_dict(
         codes = unpack_uint32_codes(packed, bits, cols)
         out[w_key] = mlx_affine_dequantize(codes, scales, biases, group_size)
         consumed.update({w_key, s_key, b_key})
+    for name, arr in state_dict.items():
+        if name not in consumed and name not in out:
+            out[name] = arr
+    engram_int8 = quant_block.get("engram_int8")
+    if dequantize_engram_int8 and engram_int8:
+        out = dequantize_engram_int8_state_dict(out, engram_int8)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Per-row symmetric INT8 Engram table quantization (#550)
+# --------------------------------------------------------------------------- #
+def quantize_engram_int8_rowwise(
+    w: np.ndarray, *, scale_dtype: str = "float16"
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-row symmetric INT8 quantization for Engram embedding tables `(P, head_dim)`.
+
+    Uses contiguous `head_dim`-byte rows (`int8` in `[-127, 127]`) with one per-row
+    scale (`float16` or `float32`), matching `gorgon-serve`'s `1.0 KB/token` INT8
+    host-RAM/`mmap` row-prefetch contract (`head_dim=32 < group_size=64`).
+    """
+    if scale_dtype not in ("float16", "float32"):
+        raise ValueError(f"scale_dtype must be 'float16' or 'float32', got {scale_dtype!r}")
+    w64 = np.asarray(w, dtype=np.float64)
+    if w64.ndim != 2:
+        raise ValueError(
+            f"quantize_engram_int8_rowwise requires a 2-D array (P, D), got shape {w64.shape}"
+        )
+    absmax = np.abs(w64).max(axis=1)
+    s_dt = np.float16 if scale_dtype == "float16" else np.float32
+    max_scale = float(np.finfo(s_dt).max)
+    scale_raw = np.where(absmax == 0.0, 1.0, np.minimum(absmax / 127.0, max_scale))
+    scales = scale_raw.astype(s_dt)
+    # Quantize against the stored scale (guarding underflow to 0 in float16).
+    scales_f64 = scales.astype(np.float64)
+    safe_scales = np.where(scales_f64 == 0.0, 1.0, scales_f64)
+    q = np.clip(np.round(w64 / safe_scales[:, None]), -127.0, 127.0).astype(np.int8)
+    return q, scales
+
+
+def dequantize_engram_int8_rowwise(q: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Invert `quantize_engram_int8_rowwise`: `int8 (P, D)` + `scales (P,)` -> `float32 (P, D)`."""
+    q_arr = np.asarray(q)
+    s_arr = np.asarray(scales)
+    if q_arr.ndim != 2:
+        raise ValueError(f"q must be 2-D (P, D), got shape {q_arr.shape}")
+    if s_arr.ndim != 1 or s_arr.shape[0] != q_arr.shape[0]:
+        raise ValueError(
+            f"scales must be 1-D with length {q_arr.shape[0]}, got shape {s_arr.shape}"
+        )
+    return q_arr.astype(np.float32) * s_arr.astype(np.float32)[:, None]
+
+
+def engram_int8_targets(state_dict: Dict[str, np.ndarray]) -> List[str]:
+    """Return sorted module paths (without `.weight`) of all 2-D float Engram tables."""
+    targets: List[str] = []
+    for name, arr in state_dict.items():
+        if not name.endswith(".weight"):
+            continue
+        if "engram_tables" not in name.split("."):
+            continue
+        a = np.asarray(arr)
+        if a.ndim == 2 and np.issubdtype(a.dtype, np.floating):
+            targets.append(name[: -len(".weight")])
+    return sorted(targets)
+
+
+def quantize_engram_int8_state_dict(
+    state_dict: Dict[str, np.ndarray],
+    *,
+    targets: Optional[Iterable[str]] = None,
+    scale_dtype: str = "float16",
+) -> Tuple[Dict[str, np.ndarray], dict]:
+    """Quantize targeted Engram table weights in `state_dict` to per-row symmetric INT8.
+
+    Replaces `{module_path}.weight` with `int8 (P, D)` and writes `{module_path}.scales`
+    (`float16`/`float32 (P,)`). Returns `(new_state_dict, engram_int8_block)`.
+    """
+    target_list = sorted(engram_int8_targets(state_dict) if targets is None else list(targets))
+    target_set = set(target_list)
+    out: Dict[str, np.ndarray] = {}
+    for name, arr in state_dict.items():
+        module_path = name[: -len(".weight")] if name.endswith(".weight") else None
+        if module_path is not None and module_path in target_set:
+            q, scales = quantize_engram_int8_rowwise(arr, scale_dtype=scale_dtype)
+            out[name] = q
+            out[f"{module_path}.scales"] = scales
+        else:
+            out[name] = np.asarray(arr)
+    engram_int8_block = {
+        "mode": "symmetric_row_int8",
+        "scale_dtype": scale_dtype,
+        "targets": target_list,
+    }
+    return out, engram_int8_block
+
+
+def dequantize_engram_int8_state_dict(
+    state_dict: Dict[str, np.ndarray], engram_int8_block: dict
+) -> Dict[str, np.ndarray]:
+    """Invert `quantize_engram_int8_state_dict`: reconstruct float32 Engram tables."""
+    targets: List[str] = list(engram_int8_block.get("targets") or [])
+    out: Dict[str, np.ndarray] = {}
+    consumed = set()
+    for module_path in targets:
+        w_key = f"{module_path}.weight"
+        s_key = f"{module_path}.scales"
+        q = np.asarray(state_dict[w_key])
+        scales = np.asarray(state_dict[s_key])
+        out[w_key] = dequantize_engram_int8_rowwise(q, scales)
+        consumed.update({w_key, s_key})
     for name, arr in state_dict.items():
         if name not in consumed and name not in out:
             out[name] = arr

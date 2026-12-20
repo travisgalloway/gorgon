@@ -285,9 +285,11 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     ep_group=None) -> Callable:
     """Build a `train_step(model, micro_batches, lr) -> dict` (pretraining CE).
 
-    `micro_batches` is a list of `(inputs, targets)` numpy pairs; the step averages
-    grads over them so an effective batch can exceed what fits in memory (one micro-batch
-    is live at a time). Closes over `optimizer` so Adam moments persist across steps.
+    `micro_batches` is a list of `(inputs, targets)` numpy pairs or optional 3-tuples
+    `(inputs, targets, loss_weights)` for selective token loss (#549); the 2-tuple path
+    is unchanged and byte-identical. The step averages grads over micro-batches so an
+    effective batch can exceed what fits in memory (one micro-batch is live at a time).
+    Closes over `optimizer` so Adam moments persist across steps.
 
     `scaler` (a portable `DynamicLossScaler`, fp16 path) scales the loss before backprop;
     grads are unscaled before the optimizer step. On a non-finite gradient the step is
@@ -301,28 +303,59 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     params = list(model.parameters())
     step_seq_aux: list[torch.Tensor] = []
 
+    def _weighted_ce(
+        logits_flat: torch.Tensor, targets_flat: torch.Tensor, weights_t: torch.Tensor
+    ) -> torch.Tensor:
+        ce_tok = F.cross_entropy(logits_flat.float(), targets_flat, reduction="none")
+        w = weights_t.reshape(-1)
+        wsum = w.sum()
+        denom = torch.clamp(wsum, min=1e-8)
+        return torch.where(wsum > 0.0, (ce_tok * w).sum() / denom, 0.0 * ce_tok.sum())
+
     def _loss(mb) -> torch.Tensor:
-        inputs, targets = mb
+        if len(mb) == 2:
+            inputs, targets = mb
+            loss_weights = None
+        else:
+            inputs, targets, loss_weights = mb
         if getattr(model.config, "mtp_depth", 0) > 0:
             logits, aux_logits = model.forward_with_mtp(inputs)
             V = logits.shape[-1]
+            device = logits.device
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
-                                device=logits.device).reshape(-1)
-            ce_next = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
-            mtp_loss = torch.tensor(0.0, device=logits.device)
-            targets_t = torch.as_tensor(np.asarray(targets), dtype=torch.long, device=logits.device)
+                                device=device).reshape(-1)
+            if loss_weights is None:
+                ce_next = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
+                w_all = None
+            else:
+                w_all = torch.as_tensor(
+                    np.asarray(loss_weights), dtype=torch.float32, device=device
+                )
+                ce_next = _weighted_ce(logits.reshape(-1, V), t, w_all)
+            mtp_loss = torch.tensor(0.0, device=device)
+            targets_t = torch.as_tensor(np.asarray(targets), dtype=torch.long, device=device)
             for k, aux_logit in enumerate(aux_logits, start=1):
                 t_k = targets_t[:, k:].reshape(-1)
-                ce_k = F.cross_entropy(aux_logit.reshape(-1, V).float(), t_k, reduction="mean")
+                if w_all is None:
+                    ce_k = F.cross_entropy(aux_logit.reshape(-1, V).float(), t_k, reduction="mean")
+                else:
+                    ce_k = _weighted_ce(aux_logit.reshape(-1, V), t_k, w_all[:, k:])
                 mtp_loss = mtp_loss + ce_k
             loss = ce_next + float(model.config.mtp_loss_weight) * mtp_loss
         else:
             logits = model.forward(inputs)                       # (B, L, V)
             V = logits.shape[-1]
+            device = logits.device
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
-                                device=logits.device).reshape(-1)
+                                device=device).reshape(-1)
             # Cross-entropy in fp32 (wide-vocab softmax stability).
-            loss = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
+            if loss_weights is None:
+                loss = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="mean")
+            else:
+                w_all = torch.as_tensor(
+                    np.asarray(loss_weights), dtype=torch.float32, device=device
+                )
+                loss = _weighted_ce(logits.reshape(-1, V), t, w_all)
         if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
             aux = pop_aux() if pop_aux is not None else None

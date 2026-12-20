@@ -122,6 +122,20 @@ class ModelInterface(ABC):
             f"{type(self).__name__} does not implement forward_hidden"
         )
 
+    def eval_token_ce(
+        self, token_batch: Array, targets: Array, seg_ids: Array = None
+    ) -> Any:
+        """No-grad per-token fp32 cross-entropy returning a `(B, L)` `float32` NumPy array (#549).
+
+        Used by portable selective token loss (`src/train/selective_loss.py`) to score
+        excess loss above the hardware seam without transferring full `(B, L, V)` logits.
+        Implementations MUST NOT leave transient MoE/attention stats polluted for a
+        subsequent training step.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement eval_token_ce"
+        )
+
     # --- inference path ---
     @abstractmethod
     def step(self, token: Array, state: State) -> Tuple[Array, State]:

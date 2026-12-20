@@ -201,6 +201,25 @@ Reproduce via `.venv/bin/python scripts/eval_latent_moe_ablation.py --backend ml
 
 *Note:* `config/code-large-v2.yaml` remains unchanged (`32 top-4`, `moe_latent_dim: null`) until Stage 2 A/B gate sign-off on GPU/M1 Pro full small-rung (including EP All-to-All on CUDA) clears the go/no-go gate.
 
+### Stage 2 small-rung Selective Token Loss & Scaled INT8 Engram A/B gates (`#549`, `#550`)
+
+Measured on **developer Apple Silicon** (MLX backend, `fp32`) on the offline TypeScript corpus. Production `config/code-large-v2.yaml` remains **untouched** (`engram_table_size: 262139`, selective token loss disabled by default) pending Stage 2 GPU/M1 Pro full small-rung A/B sign-off.
+
+#### Selective Token Loss (`scripts/eval_selective_loss_gate.py`, `#549`)
+
+Reproduce via `.venv/bin/python scripts/eval_selective_loss_gate.py --backend mlx --steps 30 --seq-len 128 --batch-size 2 --keep-ratio 0.6 --warmup-steps 3 --ema-decay 0.9 --seed 0` (add `--out <path.json>` to persist the promote/reject report):
+
+- **10-step MLX smoke run (`--steps 10`, paired `[Mamba-2 + MoE]` with ID Balancing, `config/ablation-v2-attnres-baseline.yaml`):** Both `eslm` (online reference-free EMA excess loss) and `rho1` (reference-scored excess loss) passed stability checks (`all_finite=true`, `grad_norm_ratio=1.0`), returning `reject:keep_off` on 10-step smoke BPB. Full-budget Stage 2 runs on GPU (with Muon + ID Balancing) / M1 Pro small-rung are required before enabling selective token loss in Stage 3.
+
+#### Scaled Engram (`6% -> ~20%`) & INT8 Table Serving (`scripts/eval_engram_scale_ablation.py`, `#550`)
+
+Reproduce via `.venv/bin/python scripts/eval_engram_scale_ablation.py --backend mlx --steps 30 --trials 5 --decode-tokens 32 --seed 0` (add `--out <path.json>` to persist the promote/reject report). The `engram_20pct_int8` arm exports per-row symmetric INT8 Engram tables via `scripts/quantize_checkpoint.py --engram-int8-only` (or `--engram-int8` alongside affine weight quantization) and serves them directly via `load_weights(..., keep_engram_int8=True)`.
+
+- **15-step MLX smoke run (`--steps 15 --trials 3`, `config/ablation-v2-engram-{6pct,20pct}.yaml`):**
+  - **`v2` scale accounting (`engram_table_size=1,048,573`):** `1,073,738,752` Engram table params (`1.14 GB` INT8 + `float16` scales; `1,024 B/token` INT8 weights + `64 B/token` scales across `2 × 16 × 32`), unchanged active params, and `config/code-large-v2.yaml` verified unchanged at `262,139`.
+  - **INT8 compression & fidelity (`engram_20pct_int8` vs. `engram_20pct`):** `3.765×` compression vs. FP32 (`1.882×` vs. BF16), `rel_rms = 0.0052` (`< 1%`), held-out val BPB relative delta `7.5e-5` (`0.0075% << 2%` gate).
+  - **15-step smoke verdict:** `reject:keep_6pct_baseline` (`engram_20pct` improved `code_recall` MRR `0.3889 -> 0.5833` at `+1.55%` FP32 decode delta, while 15-step val BPB delta was `+0.0473` and Python-loop MLX INT8 gather added `+13.5%` decode overhead). Full-budget Stage 2 GPU/M1 Pro small-rung A/B runs (and Stage 6 fused Rust/Candle INT8 row gather) are required before updating `config/code-large-v2.yaml`.
+
 ### Option C GDN-2 vs. Mamba-2 state-tracking, $1\times \to 16\times$ state-norm & scalar stability audit (`#484`)
 
 Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/python scripts/eval_state_tracking.py --mode all --include-gdn2-no-rope --steps 300 --batch-size 32 --eval-batch-size 128 --train-seq-len 16 --eval-multiples 1,2,4 --norm-multiples 1,2,4,8,16 --d-model 64 --n-layers 2 --gdn-head-dim 16 --chunk-size 16 --lr 3e-3 --seed 0`:

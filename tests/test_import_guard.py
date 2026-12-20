@@ -113,6 +113,7 @@ PORTABLE_MODULES = [
     "src.train.large_moe_run",
     "src.train.mvp_pretrain",
     "src.train.loop",
+    "src.train.selective_loss",
     "src.train.curriculum",
     "src.train.stream",
     "src.train.replay",
