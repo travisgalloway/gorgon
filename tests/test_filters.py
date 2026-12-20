@@ -175,7 +175,7 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
     )
 
     assert FORBIDDEN_DATASETS is HARD_EXCLUDED_DATASETS
-    assert FINEWEB_DEFAULT_SNAPSHOT == "CC-MAIN-2026-04"
+    assert FINEWEB_DEFAULT_SNAPSHOT == "CC-MAIN-2025-26"
 
     for ds in HARD_EXCLUDED_DATASETS:
         with pytest.raises(ValueError, match="hard-excluded"):
@@ -259,7 +259,7 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         for sl, expected in slice_weights.items():
             assert abs(totals[sl] - expected) < 1e-9
 
-    # Base Pretraining: Stack v3 all-language + FineWeb 2026 + Dolma3 + per-source official-docs.
+    # Base Pretraining: Stack v3 all-language + FineWeb + Dolma3 + live HF configs + per-source official-docs.
     base_by_name = {s.name: s for s in BASE_PRETRAIN_BLEND}
     assert "stack-v2-dedup" not in base_by_name
     assert base_by_name["stack-v3-train"].dataset == "HuggingFaceCode/stack-v3-train"
@@ -267,17 +267,32 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
     assert base_by_name["stack-v3-train"].is_code is True
     assert base_by_name["fineweb-v1.4"].subset == FINEWEB_DEFAULT_SNAPSHOT
     assert base_by_name["dolma3"].dataset == "allenai/dolma3_mix-6T-1025"
+    assert base_by_name["dolma3"].data_files == "data/common_crawl-education_and_jobs-0015/*.jsonl.zst"
+    assert base_by_name["essential-web"].data_files == "data/crawl=CC-MAIN-2024-38/*.parquet"
+    assert base_by_name["megamath"].data_files == "megamath-web-pro/*.parquet"
+    assert base_by_name["cosmopedia-v2"].subset == "cosmopedia-v2"
+    assert base_by_name["musr"].split == "murder_mysteries"
+    assert base_by_name["musr"].splits == ("murder_mysteries", "object_placements", "team_allocation")
+    assert base_by_name["stack-edu"].subsets is not None and len(base_by_name["stack-edu"].subsets) == 15
     assert base_by_name["official-docs"].license == "per-source"
 
-    # WSD Annealing: SkillMD-138K + per-source official-docs + SmolTalk2 Qwen3.
+    # WSD Annealing: SkillMD-138K + per-source official-docs + SmolTalk2 Qwen3 + live HF configs.
     anneal_by_name = {s.name: s for s in WSD_ANNEAL_BLEND}
     assert anneal_by_name["skillmd-138k"].dataset == "FayeZC/SkillMD-138K"
     assert anneal_by_name["skillmd-138k"].license == "cc-by-4.0"
     assert anneal_by_name["skillmd-138k"].slice_name == "anneal_code"
     assert anneal_by_name["official-docs-anneal"].license == "per-source"
+    assert anneal_by_name["opc-annealing"].subset == "synthetic_code_snippet"
+    assert anneal_by_name["opc-annealing"].subsets == (
+        "synthetic_code_snippet",
+        "synthetic_qa",
+        "algorithmic_corpus",
+    )
+    assert anneal_by_name["essential-web-stem"].data_files == "data/crawl=CC-MAIN-2024-38/*.parquet"
+    assert anneal_by_name["stack-edu-anneal"].subsets is not None and len(anneal_by_name["stack-edu-anneal"].subsets) == 15
     smoltalk2_spec = anneal_by_name["smoltalk2-qwen"]
     assert smoltalk2_spec.subset == "SFT"
-    assert smoltalk2_spec.split == "smoltalk-everyday-convs-reasoning-Qwen3-32B"
+    assert smoltalk2_spec.split == "smoltalk_everyday_convs_reasoning_Qwen3_32B_think"
 
     # Accurate per-source licenses for expanded 2026 upstream official docs.
     assert UPSTREAM_OFFICIAL_DOCS_LICENSES == {
