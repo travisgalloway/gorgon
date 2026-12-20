@@ -40,7 +40,12 @@ from src.serve.server import (
     create_server,
     main,
 )
-from src.serve.sessions import SessionHistory, SessionStore, per_session_state_bytes
+from src.serve.sessions import (
+    SessionHistory,
+    SessionStore,
+    kv_cache_memory_bytes,
+    per_session_state_bytes,
+)
 
 
 class StatefulFakeModel:
@@ -51,8 +56,8 @@ class StatefulFakeModel:
     corrupted rewind snapshot immediately diverges.
     """
 
-    def __init__(self, vocab_size: int = 16, seq_len: int = 128) -> None:
-        self.config = SimpleNamespace(
+    def __init__(self, vocab_size: int = 16, seq_len: int = 128, config: Any = None) -> None:
+        self.config = config if config is not None else SimpleNamespace(
             n_layers=2,
             d_conv=4,
             d_inner=64,
@@ -64,9 +69,12 @@ class StatefulFakeModel:
             seq_len=seq_len,
         )
         self.prefill_calls = 0
+        self.prefill_with_state_calls = 0
         self.step_calls = 0
+        self.worker_thread_ids: set[int] = set()
 
     def init_state(self, batch_size: int) -> np.ndarray:
+        self.worker_thread_ids.add(threading.get_ident())
         return np.zeros((batch_size, 2), dtype=np.int64)
 
     def _logits_from_state(self, state: np.ndarray, token: np.ndarray) -> np.ndarray:
@@ -85,6 +93,7 @@ class StatefulFakeModel:
         return logits
 
     def step(self, token: Any, state: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        self.worker_thread_ids.add(threading.get_ident())
         self.step_calls += 1
         tok_arr = np.asarray(token, dtype=np.int64).reshape(-1)
         new_state = state.copy()
@@ -101,6 +110,7 @@ class StatefulFakeModel:
         last_only: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         assert seg_ids is None
+        self.worker_thread_ids.add(threading.get_ident())
         self.prefill_calls += 1
         tokens = np.asarray(token_batch, dtype=np.int64)
         state = self.init_state(tokens.shape[0])
@@ -113,8 +123,54 @@ class StatefulFakeModel:
             rows.append(self._logits_from_state(state, tok_col))
         return (rows[-1] if last_only else np.stack(rows, axis=1)), state
 
+    def prefill_with_state(
+        self,
+        token_batch: Any,
+        state: np.ndarray,
+        *,
+        last_only: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self.worker_thread_ids.add(threading.get_ident())
+        self.prefill_with_state_calls += 1
+        tokens = np.asarray(token_batch, dtype=np.int64)
+        cur = self.clone_state(state)
+        rows = []
+        for t in range(tokens.shape[1]):
+            tok_col = tokens[:, t]
+            cur = cur.copy()
+            cur[:, 0] += tok_col
+            cur[:, 1] += 1
+            rows.append(self._logits_from_state(cur, tok_col))
+        return (rows[-1] if last_only else np.stack(rows, axis=1)), cur
+
     def clone_state(self, state: np.ndarray) -> np.ndarray:
         return np.array(state, copy=True)
+
+
+class LegacyStatefulFakeModel:
+    """Legacy portable ModelInterface stand-in WITHOUT `prefill_with_state`."""
+
+    def __init__(self, vocab_size: int = 16, seq_len: int = 128) -> None:
+        self._inner = StatefulFakeModel(vocab_size=vocab_size, seq_len=seq_len)
+        self.config = self._inner.config
+
+    def init_state(self, batch_size: int) -> np.ndarray:
+        return self._inner.init_state(batch_size)
+
+    def step(self, token: Any, state: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return self._inner.step(token, state)
+
+    def prefill(
+        self,
+        token_batch: Any,
+        seg_ids: Any = None,
+        *,
+        last_only: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return self._inner.prefill(token_batch, seg_ids, last_only=last_only)
+
+    def clone_state(self, state: np.ndarray) -> np.ndarray:
+        return self._inner.clone_state(state)
 
 
 # --- HTTP / SSE test helpers --------------------------------------------------------
@@ -229,6 +285,10 @@ def test_service_model_info_rewind_enabled_and_disabled():
             "supports_rewind": True,
             "backend": "mlx",
             "per_session_state_bytes": per_session_state_bytes(model.config),
+            "kv_cache_bytes_per_token": 0,
+            "active_memory_bytes": 0,
+            "memory_budget_bytes": None,
+            "token_quantum": 6,
             "max_concurrent": 4,
             "active_sessions": 0,
             "lsp_masking": False,
@@ -660,7 +720,7 @@ def test_portable_streaming_and_rewind_parity_against_sessions_and_rewind():
         assert status == 200
         assert snap1["snapshot_id"] == ref_snap1
 
-        # Turn 2: live session uses delta step (prefill_used=False)
+        # Turn 2: live session uses stateful parallel prefill (`prefill_with_state`, #555)
         status, _, ev2 = _sse_request(
             srv.base_url,
             "/v1/sessions/s1/stream",
@@ -669,9 +729,10 @@ def test_portable_streaming_and_rewind_parity_against_sessions_and_rewind():
         assert status == 200
         srv_t2 = [d["token_id"] for e, d in ev2 if e == "token"]
         done2 = [d for e, d in ev2 if e == "done"][0]
-        assert done2["prefill_used"] is False
+        assert done2["prefill_used"] is True
         assert srv_t2 == ref_t2
-        assert srv_model.prefill_calls == 1  # never re-prefilled
+        assert srv_model.prefill_calls == 1
+        assert srv_model.prefill_with_state_calls == 1
 
         # Snapshot 2
         status, _, snap2 = _json_request(srv.base_url, "POST", "/v1/sessions/s1/snapshot")
@@ -696,7 +757,8 @@ def test_portable_streaming_and_rewind_parity_against_sessions_and_rewind():
         assert status == 200
         srv_t2b = [d["token_id"] for e, d in ev2b if e == "token"]
         done2b = [d for e, d in ev2b if e == "done"][0]
-        assert done2b["prefill_used"] is False
+        assert done2b["prefill_used"] is True
+        assert srv_model.prefill_with_state_calls == 2
         assert srv_t2b == ref_t2b
 
         # Rewind to Snapshot 2, then relative turns=1 -> lands back on Snapshot 1
@@ -1193,7 +1255,7 @@ def test_adversarial_http_protocol_and_validation_edges():
         assert status == 200
         toks_t1b = [d["token_id"] for e, d in ev_t1b if e == "token"]
         done_t1b = [d for e, d in ev_t1b if e == "done"][0]
-        assert done_t1b["prefill_used"] is False
+        assert done_t1b["prefill_used"] is True
         assert toks_t1b == toks_t1
 
         # 8) Delete and re-create same session_id starts fresh with empty rewind history
@@ -1420,7 +1482,7 @@ def test_formal_state_machine_parity_and_snapshot_immutability():
                 ref_tokens[sid].extend(ref_toks)
 
                 assert srv_toks == ref_toks, f"step {step_idx} token divergence on {sid}"
-                assert done["prefill_used"] is ref_use_prefill
+                assert done["prefill_used"] is True
                 assert done["prompt_tokens"] == len(prompt)
                 assert done["generated_tokens"] == len(ref_toks)
                 assert done["finish_reason"] == "length"
@@ -1532,3 +1594,490 @@ def test_formal_state_machine_parity_and_snapshot_immutability():
                 )
                 toks_b = [d["token_id"] for e, d in ev_b if e == "token"]
                 assert toks_a == toks_b, f"snapshot {snap_id} on {sid} was mutated by first branch"
+
+
+# --- 7. Phase 3 (#555): Token-quantum interleaving, stateful prefill, KV budgeting --
+
+
+def test_concurrent_streams_interleave_across_token_quanta():
+    """Concurrent /v1/sessions/{id}/stream clients interleave without head-of-line blocking (#555)."""
+    import time
+
+    model = StatefulFakeModel(vocab_size=16)
+    svc = StatefulModelService(model, max_concurrent=4, token_quantum=2)
+
+    prompts = {
+        "c0": [1, 2, 3],
+        "c1": [4, 5, 6],
+        "c2": [7, 8, 9],
+    }
+
+    # Compute isolated reference outputs first.
+    ref_outputs: dict[str, list[int]] = {}
+    with StatefulModelService(StatefulFakeModel(vocab_size=16), token_quantum=2) as ref_svc:
+        for sid, prompt in prompts.items():
+            ref_svc.create_session(session_id=sid)
+            req = ref_svc.validate_stream_request(
+                sid, {"token_ids": prompt, "max_new_tokens": 10, "temperature": 0.0}
+            )
+            ref_outputs[sid] = ref_svc.stream_session(sid, req).token_ids
+
+    arrival_log: list[tuple[str, int]] = []
+    log_lock = threading.Lock()
+    start_barrier = threading.Barrier(len(prompts))
+    results: dict[str, list[int]] = {}
+    errors: list[Exception] = []
+
+    with svc:
+        for sid in prompts:
+            svc.create_session(session_id=sid)
+
+        def _client(sid: str, prompt: list[int]) -> None:
+            try:
+                req = svc.validate_stream_request(
+                    sid, {"token_ids": prompt, "max_new_tokens": 10, "temperature": 0.0}
+                )
+                start_barrier.wait(timeout=5.0)
+
+                def _on_tok(ev: dict[str, Any]) -> bool:
+                    with log_lock:
+                        arrival_log.append((sid, ev["index"]))
+                    # Simulate realistic client SSE socket flush latency off the worker thread
+                    # so peers acquire the affinity worker between quanta.
+                    time.sleep(0.004)
+                    return True
+
+                summary = svc.stream_session(sid, req, on_token=_on_tok)
+                assert summary.prefill_used is True
+                results[sid] = summary.token_ids
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_client, args=(sid, prompt))
+            for sid, prompt in prompts.items()
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+
+    assert not errors
+    # Zero cross-contamination: bit-identical token sequences to isolated runs.
+    assert results == ref_outputs
+    # Single-thread MLX/Metal affinity preserved across all concurrent calls.
+    assert len(model.worker_thread_ids) == 1
+    # Genuine interleaving: count transitions between distinct sessions in arrival_log.
+    switches = sum(
+        1 for i in range(1, len(arrival_log)) if arrival_log[i][0] != arrival_log[i - 1][0]
+    )
+    assert switches >= 3, f"expected interleaved quanta across sessions, got switches={switches}"
+
+
+def test_legacy_model_falls_back_to_step_on_subsequent_turn():
+    """Legacy model lacking `prefill_with_state` falls back to step (`prefill_used=False`)."""
+    svc = StatefulModelService(LegacyStatefulFakeModel(vocab_size=16), default_rewind_depth=4)
+    with _RunningServer(svc) as srv:
+        status, _, _ = _json_request(srv.base_url, "POST", "/v1/sessions", {"session_id": "leg"})
+        assert status == 201
+        status, _, ev1 = _sse_request(
+            srv.base_url,
+            "/v1/sessions/leg/stream",
+            {"token_ids": [1, 2, 3], "max_new_tokens": 4, "temperature": 0.0},
+        )
+        assert status == 200
+        assert [d for e, d in ev1 if e == "done"][0]["prefill_used"] is True
+
+        status, _, ev2 = _sse_request(
+            srv.base_url,
+            "/v1/sessions/leg/stream",
+            {"token_ids": [4, 5], "max_new_tokens": 4, "temperature": 0.0},
+        )
+        assert status == 200
+        assert [d for e, d in ev2 if e == "done"][0]["prefill_used"] is False
+
+
+def test_mid_stream_disconnect_does_not_block_peer_stream():
+    """Disconnecting one client mid-stream halts it cleanly without delaying a peer stream."""
+    import time
+
+    svc = StatefulModelService(StatefulFakeModel(vocab_size=16), token_quantum=2)
+    peer_tokens: list[int] = []
+    disc_summary_box: list[Any] = []
+    barrier = threading.Barrier(2)
+
+    with svc:
+        svc.create_session(session_id="disc")
+        svc.create_session(session_id="peer")
+
+        def _disc_client() -> None:
+            req = svc.validate_stream_request(
+                "disc", {"token_ids": [1, 2], "max_new_tokens": 12, "temperature": 0.0}
+            )
+            barrier.wait(timeout=5.0)
+            seen = 0
+
+            def _on_tok(_ev: dict[str, Any]) -> bool:
+                nonlocal seen
+                seen += 1
+                return seen < 2  # disconnect after 2 tokens (1 quantum)
+
+            disc_summary_box.append(svc.stream_session("disc", req, on_token=_on_tok))
+
+        def _peer_client() -> None:
+            req = svc.validate_stream_request(
+                "peer", {"token_ids": [3, 4], "max_new_tokens": 8, "temperature": 0.0}
+            )
+            barrier.wait(timeout=5.0)
+
+            def _on_tok(ev: dict[str, Any]) -> bool:
+                peer_tokens.append(ev["token_id"])
+                time.sleep(0.002)
+                return True
+
+            summary = svc.stream_session("peer", req, on_token=_on_tok)
+            assert summary.finish_reason == "length"
+
+        t1 = threading.Thread(target=_disc_client)
+        t2 = threading.Thread(target=_peer_client)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+
+    assert len(disc_summary_box) == 1
+    assert disc_summary_box[0].finish_reason == "client_disconnect"
+    assert disc_summary_box[0].generated_tokens == 2
+    assert len(peer_tokens) == 8
+
+
+def test_kv_aware_model_info_and_eviction_metadata_cleanup():
+    """GET /v1/model/info reports KV-aware memory telemetry and drops evicted session metadata."""
+    cfg = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        head_dim=16,
+        attn_layers=[1],
+        n_attn_heads=4,
+        n_kv_heads=2,
+        vocab_size=16,
+        seq_len=64,
+    )
+    fixed = per_session_state_bytes(cfg)
+    kv_per_tok = kv_cache_memory_bytes(cfg, 1, precision="fp32")
+    budget = 2 * fixed + 4 * kv_per_tok
+
+    model = StatefulFakeModel(vocab_size=16, config=cfg)
+    svc = StatefulModelService(model, memory_budget_bytes=budget, token_quantum=3)
+
+    with _RunningServer(svc) as srv:
+        status, _, info0 = _json_request(srv.base_url, "GET", "/v1/model/info")
+        assert status == 200
+        assert info0["kv_cache_bytes_per_token"] == kv_per_tok
+        assert info0["active_memory_bytes"] == 0
+        assert info0["memory_budget_bytes"] == budget
+        assert info0["token_quantum"] == 3
+
+        _json_request(srv.base_url, "POST", "/v1/sessions", {"session_id": "s1"})
+        _json_request(srv.base_url, "POST", "/v1/sessions", {"session_id": "s2"})
+        status, _, info1 = _json_request(srv.base_url, "GET", "/v1/model/info")
+        assert info1["active_memory_bytes"] == 2 * fixed
+
+        # Stream 3 prompt + 3 generated = 6 tokens on s2 -> total 2*fixed + 6*kv_per_tok > budget
+        # -> evicts LRU s1 and cleans up s1 metadata.
+        status, _, ev = _sse_request(
+            srv.base_url,
+            "/v1/sessions/s2/stream",
+            {"token_ids": [1, 2, 3], "max_new_tokens": 3, "temperature": 0.0},
+        )
+        assert status == 200
+        assert [d for e, d in ev if e == "done"][0]["generated_tokens"] == 3
+
+        status, _, info2 = _json_request(srv.base_url, "GET", "/v1/model/info")
+        assert info2["active_sessions"] == 1
+        assert info2["active_memory_bytes"] == fixed + 6 * kv_per_tok
+
+        # Evicted session s1 returns 404 cleanly.
+        status, _, err = _json_request(srv.base_url, "DELETE", "/v1/sessions/s1")
+        assert status == 404
+        assert err["error"]["code"] == "session_not_found"
+
+
+def test_cli_token_quantum_arg_parsing(tmp_path):
+    cfg_path = tmp_path / "toy.yaml"
+    cfg_path.write_text("d_model: 32\nn_layers: 2\n", encoding="utf-8")
+    parser = build_arg_parser()
+    assert parser.parse_args(["--config", str(cfg_path)]).token_quantum == 6
+    assert parser.parse_args(["--config", str(cfg_path), "--token-quantum", "4"]).token_quantum == 4
+    for bad in ("0", "-2"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--config", str(cfg_path), "--token-quantum", bad])
+
+
+def _assert_real_backend_concurrent_streaming_parity(backend_name: str) -> None:
+    from src.model.backend import get_backend
+
+    backend = get_backend(backend_name)
+    backend.seed(123)
+    cfg = _tiny_real_config()
+    model = backend.model_cls(cfg)
+
+    prompts = {
+        "r0": ([1, 2, 3], [4, 5]),
+        "r1": ([6, 7, 8], [9, 10]),
+    }
+
+    # Isolated single-client reference
+    ref: dict[str, tuple[list[int], list[int]]] = {}
+    with StatefulModelService(
+        model, to_numpy=backend.to_numpy, backend_name=backend.name, token_quantum=2
+    ) as ref_svc:
+        for sid, (p1, p2) in prompts.items():
+            ref_svc.create_session(session_id=sid)
+            r1 = ref_svc.stream_session(
+                sid,
+                ref_svc.validate_stream_request(
+                    sid, {"token_ids": p1, "max_new_tokens": 6, "temperature": 0.0}
+                ),
+            )
+            r2 = ref_svc.stream_session(
+                sid,
+                ref_svc.validate_stream_request(
+                    sid, {"token_ids": p2, "max_new_tokens": 6, "temperature": 0.0}
+                ),
+            )
+            assert r1.prefill_used is True and r2.prefill_used is True
+            ref[sid] = (r1.token_ids, r2.token_ids)
+
+    # Concurrent multi-client run over live HTTP/SSE
+    svc = StatefulModelService(
+        model, to_numpy=backend.to_numpy, backend_name=backend.name, token_quantum=2
+    )
+    out: dict[str, tuple[list[int], list[int]]] = {}
+    errors: list[Exception] = []
+    barrier = threading.Barrier(len(prompts))
+
+    with _RunningServer(svc) as srv:
+        for sid in prompts:
+            status, _, _ = _json_request(srv.base_url, "POST", "/v1/sessions", {"session_id": sid})
+            assert status == 201
+
+        def _run_client(sid: str, p1: list[int], p2: list[int]) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                st1, _, ev1 = _sse_request(
+                    srv.base_url,
+                    f"/v1/sessions/{sid}/stream",
+                    {"token_ids": p1, "max_new_tokens": 6, "temperature": 0.0},
+                )
+                assert st1 == 200
+                st2, _, ev2 = _sse_request(
+                    srv.base_url,
+                    f"/v1/sessions/{sid}/stream",
+                    {"token_ids": p2, "max_new_tokens": 6, "temperature": 0.0},
+                )
+                assert st2 == 200
+                assert [d for e, d in ev2 if e == "done"][0]["prefill_used"] is True
+                out[sid] = (
+                    [d["token_id"] for e, d in ev1 if e == "token"],
+                    [d["token_id"] for e, d in ev2 if e == "token"],
+                )
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_run_client, args=(sid, p1, p2))
+            for sid, (p1, p2) in prompts.items()
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20.0)
+
+    assert not errors
+    assert out == ref
+
+
+@pytest.mark.skipif(not _HAVE_MLX, reason="mlx unavailable")
+def test_backend_mlx_concurrent_interleaved_streaming_parity():
+    _assert_real_backend_concurrent_streaming_parity("mlx")
+
+
+@pytest.mark.skipif(not _HAVE_TORCH, reason="torch unavailable")
+def test_backend_cuda_concurrent_interleaved_streaming_parity():
+    _assert_real_backend_concurrent_streaming_parity("cuda")
+
+
+def test_active_streaming_sessions_pinned_and_no_lock_leak():
+    """Active streaming sessions are pinned against mid-stream eviction; unknown IDs don't leak locks (#555)."""
+    cfg = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        head_dim=16,
+        attn_layers=[1],
+        n_attn_heads=4,
+        n_kv_heads=2,
+        vocab_size=16,
+    )
+    fixed = per_session_state_bytes(cfg)
+    kv_per_tok = kv_cache_memory_bytes(cfg, 1, precision="fp32")
+    # Budget holds 3 fresh sessions + 12 KV tokens: one stream alone (3+8=11 tokens) fits,
+    # while two concurrent active streams (22 tokens combined) exceed budget and must evict
+    # the newer idle session `s_idle`, never each other.
+    budget = 3 * fixed + 12 * kv_per_tok
+    svc = StatefulModelService(
+        StatefulFakeModel(vocab_size=16, config=cfg),
+        memory_budget_bytes=budget,
+        token_quantum=1,
+    )
+    with _RunningServer(svc) as srv:
+        # Unknown session IDs must return 404 without leaking entries in _session_locks.
+        for method, path, body in (
+            ("DELETE", "/v1/sessions/ghost-1", None),
+            ("POST", "/v1/sessions/ghost-2/snapshot", {}),
+            ("POST", "/v1/sessions/ghost-3/rewind", {"turns": 1}),
+        ):
+            st, _, _ = _json_request(srv.base_url, method, path, body)
+            assert st == 404
+        assert not any(k.startswith("ghost-") for k in svc._session_locks)
+
+        for sid in ("s1", "s2", "s_idle"):
+            st, _, _ = _json_request(srv.base_url, "POST", "/v1/sessions", {"session_id": sid})
+            assert st == 201
+
+        barrier = threading.Barrier(2)
+        results: dict[str, list[tuple[str, dict]]] = {}
+        errors: list[Exception] = []
+
+        def _stream(sid: str, prompt: list[int]) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                st, _, evs = _sse_request(
+                    srv.base_url,
+                    f"/v1/sessions/{sid}/stream",
+                    {"token_ids": prompt, "max_new_tokens": 8, "temperature": 0.0},
+                )
+                assert st == 200
+                results[sid] = evs
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_stream, args=("s1", [1, 2, 3]))
+        t2 = threading.Thread(target=_stream, args=("s2", [4, 5, 6]))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+
+        assert not errors
+        for sid in ("s1", "s2"):
+            assert [e for e, _ in results[sid] if e == "error"] == []
+            assert len([e for e, _ in results[sid] if e == "token"]) == 8
+            assert len([e for e, _ in results[sid] if e == "done"]) == 1
+        assert "s_idle" not in svc.store
+        assert "s1" in svc.store and "s2" in svc.store
+        assert not svc.store.is_pinned("s1") and not svc.store.is_pinned("s2")
+
+
+def test_same_session_concurrent_requests_serialize_cleanly():
+    """Concurrent stream + snapshot on the same session_id serialize without state corruption (#555)."""
+    svc = StatefulModelService(StatefulFakeModel(vocab_size=16), token_quantum=2)
+    with _RunningServer(svc) as srv:
+        st, _, _ = _json_request(srv.base_url, "POST", "/v1/sessions", {"session_id": "shared"})
+        assert st == 201
+
+        stream_out: dict[str, list[int]] = {}
+        snap_out: dict[str, int] = {}
+        errors: list[Exception] = []
+        started = threading.Event()
+
+        def _run_stream(name: str, prompt: list[int]) -> None:
+            try:
+                started.set()
+                code, _, evs = _sse_request(
+                    srv.base_url,
+                    "/v1/sessions/shared/stream",
+                    {"token_ids": prompt, "max_new_tokens": 6, "temperature": 0.0},
+                )
+                assert code == 200
+                assert [e for e, _ in evs if e == "error"] == []
+                stream_out[name] = [d["token_id"] for e, d in evs if e == "token"]
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _run_snapshot() -> None:
+            try:
+                started.wait(timeout=5.0)
+                code, _, body = _json_request(srv.base_url, "POST", "/v1/sessions/shared/snapshot", {})
+                assert code == 200
+                snap_out["snapshot_id"] = body["snapshot_id"]
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_run_stream, args=("a", [1, 2]))
+        t2 = threading.Thread(target=_run_stream, args=("b", [3, 4]))
+        t3 = threading.Thread(target=_run_snapshot)
+        t1.start()
+        t2.start()
+        t3.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+        t3.join(timeout=15.0)
+
+        assert not errors
+        assert len(stream_out["a"]) == 6 and len(stream_out["b"]) == 6
+        assert "snapshot_id" in snap_out
+        # Total consumed tokens = 2 + 6 + 2 + 6 = 16; session state must remain intact.
+        assert svc.store.session_position("shared") == 16
+
+
+def test_session_guard_rejects_aba_lock_replacement():
+    """Waiting caller whose session is deleted and recreated under the same ID gets 404 without touching the new session."""
+    with StatefulModelService(StatefulFakeModel(vocab_size=16), token_quantum=2) as svc:
+        svc.create_session(session_id="aba")
+        assert "aba" in svc._session_locks
+        old_lock = svc._session_locks["aba"]
+
+        lock_fetched = threading.Event()
+        orig_get = svc._get_session_lock
+
+        def _signaling_get(sid: str) -> threading.Lock:
+            lock = orig_get(sid)
+            lock_fetched.set()
+            return lock
+
+        svc._get_session_lock = _signaling_get  # type: ignore[method-assign]
+        captured: list[Exception] = []
+
+        def _waiter() -> None:
+            try:
+                svc.snapshot_session("aba")
+            except Exception as exc:
+                captured.append(exc)
+
+        old_lock.acquire()
+        try:
+            t = threading.Thread(target=_waiter)
+            t.start()
+            assert lock_fetched.wait(timeout=5.0)
+            # Simulate delete + recreate of the same session_id while `_waiter` blocks on `old_lock`.
+            with svc._lock:
+                svc.store.remove("aba")
+                svc._drop_session_metadata("aba")
+            svc.create_session(session_id="aba")
+            new_lock = svc._session_locks["aba"]
+            assert new_lock is not old_lock
+        finally:
+            old_lock.release()
+
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert not old_lock.locked()
+        assert len(captured) == 1
+        err = captured[0]
+        assert isinstance(err, ServerError)
+        assert err.status == 404
+        assert err.code == "session_not_found"
+        # Newly created session must remain untouched with zero snapshots.
+        assert svc._histories["aba"] is not None
+        assert svc._histories["aba"].depth() == 0

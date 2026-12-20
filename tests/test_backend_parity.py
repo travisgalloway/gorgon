@@ -77,6 +77,7 @@ CROSS_BACKEND_TESTS = (
     "test_backend_grad_parity_selective_loss",
     "test_backend_parity_engram_1048573_hash",
     "test_backend_parity_engram_int8_checkpoint",
+    "test_backend_parity_prefill_with_state",
 )
 
 
@@ -1349,6 +1350,92 @@ def test_backend_parity_engram_int8_checkpoint(tmp_path):
         step_mlx, _ = mlx_m.step(tokens[:, -1], st_mlx)
         step_cuda, _ = cuda_m.step(tokens[:, -1], st_cuda)
         np.testing.assert_allclose(_mlx_np(step_mlx), _torch_np(step_cuda), rtol=1e-4, atol=1e-5)
+
+
+@requires_both_backends
+def test_backend_parity_prefill_with_state(tmp_path):
+    """Cross-backend MLX vs CUDA parity for `prefill_with_state` (#555)."""
+    import mlx.core as mx
+    from src.model.blocks import MambaConfig
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = MambaConfig(
+        vocab_size=128,
+        d_model=64,
+        n_layers=4,
+        d_state=8,
+        d_conv=4,
+        expand=2,
+        chunk_size=8,
+        seq_len=32,
+        recurrent_mixer="gdn2",
+        gdn_n_heads=4,
+        gdn_head_dim=16,
+        gdn_conv_width=4,
+        gdn_use_trapezoidal=True,
+        gdn_use_rope_phase=True,
+        attn_layers=[1, 3],
+        n_attn_heads=4,
+        use_mla=True,
+        mla_latent_dim=16,
+        mla_rope_dim=8,
+        block_mode="paired",
+        n_experts=4,
+        top_k=2,
+        moe_d_ff=32,
+        moe_latent_dim=16,
+        use_engram=True,
+        engram_layers=[0, 2],
+        engram_orders=[2, 3],
+        engram_n_heads=2,
+        engram_head_dim=8,
+        engram_table_size=64,
+        engram_conv_width=4,
+        use_block_attn_res=True,
+        attn_res_block_size=2,
+        attn_res_granularity="layer",
+        precision="fp32",
+    )
+
+    mx.random.seed(11)
+    mlx_m = MLXMambaModel(cfg)
+    weights_path = str(tmp_path / "prefill_with_state_parity.safetensors")
+    mlx_m.save(weights_path)
+
+    cuda_m = CUDAMambaModel(cfg)
+    cuda_m.load(weights_path)
+    cuda_m.eval()
+
+    tokens = _tokens(cfg, B=2, L=24, seed=19)
+    prefix, suffix = tokens[:, :10], tokens[:, 10:]
+
+    with torch.no_grad():
+        _, st_mlx_pre = mlx_m.prefill(prefix)
+        _, st_cuda_pre = cuda_m.prefill(prefix)
+
+        suf_mlx, st_mlx_post = mlx_m.prefill_with_state(suffix, st_mlx_pre)
+        suf_cuda, st_cuda_post = cuda_m.prefill_with_state(suffix, st_cuda_pre)
+        np.testing.assert_allclose(_mlx_np(suf_mlx), _torch_np(suf_cuda), rtol=1e-4, atol=1e-5)
+
+        last_mlx, _ = mlx_m.prefill_with_state(suffix, st_mlx_pre, last_only=True)
+        last_cuda, _ = cuda_m.prefill_with_state(suffix, st_cuda_pre, last_only=True)
+        np.testing.assert_allclose(_mlx_np(last_mlx), _torch_np(last_cuda), rtol=1e-4, atol=1e-5)
+
+        # Continue decoding 2 tokens from the carry-out state to verify state parity.
+        tail = tokens[:, -2:]
+        for t in range(2):
+            l_mlx, st_mlx_post = mlx_m.step(tail[:, t], st_mlx_post)
+            l_cuda, st_cuda_post = cuda_m.step(tail[:, t], st_cuda_post)
+            np.testing.assert_allclose(_mlx_np(l_mlx), _torch_np(l_cuda), rtol=1e-4, atol=1e-5)
+
+        # Empty suffix (seq_len == 0) must raise a clean ValueError on both backends.
+        empty = np.zeros((2, 0), dtype=np.int64)
+        for last_only in (False, True):
+            with pytest.raises(ValueError):
+                mlx_m.prefill_with_state(empty, st_mlx_pre, last_only=last_only)
+            with pytest.raises(ValueError):
+                cuda_m.prefill_with_state(empty, st_cuda_pre, last_only=last_only)
 
 
 # ── #303 guards: the gate must be observable, not merely present ──────────────

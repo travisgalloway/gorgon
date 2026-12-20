@@ -16,10 +16,13 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from src.model.blocks import load_config
+from src.model.blocks import MambaConfig, load_config
 from src.model.mlx_backend import MLXMambaModel, SelectiveSSM
 from src.conformance.forward_step_parity import check_forward_step_parity
-from src.conformance.prefill_decode_parity import check_prefill_decode_parity
+from src.conformance.prefill_decode_parity import (
+    check_prefill_decode_parity,
+    check_prefill_with_state_parity,
+)
 
 
 def _np(a):
@@ -237,3 +240,104 @@ def test_prefill_seg_ids_raises():
     tokens = _tokens(cfg, 1, 8)
     with pytest.raises(NotImplementedError):
         model.prefill(tokens, np.zeros_like(tokens))
+
+
+@pytest.mark.parametrize(
+    "case_name,cfg_fn,seq_len,split_at",
+    [
+        ("mamba2_toy", lambda: load_config("config/toy.yaml"), 32, 13),
+        ("mamba2_multichunk", lambda: load_config("config/toy.yaml"), 65, 37),
+        ("hybrid_gqa", lambda: load_config("config/toy-hybrid.yaml"), 40, 17),
+        ("moe", lambda: load_config("config/toy-moe.yaml"), 32, 11),
+        (
+            "gdn2_mla_engram_latent_moe_layer_attnres",
+            lambda: MambaConfig(
+                vocab_size=128,
+                d_model=64,
+                n_layers=4,
+                d_state=8,
+                d_conv=4,
+                expand=2,
+                chunk_size=8,
+                seq_len=32,
+                recurrent_mixer="gdn2",
+                gdn_n_heads=4,
+                gdn_head_dim=16,
+                gdn_conv_width=4,
+                gdn_use_trapezoidal=True,
+                gdn_use_rope_phase=True,
+                attn_layers=[1, 3],
+                n_attn_heads=4,
+                use_mla=True,
+                mla_latent_dim=16,
+                mla_rope_dim=8,
+                block_mode="paired",
+                n_experts=4,
+                top_k=2,
+                moe_d_ff=32,
+                moe_latent_dim=16,
+                use_engram=True,
+                engram_layers=[0, 2],
+                engram_orders=[2, 3],
+                engram_n_heads=2,
+                engram_head_dim=8,
+                engram_table_size=64,
+                engram_conv_width=4,
+                use_block_attn_res=True,
+                attn_res_block_size=2,
+                attn_res_granularity="layer",
+                precision="fp32",
+            ),
+            24,
+            11,
+        ),
+        (
+            "gdn2_gqa_engram_sublayer_attnres",
+            lambda: MambaConfig(
+                vocab_size=128,
+                d_model=64,
+                n_layers=4,
+                d_state=8,
+                d_conv=4,
+                expand=2,
+                chunk_size=8,
+                seq_len=32,
+                recurrent_mixer="gdn2",
+                gdn_n_heads=4,
+                gdn_head_dim=16,
+                gdn_conv_width=4,
+                attn_layers=[2],
+                n_attn_heads=4,
+                n_kv_heads=2,
+                block_mode="paired",
+                n_experts=4,
+                top_k=2,
+                moe_d_ff=32,
+                use_engram=True,
+                engram_layers=[1],
+                engram_orders=[2, 3],
+                engram_n_heads=2,
+                engram_head_dim=8,
+                engram_table_size=64,
+                engram_conv_width=4,
+                use_block_attn_res=True,
+                attn_res_block_size=2,
+                attn_res_granularity="sublayer",
+                precision="fp32",
+            ),
+            20,
+            9,
+        ),
+    ],
+)
+def test_prefill_with_state_parity(case_name, cfg_fn, seq_len, split_at):
+    """Stateful suffix prefill matches fresh full-prompt prefill in fp32 (~1e-4 rel) (#555)."""
+    mx.random.seed(0)
+    cfg = cfg_fn()
+    model = MLXMambaModel(cfg)
+    tokens = _tokens(cfg, 2, seq_len, seed=7)
+    result = check_prefill_with_state_parity(
+        model, tokens, split_at=split_at, to_numpy=_np, rtol=1e-4, atol=1e-5
+    )
+    assert result["ok"], f"{case_name}: {result}"
+    assert not result["input_state_mutated"], f"{case_name} mutated input state"

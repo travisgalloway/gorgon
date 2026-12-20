@@ -25,7 +25,7 @@ only, so it runs on MLX and the torch/CUDA backend alike.
 
 from __future__ import annotations
 
-from typing import Iterator, List
+from typing import Iterator, List, Optional
 
 import numpy as np
 
@@ -127,3 +127,84 @@ def check_prefill_decode_parity(model: ModelInterface, token_batch: np.ndarray,
 
     return {"max_abs_diff": max_abs, "max_abs_state_diff": max_state,
             "first_bad_leaf": first_bad, "ok": bool(ok)}
+
+
+def check_prefill_with_state_parity(
+    model: ModelInterface,
+    token_batch: np.ndarray,
+    *,
+    split_at: Optional[int] = None,
+    to_numpy=np.asarray,
+    rtol: float = 1e-4,
+    atol: float = 1e-5,
+) -> dict:
+    """Check `prefill_with_state(suffix, state_prefix)` against fresh `prefill(prefix + suffix)` (#555).
+
+    Verifies:
+      1. Suffix logits match `full_logits[:, split:]` in fp32 within `(rtol, atol)`.
+      2. Carry-out `new_state` matches `full_state` leaf-by-leaf.
+      3. `last_only=True` matches `full_logits[:, -1]`.
+      4. Short suffix (`L == 1`, smaller than `d_conv - 1` and `engram_max_order - 1`)
+         matches `full_logits[:, -1:]` and `full_state`.
+      5. Input `state_prefix` is NOT mutated in place.
+    """
+    _, seq_len = token_batch.shape
+    if seq_len < 2:
+        raise ValueError(f"seq_len={seq_len} must be >= 2 for split prefix/suffix parity")
+    split = seq_len // 2 if split_at is None else int(split_at)
+    if not (0 < split < seq_len):
+        raise ValueError(f"split_at={split} must satisfy 0 < split_at < seq_len ({seq_len})")
+
+    full_logits_raw, full_state = model.prefill(token_batch)
+    full = np.asarray(to_numpy(full_logits_raw), dtype=np.float64)
+
+    prefix, suffix = token_batch[:, :split], token_batch[:, split:]
+    _, state_prefix = model.prefill(prefix)
+
+    # Snapshot leaves of state_prefix before calling prefill_with_state to verify non-mutation.
+    pre_snap = [np.array(to_numpy(x), dtype=np.float64, copy=True) for x in _leaves(state_prefix)]
+
+    # 1) Full suffix logits + carry-out state vs fresh prefill(prefix + suffix).
+    suf_logits_raw, suf_state = model.prefill_with_state(suffix, state_prefix)
+    suf = np.asarray(to_numpy(suf_logits_raw), dtype=np.float64)
+    max_abs = float(np.max(np.abs(suf - full[:, split:]), initial=0.0))
+    ok = bool(np.allclose(suf, full[:, split:], rtol=rtol, atol=atol))
+
+    max_state, first_bad = _state_diff(suf_state, full_state, to_numpy, rtol=rtol, atol=atol)
+    ok = ok and first_bad is None
+
+    # 2) Non-mutation of input state_prefix.
+    post_snap = [np.asarray(to_numpy(x), dtype=np.float64) for x in _leaves(state_prefix)]
+    input_mutated = len(pre_snap) != len(post_snap) or any(
+        a.shape != b.shape or not np.array_equal(a, b)
+        for a, b in zip(pre_snap, post_snap)
+    )
+    ok = ok and not input_mutated
+
+    # 3) last_only=True shortcut.
+    last_logits_raw, _ = model.prefill_with_state(suffix, state_prefix, last_only=True)
+    last = np.asarray(to_numpy(last_logits_raw), dtype=np.float64)
+    max_abs = max(max_abs, float(np.max(np.abs(last - full[:, -1]), initial=0.0)))
+    ok = ok and bool(np.allclose(last, full[:, -1], rtol=rtol, atol=atol))
+
+    # 4) Short suffix (L == 1 < d_conv - 1 and < engram_max_order - 1).
+    _, s_pre_short = model.prefill(token_batch[:, :-1])
+    short_logits_raw, short_state = model.prefill_with_state(token_batch[:, -1:], s_pre_short)
+    short = np.asarray(to_numpy(short_logits_raw), dtype=np.float64)
+    max_abs = max(max_abs, float(np.max(np.abs(short - full[:, -1:]), initial=0.0)))
+    ok = ok and bool(np.allclose(short, full[:, -1:], rtol=rtol, atol=atol))
+    short_state_diff, short_bad = _state_diff(
+        short_state, full_state, to_numpy, rtol=rtol, atol=atol
+    )
+    max_state = max(max_state, short_state_diff)
+    if first_bad is None:
+        first_bad = short_bad
+    ok = ok and short_bad is None
+
+    return {
+        "max_abs_diff": max_abs,
+        "max_abs_state_diff": max_state,
+        "first_bad_leaf": first_bad,
+        "input_state_mutated": input_mutated,
+        "ok": bool(ok),
+    }

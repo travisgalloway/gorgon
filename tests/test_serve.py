@@ -20,6 +20,8 @@ from src.serve.rewind import RewindTree
 from src.serve.sessions import (
     SessionHistory,
     SessionStore,
+    engram_state_bytes,
+    kv_cache_memory_bytes,
     per_session_state_bytes,
     per_session_state_floats,
 )
@@ -28,12 +30,14 @@ from src.serve.sessions import (
 class FakeModel:
     """Minimal ModelInterface stand-in. State = running sum of tokens fed to a session."""
 
-    def __init__(self, vocab_size: int = 8):
+    def __init__(self, vocab_size: int = 8, config=None):
         # d_inner/n_heads are properties on the real config; here they're plain attrs.
-        self.config = SimpleNamespace(
+        self.config = config if config is not None else SimpleNamespace(
             n_layers=2, d_conv=4, d_inner=128, n_heads=8, head_dim=16, d_state=16,
             precision="fp32", vocab_size=vocab_size,
         )
+        self.prefill_calls = 0
+        self.prefill_with_state_calls = 0
 
     def init_state(self, batch_size: int):
         return np.zeros((batch_size,), dtype=np.int64)
@@ -46,6 +50,49 @@ class FakeModel:
     def prefill(self, token_batch, seg_ids=None, *, last_only=False):
         """Seam `prefill` stand-in (#165): an internal step loop, so `SessionStore.prefill`
         is checked against the same running-sum arithmetic as `step`."""
+        assert seg_ids is None
+        self.prefill_calls += 1
+        token_batch = np.asarray(token_batch)
+        state = self.init_state(token_batch.shape[0])
+        rows = []
+        for t in range(token_batch.shape[1]):
+            logits, state = self.step(token_batch[:, t], state)
+            rows.append(logits)
+        return (rows[-1] if last_only else np.stack(rows, axis=1)), state
+
+    def prefill_with_state(self, token_batch, state, *, last_only=False):
+        """Seam `prefill_with_state` stand-in (#555): extends `state` without mutating it."""
+        self.prefill_with_state_calls += 1
+        token_batch = np.asarray(token_batch)
+        cur = self.clone_state(state)
+        rows = []
+        for t in range(token_batch.shape[1]):
+            logits, cur = self.step(token_batch[:, t], cur)
+            rows.append(logits)
+        return (rows[-1] if last_only else np.stack(rows, axis=1)), cur
+
+    def clone_state(self, state):
+        return np.array(state, copy=True)
+
+
+class LegacyFakeModel:
+    """Legacy ModelInterface stand-in that does NOT implement `prefill_with_state`."""
+
+    def __init__(self, vocab_size: int = 8):
+        self.config = SimpleNamespace(
+            n_layers=2, d_conv=4, d_inner=128, n_heads=8, head_dim=16, d_state=16,
+            precision="fp32", vocab_size=vocab_size,
+        )
+
+    def init_state(self, batch_size: int):
+        return np.zeros((batch_size,), dtype=np.int64)
+
+    def step(self, token, state):
+        new_state = state + np.asarray(token)
+        logits = np.eye(self.config.vocab_size)[np.asarray(token) % self.config.vocab_size]
+        return logits, new_state
+
+    def prefill(self, token_batch, seg_ids=None, *, last_only=False):
         assert seg_ids is None
         token_batch = np.asarray(token_batch)
         state = self.init_state(token_batch.shape[0])
@@ -166,33 +213,196 @@ def test_prefill_marks_session_most_recently_used():
     assert store.create("c") == ["b"]
 
 
-def test_prefill_on_stepped_session_raises():
-    # Fresh-session only: the seam seeds attention RoPE from position 0, so prefilling a
-    # session that already consumed tokens would mis-position the prompt.
-    store = SessionStore(FakeModel())
+def test_prefill_on_stepped_session_uses_prefill_with_state():
+    """Live session continuation dispatches to `model.prefill_with_state` (#555)."""
+    model = FakeModel()
+    store = SessionStore(model)
     store.create("a")
     store.step("a", 1)
-    with pytest.raises(ValueError):
-        store.prefill("a", [2, 3])
+    logits = store.prefill("a", [2, 3])
+    assert model.prefill_with_state_calls == 1
+    assert store.last_prefill_used_parallel is True
+    assert int(store.get_state("a")[0]) == 6
+    assert store.session_position("a") == 3
+    assert int(np.argmax(logits[0])) == 3
 
 
-def test_prefill_after_prefill_raises():
-    store = SessionStore(FakeModel())
+def test_prefill_after_prefill_uses_prefill_with_state():
+    """Multi-turn prefill dispatches to `prefill` on turn 1 and `prefill_with_state` on turn 2."""
+    model = FakeModel()
+    store = SessionStore(model)
     store.create("a")
     store.prefill("a", [1, 2])
-    with pytest.raises(ValueError):
-        store.prefill("a", [3, 4])
+    logits = store.prefill("a", [3, 4])
+    assert model.prefill_calls == 1
+    assert model.prefill_with_state_calls == 1
+    assert store.last_prefill_used_parallel is True
+    assert int(store.get_state("a")[0]) == 10
+    assert store.session_position("a") == 4
+    assert int(np.argmax(logits[0])) == 4
 
 
-def test_prefill_on_restored_session_raises():
-    # A snapshot's token position is unknowable above the seam; unknown must not be
-    # treated as fresh.
-    store = SessionStore(FakeModel())
+def test_prefill_on_restored_and_rewound_session_uses_prefill_with_state():
+    """Restored snapshot (`set_state` or `SessionHistory.rewind_to`) resumes with `prefill_with_state`."""
+    model = FakeModel()
+    store = SessionStore(model)
     store.create("a")
-    snap = store.get_state("a")
-    store.set_state("a", snap)
-    with pytest.raises(ValueError):
-        store.prefill("a", [1, 2])
+    hist = SessionHistory(store, "a", max_depth=8)
+    store.prefill("a", [1, 2])
+    n0 = hist.commit_turn()
+    store.prefill("a", [5, 6])
+    hist.rewind_to(n0)
+    assert store.session_position("a") == 2
+
+    logits = store.prefill("a", [3, 4])
+    assert model.prefill_with_state_calls == 2
+    assert store.last_prefill_used_parallel is True
+    assert int(store.get_state("a")[0]) == 1 + 2 + 3 + 4
+    assert store.session_position("a") == 4
+    assert int(np.argmax(logits[0])) == 4
+
+
+def test_prefill_on_legacy_model_falls_back_to_step():
+    """Legacy model lacking `prefill_with_state` falls back to token-by-token `step`."""
+    store = SessionStore(LegacyFakeModel())
+    store.create("a")
+    store.prefill("a", [1, 2])
+    assert store.last_prefill_used_parallel is True
+    logits = store.prefill("a", [3, 4])
+    assert store.last_prefill_used_parallel is False
+    assert int(store.get_state("a")[0]) == 10
+    assert int(np.argmax(logits[0])) == 4
+
+
+def test_engram_state_bytes_included_in_per_session_state_bytes():
+    """Engram token history + depthwise conv state are included in fixed state bytes (#555)."""
+    base_cfg = MambaConfig(d_model=64, n_layers=2, head_dim=16)
+    eng_cfg = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        head_dim=16,
+        use_engram=True,
+        engram_layers=[0, 1],
+        engram_orders=[2, 3],
+        engram_n_heads=2,
+        engram_head_dim=8,
+        engram_table_size=64,
+        engram_conv_width=4,
+    )
+    assert engram_state_bytes(base_cfg) == 0
+    # hist: (3 - 1) * 8 = 16; conv: 2 layers * (4 - 1) * 64 * 4 = 1536
+    assert engram_state_bytes(eng_cfg) == 16 + 1536
+    assert per_session_state_bytes(eng_cfg) == per_session_state_bytes(base_cfg) + 1552
+
+
+def test_kv_aware_memory_budget_evicts_lru_on_kv_growth():
+    """Hybrid attention KV cache growth triggers LRU eviction under `memory_budget_bytes` (#555)."""
+    cfg = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        head_dim=16,
+        attn_layers=[1],
+        n_attn_heads=4,
+        n_kv_heads=2,
+        vocab_size=16,
+    )
+    fixed = per_session_state_bytes(cfg)
+    kv_per_tok = kv_cache_memory_bytes(cfg, 1, precision="fp32")
+    assert kv_per_tok > 0
+
+    # Budget fits 2 fresh sessions + 4 tokens of KV cache, but NOT 2 sessions + 8 tokens.
+    budget = 2 * fixed + 4 * kv_per_tok
+    store = SessionStore(FakeModel(vocab_size=16, config=cfg), memory_budget_bytes=budget)
+    assert store.kv_cache_bytes_per_token == kv_per_tok
+    store.create("s1")
+    store.create("s2")
+    assert store.total_memory_bytes() == 2 * fixed
+
+    # Growing s2 by 3 tokens fits within budget (2*fixed + 3*kv_per_tok <= budget).
+    store.prefill("s2", [1, 2, 3])
+    assert store.last_evicted == []
+    assert "s1" in store and "s2" in store
+    assert store.session_memory_bytes("s2") == fixed + 3 * kv_per_tok
+
+    # Growing s2 by 2 more tokens pushes total to 2*fixed + 5*kv_per_tok > budget -> evicts LRU s1.
+    store.step("s2", 4)
+    assert store.last_evicted == []
+    store.step("s2", 5)
+    assert store.last_evicted == ["s1"]
+    assert "s1" not in store
+    assert "s2" in store  # active session is never evicted
+    assert store.total_memory_bytes() == fixed + 5 * kv_per_tok
+
+
+def test_kv_aware_rewind_reclaims_memory_and_pin_protects_active_session():
+    """Rewind reclaims KV bytes in accounting, and pinned sessions resist LRU eviction (#555)."""
+    cfg = MambaConfig(
+        d_model=64,
+        n_layers=2,
+        head_dim=16,
+        attn_layers=[1],
+        n_attn_heads=4,
+        n_kv_heads=2,
+        vocab_size=16,
+    )
+    fixed = per_session_state_bytes(cfg)
+    kv_per_tok = kv_cache_memory_bytes(cfg, 1, precision="fp32")
+
+    # 1) Rewind reclaims KV cache bytes in accounting.
+    store = SessionStore(FakeModel(vocab_size=16, config=cfg), memory_budget_bytes=4 * fixed)
+    store.create("s1")
+    hist = SessionHistory(store, "s1", max_depth=4)
+    store.prefill("s1", [1, 2, 3])
+    snap = hist.commit_turn()
+    assert store.session_memory_bytes("s1") == fixed + 3 * kv_per_tok
+    for tok in (4, 5, 6, 7):
+        store.step("s1", tok)
+    assert store.session_memory_bytes("s1") == fixed + 7 * kv_per_tok
+    hist.rewind_to(snap)
+    assert store.session_position("s1") == 3
+    assert store.session_memory_bytes("s1") == fixed + 3 * kv_per_tok
+
+    # 2) Pinning protects active streaming sessions so idle sessions (even newer ones) evict first.
+    budget = 3 * fixed + 4 * kv_per_tok
+    store2 = SessionStore(FakeModel(vocab_size=16, config=cfg), memory_budget_bytes=budget)
+    store2.create("active_old")
+    store2.create("active_cur")
+    store2.create("idle_new")  # newest in LRU, but NOT pinned
+    store2.pin("active_old")
+    store2.pin("active_cur")
+    assert store2.is_pinned("active_old") and store2.is_pinned("active_cur")
+
+    # Push total over budget from active_cur -> idle_new must be evicted, NOT active_old!
+    store2.prefill("active_cur", [1, 2, 3, 4, 5])
+    assert store2.last_evicted == ["idle_new"]
+    assert "active_old" in store2 and "active_cur" in store2 and "idle_new" not in store2
+
+    # Even if active_cur grows well past budget while both are pinned, active_old is not evicted.
+    over_tokens = (fixed // kv_per_tok) + 6
+    store2.prefill("active_cur", [6] * over_tokens)
+    assert store2.total_memory_bytes() > budget
+    assert store2.last_evicted == []
+    assert "active_old" in store2
+
+    # Once unpinned, active_old becomes eligible for normal LRU eviction.
+    store2.unpin("active_old")
+    assert not store2.is_pinned("active_old")
+    store2.step("active_cur", 11)
+    assert store2.last_evicted == ["active_old"]
+    assert "active_old" not in store2
+
+
+def test_pure_recurrent_model_has_zero_kv_bytes_and_fixed_capacity():
+    """Models with `n_attention_layers == 0` keep zero KV overhead regardless of position."""
+    cfg = MambaConfig(d_model=64, n_layers=2, head_dim=16, vocab_size=16)
+    fixed = per_session_state_bytes(cfg)
+    store = SessionStore(FakeModel(vocab_size=16, config=cfg), memory_budget_bytes=2 * fixed)
+    assert store.kv_cache_bytes_per_token == 0
+    store.create("a")
+    store.create("b")
+    store.prefill("a", [1, 2, 3, 4, 5, 6, 7, 8])
+    assert store.last_evicted == []
+    assert store.total_memory_bytes() == 2 * fixed
 
 
 def test_prefill_empty_prompt_raises():

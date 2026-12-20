@@ -168,12 +168,11 @@ class ModelInterface(ABC):
         is the contract, and it is gated element-wise by
         `src/conformance/prefill_decode_parity.py` in fp32 at ~1e-4.
 
-        **Fresh-session only (v1).** Attention RoPE positions are seeded from absolute
+        **Fresh-session only.** Attention RoPE positions are seeded from absolute
         position 0 here (as in `forward`), while `step` seeds from the KV cache length.
         So `prefill` may only be used from a zeroed state — never to extend a session
-        that has already consumed tokens. `SessionStore.prefill` enforces this.
-        Follow-up: thread a position offset through the seam so a prompt can be
-        appended to a live session.
+        that has already consumed tokens. Use `prefill_with_state` to append a multi-token
+        suffix onto a live or rewound session.
 
         `seg_ids` is accepted for signature symmetry with `forward` and currently
         raises `NotImplementedError`. Three things block it: (1) the SSD inter-chunk
@@ -183,6 +182,31 @@ class ModelInterface(ABC):
         boundary; (3) `AttentionBlock.step` has no per-document masking, so decode
         would attend across boundaries in a multi-document KV cache.
         """
+
+    def prefill_with_state(
+        self,
+        token_batch: Array,
+        state: State,
+        *,
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
+        """Consume a multi-token suffix in one parallel scan starting from `state` (#555).
+
+        Extends an arbitrary existing `State` (from a prior `prefill`, `step`, or
+        restored snapshot) without resetting recurrent, Engram, or positional context.
+        Must NOT mutate the caller's `state` tensors in place.
+
+        Shapes: `token_batch` is `(batch, seq_len)` integer token IDs.
+          * `last_only=False` -> logits `(batch, seq_len, vocab_size)`
+          * `last_only=True`  -> logits `(batch, vocab_size)` (final position only)
+
+        Must agree element-wise in fp32 (~1e-4 rel, atol=1e-5) with fresh
+        `prefill(prefix + suffix)` and token-by-token `step` continuation, gated by
+        `src/conformance/prefill_decode_parity.py::check_prefill_with_state_parity`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement prefill_with_state"
+        )
 
     @abstractmethod
     def init_state(self, batch_size: int) -> State:

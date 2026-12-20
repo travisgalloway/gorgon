@@ -148,11 +148,40 @@ def _wrap_prefill(fn: Callable) -> Callable:
     return wrapped
 
 
+def _wrap_prefill_with_state(fn: Callable) -> Callable:
+    @functools.wraps(fn)
+    def wrapped(self, token_batch, state, *args, **kwargs):
+        validate_forward_inputs(token_batch, None)
+        if token_batch.shape[1] < 1:
+            raise ValueError(
+                "Contract violation: prefill_with_state() requires seq_len >= 1 (got 0)"
+            )
+        out = fn(self, token_batch, state, *args, **kwargs)
+        if not isinstance(out, tuple) or len(out) != 2:
+            raise TypeError(
+                f"Contract violation: prefill_with_state() must return (logits, state), "
+                f"got {type(out).__name__}"
+            )
+        logits, _ = out
+        if kwargs.get("last_only", False):
+            validate_prefill_output_last(token_batch, logits)
+        else:
+            validate_forward_output(token_batch, logits)
+        _check_last_dim(
+            logits, _config_attr(self, "vocab_size"), "prefill_with_state logits"
+        )
+        return out
+
+    wrapped._gorgon_contract_wrapped = True
+    return wrapped
+
+
 _WRAPPERS = {
     "forward": _wrap_forward,
     "forward_hidden": _wrap_forward_hidden,
     "step": _wrap_step,
     "prefill": _wrap_prefill,
+    "prefill_with_state": _wrap_prefill_with_state,
 }
 
 

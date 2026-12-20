@@ -231,6 +231,7 @@ class SelectiveSSM(nn.Module):
 
     def parallel(self, x: Array, seg_ids: Array = None, *,
                  return_state: bool = False,
+                 initial_state: Optional[Array] = None,
                  fused: bool | None = None) -> Array | Tuple[Array, Array]:
         """SSD chunked-matmul scan. x: (B, L, d_inner) -> (B, L, d_inner).
 
@@ -247,11 +248,14 @@ class SelectiveSSM(nn.Module):
         when it slices `S_enter = new_states[:, :-1]`. It is EXACT even when L is padded up
         to a chunk multiple: a padded step has `delta = 0`, so its log-decay `g = delta * a`
         is 0 (decay `exp(0) = 1`, identity) and its input `Xin = delta * X` is 0 — padded
-        tail steps neither contribute nor decay. No `[:L]` trim applies to a state."""
+        tail steps neither contribute nor decay. No `[:L]` trim applies to a state.
+
+        `initial_state` (optional `(B, H, P, N)` fp32, #555) seeds the scan from an
+        existing SSM state for stateful suffix prefill."""
         B_, L, d_inner = x.shape
-        if return_state and seg_ids is not None:
+        if (return_state or initial_state is not None) and seg_ids is not None:
             raise NotImplementedError(
-                "parallel(..., return_state=True) does not support seg_ids: "
+                "parallel(..., return_state=True / initial_state!=None) does not support seg_ids: "
                 "_chunk_seg_mask leaves row nc (the carry-out row) of decay_chunk "
                 "masked to all zeros — precisely because S_enter drops it — so the "
                 "carry-out would silently read as zeros. See ModelInterface.prefill.")
@@ -291,6 +295,7 @@ class SelectiveSSM(nn.Module):
                 Xc=Xc, Bc=Bc, Cc=Cc, gc=gc, Acum=Acum, X=X, D=self.D,
                 B=B_, L=L, Lp=Lp, nc=nc, H=H, P=P, Q=Q, N=N, d_inner=d_inner,
                 cd=cd, seg_mask=None, return_state=return_state, segsum_fn=_segsum,
+                initial_state=initial_state,
             )
 
         seg_c = _pad_seg_chunks(seg_ids, B_, Q, nc, pad) if seg_ids is not None else None
@@ -314,8 +319,12 @@ class SelectiveSSM(nn.Module):
         # nc = ceil(L/Q) is small (16 at poc seq 1024 / Q 64), so the matrix is tiny vs
         # the per-position activations; for very long contexts raise `chunk_size` (Q) to
         # keep nc bounded. (A true O(nc) scan would be slower at these scales.)
-        states = mx.concatenate(
-            [mx.zeros((B_, 1, H, P, N), dtype=states.dtype), states], axis=1)
+        init_s = (
+            _f32(initial_state)[:, None]
+            if initial_state is not None
+            else mx.zeros((B_, 1, H, P, N), dtype=states.dtype)
+        )
+        states = mx.concatenate([init_s, states], axis=1)
         chunk_tot = mx.pad(Acum[..., -1], [(0, 0), (0, 0), (1, 0)])   # (B,H,nc+1)
         decay_chunk = mx.exp(_segsum(chunk_tot))                      # (B,H,nc+1,nc+1)
         if seg_ids is not None:                                       # #68/#482: cross-doc reset
@@ -477,8 +486,9 @@ class MambaBlock(nn.Module):
     def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
         return self.forward_seq(x, seg_ids, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
-        """`forward_seq` plus the (conv_state, ssm_state) pair `step` would have left (#165).
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
+        """`forward_seq` plus the (conv_state, ssm_state) pair `step` would have left (#165, #555).
 
         Same math as `forward_seq` — the only additions are the SSD carry-out state and the
         conv window read off `x_main` (pre-conv), which together are exactly this block's
@@ -487,12 +497,32 @@ class MambaBlock(nn.Module):
         cd = _DTYPES[self.config.precision]
         xn = self.norm(x)
         x_main, z = mx.split(_linear(self.in_proj, xn, cd), 2, axis=-1)   # (B,L,di) each
-        xc = _silu(self._conv_seq(x_main, cd)[:, :L])
-        y, ssm_state = self.ssm.parallel(xc, seg_ids, return_state=True, fused=True)
+        if state is not None:
+            conv_state, ssm_state = state
+            k = self.config.d_conv
+            if k > 1:
+                x_ext = mx.concatenate([conv_state.astype(cd), x_main.astype(cd)], axis=1)
+                c = self.conv
+                xc_raw = (
+                    mx.conv1d(x_ext, c.weight.astype(cd), c.stride, 0, c.dilation, c.groups)
+                    + c.bias.astype(cd)
+                )
+                new_conv = _f32(x_ext[:, -(k - 1):])
+            else:
+                xc_raw = self._conv_seq(x_main, cd)[:, :L]
+                new_conv = _conv_window(x_main, k)
+            xc = _silu(xc_raw)
+            y, new_ssm = self.ssm.parallel(
+                xc, seg_ids, return_state=True, initial_state=ssm_state, fused=True
+            )
+        else:
+            xc = _silu(self._conv_seq(x_main, cd)[:, :L])
+            y, new_ssm = self.ssm.parallel(xc, seg_ids, return_state=True, fused=True)
+            new_conv = _conv_window(x_main, self.config.d_conv)
         y = y * _silu(z)
         delta = _linear(self.out_proj, y, cd)
         out = delta if return_delta else (x + delta)
-        return out, (_conv_window(x_main, self.config.d_conv), ssm_state)
+        return out, (new_conv, new_ssm)
 
     def mixing_matrix(self, x: Array) -> Array:
         """This block's head-split SSM mixing matrix (B, H, L, L), for distillation
@@ -715,6 +745,8 @@ class GDN2Block(nn.Module):
         b: Array,
         w: Array,
         seg: Array = None,
+        *,
+        initial_state: Optional[Array] = None,
     ) -> Tuple[Array, Array]:
         """Chunkwise WY parallel GDN-2 scan in fp32.
 
@@ -775,7 +807,11 @@ class GDN2Block(nn.Module):
             q_scaled = q_c * exp_Gamma[..., :, None]             # (B, H, C, Q, D)
             chunk_decay = mx.exp(Gamma[..., -1])                 # (B, H, C)
 
-            S = mx.zeros((B_, H, D, D), dtype=mx.float32)
+            S = (
+                _f32(initial_state)
+                if initial_state is not None
+                else mx.zeros((B_, H, D, D), dtype=mx.float32)
+            )
             ys = []
             for c_idx in range(n_chunks):
                 U = Uv_all[:, :, c_idx] - mx.matmul(Wk_all[:, :, c_idx], S)
@@ -826,8 +862,9 @@ class GDN2Block(nn.Module):
         y_out = y_out.transpose(0, 2, 3, 1, 4).reshape(B_, L_pad, H, D)[:, :L]
         return y_out, S
 
-    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False, return_delta: bool = False):
-        if return_state and seg_ids is not None:
+    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False,
+                 state: Optional[State] = None, return_delta: bool = False):
+        if (return_state or state is not None) and seg_ids is not None:
             raise NotImplementedError("GDN2Block.forward_prefill does not support seg_ids")
         B_, L, _ = x.shape
         H, D = self.n_heads, self.head_dim
@@ -842,10 +879,28 @@ class GDN2Block(nn.Module):
         gamma = mx.sigmoid(_f32(_linear(self.gamma_proj, xn, cd))) if self.use_trapezoidal else None
 
         seg = mx.array(seg_ids) if seg_ids is not None else None
-        if seg is None:
-            qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+        if state is not None:
+            conv_state_in, S_in, prev_v_in, pos_offset_in = state
+            if self.conv_width > 1:
+                qkv_ext = mx.concatenate([conv_state_in.astype(cd), qkv_pre.astype(cd)], axis=1)
+                c = self.conv
+                qkv_conv = (
+                    mx.conv1d(qkv_ext, c.weight.astype(cd), c.stride, 0, c.dilation, c.groups)
+                    + c.bias.astype(cd)
+                )
+                new_conv_state = _f32(qkv_ext[:, -(self.conv_width - 1):])
+            else:
+                qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+                new_conv_state = _conv_window(qkv_pre, self.conv_width)
         else:
-            qkv_conv = self._conv_seq_seg(qkv_pre, cd, seg)
+            S_in = None
+            prev_v_in = None
+            pos_offset_in = None
+            if seg is None:
+                qkv_conv = self._conv_seq(qkv_pre, cd)[:, :L]
+            else:
+                qkv_conv = self._conv_seq_seg(qkv_pre, cd, seg)
+            new_conv_state = _conv_window(qkv_pre, self.conv_width) if return_state else None
         qkv = _f32(_silu(qkv_conv))
         q, k, v = mx.split(qkv, 3, axis=-1)
         q = q.reshape(B_, L, H, D)
@@ -857,10 +912,12 @@ class GDN2Block(nn.Module):
         k = _safe_l2_norm(k, eps=1e-6)
 
         if self.use_rope:
-            if seg is None:
-                pos = mx.broadcast_to(mx.arange(L, dtype=mx.int32)[None, :], (B_, L))
+            idx = mx.broadcast_to(mx.arange(L, dtype=mx.int32)[None, :], (B_, L))
+            if pos_offset_in is not None:
+                pos = pos_offset_in.astype(mx.int32)[:, None] + idx
+            elif seg is None:
+                pos = idx
             else:
-                idx = mx.broadcast_to(mx.arange(L, dtype=mx.int32)[None, :], (B_, L))
                 is_start = mx.concatenate(
                     [mx.ones((B_, 1), dtype=mx.bool_), seg[:, 1:] != seg[:, :-1]], axis=1
                 )
@@ -873,27 +930,33 @@ class GDN2Block(nn.Module):
             k = k * cos + _rotate_half(k) * sin
 
         if self.use_trapezoidal:
-            v_prev = mx.pad(v[:, :-1], [(0, 0), (1, 0), (0, 0), (0, 0)])
-            if seg is not None:
-                same_prev = mx.concatenate(
-                    [mx.zeros((B_, 1), dtype=mx.bool_), seg[:, 1:] == seg[:, :-1]], axis=1
-                )
-                v_prev = v_prev * same_prev[:, :, None, None].astype(mx.float32)
+            if prev_v_in is not None:
+                v_prev = mx.concatenate([_f32(prev_v_in)[:, None], v[:, :-1]], axis=1)
+            else:
+                v_prev = mx.pad(v[:, :-1], [(0, 0), (1, 0), (0, 0), (0, 0)])
+                if seg is not None:
+                    same_prev = mx.concatenate(
+                        [mx.zeros((B_, 1), dtype=mx.bool_), seg[:, 1:] == seg[:, :-1]], axis=1
+                    )
+                    v_prev = v_prev * same_prev[:, :, None, None].astype(mx.float32)
             v_bar = (1.0 - gamma[..., None]) * v + gamma[..., None] * v_prev
         else:
             v_bar = v
 
-        y, S_last = self._chunkwise_scan(q, k, v_bar, alpha, b, w, seg=seg)
+        y, S_last = self._chunkwise_scan(q, k, v_bar, alpha, b, w, seg=seg, initial_state=S_in)
         y = self.out_norm(y).reshape(B_, L, self.d_gdn)
         y = _cast(y, cd) * _silu(g_gate)
         delta = _linear(self.out_proj, y, cd)
         out = delta if return_delta else (x + delta)
         if not return_state:
             return out
-        conv_state = _conv_window(qkv_pre, self.conv_width)
         prev_v_state = v[:, -1] if self.use_trapezoidal else mx.zeros((B_, 0), dtype=mx.float32)
-        pos_state = mx.full((B_,), L, dtype=mx.int32)
-        return out, (conv_state, S_last, prev_v_state, pos_state)
+        pos_state = (
+            pos_offset_in.astype(mx.int32) + L
+            if pos_offset_in is not None
+            else mx.full((B_,), L, dtype=mx.int32)
+        )
+        return out, (new_conv_state, S_last, prev_v_state, pos_state)
 
     def forward_seq(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         return self._run_seq(x, seg_ids, return_state=False, return_delta=return_delta)
@@ -901,8 +964,9 @@ class GDN2Block(nn.Module):
     def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
         return self._run_seq(x, seg_ids, return_state=False, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
-        return self._run_seq(x, seg_ids, return_state=True, return_delta=return_delta)
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
+        return self._run_seq(x, seg_ids, return_state=True, state=state, return_delta=return_delta)
 
     def step(
         self,
@@ -1171,25 +1235,27 @@ class AttentionBlock(nn.Module):
         delta = _linear(self.o_proj, _cast(out, cd), cd)
         return delta if return_delta else (x + delta)
 
-    def _forward_prefill_mla(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+    def _forward_prefill_mla(self, x: Array, seg_ids: Array = None, *,
+                             state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
         cd = _DTYPES[self.config.precision]
         B, L = x.shape[0], x.shape[1]
+        t0 = 0
+        c_kv_prev = k_r_prev = None
+        if state is not None:
+            c_kv_prev, k_r_prev = state
+            t0 = int(c_kv_prev.shape[2])
         xn = self.norm(x)
         qc = _linear(self.q_proj, xn, cd)
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).transpose(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(mx.arange(L), self.dr, base=self.rope_base)
+        cos, sin = _rope_cos_sin(mx.arange(t0, t0 + L), self.dr, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
         if self.kv_cache_bits == 8:
             c_kv = _cast(_quantize_kv8(c_kv), cd)
         c_kv_f32 = _f32(c_kv).reshape(B, 1, L, self.dc)
-        kc = _linear(self.w_uk, c_kv, cd)
-        kc = _f32(kc).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
-        v = _linear(self.w_uv, c_kv, cd)
-        v = _f32(v).reshape(B, L, self.H, self.Dh).transpose(0, 2, 1, 3)
 
         kr = _linear(self.w_kr, xn, cd)
         kr = _f32(kr).reshape(B, 1, L, self.dr)
@@ -1197,18 +1263,37 @@ class AttentionBlock(nn.Module):
         if self.kv_cache_bits == 8:
             kr = _quantize_kv8(kr)
 
+        if c_kv_prev is not None:
+            c_kv_cache = mx.concatenate([c_kv_prev, c_kv_f32], axis=2)
+            k_r_cache = mx.concatenate([k_r_prev, kr], axis=2)
+        else:
+            c_kv_cache = c_kv_f32
+            k_r_cache = kr
+
+        total_len = t0 + L
+        c_kv_flat = c_kv_cache.reshape(B, total_len, self.dc)
+        kc = _linear(self.w_uk, c_kv_flat, cd)
+        kc = _f32(kc).reshape(B, total_len, self.H, self.Dh).transpose(0, 2, 1, 3)
+        v = _linear(self.w_uv, c_kv_flat, cd)
+        v = _f32(v).reshape(B, total_len, self.H, self.Dh).transpose(0, 2, 1, 3)
+
         scale = 1.0 / math.sqrt(self.Dh + self.dr)
         scores_c = qc @ kc.transpose(0, 1, 3, 2)
-        scores_r = qr @ kr.transpose(0, 1, 3, 2)
+        scores_r = qr @ k_r_cache.transpose(0, 1, 3, 2)
         scores = (scores_c + scores_r) * scale
 
-        causal = mx.tril(mx.ones((L, L), dtype=mx.bool_))
+        if t0 == 0:
+            causal = mx.tril(mx.ones((L, L), dtype=mx.bool_))
+        else:
+            qi = mx.arange(L)[:, None]
+            kj = mx.arange(total_len)[None, :]
+            causal = kj <= (t0 + qi)
         scores = mx.where(causal, scores, mx.array(float("-inf"), dtype=scores.dtype))
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
-        return (delta if return_delta else (x + delta)), (c_kv_f32, kr)
+        return (delta if return_delta else (x + delta)), (c_kv_cache, k_r_cache)
 
     def _step_mla(self, x: Array, state: State, *, return_delta: bool = False) -> Tuple[Array, State]:
         cd = _DTYPES[self.config.precision]
@@ -1290,33 +1375,50 @@ class AttentionBlock(nn.Module):
     def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
         return self.forward_seq(x, seg_ids, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
-        """`forward_seq` plus the (k_cache, v_cache) pair `step` would have built (#165).
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
+        """`forward_seq` plus the (k_cache, v_cache) pair `step` would have built (#165, #555).
 
         The emitted `k` is POST-QK-Norm and POST-RoPE — the same tensor that built `scores`
         here — and `v` is unchanged; both fp32 (B, H_kv, L, Dh), matching what `step`
-        accumulates. RoPE positions run from 0, so this is valid only from a fresh
-        (zero-length) cache; see `ModelInterface.prefill`."""
+        accumulates. When `state` is provided, RoPE positions start at `t0 = k_cache.shape[2]`
+        and new K/V are concatenated onto the prior cache with an explicit `(L, t0 + L)`
+        causal offset mask."""
         if self.use_mla:
-            return self._forward_prefill_mla(x, seg_ids, return_delta=return_delta)
+            return self._forward_prefill_mla(x, seg_ids, state=state, return_delta=return_delta)
         cd = _DTYPES[self.config.precision]
         L = x.shape[1]
+        t0 = 0
+        k_prev = v_prev = None
+        if state is not None:
+            k_prev, v_prev = state
+            t0 = int(k_prev.shape[2])
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(mx.arange(L), self.Dh, base=self.rope_base)
+        cos, sin = _rope_cos_sin(mx.arange(t0, t0 + L), self.Dh, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
-        k_attn = mx.repeat(k, self.n_rep, axis=1) if self.n_rep > 1 else k
-        v_attn = mx.repeat(v, self.n_rep, axis=1) if self.n_rep > 1 else v
-        scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,L)
-        causal = mx.tril(mx.ones((L, L), dtype=mx.bool_))
+        if k_prev is not None:
+            k_cache = mx.concatenate([k_prev, k], axis=2)
+            v_cache = mx.concatenate([v_prev, v], axis=2)
+        else:
+            k_cache, v_cache = k, v
+        k_attn = mx.repeat(k_cache, self.n_rep, axis=1) if self.n_rep > 1 else k_cache
+        v_attn = mx.repeat(v_cache, self.n_rep, axis=1) if self.n_rep > 1 else v_cache
+        scores = (q @ k_attn.transpose(0, 1, 3, 2)) / math.sqrt(self.Dh)   # (B,H,L,t0+L)
+        if t0 == 0:
+            causal = mx.tril(mx.ones((L, L), dtype=mx.bool_))
+        else:
+            qi = mx.arange(L)[:, None]
+            kj = mx.arange(t0 + L)[None, :]
+            causal = kj <= (t0 + qi)
         scores = mx.where(causal, scores, mx.array(float("-inf"), dtype=scores.dtype))
         out = _softmax_lastdim(scores) @ v_attn              # (B,H,L,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
-        return (delta if return_delta else (x + delta)), (k, v)
+        return (delta if return_delta else (x + delta)), (k_cache, v_cache)
 
     def step(self, x: Array, state: State, *, return_delta: bool = False) -> Tuple[Array, State]:
         if self.use_mla:
@@ -1848,7 +1950,8 @@ class MoEBlock(nn.Module):
     def forward_delta_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
         return self._moe(self.norm(x), return_aux=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
         # Stateless: emit the SAME placeholder pair `init_state` builds for a MoE layer,
         # so a prefilled state and a stepped state agree element-wise (and clone_state's
         # 2-tuple unpack stays valid).
@@ -1897,12 +2000,13 @@ class PairedBlock(nn.Module):
     def forward_delta_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
         return self.forward_with_aux(x, seg_ids, return_delta=True)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *,
+                        state: Optional[State] = None, return_delta: bool = False) -> Tuple[Array, State]:
         if return_delta:
-            d_mix, mixer_state = self.mixer.forward_prefill(x, seg_ids, return_delta=True)
+            d_mix, mixer_state = self.mixer.forward_prefill(x, seg_ids, state=state, return_delta=True)
             d_moe, _ = self.moe.forward_prefill(x + d_mix, seg_ids, return_delta=True)
             return d_mix + d_moe, mixer_state
-        h, mixer_state = self.mixer.forward_prefill(x, seg_ids)
+        h, mixer_state = self.mixer.forward_prefill(x, seg_ids, state=state)
         h, _ = self.moe.forward_prefill(h, seg_ids)
         return h, mixer_state
 
@@ -2350,7 +2454,8 @@ class EngramBlock(nn.Module):
     def forward_delta(self, h: Array, indices: Array, seg_ids: Array = None) -> Array:
         return self.forward_seq(h, indices, seg_ids, return_delta=True)
 
-    def forward_prefill(self, h: Array, indices: Array, *, return_delta: bool = False) -> Tuple[Array, Array]:
+    def forward_prefill(self, h: Array, indices: Array, *,
+                        conv_state: Optional[Array] = None, return_delta: bool = False) -> Tuple[Array, Array]:
         cd = _DTYPES[self.config.precision]
         e = self._gather(indices, cd)
         u = self._gate_and_mul(h, e, cd)
@@ -2358,9 +2463,19 @@ class EngramBlock(nn.Module):
             return (u if return_delta else (h + u)), mx.zeros((h.shape[0], 0), dtype=mx.float32)
         L = h.shape[1]
         un = self.norm_u(u)
-        uc = self._conv_seq(un, cd)[:, :L]
+        if conv_state is not None and self.conv_width > 1:
+            un_ext = mx.concatenate([conv_state.astype(cd), un.astype(cd)], axis=1)
+            c = self.conv
+            uc = (
+                mx.conv1d(un_ext, c.weight.astype(cd), c.stride, 0, c.dilation, c.groups)
+                + c.bias.astype(cd)
+            )
+            new_conv = _f32(un_ext[:, -(self.conv_width - 1):])
+        else:
+            uc = self._conv_seq(un, cd)[:, :L]
+            new_conv = _conv_window(un, self.conv_width)
         delta = u + _silu(uc)
-        return (delta if return_delta else (h + delta)), _conv_window(un, self.conv_width)
+        return (delta if return_delta else (h + delta)), new_conv
 
     def step(
         self,
@@ -2545,24 +2660,37 @@ class MLXMambaModel(ModelInterface, nn.Module):
                         if self._use_seq_aux
                         else None
                     )
+        # Materialize initial parameters on the constructing thread's stream so the model
+        # can be safely handed to a dedicated serving worker thread (`_ModelAffinityExecutor`).
+        mx.eval(self.parameters())
+        if self._use_engram:
+            mx.eval(self._engram_mult, self._engram_prime)
 
-    def _engram_indices_seq(self, ids: Array, seg: Array = None) -> Array:
+    def _engram_indices_seq(self, ids: Array, seg: Array = None, *, history: Optional[Array] = None) -> Array:
         """Compute boundary-safe uint64 multi-head hash indices of shape `(n_tables, B, L)`."""
         B_, L = ids.shape
         toks = ids.astype(mx.uint64)
         max_order = self.config.engram_max_order
-        lags = [toks]
-        zero_u64 = mx.zeros((), dtype=mx.uint64)
-        for m in range(1, max_order):
-            if m >= L:
-                lags.append(mx.zeros((B_, L), dtype=mx.uint64))
-            else:
-                shifted = mx.pad(toks[:, :L - m], [(0, 0), (m, 0)])
-                if seg is not None:
-                    same = seg[:, m:] == seg[:, :-m]
-                    valid = mx.pad(same, [(0, 0), (m, 0)])
-                    shifted = mx.where(valid, shifted, zero_u64)
-                lags.append(shifted)
+        if history is not None:
+            hist = history.astype(mx.uint64)
+            full_toks = mx.concatenate([hist, toks], axis=1)             # (B, M - 1 + L)
+            lags = [
+                full_toks[:, (max_order - 1 - m):(max_order - 1 - m + L)]
+                for m in range(max_order)
+            ]
+        else:
+            lags = [toks]
+            zero_u64 = mx.zeros((), dtype=mx.uint64)
+            for m in range(1, max_order):
+                if m >= L:
+                    lags.append(mx.zeros((B_, L), dtype=mx.uint64))
+                else:
+                    shifted = mx.pad(toks[:, :L - m], [(0, 0), (m, 0)])
+                    if seg is not None:
+                        same = seg[:, m:] == seg[:, :-m]
+                        valid = mx.pad(same, [(0, 0), (m, 0)])
+                        shifted = mx.where(valid, shifted, zero_u64)
+                    lags.append(shifted)
         # Vectorized across all K heads: lags_arr (max_order, B, L), mult (K, max_order)
         # -> prod (K, max_order, B, L) in one multiply.
         lags_arr = mx.stack(lags, axis=0)                                # (M, B, L)
@@ -2844,65 +2972,123 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 "to zeros under the packing-aware scan, the conv window can straddle a "
                 "document boundary, and AttentionBlock.step has no per-document masking. "
                 "Use forward(token_batch, seg_ids) for packed training sequences.")
+        return self._prefill_impl(token_batch, state=None, last_only=last_only)
+
+    def prefill_with_state(
+        self,
+        token_batch: Array,
+        state: State,
+        *,
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
+        """Consume a multi-token suffix in one parallel scan starting from `state` (#555)."""
+        return self._prefill_impl(token_batch, state=state, last_only=last_only)
+
+    def _prefill_impl(
+        self,
+        token_batch: Array,
+        *,
+        state: Optional[State],
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
         ids = mx.array(token_batch)
+        if ids.shape[1] < 1:
+            raise ValueError("prefill requires seq_len >= 1 (got 0)")
         h = _cast(self.embedding(ids), self._cd)
         if self._use_block_attn_res:
-            return self._prefill_attn_res(ids, h, last_only=last_only)
-        state = []
+            return self._prefill_attn_res(ids, h, state=state, last_only=last_only)
+        new_state = []
         if not self._use_engram:
             # Raw layers, NOT self._layer_fns: grad checkpointing is a training concern
             # (prefill is inference) and those closures thread no state.
-            for layer in self.layers:
-                h, st = layer.forward_prefill(h)
-                state.append(st)
+            layer_states = state if state is not None else [None] * len(self.layers)
+            for layer, st_in in zip(self.layers, layer_states):
+                h, st = layer.forward_prefill(h, state=st_in)
+                new_state.append(st)
             h = self.norm_f(h)
             if last_only:
                 h = h[:, -1]                                 # (B, d_model) -> logits (B, V)
-            return self._head(h), state
+            return self._head(h), new_state
 
-        engram_indices = self._engram_indices_seq(ids, None)
+        if state is not None:
+            layer_states, engram_hist_in, engram_convs_in = state
+        else:
+            layer_states = [None] * len(self.layers)
+            engram_hist_in = None
+            engram_convs_in = None
+        engram_indices = self._engram_indices_seq(ids, None, history=engram_hist_in)
         engram_conv_states = []
-        for i, layer in enumerate(self.layers):
+        for i, (layer, st_in) in enumerate(zip(self.layers, layer_states)):
             e_idx = self._engram_layer_map.get(i)
             if e_idx is not None:
-                h, est = self.engram_blocks[e_idx].forward_prefill(h, engram_indices)
+                est_in = engram_convs_in[e_idx] if engram_convs_in is not None else None
+                h, est = self.engram_blocks[e_idx].forward_prefill(
+                    h, engram_indices, conv_state=est_in
+                )
                 engram_conv_states.append(est)
-            h, st = layer.forward_prefill(h)
-            state.append(st)
+            h, st = layer.forward_prefill(h, state=st_in)
+            new_state.append(st)
         B_, L = ids.shape
         hist_len = self.config.engram_max_order - 1
-        if L >= hist_len:
+        if engram_hist_in is not None:
+            if hist_len > 0:
+                engram_hist = mx.concatenate(
+                    [engram_hist_in.astype(mx.int64), ids.astype(mx.int64)], axis=1
+                )[:, -hist_len:]
+            else:
+                engram_hist = mx.zeros((B_, 0), dtype=mx.int64)
+        elif L >= hist_len:
             engram_hist = ids[:, -hist_len:].astype(mx.int64)
         else:
             engram_hist = mx.pad(ids.astype(mx.int64), [(0, 0), (hist_len - L, 0)])
         h = self.norm_f(h)
         if last_only:
             h = h[:, -1]
-        return self._head(h), (state, engram_hist, engram_conv_states)
+        return self._head(h), (new_state, engram_hist, engram_conv_states)
 
-    def _prefill_attn_res(self, ids: Array, h0: Array, *, last_only: bool = False) -> Tuple[Array, State]:
+    def _prefill_attn_res(
+        self,
+        ids: Array,
+        h0: Array,
+        *,
+        state: Optional[State] = None,
+        last_only: bool = False,
+    ) -> Tuple[Array, State]:
         bank: List[Array] = [h0]
         partial: Optional[Array] = None
         block_size = self.config.attn_res_block_size
         n_layers = len(self.layers)
-        state = []
-        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
+        new_state = []
+        if self._use_engram:
+            if state is not None:
+                layer_states, engram_hist_in, engram_convs_in = state
+            else:
+                layer_states = [None] * n_layers
+                engram_hist_in = None
+                engram_convs_in = None
+            engram_indices = self._engram_indices_seq(ids, None, history=engram_hist_in)
+        else:
+            layer_states = state if state is not None else [None] * n_layers
+            engram_hist_in = None
+            engram_convs_in = None
+            engram_indices = None
         engram_conv_states = []
 
         if self.config.attn_res_granularity == "sublayer":
-            for i, layer in enumerate(self.layers):
+            for i, (layer, st_in) in enumerate(zip(self.layers, layer_states)):
                 h_mix = self.attn_res.read(2 * i, bank, partial, self._cd)
                 e_delta = None
                 if engram_indices is not None:
                     e_idx = self._engram_layer_map.get(i)
                     if e_idx is not None:
+                        est_in = engram_convs_in[e_idx] if engram_convs_in is not None else None
                         e_delta, est = self.engram_blocks[e_idx].forward_prefill(
-                            h_mix, engram_indices, return_delta=True
+                            h_mix, engram_indices, conv_state=est_in, return_delta=True
                         )
                         engram_conv_states.append(est)
                         h_mix = h_mix + e_delta
-                d_mix, st = layer.mixer.forward_prefill(h_mix, return_delta=True)
-                state.append(st)
+                d_mix, st = layer.mixer.forward_prefill(h_mix, state=st_in, return_delta=True)
+                new_state.append(st)
                 if e_delta is not None:
                     d_mix = e_delta + d_mix
                 partial = d_mix if partial is None else (partial + d_mix)
@@ -2916,19 +3102,20 @@ class MLXMambaModel(ModelInterface, nn.Module):
                     partial = None
             h_out = self.attn_res.read(2 * n_layers, bank, partial, self._cd)
         else:
-            for i, layer in enumerate(self.layers):
+            for i, (layer, st_in) in enumerate(zip(self.layers, layer_states)):
                 h_in = self.attn_res.read(i, bank, partial, self._cd)
                 e_delta = None
                 if engram_indices is not None:
                     e_idx = self._engram_layer_map.get(i)
                     if e_idx is not None:
+                        est_in = engram_convs_in[e_idx] if engram_convs_in is not None else None
                         e_delta, est = self.engram_blocks[e_idx].forward_prefill(
-                            h_in, engram_indices, return_delta=True
+                            h_in, engram_indices, conv_state=est_in, return_delta=True
                         )
                         engram_conv_states.append(est)
                         h_in = h_in + e_delta
-                delta, st = layer.forward_prefill(h_in, return_delta=True)
-                state.append(st)
+                delta, st = layer.forward_prefill(h_in, state=st_in, return_delta=True)
+                new_state.append(st)
                 if e_delta is not None:
                     delta = e_delta + delta
                 partial = delta if partial is None else (partial + delta)
@@ -2941,14 +3128,21 @@ class MLXMambaModel(ModelInterface, nn.Module):
         if last_only:
             h_out = h_out[:, -1]
         if not self._use_engram:
-            return self._head(h_out), state
-        L = ids.shape[1]
+            return self._head(h_out), new_state
+        B_, L = ids.shape
         hist_len = self.config.engram_max_order - 1
-        if L >= hist_len:
+        if engram_hist_in is not None:
+            if hist_len > 0:
+                engram_hist = mx.concatenate(
+                    [engram_hist_in.astype(mx.int64), ids.astype(mx.int64)], axis=1
+                )[:, -hist_len:]
+            else:
+                engram_hist = mx.zeros((B_, 0), dtype=mx.int64)
+        elif L >= hist_len:
             engram_hist = ids[:, -hist_len:].astype(mx.int64)
         else:
             engram_hist = mx.pad(ids.astype(mx.int64), [(0, 0), (hist_len - L, 0)])
-        return self._head(h_out), (state, engram_hist, engram_conv_states)
+        return self._head(h_out), (new_state, engram_hist, engram_conv_states)
 
     def _step_attn_res(
         self, ids: Array, h0: Array, state: State, *, return_hidden: bool = False, reset_mask: Array = None
