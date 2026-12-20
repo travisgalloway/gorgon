@@ -6,6 +6,7 @@ members = [
     "crates/gorgon-agent",
     "crates/gorgon-cli",
     "crates/gorgon-tok",
+    "crates/gorgon-serve",
 ]
 
 [workspace.package]
@@ -22,10 +23,14 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+axum = "0.8"
 bytes = "1"
+candle-core = { version = "0.8", default-features = false }
+candle-nn = { version = "0.8", default-features = false }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 globset = "0.4"
+half = "2"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -33,6 +38,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rayon = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+safetensors = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -40,6 +46,12 @@ tempfile = "3"
 thiserror = "2"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 wasmtime = { version = "44", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
 wasmtime-wasi = "44"
