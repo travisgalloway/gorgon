@@ -321,3 +321,22 @@ def test_apply_ast_fim_to_docs_handles_language_without_domain_or_unknown_domain
     assert stats["fim_applied_docs"] == 2
     for rec in out:
         assert FIM_PREFIX in rec["text"] and FIM_SUFFIX in rec["text"] and FIM_MIDDLE in rec["text"]
+
+
+def test_apply_ast_fim_to_docs_doc_index_offset_chunk_invariance():
+    """Chunked calls with doc_index_offset match a single unchunked pass bit-for-bit (#544)."""
+    docs = [
+        {"text": f"def fn_{i}(x: int) -> int:\n    y = x + {i}\n    return y * 2\n", "language": "python", "is_code": True}
+        for i in range(7)
+    ]
+    full_out, full_stats = apply_ast_fim_to_docs(docs, seed=99, fim_rate=0.65, ast_node_rate=0.70, format_mode="joint")
+    c1, s1 = apply_ast_fim_to_docs(docs[:3], seed=99, fim_rate=0.65, ast_node_rate=0.70, format_mode="joint", doc_index_offset=0)
+    c2, s2 = apply_ast_fim_to_docs(docs[3:], seed=99, fim_rate=0.65, ast_node_rate=0.70, format_mode="joint", doc_index_offset=3)
+
+    assert c1 + c2 == full_out
+    assert s1["fim_applied_docs"] + s2["fim_applied_docs"] == full_stats["fim_applied_docs"]
+    assert s1["ast_cut_docs"] + s2["ast_cut_docs"] == full_stats["ast_cut_docs"]
+    assert s1["fallback_cut_docs"] + s2["fallback_cut_docs"] == full_stats["fallback_cut_docs"]
+
+    with pytest.raises(ValueError, match="doc_index_offset"):
+        apply_ast_fim_to_docs(docs, doc_index_offset=-1)

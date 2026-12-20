@@ -206,16 +206,78 @@ def jsonl_reader(path, *, limit: int = -1, text_key: str = "text",
     from datatrove.pipeline.readers import JsonlReader
     pat = glob_pattern
     if pat is None:
-        p_str = str(path)
-        if not p_str.endswith(".jsonl") and not p_str.endswith(".jsonl.gz"):
+        p_str = str(path[0]) if isinstance(path, tuple) else str(path)
+        if not p_str.endswith((".jsonl", ".jsonl.gz")):
             pat = "*.jsonl*"
     return JsonlReader(
-        data_folder=str(path),
+        data_folder=path if isinstance(path, tuple) else str(path),
         limit=limit,
         text_key=text_key,
         id_key=id_key,
         default_metadata=default_metadata,
         glob_pattern=pat,
+    )
+
+
+def _parquet_writer_adapter(self, document) -> dict:
+    """Serialize document metadata as a uniform JSON string for schema-stable Parquet output (#544)."""
+    import json
+    return {
+        "text": document.text,
+        "id": str(document.id),
+        "metadata": json.dumps(document.metadata or {}, default=str),
+    }
+
+
+def _parquet_reader_adapter(self, data: dict, path: str, id_in_file: int | str) -> dict:
+    """Restore JSON-serialized metadata dicts when reading schema-stable Parquet partitions (#544)."""
+    import json
+    text = data.get(self.text_key, "")
+    doc_id = data.get(self.id_key, f"{path}/{id_in_file}")
+    raw_md = data.get("metadata")
+    if isinstance(raw_md, str):
+        try:
+            md = json.loads(raw_md)
+            if not isinstance(md, dict):
+                md = {}
+        except Exception:
+            md = {}
+    elif isinstance(raw_md, dict):
+        md = dict(raw_md)
+    else:
+        md = {k: v for k, v in data.items() if k not in (self.text_key, self.id_key)}
+    return {"text": text, "id": doc_id, "metadata": md}
+
+
+def _make_parquet_writer(output_folder, output_filename: str):
+    """Build a Datatrove ParquetWriter with a fixed (text, id, metadata) string schema (#544)."""
+    import pyarrow as pa
+    from datatrove.pipeline.writers import ParquetWriter
+
+    schema = pa.schema([
+        ("text", pa.string()),
+        ("id", pa.string()),
+        ("metadata", pa.string()),
+    ])
+    return ParquetWriter(
+        output_folder=output_folder,
+        output_filename=output_filename,
+        adapter=_parquet_writer_adapter,
+        schema=schema,
+    )
+
+
+def _make_parquet_reader(data_folder, *, limit: int = -1, glob_pattern: str | None = None):
+    """Build a Datatrove ParquetReader that restores JSON-encoded metadata dicts (#544)."""
+    from datatrove.pipeline.readers import ParquetReader
+
+    p_str = str(data_folder[0]) if isinstance(data_folder, tuple) else str(data_folder)
+    pat = glob_pattern if glob_pattern is not None else (None if p_str.endswith(".parquet") else "*.parquet")
+    return ParquetReader(
+        data_folder,
+        limit=limit,
+        glob_pattern=pat,
+        adapter=_parquet_reader_adapter,
     )
 
 
@@ -226,8 +288,9 @@ def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bo
                    decontaminator=None, enforce_canaries: bool = True,
                    thresholds: QualityThresholds = DEFAULT_THRESHOLDS,
                    output_filename: str = "${rank}.jsonl.gz",
-                   compression: str | None = "gzip") -> list:
-    """Stages 2–5 as a datatrove pipeline: reader -> enabled filters/scrub/prettier/decontam -> cleaned JSONL shards
+                   compression: str | None = "gzip",
+                   output_format: str = "jsonl.gz") -> list:
+    """Stages 2–5 as a datatrove pipeline: reader -> enabled filters/scrub/prettier/decontam -> cleaned shards
     under `<out_uri>/cleaned`. `out_uri` is a `storage.py` class root (`file://` local,
     `s3://gorgon-training/...` on a pod). Benchmark canary decontamination is enforced by default
     (`enforce_canaries=True`) even when `decontaminator is None`, mirroring `corpus.build_corpus`."""
@@ -254,8 +317,17 @@ def clean_pipeline(reader, out_uri, *, quality: bool = False, license_filter: bo
     if active_decon is not None:
         steps.append(blocks["DecontaminationFilter"](active_decon))
     cleaned_dir = f"{str(out_uri).rstrip('/')}/cleaned"
-    steps.append(JsonlWriter(output_folder=_folder(cleaned_dir), output_filename=output_filename,
-                             compression=compression))
+    fmt = str(output_format or "jsonl.gz").lower()
+    if fmt == "parquet":
+        pq_name = output_filename if output_filename.endswith(".parquet") else "${rank}.parquet"
+        steps.append(_make_parquet_writer(_folder(cleaned_dir), pq_name))
+    elif fmt == "jsonl":
+        j_name = output_filename[:-3] if output_filename.endswith(".gz") else output_filename
+        steps.append(JsonlWriter(output_folder=_folder(cleaned_dir), output_filename=j_name,
+                                 compression=None))
+    else:
+        steps.append(JsonlWriter(output_folder=_folder(cleaned_dir), output_filename=output_filename,
+                                 compression=compression))
     return steps
 
 
@@ -283,14 +355,12 @@ def minhash_config(*, num_buckets: int = 14, hashes_per_bucket: int = 8, precisi
 
 
 def run_minhash_dedup(cleaned_uri, base_uri, *, kind: str = "local", tasks: int = 1,
-                      workers: int = 1, config=None, logging_dir=None) -> dict:
+                      workers: int = 1, config=None, logging_dir=None,
+                      output_format: str = "jsonl.gz") -> dict:
     """The standard datatrove 4-stage cross-source MinHash dedup, run end to end over the cleaned
-    JSONL at `cleaned_uri`. Intermediates + the deduplicated output live under `base_uri`:
+    shards at `cleaned_uri`. Intermediates + the deduplicated output live under `base_uri`:
     `signatures/ buckets/ remove_ids/ deduplicated/`. Each stage `depends=` the previous one.
     Returns deduplication statistics dict recording document and repository metrics (#419)."""
-    import glob
-    import gzip
-    import json
     from datatrove.pipeline.dedup import (MinhashDedupBuckets, MinhashDedupCluster,
                                           MinhashDedupFilter, MinhashDedupSignature)
     from datatrove.pipeline.readers import JsonlReader
@@ -303,9 +373,29 @@ def run_minhash_dedup(cleaned_uri, base_uri, *, kind: str = "local", tasks: int 
     sig, buckets, ids, out = (f"{base}/signatures", f"{base}/buckets",
                               f"{base}/remove_ids", f"{base}/deduplicated")
 
+    # Detect whether cleaned_uri contains parquet or jsonl shards.
+    in_fs, in_root = _fs_for(str(cleaned_uri))
+    in_root = in_root.rstrip("/")
+    use_parquet_in = False
+    try:
+        in_files = in_fs.find(in_root)
+        use_parquet_in = any(str(f).endswith(".parquet") for f in in_files)
+    except Exception:
+        pass
+
+    def _make_reader():
+        return _make_parquet_reader(_folder(cleaned_uri)) if use_parquet_in else JsonlReader(_folder(cleaned_uri))
+
+    fmt = str(output_format or "jsonl.gz").lower()
+    out_writer = (
+        _make_parquet_writer(_folder(out), "${rank}.parquet")
+        if fmt == "parquet"
+        else JsonlWriter(output_folder=_folder(out))
+    )
+
     # datatrove's fixed stage-task topology: signatures + filter run one task per input shard;
     # buckets MUST run exactly num_buckets tasks (it shards by bucket); clustering is single-task.
-    s1 = make_executor([JsonlReader(_folder(cleaned_uri)),
+    s1 = make_executor([_make_reader(),
                         MinhashDedupSignature(output_folder=_folder(sig), config=cfg)],
                        f"{logging_dir}/sig", kind=kind, tasks=tasks, workers=workers)
     s2 = make_executor([MinhashDedupBuckets(input_folder=_folder(sig),
@@ -315,15 +405,16 @@ def run_minhash_dedup(cleaned_uri, base_uri, *, kind: str = "local", tasks: int 
     s3 = make_executor([MinhashDedupCluster(input_folder=_folder(buckets),
                                             output_folder=_folder(ids), config=cfg)],
                        f"{logging_dir}/cluster", kind=kind, tasks=1, workers=1, depends=s2)
-    s4 = make_executor([JsonlReader(_folder(cleaned_uri)),
+    s4 = make_executor([_make_reader(),
                         MinhashDedupFilter(input_folder=_folder(ids),
                                            exclusion_writer=JsonlWriter(_folder(f"{base}/removed"))),
-                        JsonlWriter(output_folder=_folder(out))],
+                        out_writer],
                        f"{logging_dir}/filter", kind=kind, tasks=tasks, workers=workers, depends=s3)
     s4.run()
 
     # Collect deduplication statistics across files and repositories (#419)
     fs, root_base = _fs_for(base)
+    root_base = root_base.rstrip("/")
     out_dir = f"{root_base}/deduplicated"
     removed_dir = f"{root_base}/removed"
 
@@ -331,28 +422,14 @@ def run_minhash_dedup(cleaned_uri, base_uri, *, kind: str = "local", tasks: int 
         count = 0
         repos = set()
         try:
-            files = fs.find(folder) if hasattr(fs, "find") else glob.glob(f"{folder}/**/*.jsonl*", recursive=True)
+            files = sorted(f for f in fs.find(folder) if _supported_partition_file(str(f)))
         except Exception:
-            files = glob.glob(f"{folder}/**/*.jsonl*", recursive=True)
-        for fp in files:
-            fname = str(fp)
-            if not fname.endswith(".jsonl") and not fname.endswith(".jsonl.gz"):
-                continue
-            try:
-                open_fn = gzip.open if fname.endswith(".gz") else open
-                with fs.open(fp, "rt", encoding="utf-8") if hasattr(fs, "open") and str(base).startswith("s3://") else open_fn(fp, "rt", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip():
-                            count += 1
-                            try:
-                                d = json.loads(line)
-                                r = (d.get("metadata") or {}).get("repo") or d.get("repo")
-                                if r:
-                                    repos.add(r)
-                            except Exception:
-                                pass
-            except Exception:
-                pass
+            files = []
+        for d in _iter_partition_records(fs, files):
+            count += 1
+            r = (d.get("metadata") or {}).get("repo") or d.get("repo")
+            if r:
+                repos.add(r)
         return count, repos
 
     n_after, repos_after = _scan_folder(out_dir)
@@ -728,84 +805,231 @@ def composite_reader(readers: list):
     return CompositeReader(readers)
 
 
+def _is_remote_uri(uri: str | Path) -> bool:
+    s = str(uri)
+    return s.startswith("s3://") or s.startswith("memory://")
+
+
+def _supported_partition_file(path_str: str) -> bool:
+    fname = path_str.rsplit("/", 1)[-1]
+    if fname in ("manifest.json", "repo_manifest.jsonl"):
+        return False
+    return fname.endswith((".jsonl", ".jsonl.gz", ".parquet"))
+
+
+def _iter_partition_records(fs, files: Sequence[str]) -> Iterator[Dict[str, Any]]:
+    """Lazily stream document dicts from partitioned `.jsonl`, `.jsonl.gz`, or `.parquet` files."""
+    import gzip
+    import io
+    import json
+
+    for fp in files:
+        fname = str(fp)
+        if fname.endswith(".parquet"):
+            import pyarrow.parquet as pq
+            with fs.open(fp, "rb") as fh:
+                pf = pq.ParquetFile(fh)
+                for batch in pf.iter_batches(batch_size=1024):
+                    for row in batch.to_pylist():
+                        if isinstance(row, dict):
+                            if isinstance(row.get("metadata"), str):
+                                try:
+                                    parsed_md = json.loads(row["metadata"])
+                                    if isinstance(parsed_md, dict):
+                                        row["metadata"] = parsed_md
+                                except Exception:
+                                    pass
+                            yield row
+        elif fname.endswith(".jsonl.gz"):
+            with fs.open(fp, "rb") as raw_fh:
+                with gzip.open(raw_fh, "rt", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                            yield obj if isinstance(obj, dict) else {"text": str(obj)}
+                        except Exception:
+                            yield {"text": line}
+        elif fname.endswith(".jsonl"):
+            with fs.open(fp, "rb") as raw_fh:
+                with io.TextIOWrapper(raw_fh, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                            yield obj if isinstance(obj, dict) else {"text": str(obj)}
+                        except Exception:
+                            yield {"text": line}
+
+
+def _discover_cleaned_partitions(
+    uri_or_path: str | Path,
+) -> Tuple[Any, List[str], Optional[Dict[str, Any]]]:
+    """Discover cleaned partition files (`.jsonl`, `.jsonl.gz`, `.parquet`) across local or fsspec URIs.
+
+    Checks `dedup/deduplicated/` first, then `cleaned/`, then `cleaned.jsonl`, then root-level
+    partition files. Also loads an adjacent `manifest.json` if present.
+    """
+    import json
+    from .r2_sync import _fs_for
+
+    uri_str = str(uri_or_path)
+    fs, root = _fs_for(uri_str)
+    root = root.rstrip("/")
+
+    clean_manifest: Optional[Dict[str, Any]] = None
+
+    def _try_read_manifest(mpath: str) -> Optional[Dict[str, Any]]:
+        try:
+            if fs.exists(mpath):
+                return json.loads(fs.cat(mpath).decode("utf-8"))
+        except Exception:
+            pass
+        return None
+
+    if fs.isfile(root):
+        parent = root.rsplit("/", 1)[0] if "/" in root else ""
+        if parent:
+            clean_manifest = _try_read_manifest(f"{parent}/manifest.json")
+        return fs, [root], clean_manifest
+
+    clean_manifest = _try_read_manifest(f"{root}/manifest.json")
+
+    # 1. dedup/deduplicated/
+    dedup_dir = f"{root}/dedup/deduplicated"
+    if fs.exists(dedup_dir):
+        try:
+            dedup_files = sorted(f for f in fs.find(dedup_dir) if _supported_partition_file(str(f)))
+            if dedup_files:
+                return fs, dedup_files, clean_manifest
+        except Exception:
+            pass
+
+    # 2. cleaned/
+    cleaned_dir = f"{root}/cleaned"
+    if fs.exists(cleaned_dir):
+        try:
+            cleaned_files = sorted(f for f in fs.find(cleaned_dir) if _supported_partition_file(str(f)))
+            if cleaned_files:
+                return fs, cleaned_files, clean_manifest
+        except Exception:
+            pass
+
+    # 3. Single consolidated cleaned.jsonl
+    single_jsonl = f"{root}/cleaned.jsonl"
+    if fs.exists(single_jsonl):
+        return fs, [single_jsonl], clean_manifest
+
+    # 4. Root-level partition files
+    if fs.exists(root):
+        try:
+            root_files = sorted(f for f in fs.find(root) if _supported_partition_file(str(f)))
+            if root_files:
+                return fs, root_files, clean_manifest
+        except Exception:
+            pass
+
+    raise FileNotFoundError(f"No cleaned partition files (.jsonl, .jsonl.gz, .parquet) found at {uri_or_path}")
+
+
 def raw_extraction_pipeline(
     reader,
     out_uri: str,
     *,
     output_filename: str = "${rank}.jsonl",
+    output_format: str = "jsonl",
 ) -> list:
-    """A Datatrove pipeline for raw document extraction (#418):
-    reader -> JsonlWriter(output_folder=_folder(out_uri), output_filename=output_filename, compression=None).
-    Emits raw uncompressed .jsonl files."""
+    """A Datatrove pipeline for raw document extraction (#418, #544):
+    reader -> JsonlWriter or ParquetWriter under `out_uri`."""
     from datatrove.pipeline.writers import JsonlWriter
 
-    return [
-        reader,
-        JsonlWriter(
+    fmt = str(output_format or "jsonl").lower()
+    if fmt == "parquet":
+        pq_name = output_filename if output_filename.endswith(".parquet") else output_filename.replace(".jsonl.gz", ".parquet").replace(".jsonl", ".parquet")
+        if not pq_name.endswith(".parquet"):
+            pq_name = "${rank}.parquet"
+        writer = _make_parquet_writer(_folder(out_uri), pq_name)
+    elif fmt == "jsonl.gz":
+        gz_name = output_filename if output_filename.endswith(".jsonl.gz") else f"{output_filename}.gz" if output_filename.endswith(".jsonl") else "${rank}.jsonl.gz"
+        writer = JsonlWriter(output_folder=_folder(out_uri), output_filename=gz_name, compression="gzip")
+    else:
+        writer = JsonlWriter(
             output_folder=_folder(out_uri),
             output_filename=output_filename,
             compression=None,
-        ),
-    ]
+        )
+
+    return [reader, writer]
 
 
-def generate_extraction_manifest(out_uri: str) -> dict:
-    """Scan emitted uncompressed .jsonl shards in out_uri and write manifest.json recording
-    total volume, document count, and source breakdown (#418)."""
+def generate_extraction_manifest(
+    out_uri: str,
+    *,
+    extra_metadata: Optional[Dict[str, Any]] = None,
+) -> dict:
+    """Scan emitted raw shards (`.jsonl`, `.jsonl.gz`, `.parquet`) in `out_uri` and write
+    `manifest.json` recording total volume, document count, and source breakdown (#418, #544)."""
     import json
     import time
-    from .r2_sync import _fs_for
+    from .r2_sync import _atomic_write_text_local, _fs_for, upload_json_atomic
 
     fs, root = _fs_for(out_uri)
     root = root.rstrip("/")
 
     total_volume_bytes = 0
     total_docs = 0
-    source_breakdown = {}
-    shards_found = []
+    source_breakdown: Dict[str, Dict[str, Any]] = {}
+    shards_found: List[str] = []
+    detected_formats: set[str] = set()
 
     try:
-        found_files = fs.find(root)
+        found_files = sorted(f for f in fs.find(root) if _supported_partition_file(str(f)))
     except Exception:
         found_files = []
 
-    for fpath in sorted(found_files):
+    for fpath in found_files:
         fname = fpath.rsplit("/", 1)[-1]
-        if not fname.endswith(".jsonl") or fname == "manifest.json":
-            continue
         shards_found.append(fname)
-        with fs.open(fpath, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                total_docs += 1
-                line_bytes = len(line.encode("utf-8"))
-                total_volume_bytes += line_bytes
+        if fname.endswith(".parquet"):
+            detected_formats.add("parquet")
+        elif fname.endswith(".jsonl.gz"):
+            detected_formats.add("jsonl.gz")
+        else:
+            detected_formats.add("jsonl")
 
-                try:
-                    doc_data = json.loads(line)
-                except Exception:
-                    continue
+        for doc_data in _iter_partition_records(fs, [fpath]):
+            text = doc_data.get("text", "")
+            if not text and not doc_data:
+                continue
+            total_docs += 1
+            line_bytes = len(json.dumps(doc_data).encode("utf-8")) + 1
+            total_volume_bytes += line_bytes
 
-                md = doc_data.get("metadata") or {}
-                source = md.get("source") or ("stack-v2" if "stack_v2" in fname else "essential-web" if "essential_web" in fname else "unknown")
-                lang = md.get("lang") or ("typescript" if source == "stack-v2" else "en")
-                lic = md.get("license") or ("mit" if source == "stack-v2" else "odc-by")
+            md = doc_data.get("metadata") or {}
+            source = md.get("source") or doc_data.get("source") or (
+                "stack-v2" if "stack_v2" in fname else "essential-web" if "essential_web" in fname else "unknown"
+            )
+            lang = md.get("lang") or doc_data.get("lang") or ("typescript" if source == "stack-v2" else "en")
+            lic = md.get("license") or doc_data.get("license") or ("mit" if source == "stack-v2" else "odc-by")
 
-                if source not in source_breakdown:
-                    source_breakdown[source] = {
-                        "document_count": 0,
-                        "total_bytes": 0,
-                        "languages": {},
-                        "licenses": {},
-                        "files": set(),
-                    }
-                st = source_breakdown[source]
-                st["document_count"] += 1
-                st["total_bytes"] += line_bytes
-                st["languages"][lang] = st["languages"].get(lang, 0) + 1
-                st["licenses"][lic] = st["licenses"].get(lic, 0) + 1
-                st["files"].add(fname)
+            if source not in source_breakdown:
+                source_breakdown[source] = {
+                    "document_count": 0,
+                    "total_bytes": 0,
+                    "languages": {},
+                    "licenses": {},
+                    "files": set(),
+                }
+            st = source_breakdown[source]
+            st["document_count"] += 1
+            st["total_bytes"] += line_bytes
+            st["languages"][lang] = st["languages"].get(lang, 0) + 1
+            st["licenses"][lic] = st["licenses"].get(lic, 0) + 1
+            st["files"].add(fname)
 
     formatted_breakdown = {}
     for src, info in sorted(source_breakdown.items()):
@@ -818,7 +1042,10 @@ def generate_extraction_manifest(out_uri: str) -> dict:
             "files": sorted(info["files"]),
         }
 
-    manifest = {
+    fmt_label = "parquet" if detected_formats == {"parquet"} else ("jsonl.gz" if detected_formats == {"jsonl.gz"} else "jsonl")
+    comp_label = "gzip" if fmt_label == "jsonl.gz" else ("snappy" if fmt_label == "parquet" else "none")
+
+    manifest: Dict[str, Any] = {
         "total_volume_bytes": total_volume_bytes,
         "total_bytes": total_volume_bytes,
         "total_documents": total_docs,
@@ -826,19 +1053,18 @@ def generate_extraction_manifest(out_uri: str) -> dict:
         "source_breakdown": formatted_breakdown,
         "sources": formatted_breakdown,
         "shards": shards_found,
-        "compression": "none",
-        "format": "jsonl",
+        "compression": comp_label,
+        "format": fmt_label,
         "destination_uri": str(out_uri),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if extra_metadata:
+        manifest.update(extra_metadata)
 
-    manifest_json = json.dumps(manifest, indent=2)
-    manifest_path = f"{root}/manifest.json"
-    if str(out_uri).startswith("s3://"):
-        fs.pipe(manifest_path, manifest_json.encode("utf-8"))
+    if _is_remote_uri(out_uri):
+        upload_json_atomic(manifest, f"{str(out_uri).rstrip('/')}/manifest.json")
     else:
-        with open(manifest_path, "w", encoding="utf-8") as mf:
-            mf.write(manifest_json)
+        _atomic_write_text_local(Path(root) / "manifest.json", json.dumps(manifest, indent=2))
 
     return manifest
 
@@ -846,6 +1072,13 @@ def generate_extraction_manifest(out_uri: str) -> dict:
 def run_raw_extraction(
     out_uri: str = "s3://gorgon-training/data/raw",
     *,
+    stage: Optional[str] = None,
+    limit: int = -1,
+    seed: int = 42,
+    rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    official_docs_uri: str | Path | None = None,
+    skip_official_docs: bool = False,
+    output_format: str = "jsonl",
     stack_v2_limit: int = 1000,
     essential_web_limit: int = 1000,
     executor_kind: str = "local",
@@ -859,14 +1092,54 @@ def run_raw_extraction(
     s3_client=None,
     s3_fs=None,
 ) -> dict:
-    """Run the Datatrove ingestion pipeline to pull and extract raw uncompressed source
-    documents (Stack v2 TypeScript subset + Essential-Web) to out_uri (Cloudflare R2 or local)
-    and emit the document manifest recording volume and source breakdown (#418)."""
+    """Run the Datatrove ingestion pipeline to pull and extract raw source documents
+    to `out_uri` (Cloudflare R2 or local) and emit `manifest.json` (#418, #544).
+
+    When `stage` (`"base"` or `"anneal"`) is set, streams `BASE_PRETRAIN_BLEND` or
+    `WSD_ANNEAL_BLEND` across parallel Datatrove tasks using `stage_blend_reader`.
+    Otherwise runs the legacy Stack v2 + Essential-Web extraction path.
+    """
     import os
     import time
 
     logging_dir = str(logging_dir or f"/tmp/gorgon_raw_extraction_logs_{int(time.time())}")
     os.makedirs(logging_dir, exist_ok=True)
+
+    extra_meta: Dict[str, Any] = {}
+    if stage is not None:
+        _, blend_prov = resolve_stage_blend(
+            stage,
+            official_docs_uri=official_docs_uri,
+            skip_official_docs=skip_official_docs,
+            rows_by_source=rows_by_source,
+        )
+        extra_meta["stage"] = stage
+        extra_meta.update(blend_prov)
+        s_reader = stage_blend_reader(
+            stage,
+            rows_by_source=rows_by_source,
+            official_docs_uri=official_docs_uri,
+            skip_official_docs=skip_official_docs,
+            limit=limit,
+            seed=seed,
+        )
+        fmt = str(output_format or "jsonl.gz").lower()
+        ext = "parquet" if fmt == "parquet" else ("jsonl.gz" if fmt == "jsonl.gz" else "jsonl")
+        s_pipe = raw_extraction_pipeline(
+            s_reader,
+            out_uri,
+            output_filename=f"stage_{stage}_${{rank}}.{ext}",
+            output_format=fmt,
+        )
+        s_exec = make_executor(
+            s_pipe,
+            f"{logging_dir}/stage_{stage}",
+            kind=executor_kind,
+            tasks=tasks,
+            workers=workers,
+        )
+        s_exec.run()
+        return generate_extraction_manifest(out_uri, extra_metadata=extra_meta)
 
     if stack_v2_limit != 0:
         s_reader = stack_v2_reader(
@@ -876,7 +1149,9 @@ def run_raw_extraction(
             s3_client=s3_client,
             s3_fs=s3_fs,
         )
-        s_pipe = raw_extraction_pipeline(s_reader, out_uri, output_filename="stack_v2_${rank}.jsonl")
+        s_pipe = raw_extraction_pipeline(
+            s_reader, out_uri, output_filename="stack_v2_${rank}.jsonl", output_format=output_format,
+        )
         s_exec = make_executor(s_pipe, f"{logging_dir}/stack_v2", kind=executor_kind, tasks=tasks, workers=workers)
         s_exec.run()
 
@@ -886,12 +1161,13 @@ def run_raw_extraction(
             rows=essential_web_rows,
             files=essential_web_files,
         )
-        ew_pipe = raw_extraction_pipeline(ew_reader, out_uri, output_filename="essential_web_${rank}.jsonl")
+        ew_pipe = raw_extraction_pipeline(
+            ew_reader, out_uri, output_filename="essential_web_${rank}.jsonl", output_format=output_format,
+        )
         ew_exec = make_executor(ew_pipe, f"{logging_dir}/essential_web", kind=executor_kind, tasks=tasks, workers=workers)
         ew_exec.run()
 
-    manifest = generate_extraction_manifest(out_uri)
-    return manifest
+    return generate_extraction_manifest(out_uri)
 
 
 def load_eval_decontaminator(
@@ -976,28 +1252,32 @@ def verify_zero_decontamination_overlap(
     cleaned_path: str | Path,
     decontaminator: Any,
 ) -> Tuple[int, List[str]]:
-    """Assert zero 13-gram/7-gram overlap between cleaned corpus and evaluation benchmarks (#419).
-    Returns (overlap_count, samples)."""
-    import json
-    cleaned_path = Path(cleaned_path)
-    if not cleaned_path.exists():
+    """Assert zero 13-gram/7-gram/canary overlap between cleaned corpus (file or partitioned dir/URI)
+    and evaluation benchmarks (#419, #544). Returns (overlap_count, samples)."""
+    from .r2_sync import _fs_for
+
+    uri_str = str(cleaned_path)
+    fs, root = _fs_for(uri_str)
+    root = root.rstrip("/")
+    if not fs.exists(root):
         return 0, []
+
+    if fs.isfile(root):
+        files = [root]
+    else:
+        try:
+            files = sorted(f for f in fs.find(root) if _supported_partition_file(str(f)))
+        except Exception:
+            files = []
 
     overlap_count = 0
     samples: List[str] = []
-    with open(cleaned_path, "r", encoding="utf-8") as f:
-        for idx, line in enumerate(f):
-            if not line.strip():
-                continue
-            try:
-                doc = json.loads(line)
-            except Exception:
-                continue
-            text = doc.get("text", "")
-            if text and decontaminator.contaminated(text):
-                overlap_count += 1
-                if len(samples) < 5:
-                    samples.append(f"doc_{idx}: {text[:80]}...")
+    for idx, doc in enumerate(_iter_partition_records(fs, files)):
+        text = doc.get("text", "")
+        if text and decontaminator.contaminated(text):
+            overlap_count += 1
+            if len(samples) < 5:
+                samples.append(f"doc_{idx}: {text[:80]}...")
     return overlap_count, samples
 
 
@@ -1005,49 +1285,67 @@ def generate_pretokenization_manifest(
     out_uri: str,
     *,
     n_source: int,
-    cleaned_jsonl_name: str = "cleaned.jsonl",
+    cleaned_jsonl_name: Optional[str] = "cleaned.jsonl",
     filter_stats: Optional[Dict[str, Any]] = None,
     dedup_stats: Optional[Dict[str, Any]] = None,
     decontam_stats: Optional[Dict[str, Any]] = None,
     scrub_stats: Optional[Dict[str, Any]] = None,
     prettier_stats: Optional[Dict[str, Any]] = None,
+    precomputed_stats: Optional[Dict[str, Any]] = None,
+    extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> dict:
     """Generate manifest.json recording volume, clean rate, MinHash deduplication statistics,
-    and verified zero-overlap decontamination metrics (#419)."""
+    and verified zero-overlap decontamination metrics (#419, #544)."""
     import json
     import time
-    from .r2_sync import _fs_for
+    from .r2_sync import _atomic_write_text_local, _fs_for, upload_json_atomic
 
     fs, root = _fs_for(str(out_uri))
     root = root.rstrip("/")
-    cleaned_file = f"{root}/{cleaned_jsonl_name}"
 
-    total_volume_bytes = 0
-    total_docs = 0
-    lang_counts: Dict[str, int] = {}
-    lang_bytes: Dict[str, int] = {}
-    source_counts: Dict[str, int] = {}
-    source_bytes: Dict[str, int] = {}
+    if precomputed_stats is not None:
+        total_volume_bytes = int(precomputed_stats["total_volume_bytes"])
+        total_docs = int(precomputed_stats["total_docs"])
+        lang_counts = dict(precomputed_stats["lang_counts"])
+        lang_bytes = dict(precomputed_stats["lang_bytes"])
+        source_counts = dict(precomputed_stats["source_counts"])
+        source_bytes = dict(precomputed_stats["source_bytes"])
+    else:
+        total_volume_bytes = 0
+        total_docs = 0
+        lang_counts = {}
+        lang_bytes = {}
+        source_counts = {}
+        source_bytes = {}
 
-    if fs.exists(cleaned_file):
-        with fs.open(cleaned_file, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                total_docs += 1
-                b = len(line.encode("utf-8"))
-                total_volume_bytes += b
-                try:
-                    doc = json.loads(line)
-                except Exception:
-                    continue
-                md = doc.get("metadata") or {}
-                lang = doc.get("lang") or md.get("lang") or ("typescript" if "ts" in doc.get("id", "") else "unknown")
-                source = md.get("source") or ("stack-v2" if "stack_v2" in doc.get("id", "") else "essential-web" if "essential_web" in doc.get("id", "") else "unknown")
-                lang_counts[lang] = lang_counts.get(lang, 0) + 1
-                lang_bytes[lang] = lang_bytes.get(lang, 0) + b
-                source_counts[source] = source_counts.get(source, 0) + 1
-                source_bytes[source] = source_bytes.get(source, 0) + b
+        files_to_scan: List[str] = []
+        if cleaned_jsonl_name:
+            cleaned_file = f"{root}/{cleaned_jsonl_name}"
+            if fs.exists(cleaned_file):
+                files_to_scan = [cleaned_file]
+        if not files_to_scan:
+            try:
+                _, files_to_scan, _ = _discover_cleaned_partitions(out_uri)
+            except FileNotFoundError:
+                files_to_scan = []
+
+        for doc in _iter_partition_records(fs, files_to_scan):
+            text = doc.get("text", "")
+            if not text:
+                continue
+            total_docs += 1
+            b = len(json.dumps(doc).encode("utf-8")) + 1
+            total_volume_bytes += b
+            md = doc.get("metadata") or {}
+            doc_id = str(doc.get("id") or "")
+            lang = doc.get("lang") or md.get("lang") or ("typescript" if "ts" in doc_id else "unknown")
+            source = md.get("source") or doc.get("source") or (
+                "stack-v2" if "stack_v2" in doc_id else "essential-web" if "essential_web" in doc_id else "unknown"
+            )
+            lang_counts[lang] = lang_counts.get(lang, 0) + 1
+            lang_bytes[lang] = lang_bytes.get(lang, 0) + b
+            source_counts[source] = source_counts.get(source, 0) + 1
+            source_bytes[source] = source_bytes.get(source, 0) + b
 
     formatted_lang_mix = {}
     for lang, count in sorted(lang_counts.items(), key=lambda x: -x[1]):
@@ -1080,7 +1378,7 @@ def generate_pretokenization_manifest(
     if filter_stats:
         clean_rate.update(filter_stats)
 
-    manifest = {
+    manifest: Dict[str, Any] = {
         "total_volume_bytes": total_volume_bytes,
         "total_bytes": total_volume_bytes,
         "total_documents": total_docs,
@@ -1097,14 +1395,13 @@ def generate_pretokenization_manifest(
         "destination_uri": str(out_uri),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if extra_metadata:
+        manifest.update(extra_metadata)
 
-    manifest_json = json.dumps(manifest, indent=2)
-    manifest_path = f"{root}/manifest.json"
-    if str(out_uri).startswith("s3://"):
-        fs.pipe(manifest_path, manifest_json.encode("utf-8"))
+    if _is_remote_uri(out_uri):
+        upload_json_atomic(manifest, f"{str(out_uri).rstrip('/')}/manifest.json")
     else:
-        with open(manifest_path, "w", encoding="utf-8") as mf:
-            mf.write(manifest_json)
+        _atomic_write_text_local(Path(root) / "manifest.json", json.dumps(manifest, indent=2))
 
     return manifest
 
@@ -1113,6 +1410,15 @@ def run_pretokenization(
     input_uri: str | Path | None = None,
     out_uri: str | Path = "data/pretrain_clean",
     *,
+    stage: Optional[str] = None,
+    limit: int = -1,
+    seed: int = 42,
+    rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    official_docs_uri: str | Path | None = None,
+    skip_official_docs: bool = False,
+    output_format: str = "jsonl.gz",
+    consolidate_single_file: Optional[bool] = None,
+    enforce_canaries: bool = True,
     decontam: bool = True,
     decontam_file: str | Path | None = None,
     eval_sets: Optional[Sequence[str]] = None,
@@ -1122,6 +1428,7 @@ def run_pretokenization(
     scrub: bool = True,
     quality: bool = True,
     license_filter: bool = True,
+    code_syntax_filter: Optional[bool] = None,
     drop_minified: bool = True,
     drop_autogen: bool = True,
     executor_kind: str = "local",
@@ -1132,43 +1439,95 @@ def run_pretokenization(
     minhash_cfg=None,
 ) -> dict:
     """Run the complete pre-tokenization filtering, PII scrubbing, Prettier formatting,
-    AST decontamination, and MinHash deduplication pipeline (#419).
+    benchmark/canary decontamination, and MinHash deduplication pipeline (#419, #544).
 
-    Outputs cleaned text corpus (`cleaned.jsonl`) with manifest metrics (`manifest.json`)
-    recording clean-rate and deduplication statistics, with verified zero decontamination overlap.
+    Streams partitioned cleaned outputs (`.jsonl.gz` or `.parquet`) without accumulating
+    full-corpus document lists in memory. Writes `cleaned.jsonl` only when
+    `consolidate_single_file=True` (default `True` for legacy local non-stage calls,
+    `False` for `--stage` or remote `s3://`/`memory://` runs).
     """
-    import glob
-    import gzip
     import json
     import os
-    import time
+    import tempfile
     from pathlib import Path
+    from .dedup import default_canary_decontaminator
     from .r2_sync import _fs_for
 
     out_uri_str = str(out_uri)
+    is_remote_out = _is_remote_uri(out_uri_str)
     fs, root = _fs_for(out_uri_str)
     root = root.rstrip("/")
-    if not out_uri_str.startswith("s3://"):
+    if not is_remote_out:
         os.makedirs(root, exist_ok=True)
 
-    logging_dir = str(logging_dir or f"{root}/logs")
+    if logging_dir is None:
+        logging_dir = f"{root}/logs" if not is_remote_out else tempfile.mkdtemp(prefix="gorgon_pretok_logs_")
+    logging_dir = str(logging_dir)
     os.makedirs(logging_dir, exist_ok=True)
+
+    if consolidate_single_file is None:
+        consolidate_single_file = (stage is None) and (not is_remote_out)
+    eff_code_syntax_filter = (stage is not None) if code_syntax_filter is None else bool(code_syntax_filter)
 
     # 1. Source ingestion
     n_source_known = None
+    extra_meta: Dict[str, Any] = {"output_format": str(output_format or "jsonl.gz").lower()}
+    if stage is not None:
+        extra_meta["stage"] = stage
+
     if raw_docs is not None:
         n_source_known = len(raw_docs)
-        raw_in_path = f"{root}/raw_input.jsonl"
+        raw_in_path = f"{root}/raw_input.jsonl" if not is_remote_out else str(Path(logging_dir) / "raw_input.jsonl")
         with open(raw_in_path, "w", encoding="utf-8") as wf:
             for doc in raw_docs:
                 wf.write(json.dumps(doc) + "\n")
         reader = jsonl_reader(raw_in_path)
     elif input_uri is not None:
-        reader = jsonl_reader(str(input_uri))
+        in_str = str(input_uri)
+        in_fs, in_root = _fs_for(in_str)
+        in_root = in_root.rstrip("/")
+        # Preserve upstream stage blend provenance if present.
+        try:
+            in_manifest_path = f"{in_root}/manifest.json"
+            if in_fs.exists(in_manifest_path):
+                up_m = json.loads(in_fs.cat(in_manifest_path).decode("utf-8"))
+                for k in ("official_docs", "blend_weights", "stage"):
+                    if k in up_m and k not in extra_meta:
+                        extra_meta[k] = up_m[k]
+        except Exception:
+            pass
+        use_pq_in = False
+        try:
+            if in_fs.isfile(in_root):
+                use_pq_in = in_root.endswith(".parquet")
+            else:
+                use_pq_in = any(str(f).endswith(".parquet") for f in in_fs.find(in_root))
+        except Exception:
+            pass
+        if use_pq_in:
+            reader = _make_parquet_reader(_folder(in_str), limit=limit)
+        else:
+            reader = jsonl_reader(_folder(in_str) if _is_remote_uri(in_str) else in_str, limit=limit)
+    elif stage is not None:
+        _, blend_prov = resolve_stage_blend(
+            stage,
+            official_docs_uri=official_docs_uri,
+            skip_official_docs=skip_official_docs,
+            rows_by_source=rows_by_source,
+        )
+        extra_meta.update(blend_prov)
+        reader = stage_blend_reader(
+            stage,
+            rows_by_source=rows_by_source,
+            official_docs_uri=official_docs_uri,
+            skip_official_docs=skip_official_docs,
+            limit=limit,
+            seed=seed,
+        )
     else:
-        raise ValueError("Must provide either input_uri or raw_docs")
+        raise ValueError("Must provide input_uri, raw_docs, or stage")
 
-    # 2. Decontamination setup
+    # 2. Decontamination setup (default-on #498 canaries always active when enforce_canaries=True)
     decon = None
     decontam_blocklist_path = None
     target_eval_sets = ["eval_sets/humaneval_ts", "eval_sets/ts_error_injection"]
@@ -1178,6 +1537,9 @@ def run_pretokenization(
             eval_sets=eval_sets,
             prettier_argv=prettier_argv,
         )
+    elif enforce_canaries:
+        decon = default_canary_decontaminator()
+        target_eval_sets = ["canaries:#498"]
 
     # 3. Prettier setup
     resolved_prettier_argv = None
@@ -1202,80 +1564,111 @@ def run_pretokenization(
         out_uri_str,
         quality=quality,
         license_filter=license_filter,
+        code_syntax_filter=eff_code_syntax_filter,
         drop_minified=drop_minified,
         drop_autogen=drop_autogen,
         scrub=scrub,
         prettier=prettier,
         prettier_argv=resolved_prettier_argv,
         decontaminator=decon,
+        enforce_canaries=enforce_canaries,
+        output_format=output_format,
     )
 
     clean_log = f"{logging_dir}/clean"
     executor = make_executor(pipeline, clean_log, kind=executor_kind, tasks=tasks, workers=workers)
     executor.run()
 
-    cleaned_dir = f"{root}/cleaned"
+    cleaned_uri = f"{out_uri_str.rstrip('/')}/cleaned"
+    cleaned_root = f"{root}/cleaned"
 
     # 5. MinHash deduplication
-    text_dir = cleaned_dir
-    dedup_stats = {"applied": False}
+    active_dir_root = cleaned_root
+    dedup_stats: Dict[str, Any] = {"applied": False}
     if dedup:
-        dedup_dir = f"{root}/dedup"
+        dedup_uri = f"{out_uri_str.rstrip('/')}/dedup"
         dedup_log = f"{logging_dir}/dedup"
         dedup_stats = run_minhash_dedup(
-            cleaned_dir,
-            dedup_dir,
+            cleaned_uri,
+            dedup_uri,
             kind=executor_kind,
             tasks=tasks,
             workers=workers,
             config=minhash_cfg,
             logging_dir=dedup_log,
+            output_format=output_format,
         )
-        text_dir = f"{dedup_dir}/deduplicated"
+        active_dir_root = f"{root}/dedup/deduplicated"
 
-    # 6. Consolidate into cleaned.jsonl
-    cleaned_jsonl = Path(f"{root}/cleaned.jsonl")
-    surviving_docs = []
-    pattern = f"{text_dir}/**/*.jsonl*"
-    matched_files = sorted(glob.glob(pattern, recursive=True))
+    # 6. Single-pass streaming metrics + optional local cleaned.jsonl consolidation (O(1) RAM)
+    try:
+        matched_files = sorted(
+            f for f in fs.find(active_dir_root) if _supported_partition_file(str(f))
+        )
+    except Exception:
+        matched_files = []
 
     docs_scrubbed_count = 0
     secrets_scrubbed_count = 0
     formatted_docs_count = 0
+    total_docs = 0
+    total_volume_bytes = 0
+    overlap_count = 0
+    lang_counts: Dict[str, int] = {}
+    lang_bytes: Dict[str, int] = {}
+    source_counts: Dict[str, int] = {}
+    source_bytes: Dict[str, int] = {}
 
-    with open(cleaned_jsonl, "w", encoding="utf-8") as wf:
-        for fp in matched_files:
-            open_fn = gzip.open if fp.endswith(".gz") else open
-            with open_fn(fp, "rt", encoding="utf-8") as rf:
-                for line in rf:
-                    if not line.strip():
-                        continue
-                    doc = json.loads(line)
-                    text = doc.get("text", "")
-                    if not text:
-                        continue
+    cleaned_jsonl_name: Optional[str] = "cleaned.jsonl" if consolidate_single_file else None
+    wf = open(Path(root) / "cleaned.jsonl", "w", encoding="utf-8") if consolidate_single_file else None
+    try:
+        for doc in _iter_partition_records(fs, matched_files):
+            text = doc.get("text", "")
+            if not text:
+                continue
 
-                    # Explicit zero-overlap check: drop any doc that fails decontamination
-                    if decon is not None and decon.contaminated(text):
-                        continue
+            if decon is not None and decon.contaminated(text):
+                overlap_count += 1
+                continue
 
-                    md = doc.get("metadata") or {}
-                    if md.get("secrets_scrubbed", 0) > 0:
-                        docs_scrubbed_count += 1
-                        secrets_scrubbed_count += md.get("secrets_scrubbed", 0)
-                    if md.get("prettier_formatted"):
-                        formatted_docs_count += 1
+            md = doc.get("metadata") or {}
+            if md.get("secrets_scrubbed", 0) > 0:
+                docs_scrubbed_count += 1
+                secrets_scrubbed_count += int(md.get("secrets_scrubbed", 0))
+            if md.get("prettier_formatted"):
+                formatted_docs_count += 1
 
-                    surviving_docs.append(doc)
-                    wf.write(json.dumps({"text": text, "id": doc.get("id"), "metadata": md}) + "\n")
+            out_line = json.dumps({"text": text, "id": doc.get("id"), "metadata": md}) + "\n"
+            if wf is not None:
+                wf.write(out_line)
+
+            b = len(out_line.encode("utf-8"))
+            total_docs += 1
+            total_volume_bytes += b
+            doc_id = str(doc.get("id") or "")
+            lang = doc.get("lang") or md.get("lang") or ("typescript" if "ts" in doc_id else "unknown")
+            source = md.get("source") or doc.get("source") or (
+                "stack-v2" if "stack_v2" in doc_id else "essential-web" if "essential_web" in doc_id else "unknown"
+            )
+            lang_counts[lang] = lang_counts.get(lang, 0) + 1
+            lang_bytes[lang] = lang_bytes.get(lang, 0) + b
+            source_counts[source] = source_counts.get(source, 0) + 1
+            source_bytes[source] = source_bytes.get(source, 0) + b
+    finally:
+        if wf is not None:
+            wf.close()
 
     # 7. Verification of zero decontamination overlap
-    overlap_count = 0
     if decon is not None:
-        overlap_count, _ = verify_zero_decontamination_overlap(cleaned_jsonl, decon)
-        assert overlap_count == 0, f"Decontamination leak detected: {overlap_count} docs overlapped eval benchmarks!"
+        if consolidate_single_file:
+            file_overlap_count, _ = verify_zero_decontamination_overlap(Path(root) / "cleaned.jsonl", decon)
+            overlap_count += file_overlap_count
+        if overlap_count != 0:
+            raise RuntimeError(
+                f"Decontamination leak detected: {overlap_count} docs overlapped eval benchmarks!"
+            )
 
-    # 8. Extract stats
+    # 8. Extract source count stats
     n_source = n_source_known
     if n_source is None:
         stats_file = Path(f"{clean_log}/stats.json")
@@ -1293,7 +1686,7 @@ def run_pretokenization(
             except Exception:
                 pass
     if n_source is None:
-        n_source = len(surviving_docs)
+        n_source = total_docs
 
     decontam_info = {
         "applied": decon is not None,
@@ -1315,19 +1708,29 @@ def run_pretokenization(
         "formatted_docs": formatted_docs_count,
     }
 
-    # 9. Generate manifest
+    extra_meta["partitions"] = [fp.rsplit("/", 1)[-1] for fp in matched_files]
+
+    # 9. Generate manifest (atomic)
     manifest = generate_pretokenization_manifest(
         out_uri_str,
         n_source=n_source,
-        cleaned_jsonl_name="cleaned.jsonl",
+        cleaned_jsonl_name=cleaned_jsonl_name,
         dedup_stats=dedup_stats,
         decontam_stats=decontam_info,
         scrub_stats=scrub_info,
         prettier_stats=prettier_info,
+        precomputed_stats={
+            "total_volume_bytes": total_volume_bytes,
+            "total_docs": total_docs,
+            "lang_counts": lang_counts,
+            "lang_bytes": lang_bytes,
+            "source_counts": source_counts,
+            "source_bytes": source_bytes,
+        },
+        extra_metadata=extra_meta,
     )
 
     return manifest
-
 
 
 def generate_tokenization_manifest(
@@ -1349,21 +1752,23 @@ def generate_tokenization_manifest(
     clean_manifest: Optional[Dict[str, Any]] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> dict:
-    """Generate standardized manifest.json for packed token shards (#420).
+    """Generate standardized manifest.json for packed token shards (#420, #544).
 
     Documents total token count (>50B tokens), sequence layout, uint16 dtype,
-    FIM sampling parameters (joint mode, 50% rate), and provenance from the cleaned corpus.
+    FIM sampling parameters, per-shard SHA-256 checksums/sizes, and provenance
+    from the cleaned corpus. Published atomically via `upload_json_atomic` for
+    remote URIs or atomic rename locally.
     """
     import json
     import time
-    from .r2_sync import _fs_for
+    from .r2_sync import _atomic_write_text_local, _fs_for, upload_json_atomic
 
-    fs, root = _fs_for(str(out_uri))
+    _, root = _fs_for(str(out_uri))
     root = root.rstrip("/")
 
     documented_total = max(n_tokens, total_token_count)
 
-    manifest = {
+    manifest: Dict[str, Any] = {
         "seq_len": seq_len,
         "dtype": dtype,
         "tokenizer": tokenizer,
@@ -1387,22 +1792,82 @@ def generate_tokenization_manifest(
         manifest["ast_node_rate"] = float(ast_node_rate if ast_node_rate is not None else 0.70)
 
     if clean_manifest:
-        for k in ("clean_rate", "filter_rate", "deduplication", "decontamination", "pii_scrubbing", "prettier", "language_mix", "source_breakdown"):
+        for k in (
+            "clean_rate",
+            "filter_rate",
+            "deduplication",
+            "decontamination",
+            "pii_scrubbing",
+            "prettier",
+            "language_mix",
+            "source_breakdown",
+            "official_docs",
+            "blend_weights",
+            "stage",
+        ):
             if k in clean_manifest:
                 manifest[k] = clean_manifest[k]
 
     if extra_metadata:
         manifest.update(extra_metadata)
 
-    manifest_json = json.dumps(manifest, indent=2)
-    manifest_path = f"{root}/manifest.json"
-    if str(out_uri).startswith("s3://"):
-        fs.pipe(manifest_path, manifest_json.encode("utf-8"))
+    if _is_remote_uri(out_uri):
+        upload_json_atomic(manifest, f"{str(out_uri).rstrip('/')}/manifest.json")
     else:
-        with open(manifest_path, "w", encoding="utf-8") as mf:
-            mf.write(manifest_json)
+        _atomic_write_text_local(Path(root) / "manifest.json", json.dumps(manifest, indent=2))
 
     return manifest
+
+
+def _normalize_pack_record(
+    obj: Any,
+) -> Optional[Tuple[Dict[str, Any], int, int]]:
+    """Normalize a raw doc (str or dict) into `(record_dict, domain_id, utf8_bytes)` or `None`."""
+    from .corpus_registry import domain_id_for
+
+    if isinstance(obj, str):
+        text_val = obj
+        explicit_dom = None
+        dom = "unknown"
+        lang = None
+        is_code = None
+    elif isinstance(obj, dict):
+        text_val = obj.get("text", "")
+        md = obj.get("metadata") or {}
+        explicit_dom = (
+            obj.get("domain") or md.get("domain")
+            or obj.get("source") or md.get("source")
+        )
+        lang = (
+            obj.get("language") or md.get("language")
+            or obj.get("lang") or md.get("lang")
+            or obj.get("ext") or md.get("ext")
+        )
+        dom = explicit_dom or lang or "unknown"
+        is_code = (
+            obj.get("is_code") if "is_code" in obj
+            else md.get("is_code") if (isinstance(md, dict) and "is_code" in md)
+            else None
+        )
+    else:
+        text_val = str(obj)
+        explicit_dom = None
+        dom = "unknown"
+        lang = None
+        is_code = None
+
+    if not text_val:
+        return None
+
+    dom_id = domain_id_for(dom, is_code=bool(is_code))
+    rec: Dict[str, Any] = {"text": text_val}
+    if explicit_dom is not None:
+        rec["domain"] = explicit_dom
+    if lang is not None:
+        rec["language"] = lang
+    if is_code is not None:
+        rec["is_code"] = bool(is_code)
+    return rec, dom_id, len(text_val.encode("utf-8"))
 
 
 def run_tokenization_packing(
@@ -1421,115 +1886,53 @@ def run_tokenization_packing(
     chunk_align: int | None = None,
     repo_manifest: str | Path | None = None,
     target_token_count: int = 52_428_800_000,
-    docs: Optional[Sequence[str | Dict[str, Any]]] = None,
+    docs: Optional[Iterable[str | Dict[str, Any]]] = None,
     clean_manifest_path: str | Path | None = None,
     logging_dir: str | Path | None = None,
     r2_upload: bool = True,
     local_scratch_dir: str | Path | None = None,
     allow_fallback: bool = False,
+    pack_chunk_docs: int = 50_000,
+    pack_chunk_bytes: int = 256 * 1024 * 1024,
+    py_tokenizer=None,
+    extra_manifest_metadata: Optional[Dict[str, Any]] = None,
 ) -> dict:
-    """Run native Swift at-scale tokenization and uint16 binary shard packing (#420).
+    """Bounded-memory streaming tokenization and uint16 binary shard packing (#420, #544).
 
-    1. Resolves cleaned corpus text files / JSONL.
-    2. Invokes native Swift `gorgon-tokenize pack` with indentation splitting (#357)
-       and joint FIM mode (#358).
-    3. Emits standardized `part-*.bin`, `part-*.bounds`, and `manifest.json`.
-    4. Documents total token count (>50B tokens) in manifest.
-    5. Uploads packed shards to Cloudflare R2 (or designated destination).
+    1. Discovers and streams cleaned partitions (`.jsonl`, `.jsonl.gz`, `.parquet`) lazily
+       in bounded chunks (`pack_chunk_docs` / `pack_chunk_bytes`) without materializing
+       full-corpus document lists in memory.
+    2. Applies deterministic per-chunk AST-FIM (`doc_index_offset=global_doc_idx`) when
+       `fim_mode == "ast"`.
+    3. Packs each chunk via native Rust `gorgon-tokenize pack` (or explicit
+       `allow_fallback=True` Python packing) in an ephemeral chunk scratch directory,
+       emitting aligned uint8 `.domains` sidecars and per-shard SHA-256 checksums / byte sizes.
+    4. Immediately uploads each completed shard (`.bin`, `.bounds`, `.domains`) to R2 /
+       remote URI (or moves to local destination) and reclaims chunk scratch immediately.
+    5. Publishes `manifest.json` strictly LAST via `upload_json_atomic` so
+       `R2ShardStreamLoader` never observes partial shard sets.
     """
     import json
-    import os
     import shutil
     import subprocess
     import tempfile
-    import time
     from pathlib import Path
-    from .r2_sync import _fs_for, upload_dir
+    import numpy as np
+    from .corpus_registry import DOMAIN_IDS
+    from .r2_sync import _fs_for, sha256_file
+    from .shard import emit_domains_from_bounds, pack_sequences
+
+    if pack_chunk_docs < 1:
+        raise ValueError(f"pack_chunk_docs must be >= 1, got {pack_chunk_docs}")
+    if pack_chunk_bytes < 1:
+        raise ValueError(f"pack_chunk_bytes must be >= 1, got {pack_chunk_bytes}")
 
     shards_out_str = str(shards_out_uri)
-    is_remote_dest = shards_out_str.startswith("s3://") or shards_out_str.startswith("memory://")
+    is_remote_dest = _is_remote_uri(shards_out_str)
 
-    # Local scratch directory for packing
-    if local_scratch_dir:
-        staging_dir = Path(local_scratch_dir)
-        staging_dir.mkdir(parents=True, exist_ok=True)
-    elif is_remote_dest:
-        tmp_obj = tempfile.TemporaryDirectory(prefix="gorgon_shards_")
-        staging_dir = Path(tmp_obj.name)
-    else:
-        staging_dir = Path(shards_out_str)
-        staging_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Resolve inputs
-    local_cleaned_file = None
-    clean_manifest_data = None
-
-    if docs is not None:
-        local_cleaned_file = staging_dir / "input_docs.jsonl"
-        with open(local_cleaned_file, "w", encoding="utf-8") as wf:
-            for d in docs:
-                if isinstance(d, str):
-                    wf.write(json.dumps({"text": d}) + "\n")
-                elif isinstance(d, dict):
-                    wf.write(json.dumps(d) + "\n")
-    elif cleaned_uri is not None:
-        c_str = str(cleaned_uri)
-        if c_str.startswith("s3://"):
-            in_fs, in_root = _fs_for(c_str)
-            in_root = in_root.rstrip("/")
-            local_cleaned_file = staging_dir / "downloaded_cleaned.jsonl"
-            remote_jsonl = f"{in_root}/cleaned.jsonl"
-            if in_fs.exists(remote_jsonl):
-                in_fs.get_file(remote_jsonl, str(local_cleaned_file))
-            else:
-                files = in_fs.glob(f"{in_root}/*.jsonl")
-                if files:
-                    in_fs.get_file(files[0], str(local_cleaned_file))
-                else:
-                    raise FileNotFoundError(f"No cleaned JSONL shards found at {cleaned_uri}")
-            remote_manifest = f"{in_root}/manifest.json"
-            if in_fs.exists(remote_manifest):
-                try:
-                    clean_manifest_data = json.loads(in_fs.cat(remote_manifest).decode("utf-8"))
-                except Exception:
-                    pass
-        else:
-            cp = Path(cleaned_uri)
-            if cp.is_dir():
-                if (cp / "cleaned.jsonl").exists():
-                    local_cleaned_file = cp / "cleaned.jsonl"
-                elif (cp / "repo_manifest.jsonl").exists():
-                    repo_manifest = cp / "repo_manifest.jsonl"
-                else:
-                    jsonl_shards = sorted(cp.glob("*.jsonl"))
-                    if jsonl_shards:
-                        local_cleaned_file = jsonl_shards[0]
-                    else:
-                        local_cleaned_file = cp
-                if (cp / "manifest.json").exists():
-                    try:
-                        clean_manifest_data = json.loads((cp / "manifest.json").read_text(encoding="utf-8"))
-                    except Exception:
-                        pass
-            else:
-                local_cleaned_file = cp
-                if cp.parent and (cp.parent / "manifest.json").exists():
-                    try:
-                        clean_manifest_data = json.loads((cp.parent / "manifest.json").read_text(encoding="utf-8"))
-                    except Exception:
-                        pass
-
-    if clean_manifest_path:
-        cmp = Path(clean_manifest_path)
-        if cmp.exists():
-            try:
-                clean_manifest_data = json.loads(cmp.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-
-    # 2. Resolve tokenizer and binary (fail fast by default unless allow_fallback=True, #543)
-    from scripts.build_corpus import find_gorgon_tokenize, find_default_tokenizer
-    from src.data.tokenize import M12_VOCAB_SIZE, inspect_tokenizer_vocab_size
+    # 1. Resolve tokenizer and binary (fail fast by default unless allow_fallback=True, #543)
+    from scripts.build_corpus import find_default_tokenizer, find_gorgon_tokenize
+    from src.data.tokenize import ByteTokenizer, M12_VOCAB_SIZE, M12Tokenizer, inspect_tokenizer_vocab_size
 
     tok_bin = Path(tokenize_bin) if tokenize_bin else find_gorgon_tokenize()
     tok_json = Path(tokenizer_path) if tokenizer_path else find_default_tokenizer()
@@ -1554,152 +1957,335 @@ def run_tokenization_packing(
                 f"tokenizer {tok_json} has vocab_size={vocab_size}, expected {M12_VOCAB_SIZE}"
             )
 
-    # 3. Extract per-document text + domain tags in a single pass from `local_cleaned_file` (#469)
-    # Skipping blank lines and empty-text rows consistently keeps `.domains` aligned 1:1 with
-    # `.bounds` across both Swift `gorgon-tokenize` and the Python fallback packer (and avoids
-    # re-iterating single-pass `docs` generators).
-    from src.data.corpus_registry import domain_id_for
-    from src.data.shard import emit_domains_from_bounds, pack_sequences
-    doc_domains: List[int] = []
-    docs_list: List[str] = []
-    doc_records: List[Dict[str, Any]] = []
-    if local_cleaned_file and Path(local_cleaned_file).is_file():
-        with open(local_cleaned_file, "r", encoding="utf-8") as rf:
-            for line in rf:
-                if not line.strip():
-                    continue
+    use_rust_bin = (
+        tok_bin is not None
+        and tok_bin.exists()
+        and tok_json is not None
+        and tok_json.exists()
+    )
+
+    # 2. Resolve input stream & clean manifest provenance
+    clean_manifest_data: Optional[Dict[str, Any]] = None
+    record_stream: Optional[Iterator[Any]] = None
+    active_repo_manifest: Optional[Path] = Path(repo_manifest) if repo_manifest else None
+
+    if docs is not None:
+        record_stream = iter(docs)
+    elif cleaned_uri is not None:
+        cp = Path(str(cleaned_uri))
+        if (not _is_remote_uri(cleaned_uri)) and cp.is_dir() and (cp / "repo_manifest.jsonl").exists() and not (cp / "cleaned.jsonl").exists() and not (cp / "cleaned").exists() and not (cp / "dedup" / "deduplicated").exists():
+            active_repo_manifest = cp / "repo_manifest.jsonl"
+            if (cp / "manifest.json").exists():
                 try:
-                    obj = json.loads(line)
-                    text_val = obj.get("text", "") if isinstance(obj, dict) else str(obj)
-                    md = (obj.get("metadata") or {}) if isinstance(obj, dict) else {}
-                    explicit_dom = (
-                        obj.get("domain") or md.get("domain")
-                        or obj.get("source") or md.get("source")
-                    ) if isinstance(obj, dict) else None
-                    lang = (
-                        obj.get("language") or md.get("language")
-                        or obj.get("lang") or md.get("lang")
-                        or obj.get("ext") or md.get("ext")
-                    ) if isinstance(obj, dict) else None
-                    dom = explicit_dom or lang or "unknown"
-                    is_code = (
-                        obj.get("is_code") if (isinstance(obj, dict) and "is_code" in obj)
-                        else md.get("is_code") if (isinstance(md, dict) and "is_code" in md)
-                        else None
-                    )
+                    clean_manifest_data = json.loads((cp / "manifest.json").read_text(encoding="utf-8"))
                 except Exception:
-                    text_val = line
-                    explicit_dom = None
-                    dom = "unknown"
-                    lang = None
-                    is_code = None
-                if text_val:
-                    docs_list.append(text_val)
-                    doc_domains.append(domain_id_for(dom, is_code=bool(is_code)))
-                    rec: Dict[str, Any] = {"text": text_val}
-                    if explicit_dom is not None:
-                        rec["domain"] = explicit_dom
-                    if lang is not None:
-                        rec["language"] = lang
-                    if is_code is not None:
-                        rec["is_code"] = bool(is_code)
-                    doc_records.append(rec)
+                    pass
+        else:
+            in_fs, part_files, clean_manifest_data = _discover_cleaned_partitions(cleaned_uri)
+            record_stream = _iter_partition_records(in_fs, part_files)
 
-    ast_fim_stats: Optional[Dict[str, Any]] = None
-    pack_input_file = local_cleaned_file
-    cli_fim_mode = str(fim_mode)
-    cli_fim_rate = str(fim_rate)
-    transformed_records: Optional[List[Dict[str, Any]]] = None
-    if str(fim_mode).lower() == "ast":
-        from src.data.ast_fim import apply_ast_fim_to_docs
+    if clean_manifest_path:
+        cmp = Path(clean_manifest_path)
+        if cmp.exists():
+            try:
+                clean_manifest_data = json.loads(cmp.read_text(encoding="utf-8"))
+            except Exception:
+                pass
 
-        transformed_records, ast_fim_stats = apply_ast_fim_to_docs(
-            doc_records,
-            seed=fim_seed,
-            fim_rate=fim_rate,
-            ast_node_rate=ast_node_rate,
-            format_mode=fim_format_mode,
-        )
-        docs_list = [str(r["text"]) for r in transformed_records]
-        # Pass --fim-mode off to gorgon-tokenize so FIM is never double-applied.
-        cli_fim_mode = "off"
-        cli_fim_rate = "0.0"
+    # 3. Destination setup
+    dest_fs = None
+    dest_root = ""
+    local_dest_dir: Optional[Path] = None
+    if is_remote_dest and r2_upload:
+        dest_fs, dest_root = _fs_for(shards_out_str)
+        dest_root = dest_root.rstrip("/")
+        if dest_root:
+            dest_fs.makedirs(dest_root, exist_ok=True)
+    elif is_remote_dest:
+        local_dest_dir = Path(local_scratch_dir) if local_scratch_dir else Path(tempfile.mkdtemp(prefix="gorgon_shards_"))
+        local_dest_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        local_dest_dir = Path(shards_out_str)
+        local_dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # 3b. Execute gorgon-tokenize pack
-    if tok_bin is not None and tok_bin.exists() and tok_json is not None and tok_json.exists():
-        with tempfile.TemporaryDirectory(prefix="gorgon_ast_fim_") as ast_tmp_dir:
-            if transformed_records is not None:
-                pack_input_file = Path(ast_tmp_dir) / "ast_fim_input.jsonl"
-                with open(pack_input_file, "w", encoding="utf-8") as wf:
-                    for rec in transformed_records:
+    scratch_parent: Optional[str] = None
+    if local_scratch_dir:
+        Path(local_scratch_dir).mkdir(parents=True, exist_ok=True)
+        scratch_parent = str(local_scratch_dir)
+
+    is_ast_fim = str(fim_mode).lower() == "ast"
+    cli_fim_mode = "off" if is_ast_fim else str(fim_mode)
+    cli_fim_rate = "0.0" if is_ast_fim else str(fim_rate)
+
+    total_ast_fim_stats: Optional[Dict[str, Any]] = (
+        {
+            "fim_mode": "ast",
+            "fim_rate": float(fim_rate),
+            "ast_node_rate": float(ast_node_rate),
+            "fim_seed": int(fim_seed),
+            "format_mode": fim_format_mode.lower(),
+            "total_docs": 0,
+            "code_docs": 0,
+            "fim_applied_docs": 0,
+            "ast_cut_docs": 0,
+            "fallback_cut_docs": 0,
+            "skipped_non_code_docs": 0,
+        }
+        if is_ast_fim
+        else None
+    )
+
+    fallback_tok = py_tokenizer if py_tokenizer is not None else ByteTokenizer()
+    fallback_tok_name = (
+        "m12" if isinstance(fallback_tok, M12Tokenizer)
+        else ("code" if isinstance(fallback_tok, ByteTokenizer) else "custom")
+    )
+
+    global_shard_idx = 0
+    total_n_docs = 0
+    total_n_seqs = 0
+    total_n_tokens = 0
+    resolved_dtype = "uint16"
+    resolved_tokenizer = "code" if use_rust_bin else fallback_tok_name
+    resolved_domain_map: Dict[str, int] = dict(DOMAIN_IDS)
+    all_shards: List[Dict[str, Any]] = []
+    uploaded_files: List[str] = []
+
+    def _publish_chunk_shards(chunk_shards_dir: Path, chunk_manifest: Dict[str, Any]) -> None:
+        nonlocal global_shard_idx, total_n_docs, total_n_seqs, total_n_tokens
+        nonlocal resolved_dtype, resolved_tokenizer
+
+        resolved_dtype = str(chunk_manifest.get("dtype", resolved_dtype))
+        resolved_tokenizer = str(chunk_manifest.get("tokenizer", resolved_tokenizer))
+        if chunk_manifest.get("domain_map"):
+            resolved_domain_map.update(chunk_manifest["domain_map"])
+        total_n_docs += int(chunk_manifest.get("n_documents", 0))
+        itemsize = np.dtype(resolved_dtype).itemsize
+
+        for shard_entry in chunk_manifest.get("shards", []):
+            old_name = str(shard_entry["name"])
+            new_name = f"part-{global_shard_idx:05d}"
+
+            bin_src = chunk_shards_dir / f"{old_name}.bin"
+            bnds_src = chunk_shards_dir / f"{old_name}.bounds"
+            doms_src = chunk_shards_dir / f"{old_name}.domains"
+
+            bin_bytes = int(bin_src.stat().st_size)
+            bin_sha = sha256_file(bin_src)
+            bnds_sha = sha256_file(bnds_src) if bnds_src.exists() else None
+            doms_sha = sha256_file(doms_src) if doms_src.exists() else None
+            n_tok = int(shard_entry.get("n_tokens", bin_bytes // itemsize))
+            n_seq = int(shard_entry.get("n_sequences", n_tok // seq_len))
+
+            if is_remote_dest and r2_upload:
+                assert dest_fs is not None
+                for src_path, ext in ((bin_src, ".bin"), (bnds_src, ".bounds"), (doms_src, ".domains")):
+                    if not src_path.exists():
+                        continue
+                    remote_path = f"{dest_root}/{new_name}{ext}"
+                    dest_fs.put_file(str(src_path), remote_path)
+                    uploaded_files.append(remote_path)
+                    # Immediately reclaim local shard scratch after upload succeeds.
+                    try:
+                        src_path.unlink()
+                    except OSError:
+                        pass
+            else:
+                assert local_dest_dir is not None
+                for src_path, ext in ((bin_src, ".bin"), (bnds_src, ".bounds"), (doms_src, ".domains")):
+                    if not src_path.exists():
+                        continue
+                    shutil.move(str(src_path), str(local_dest_dir / f"{new_name}{ext}"))
+
+            entry: Dict[str, Any] = {
+                "name": new_name,
+                "n_sequences": n_seq,
+                "n_tokens": n_tok,
+                "bytes": bin_bytes,
+                "size_bytes": bin_bytes,
+                "sha256": bin_sha,
+            }
+            if bnds_sha is not None:
+                entry["bounds_sha256"] = bnds_sha
+            if doms_sha is not None:
+                entry["domains_sha256"] = doms_sha
+            all_shards.append(entry)
+
+            global_shard_idx += 1
+            total_n_seqs += n_seq
+            total_n_tokens += n_tok
+
+    def _flush_chunk(
+        chunk_records: List[Dict[str, Any]],
+        chunk_domains: List[int],
+        chunk_start_doc_idx: int,
+        chunk_idx: int = 0,
+    ) -> None:
+        if not chunk_records:
+            return
+        chunk_fim_stats: Optional[Dict[str, Any]] = None
+        if is_ast_fim:
+            from src.data.ast_fim import apply_ast_fim_to_docs
+
+            pack_records, chunk_fim_stats = apply_ast_fim_to_docs(
+                chunk_records,
+                seed=fim_seed,
+                fim_rate=fim_rate,
+                ast_node_rate=ast_node_rate,
+                format_mode=fim_format_mode,
+                doc_index_offset=chunk_start_doc_idx,
+            )
+            assert total_ast_fim_stats is not None
+            for k in (
+                "total_docs",
+                "code_docs",
+                "fim_applied_docs",
+                "ast_cut_docs",
+                "fallback_cut_docs",
+                "skipped_non_code_docs",
+            ):
+                total_ast_fim_stats[k] += int(chunk_fim_stats.get(k, 0))
+        else:
+            pack_records = chunk_records
+
+        with tempfile.TemporaryDirectory(prefix="gorgon_chunk_", dir=scratch_parent) as chunk_tmp_str:
+            chunk_tmp = Path(chunk_tmp_str)
+            chunk_shards_dir = chunk_tmp / "shards"
+            chunk_shards_dir.mkdir(parents=True, exist_ok=True)
+
+            if use_rust_bin:
+                chunk_in = chunk_tmp / "chunk_input.jsonl"
+                with open(chunk_in, "w", encoding="utf-8") as wf:
+                    for rec in pack_records:
                         wf.write(json.dumps(rec) + "\n")
+                chunk_fim_seed = fim_seed if is_ast_fim else (fim_seed + chunk_idx)
+                cmd = [
+                    str(tok_bin), "pack",
+                    "--tokenizer", str(tok_json),
+                    "--out", str(chunk_shards_dir),
+                    "--seq-len", str(seq_len),
+                    "--shard-size-mb", str(shard_size_mb),
+                    "--fim-mode", cli_fim_mode,
+                    "--fim-rate", cli_fim_rate,
+                    "--fim-seed", str(chunk_fim_seed),
+                    "--in", str(chunk_in),
+                ]
+                if chunk_align:
+                    cmd.extend(["--chunk-align", str(chunk_align)])
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} {res.stdout}")
+                emit_domains_from_bounds(chunk_shards_dir, chunk_domains)
+            else:
+                tokenized = [fallback_tok.encode(str(r["text"])) for r in pack_records]
+                pack_sequences(
+                    tokenized,
+                    chunk_shards_dir,
+                    seq_len=seq_len,
+                    shard_size_mb=shard_size_mb,
+                    tokenizer=fallback_tok_name,
+                    doc_domains=chunk_domains,
+                    fim_metadata=chunk_fim_stats,
+                )
 
+            chunk_mf_path = chunk_shards_dir / "manifest.json"
+            if not chunk_mf_path.exists():
+                raise RuntimeError(f"Packing step failed to emit {chunk_mf_path}")
+            chunk_manifest = json.loads(chunk_mf_path.read_text(encoding="utf-8"))
+            _publish_chunk_shards(chunk_shards_dir, chunk_manifest)
+
+    # 4. Execute bounded chunked streaming packing (or repo_manifest packing)
+    if record_stream is not None:
+        chunk_records: List[Dict[str, Any]] = []
+        chunk_domains: List[int] = []
+        chunk_bytes = 0
+        chunk_start_idx = 0
+        chunk_idx = 0
+        global_doc_idx = 0
+
+        for raw_obj in record_stream:
+            norm = _normalize_pack_record(raw_obj)
+            if norm is None:
+                continue
+            rec, dom_id, rec_bytes = norm
+            chunk_records.append(rec)
+            chunk_domains.append(dom_id)
+            chunk_bytes += rec_bytes
+            global_doc_idx += 1
+
+            if len(chunk_records) >= pack_chunk_docs or chunk_bytes >= pack_chunk_bytes:
+                _flush_chunk(chunk_records, chunk_domains, chunk_start_idx, chunk_idx)
+                chunk_records = []
+                chunk_domains = []
+                chunk_bytes = 0
+                chunk_start_idx = global_doc_idx
+                chunk_idx += 1
+
+        if chunk_records:
+            _flush_chunk(chunk_records, chunk_domains, chunk_start_idx, chunk_idx)
+    elif active_repo_manifest is not None and active_repo_manifest.exists():
+        if not use_rust_bin:
+            raise RuntimeError("repo_manifest packing requires gorgon-tokenize binary and tokenizer.json")
+        with tempfile.TemporaryDirectory(prefix="gorgon_chunk_", dir=scratch_parent) as chunk_tmp_str:
+            chunk_shards_dir = Path(chunk_tmp_str) / "shards"
+            chunk_shards_dir.mkdir(parents=True, exist_ok=True)
             cmd = [
                 str(tok_bin), "pack",
                 "--tokenizer", str(tok_json),
-                "--out", str(staging_dir),
+                "--out", str(chunk_shards_dir),
                 "--seq-len", str(seq_len),
                 "--shard-size-mb", str(shard_size_mb),
                 "--fim-mode", cli_fim_mode,
                 "--fim-rate", cli_fim_rate,
                 "--fim-seed", str(fim_seed),
+                "--repo-manifest", str(active_repo_manifest),
             ]
-            if repo_manifest and Path(repo_manifest).exists():
-                cmd.extend(["--repo-manifest", str(repo_manifest)])
-            elif pack_input_file:
-                cmd.extend(["--in", str(pack_input_file)])
             if chunk_align:
                 cmd.extend(["--chunk-align", str(chunk_align)])
-
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0:
-                raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} " + str(res.stdout))
-        emit_domains_from_bounds(staging_dir, doc_domains)
+                raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} {res.stdout}")
+            emit_domains_from_bounds(chunk_shards_dir, [DOMAIN_IDS["code"]])
+            chunk_manifest = json.loads((chunk_shards_dir / "manifest.json").read_text(encoding="utf-8"))
+            _publish_chunk_shards(chunk_shards_dir, chunk_manifest)
     else:
-        # Fallback to python pack_sequences if binary is unavailable
-        from src.data.tokenize import ByteTokenizer
-        tok = ByteTokenizer()
-        tokenized = [tok.encode(d) for d in docs_list]
-        pack_sequences(tokenized, staging_dir, seq_len=seq_len,
-                       shard_size_mb=shard_size_mb, tokenizer="code",
-                       doc_domains=doc_domains,
-                       fim_metadata=ast_fim_stats)
+        raise ValueError("Must provide docs, cleaned_uri, or repo_manifest")
 
-    # 4. Read raw manifest emitted by pack
-    raw_manifest_path = staging_dir / "manifest.json"
-    if not raw_manifest_path.exists():
-        raise RuntimeError(f"Packing step failed to emit {raw_manifest_path}")
-    raw_manifest = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
+    # 5. Publish manifest.json STRICTLY LAST (atomic manifest-last R2 publication, #544)
+    extra_meta: Dict[str, Any] = {
+        "destination_uri": shards_out_str,
+        "has_domains": True,
+        "domain_map": resolved_domain_map,
+    }
+    if total_ast_fim_stats is not None:
+        extra_meta["fim_metadata"] = total_ast_fim_stats
+    if extra_manifest_metadata:
+        extra_resolved = extra_manifest_metadata() if callable(extra_manifest_metadata) else extra_manifest_metadata
+        if extra_resolved:
+            extra_meta.update(extra_resolved)
 
-    # 5. Document total token count (>50B tokens) in enriched manifest
-    extra_meta: Dict[str, Any] = {"destination_uri": shards_out_str}
-    if raw_manifest.get("has_domains"):
-        extra_meta["has_domains"] = True
-        extra_meta["domain_map"] = raw_manifest.get("domain_map", {})
-    if ast_fim_stats is not None:
-        extra_meta["fim_metadata"] = ast_fim_stats
+    manifest_target_uri = shards_out_str if (is_remote_dest and r2_upload) else str(local_dest_dir)
     manifest = generate_tokenization_manifest(
-        str(staging_dir),
-        shards=raw_manifest.get("shards", []),
-        seq_len=raw_manifest.get("seq_len", seq_len),
-        dtype=raw_manifest.get("dtype", "uint16"),
-        tokenizer=raw_manifest.get("tokenizer", "code"),
-        n_documents=raw_manifest.get("n_documents", 0),
-        n_sequences=raw_manifest.get("n_sequences", 0),
-        n_tokens=raw_manifest.get("n_tokens", 0),
+        manifest_target_uri,
+        shards=all_shards,
+        seq_len=seq_len,
+        dtype=resolved_dtype,
+        tokenizer=resolved_tokenizer,
+        n_documents=total_n_docs,
+        n_sequences=total_n_seqs,
+        n_tokens=total_n_tokens,
         total_token_count=target_token_count,
         fim_mode=fim_mode,
         fim_rate=fim_rate,
         fim_seed=fim_seed,
-        ast_node_rate=ast_node_rate if str(fim_mode).lower() == "ast" else None,
+        ast_node_rate=ast_node_rate if is_ast_fim else None,
         clean_manifest=clean_manifest_data,
         extra_metadata=extra_meta,
     )
 
-    # 6. Upload packed shards to Cloudflare R2 / destination if requested
     if is_remote_dest and r2_upload:
-        written_files = upload_dir(staging_dir, shards_out_str)
-        manifest["uploaded_files"] = [f for f in written_files]
+        uploaded_files.append(f"{dest_root}/manifest.json")
+        manifest["uploaded_files"] = list(uploaded_files)
 
     return manifest
 
@@ -1773,17 +2359,253 @@ def _extract_text_from_row(row: Dict[str, Any]) -> str:
     return str(prompt or answer or "")
 
 
+def resolve_stage_blend(
+    stage: str = "base",
+    *,
+    official_docs_uri: str | Path | None = None,
+    skip_official_docs: bool = False,
+    rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
+    """Resolve active `SourceSpec`s and provenance metadata for Stage A (`base`) or Stage B (`anneal`) (#544).
+
+    Enforces explicit handling of `upstream/official-docs`:
+    - If `official_docs_uri` is provided, keeps `upstream/official-docs` in the blend and
+      records its snapshot URI.
+    - If `skip_official_docs=True`, drops `upstream/official-docs`, renormalizes all
+      remaining weights so they sum to `1.0`, and records original/renormalized weights
+      in the returned provenance dict.
+    - If `rows_by_source` is supplied (offline unit tests), behaves deterministically on
+      the provided fixtures without requiring `official_docs_uri`.
+    - Otherwise raises `ValueError` immediately before starting pipeline tasks.
+    """
+    from dataclasses import replace
+    from .corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND, validate_blend_specs
+
+    if stage == "base":
+        specs = BASE_PRETRAIN_BLEND
+    elif stage == "anneal":
+        specs = WSD_ANNEAL_BLEND
+    else:
+        raise ValueError(f"Unknown corpus stage {stage!r}; expected 'base' or 'anneal'")
+
+    validate_blend_specs(specs)
+
+    if official_docs_uri is not None and skip_official_docs:
+        raise ValueError(
+            "Cannot specify both --official-docs-dir (official_docs_uri) and --skip-official-docs"
+        )
+
+    official_specs = [s for s in specs if s.dataset == "upstream/official-docs"]
+    if not official_specs:
+        return specs, {
+            "official_docs": {"skipped": False},
+            "blend_weights": {s.name: s.weight for s in specs},
+        }
+
+    if skip_official_docs:
+        remaining = [s for s in specs if s.dataset != "upstream/official-docs"]
+        sum_remaining = sum(s.weight for s in remaining)
+        if sum_remaining <= 0:
+            raise ValueError(f"Stage {stage!r} has no remaining sources after skipping official-docs")
+        renorm_specs = tuple(replace(s, weight=s.weight / sum_remaining) for s in remaining)
+        validate_blend_specs(renorm_specs)
+        provenance = {
+            "official_docs": {
+                "skipped": True,
+                "reason": "explicit --skip-official-docs",
+                "dropped_sources": [s.name for s in official_specs],
+                "original_weights": {s.name: s.weight for s in specs},
+                "renormalized_weights": {s.name: s.weight for s in renorm_specs},
+            },
+            "blend_weights": {s.name: s.weight for s in renorm_specs},
+        }
+        return renorm_specs, provenance
+
+    if official_docs_uri is not None:
+        return specs, {
+            "official_docs": {
+                "skipped": False,
+                "uri": str(official_docs_uri),
+            },
+            "blend_weights": {s.name: s.weight for s in specs},
+        }
+
+    if rows_by_source is not None:
+        return specs, {
+            "official_docs": {
+                "skipped": False,
+                "mode": "rows_by_source",
+            },
+            "blend_weights": {s.name: s.weight for s in specs},
+        }
+
+    raise ValueError(
+        f"Stage {stage!r} includes 'upstream/official-docs' but neither --official-docs-dir "
+        "(official_docs_uri) nor --skip-official-docs was supplied. Provide "
+        "--official-docs-dir <path_or_r2_uri> to ingest staged official documentation snapshots, "
+        "or pass --skip-official-docs to drop official-docs and renormalize the remaining blend weights."
+    )
+
+
+def _resolve_official_doc_source_and_license(
+    row: Optional[Dict[str, Any]],
+    rel_path: str,
+) -> Tuple[str, str]:
+    """Match an official-docs record or file path to `UPSTREAM_OFFICIAL_DOCS_LICENSES`."""
+    from .corpus_registry import UPSTREAM_OFFICIAL_DOCS_LICENSES
+
+    def _norm(val: str) -> str:
+        return val.strip().lower().replace("_", "-")
+
+    # 1. Explicit metadata field on record
+    if row is not None:
+        md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        for cand in (
+            row.get("doc_source"),
+            row.get("official_source"),
+            row.get("source"),
+            md.get("doc_source"),
+            md.get("official_source"),
+            md.get("source"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                key = _norm(cand)
+                if key in UPSTREAM_OFFICIAL_DOCS_LICENSES:
+                    return key, UPSTREAM_OFFICIAL_DOCS_LICENSES[key]
+
+    # 2. Parent directory or filename stem matching UPSTREAM_OFFICIAL_DOCS_LICENSES
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    for part in reversed(parts):
+        stem = part
+        for suffix in (".jsonl.gz", ".jsonl", ".parquet", ".md", ".txt"):
+            if stem.lower().endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        key = _norm(stem)
+        if key in UPSTREAM_OFFICIAL_DOCS_LICENSES:
+            return key, UPSTREAM_OFFICIAL_DOCS_LICENSES[key]
+        for known_name, known_lic in UPSTREAM_OFFICIAL_DOCS_LICENSES.items():
+            if key.startswith(f"{known_name}-"):
+                return known_name, known_lic
+
+    # 3. Fallback to explicit row license if present, else unknown
+    fallback_name = _norm(parts[-1]) if parts else "official-docs"
+    if row is not None:
+        md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        explicit_lic = row.get("license") or md.get("license")
+        if isinstance(explicit_lic, str) and explicit_lic.strip():
+            return fallback_name, explicit_lic.strip().lower()
+    return fallback_name, "unknown"
+
+
+def iter_official_docs_records(
+    official_docs_uri: str | Path,
+    *,
+    spec_name: str = "official-docs",
+    slice_name: str = "code_web_docs",
+    limit: int = -1,
+    rank: int = 0,
+    world_size: int = 1,
+) -> Iterator[Record]:
+    """Stream staged `upstream/official-docs` snapshots from a local or R2/fsspec URI (#544).
+
+    Supports `.jsonl`, `.jsonl.gz`, `.parquet`, `.md`, and `.txt` files, tagging every
+    record with `domain="official_docs"`, `is_code=False`, and the per-source license
+    from `UPSTREAM_OFFICIAL_DOCS_LICENSES`.
+    """
+    from .r2_sync import _fs_for
+
+    uri_str = str(official_docs_uri)
+    fs, root = _fs_for(uri_str)
+    root = root.rstrip("/")
+    if not fs.exists(root):
+        raise FileNotFoundError(f"Official-docs snapshot path not found: {official_docs_uri}")
+
+    supported_exts = (".jsonl", ".jsonl.gz", ".parquet", ".md", ".txt")
+    if fs.isfile(root):
+        files = [root]
+    else:
+        files = sorted(
+            f for f in fs.find(root)
+            if str(f).lower().endswith(supported_exts)
+            and str(f).rsplit("/", 1)[-1] != "manifest.json"
+        )
+    if world_size > 1:
+        files = files[rank::world_size]
+
+    count = 0
+    for fpath in files:
+        if limit >= 0 and count >= limit:
+            break
+        rel_path = fpath[len(root):].lstrip("/") if fpath.startswith(root) else fpath
+        if not rel_path:
+            rel_path = fpath.rsplit("/", 1)[-1]
+        lower_path = fpath.lower()
+
+        if lower_path.endswith((".jsonl", ".jsonl.gz", ".parquet")):
+            for row in _iter_partition_records(fs, [fpath]):
+                if limit >= 0 and count >= limit:
+                    break
+                text = _extract_text_from_row(row)
+                if not text or not text.strip():
+                    continue
+                doc_source, lic = _resolve_official_doc_source_and_license(row, rel_path)
+                md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                lang = str(row.get("lang") or md.get("lang") or "en").strip().lower()
+                yield Record(
+                    text=text,
+                    source=spec_name,
+                    lang=lang,
+                    license=lic,
+                    meta={
+                        "domain": "official_docs",
+                        "slice": slice_name,
+                        "dataset": "upstream/official-docs",
+                        "doc_source": doc_source,
+                        "is_code": False,
+                        "path": rel_path,
+                    },
+                )
+                count += 1
+        elif lower_path.endswith((".md", ".txt")):
+            with fs.open(fpath, "rb") as fh:
+                text = fh.read().decode("utf-8", errors="replace")
+            if not text or not text.strip():
+                continue
+            doc_source, lic = _resolve_official_doc_source_and_license(None, rel_path)
+            yield Record(
+                text=text,
+                source=spec_name,
+                lang="en",
+                license=lic,
+                meta={
+                    "domain": "official_docs",
+                    "slice": slice_name,
+                    "dataset": "upstream/official-docs",
+                    "doc_source": doc_source,
+                    "is_code": False,
+                    "path": rel_path,
+                },
+            )
+            count += 1
+
+
 def iter_source_records(
     spec,
     *,
     limit: int = -1,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     streaming: bool = True,
+    official_docs_uri: str | Path | None = None,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> Iterator[Record]:
-    """Stream normalized `Record`s for one `corpus_registry.SourceSpec` (#469, #494).
+    """Stream normalized `Record`s for one `corpus_registry.SourceSpec` (#469, #494, #544).
 
     Enforces `assert_dataset_allowed(spec.dataset)` before touching remote or local data.
     When `rows` is provided, iterates those fixture dicts offline with zero network access.
+    For `upstream/official-docs`, streams staged snapshots from `official_docs_uri` or
+    raises `ValueError` rather than silently returning zero records.
 
     All-language coding datasets (`HuggingFaceCode/stack-v3-train`, `HuggingFaceTB/stack-edu`,
     `common-pile/stackv2_edu_filtered`) preserve arbitrary language tags without any
@@ -1798,12 +2620,33 @@ def iter_source_records(
 
     if rows is None:
         if spec.dataset == "upstream/official-docs":
+            if official_docs_uri is None:
+                raise ValueError(
+                    f"Source {spec.name!r} ({spec.dataset}) requires --official-docs-dir "
+                    "(official_docs_uri) or --skip-official-docs (skip_official_docs=True)."
+                )
+            yield from iter_official_docs_records(
+                official_docs_uri,
+                spec_name=spec.name,
+                slice_name=spec.slice_name,
+                limit=limit,
+                rank=rank,
+                world_size=world_size,
+            )
             return
         from datasets import load_dataset
         if spec.subset:
             rows = load_dataset(spec.dataset, spec.subset, split=spec.split, streaming=streaming)
         else:
             rows = load_dataset(spec.dataset, split=spec.split, streaming=streaming)
+
+    sharded_upstream = False
+    if world_size > 1 and hasattr(rows, "shard"):
+        try:
+            rows = rows.shard(num_shards=world_size, index=rank)
+            sharded_upstream = True
+        except Exception:
+            sharded_upstream = False
 
     require_permissive_skillmd = spec.dataset == "FayeZC/SkillMD-138K"
     require_permissive_stack_v3 = spec.dataset == "HuggingFaceCode/stack-v3-train"
@@ -1814,7 +2657,9 @@ def iter_source_records(
     )
 
     count = 0
-    for row in rows:
+    for row_idx, row in enumerate(rows):
+        if world_size > 1 and not sharded_upstream and (row_idx % world_size) != rank:
+            continue
         if limit >= 0 and count >= limit:
             break
         text = _extract_text_from_row(row)
@@ -1873,33 +2718,62 @@ def build_stage_blend_records(
     stage: str = "base",
     *,
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    official_docs_uri: str | Path | None = None,
+    skip_official_docs: bool = False,
     limit: int = -1,
     seed: int = 42,
     streaming: bool = True,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> Iterator[Record]:
-    """Yield weighted `Record`s for Stage A (`base`) or Stage B (`anneal`) (#469)."""
-    from .corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND, validate_blend_specs
-
-    if stage == "base":
-        specs = BASE_PRETRAIN_BLEND
-    elif stage == "anneal":
-        specs = WSD_ANNEAL_BLEND
-    else:
-        raise ValueError(f"Unknown corpus stage {stage!r}; expected 'base' or 'anneal'")
-
-    validate_blend_specs(specs)
+    """Yield weighted `Record`s for Stage A (`base`) or Stage B (`anneal`) (#469, #544)."""
+    active_specs, _ = resolve_stage_blend(
+        stage,
+        official_docs_uri=official_docs_uri,
+        skip_official_docs=skip_official_docs,
+        rows_by_source=rows_by_source,
+    )
 
     weighted_iters: List[Tuple[float, Iterable[Record]]] = []
-    for spec in specs:
-        if rows_by_source is not None:
+    for spec in active_specs:
+        if spec.dataset == "upstream/official-docs" and official_docs_uri is not None:
+            weighted_iters.append(
+                (
+                    spec.weight,
+                    iter_source_records(
+                        spec,
+                        official_docs_uri=official_docs_uri,
+                        rank=rank,
+                        world_size=world_size,
+                    ),
+                )
+            )
+        elif rows_by_source is not None:
             src_rows = rows_by_source.get(spec.name)
             if src_rows is None:
                 continue
-            weighted_iters.append((spec.weight, iter_source_records(spec, rows=src_rows)))
+            weighted_iters.append(
+                (
+                    spec.weight,
+                    iter_source_records(spec, rows=src_rows, rank=rank, world_size=world_size),
+                )
+            )
         else:
-            weighted_iters.append((spec.weight, iter_source_records(spec, streaming=streaming)))
+            weighted_iters.append(
+                (
+                    spec.weight,
+                    iter_source_records(
+                        spec,
+                        streaming=streaming,
+                        official_docs_uri=official_docs_uri,
+                        rank=rank,
+                        world_size=world_size,
+                    ),
+                )
+            )
 
-    yield from iter_weighted_blend(weighted_iters, seed=seed, limit=limit)
+    blend_seed = seed + rank if world_size > 1 else seed
+    yield from iter_weighted_blend(weighted_iters, seed=blend_seed, limit=limit)
 
 
 def weighted_blend_reader(
@@ -1933,13 +2807,23 @@ def stage_blend_reader(
     stage: str = "base",
     *,
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    official_docs_uri: str | Path | None = None,
+    skip_official_docs: bool = False,
     limit: int = -1,
     seed: int = 42,
     streaming: bool = True,
 ):
-    """A datatrove BaseReader over Stage A (`base`) or Stage B (`anneal`) 2026 clean blends (#469)."""
+    """A datatrove BaseReader over Stage A (`base`) or Stage B (`anneal`) 2026 clean blends (#469, #544)."""
     from datatrove.pipeline.readers.base import BaseReader
     from datatrove.data import Document
+
+    # Validate blend & official-docs configuration upfront before launching tasks.
+    resolve_stage_blend(
+        stage,
+        official_docs_uri=official_docs_uri,
+        skip_official_docs=skip_official_docs,
+        rows_by_source=rows_by_source,
+    )
 
     class StageBlendReader(BaseReader):
         name = f"🌊 Stage-{stage}"
@@ -1956,18 +2840,21 @@ def stage_blend_reader(
                 build_stage_blend_records(
                     stage=stage,
                     rows_by_source=rows_by_source,
+                    official_docs_uri=official_docs_uri,
+                    skip_official_docs=skip_official_docs,
                     limit=-1,
                     seed=seed,
                     streaming=streaming,
+                    rank=rank,
+                    world_size=world_size,
                 )
             ):
-                if world_size > 1 and (idx % world_size) != rank:
-                    continue
                 if self.limit >= 0 and yielded >= self.limit:
                     break
                 md = dict(rec.meta)
                 md.update({"source": rec.source, "lang": rec.lang, "license": rec.license})
-                doc = Document(text=rec.text, id=f"{stage}/{rec.source}/{idx}", metadata=md)
+                doc_id = f"{stage}/{rec.source}/{idx}" if world_size <= 1 else f"{stage}/{rec.source}/r{rank}/{idx}"
+                doc = Document(text=rec.text, id=doc_id, metadata=md)
                 self.update_doc_stats(doc)
                 self.stat_update("documents")
                 yielded += 1
@@ -1981,81 +2868,129 @@ def build_stage_shards(
     out_dir: str | Path,
     *,
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    official_docs_uri: str | Path | None = None,
+    skip_official_docs: bool = False,
     decontaminator=None,
+    enforce_canaries: bool = True,
     seq_len: int = 64,
     shard_size_mb: int = 1,
     tokenizer=None,
+    tokenize_bin: str | Path | None = None,
+    tokenizer_path: str | Path | None = None,
+    fim_mode: str = "off",
+    fim_rate: float = 0.5,
+    fim_seed: int = 42,
+    ast_node_rate: float = 0.70,
+    pack_chunk_docs: int = 50_000,
+    pack_chunk_bytes: int = 256 * 1024 * 1024,
     seed: int = 42,
     limit: int = -1,
     quality: bool = True,
     license_filter: bool = True,
     code_syntax_filter: bool = True,
     scrub: bool = True,
+    r2_upload: bool = True,
 ) -> dict:
-    """Build clean, decontaminated, packed Stage A (`base`) or Stage B (`anneal`) shards with `.domains` (#469).
+    """Build clean, decontaminated, packed Stage A (`base`) or Stage B (`anneal`) shards with `.domains` (#469, #544).
 
-    Runs entirely above the hardware seam (no `mlx`/`torch`, no mandatory `datatrove`),
-    emitting `.bin`, `.bounds`, `.domains`, and `manifest.json` in `out_dir`.
+    Streams records in bounded chunks (zero full-corpus `kept_records` materialization),
+    enforces default-on `#498` canary decontamination, emits aligned `.bin`, `.bounds`,
+    `.domains` with SHA-256 digests, and publishes `manifest.json` strictly last.
+    Runs entirely above the hardware seam (no `mlx`/`torch`, no mandatory `datatrove`).
     """
-    import json
+    from .dedup import default_canary_decontaminator
     from .filters import FilterStats, filter_record, is_code_record
-    from .shard import pack_sequences
-    from .tokenize import ByteTokenizer, M12Tokenizer
+    from .tokenize import M12Tokenizer
     from .ts_clean import code_syntax_quality_ok
 
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    _, blend_prov = resolve_stage_blend(
+        stage,
+        official_docs_uri=official_docs_uri,
+        skip_official_docs=skip_official_docs,
+        rows_by_source=rows_by_source,
+    )
+
+    active_decon = decontaminator
+    if active_decon is None and enforce_canaries:
+        active_decon = default_canary_decontaminator()
+
     tok = tokenizer if tokenizer is not None else M12Tokenizer()
     fstats = FilterStats()
-    dropped_syntax = 0
-    dropped_decontam = 0
+    counters = {"dropped_syntax": 0, "dropped_decontam": 0}
 
-    kept_records: List[Record] = []
-    for rec in build_stage_blend_records(stage=stage, rows_by_source=rows_by_source, limit=limit, seed=seed):
-        filtered = filter_record(
-            rec,
-            min_chars=1,
-            quality=quality,
-            license_filter=license_filter,
-            drop_minified=True,
-            drop_autogen=True,
-            scrub=scrub,
-            stats=fstats,
-        )
-        if filtered is None:
-            continue
-        if code_syntax_filter and is_code_record(filtered):
-            if not code_syntax_quality_ok(filtered.text, lang=filtered.lang or "typescript"):
-                dropped_syntax += 1
+    def _filtered_stage_docs() -> Iterator[Dict[str, Any]]:
+        for rec in build_stage_blend_records(
+            stage=stage,
+            rows_by_source=rows_by_source,
+            official_docs_uri=official_docs_uri,
+            skip_official_docs=skip_official_docs,
+            limit=limit,
+            seed=seed,
+        ):
+            filtered = filter_record(
+                rec,
+                min_chars=1,
+                quality=quality,
+                license_filter=license_filter,
+                drop_minified=True,
+                drop_autogen=True,
+                scrub=scrub,
+                stats=fstats,
+            )
+            if filtered is None:
                 continue
-        if decontaminator is not None and decontaminator.contaminated(filtered.text):
-            dropped_decontam += 1
-            continue
-        kept_records.append(filtered)
+            if code_syntax_filter and is_code_record(filtered):
+                if not code_syntax_quality_ok(filtered.text, lang=filtered.lang or "typescript"):
+                    counters["dropped_syntax"] += 1
+                    continue
+            if active_decon is not None and active_decon.contaminated(filtered.text):
+                counters["dropped_decontam"] += 1
+                continue
+            meta = dict(filtered.meta or {})
+            doc_dict: Dict[str, Any] = {
+                "text": filtered.text,
+                "domain": meta.get("domain") or filtered.lang,
+                "language": filtered.lang,
+                "is_code": bool(meta.get("is_code")),
+                "metadata": meta,
+            }
+            yield doc_dict
 
-    from src.data.corpus_registry import domain_id_for
+    # Use explicit sentinel path if caller didn't pass tokenize_bin so fallback py_tokenizer is used.
+    eff_tok_bin = tokenize_bin if tokenize_bin is not None else Path("/nonexistent/gorgon-tokenize")
 
-    token_docs = [tok.encode(r.text) for r in kept_records]
-    doc_domains = [
-        domain_id_for(
-            (r.meta or {}).get("domain") or r.lang,
-            is_code=bool((r.meta or {}).get("is_code")),
-        )
-        for r in kept_records
-    ]
-    tok_name = "m12" if isinstance(tok, M12Tokenizer) else ("byte" if isinstance(tok, ByteTokenizer) else "custom")
+    def _stage_extra_meta() -> Dict[str, Any]:
+        return {
+            "stage": stage,
+            "filter_stats": fstats.as_dict(),
+            "dropped_syntax": counters["dropped_syntax"],
+            "dropped_decontam": counters["dropped_decontam"],
+            "decontamination": {
+                "applied": active_decon is not None,
+                "dropped_decontam": counters["dropped_decontam"],
+                "overlap_count": 0,
+                "zero_overlap_verified": active_decon is not None,
+            },
+            **blend_prov,
+        }
 
-    manifest = pack_sequences(
-        token_docs,
-        out_path,
+    manifest = run_tokenization_packing(
+        docs=_filtered_stage_docs(),
+        shards_out_uri=out_dir,
+        tokenizer_path=tokenizer_path,
+        tokenize_bin=eff_tok_bin,
         seq_len=seq_len,
         shard_size_mb=shard_size_mb,
-        tokenizer=tok_name,
-        doc_domains=doc_domains,
+        fim_mode=fim_mode,
+        fim_rate=fim_rate,
+        fim_seed=fim_seed,
+        ast_node_rate=ast_node_rate,
+        target_token_count=0,
+        r2_upload=r2_upload,
+        allow_fallback=(tokenize_bin is None),
+        pack_chunk_docs=pack_chunk_docs,
+        pack_chunk_bytes=pack_chunk_bytes,
+        py_tokenizer=tok,
+        extra_manifest_metadata=_stage_extra_meta,
     )
-    manifest["stage"] = stage
-    manifest["filter_stats"] = fstats.as_dict()
-    manifest["dropped_syntax"] = dropped_syntax
-    manifest["dropped_decontam"] = dropped_decontam
-    (out_path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

@@ -108,17 +108,24 @@ def pack_sequences(token_docs: Iterable[Sequence[int]], out_dir, *, seq_len: int
         bounds_bytes = bytes(bnd_buf[:n_tokens])
         (out_dir / f"{name}.bounds").write_bytes(bounds_bytes)
         bounds_sha256 = hashlib.sha256(bounds_bytes).hexdigest()
+        domains_sha256: Optional[str] = None
         if dom_buf is not None:
-            (out_dir / f"{name}.domains").write_bytes(bytes(dom_buf[:n_tokens]))
+            dom_bytes = bytes(dom_buf[:n_tokens])
+            (out_dir / f"{name}.domains").write_bytes(dom_bytes)
+            domains_sha256 = hashlib.sha256(dom_bytes).hexdigest()
         n_seq = n_tokens // seq_len
-        shards.append({
+        shard_entry: Dict[str, Any] = {
             "name": name,
             "n_sequences": n_seq,
             "n_tokens": n_tokens,
+            "bytes": bin_size,
             "size_bytes": bin_size,
             "sha256": bin_sha256,
             "bounds_sha256": bounds_sha256,
-        })
+        }
+        if domains_sha256 is not None:
+            shard_entry["domains_sha256"] = domains_sha256
+        shards.append(shard_entry)
         state["idx"] += 1
         state["seqs"] += n_seq
         state["tokens"] += n_tokens
@@ -322,6 +329,7 @@ def emit_domains_from_bounds(
         bnds = np.memmap(out_dir / f"{name}.bounds", dtype=np.uint8, mode="r")
         if len(bnds) == 0:
             (out_dir / f"{name}.domains").write_bytes(b"")
+            s["domains_sha256"] = hashlib.sha256(b"").hexdigest()
             continue
         if len(resolved_arr) == 0:
             out = np.full(len(bnds), DOMAIN_IDS["unknown"], dtype=np.uint8)
@@ -331,6 +339,7 @@ def emit_domains_from_bounds(
             clipped = np.clip(indices, 0, len(resolved_arr) - 1)
             out = resolved_arr[clipped]
         out.tofile(out_dir / f"{name}.domains")
+        s["domains_sha256"] = hashlib.sha256(out.tobytes()).hexdigest()
 
     manifest["has_domains"] = True
     manifest["domain_map"] = resolved_domain_map

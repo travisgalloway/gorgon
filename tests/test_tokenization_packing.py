@@ -398,8 +398,9 @@ def test_build_corpus_cli_ast_fim_forwarding_and_default_tokenizer(tmp_path, mon
     import src.data.datatrove_pipeline as dt
 
     # 1. --help exposes --ast-node-rate and ast choice for --fim-mode.
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "build_corpus.py"
     res = subprocess.run(
-        [sys.executable, "scripts/build_corpus.py", "--help"],
+        [sys.executable, str(script_path), "--help"],
         capture_output=True,
         text=True,
     )
@@ -602,3 +603,286 @@ def test_m12_tokenizer_config_eos_and_corrupt_json_and_pretokenize_guard(tmp_pat
     for bad_dg in (0, -1, -5):
         with pytest.raises(ValueError, match="digit_group must be positive"):
             _pretokenize_option_a("abc 12345", digit_group=bad_dg)
+
+
+def test_bounded_chunked_ast_fim_packing_across_gzip_partitions_and_domains(tmp_path):
+    """Verify bounded multi-chunk AST-FIM packing across partitioned .jsonl.gz inputs,
+    chunk-invariant determinism, 1:1 .bin/.bounds/.domains alignment, and scratch cleanup (#544)."""
+    import gzip
+    from src.data.corpus_registry import DOMAIN_IDS
+    from src.data.shard import open_shard, open_shard_domains
+
+    # Create a partitioned cleaned directory (cleaned/00000.jsonl.gz, cleaned/00001.jsonl.gz)
+    cleaned_root = tmp_path / "cleaned_corpus"
+    cleaned_dir = cleaned_root / "cleaned"
+    cleaned_dir.mkdir(parents=True)
+    (cleaned_root / "manifest.json").write_text(
+        json.dumps({
+            "decontamination": {"applied": True, "overlap_count": 0, "zero_overlap_verified": True},
+            "official_docs": {"skipped": True},
+        }),
+        encoding="utf-8",
+    )
+
+    part0_docs = [
+        {"text": f"export function alpha_{i}(n: number): number {{\n  return n + {i};\n}}\n" * 4, "metadata": {"domain": "code", "lang": "typescript", "is_code": True}}
+        for i in range(4)
+    ]
+    part1_docs = [
+        {"text": f"Distributed consensus ensures deterministic state replication across nodes ({i}).\n" * 4, "metadata": {"domain": "web_prose", "lang": "en", "is_code": False}}
+        for i in range(4)
+    ]
+    with gzip.open(cleaned_dir / "00000.jsonl.gz", "wt", encoding="utf-8") as gz0:
+        for d in part0_docs:
+            gz0.write(json.dumps(d) + "\n")
+    with gzip.open(cleaned_dir / "00001.jsonl.gz", "wt", encoding="utf-8") as gz1:
+        for d in part1_docs:
+            gz1.write(json.dumps(d) + "\n")
+
+    scratch_dir = tmp_path / "scratch_probe"
+    out1 = tmp_path / "chunked_out_1"
+    out2 = tmp_path / "chunked_out_2"
+
+    m1 = run_tokenization_packing(
+        cleaned_uri=cleaned_root,
+        shards_out_uri=out1,
+        tokenize_bin=tmp_path / "missing-bin",
+        seq_len=32,
+        shard_size_mb=1,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        pack_chunk_docs=2,
+        local_scratch_dir=scratch_dir,
+        r2_upload=False,
+        allow_fallback=True,
+    )
+    m2 = run_tokenization_packing(
+        cleaned_uri=cleaned_root,
+        shards_out_uri=out2,
+        tokenize_bin=tmp_path / "missing-bin",
+        seq_len=32,
+        shard_size_mb=1,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        pack_chunk_docs=2,
+        r2_upload=False,
+        allow_fallback=True,
+    )
+
+    # 1. Sequential global shard numbering across 4 chunks (8 docs / 2 per chunk)
+    assert len(m1["shards"]) == 4
+    assert [s["name"] for s in m1["shards"]] == [f"part-{i:05d}" for i in range(4)]
+
+    # 2. Deterministic across runs: identical SHA-256 digests & fim_metadata
+    assert [s["sha256"] for s in m1["shards"]] == [s["sha256"] for s in m2["shards"]]
+    assert [s["bounds_sha256"] for s in m1["shards"]] == [s["bounds_sha256"] for s in m2["shards"]]
+    assert [s["domains_sha256"] for s in m1["shards"]] == [s["domains_sha256"] for s in m2["shards"]]
+    assert m1["fim_metadata"] == m2["fim_metadata"]
+    assert m1["fim_metadata"]["code_docs"] == 4
+    assert m1["fim_metadata"]["skipped_non_code_docs"] == 4
+    assert m1["fim_metadata"]["fim_applied_docs"] == 4
+    assert m1["decontamination"]["zero_overlap_verified"] is True
+    assert m1["official_docs"]["skipped"] is True
+
+    # 3. Exact 1:1 .bin/.bounds/.domains alignment across chunk boundaries
+    # First 2 chunks are code, last 2 chunks are web_prose
+    for idx, entry in enumerate(m1["shards"]):
+        assert entry["bytes"] == entry["size_bytes"]
+        toks, bnds = open_shard(out1, entry["name"])
+        doms = open_shard_domains(out1, entry["name"])
+        assert doms is not None
+        assert len(toks) == len(bnds) == len(doms) == entry["n_tokens"]
+        expected_dom = DOMAIN_IDS["code"] if idx < 2 else DOMAIN_IDS["web_prose"]
+        assert set(int(x) for x in doms) == {expected_dom}
+
+    # 4. Immediate scratch directory cleanup (zero leftover gorgon_chunk_* dirs)
+    assert list(scratch_dir.iterdir()) == []
+
+
+def test_atomic_manifest_last_r2_upload_sha256_and_stream_loader_verification(tmp_path, monkeypatch):
+    """Verify (a) every .bin/.bounds/.domains uploads strictly before manifest.json,
+    (b) R2ShardStreamLoader(verify_checksums=True) streams published shards without error,
+    and (c) mid-upload shard failure leaves manifest.json unpublished (#544)."""
+    pytest.importorskip("fsspec")
+    from src.data.r2_shard_stream import R2ShardStreamLoader
+    from src.data.r2_sync import _fs_for
+
+    docs = [
+        {"text": f"export function calc_{i}(x: number): number {{\n  return x * {i + 1};\n}}\n" * 5, "domain": "code", "language": "typescript", "is_code": True}
+        for i in range(6)
+    ]
+
+    # 1. Track put_file call order on memory:// URI
+    r2_uri = f"memory://gorgon-test-atomic-{tmp_path.name}/shards"
+    fs, root = _fs_for(r2_uri)
+    orig_put_file = fs.put_file
+    put_order: list[str] = []
+
+    def _recording_put_file(lpath, rpath, *args, **kwargs):
+        put_order.append(str(rpath))
+        return orig_put_file(lpath, rpath, *args, **kwargs)
+
+    monkeypatch.setattr(fs, "put_file", _recording_put_file)
+
+    scratch_dir = tmp_path / "r2_scratch"
+    manifest = run_tokenization_packing(
+        docs=docs,
+        shards_out_uri=r2_uri,
+        tokenize_bin=tmp_path / "missing-bin",
+        seq_len=32,
+        shard_size_mb=1,
+        fim_mode="ast",
+        fim_rate=1.0,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        pack_chunk_docs=2,
+        local_scratch_dir=scratch_dir,
+        r2_upload=True,
+        allow_fallback=True,
+        extra_manifest_metadata={
+            "decontamination": {"applied": True, "overlap_count": 0, "zero_overlap_verified": True},
+        },
+    )
+
+    # Every shard payload (.bin, .bounds, .domains) MUST be uploaded strictly before manifest.json
+    assert len(put_order) >= 4
+    assert put_order[-1].endswith("/manifest.json")
+    assert not any(p.endswith("/manifest.json") for p in put_order[:-1])
+    for shard_entry in manifest["shards"]:
+        name = shard_entry["name"]
+        assert any(p.endswith(f"/{name}.bin") for p in put_order[:-1])
+        assert any(p.endswith(f"/{name}.bounds") for p in put_order[:-1])
+        assert any(p.endswith(f"/{name}.domains") for p in put_order[:-1])
+        assert shard_entry["bytes"] == shard_entry["size_bytes"]
+        assert len(shard_entry["sha256"]) == 64
+        assert len(shard_entry["bounds_sha256"]) == 64
+        assert len(shard_entry["domains_sha256"]) == 64
+
+    # Local scratch fully reclaimed
+    assert list(scratch_dir.iterdir()) == []
+
+    # 2. R2ShardStreamLoader with verify_checksums=True opens & streams without error
+    loader = R2ShardStreamLoader(
+        r2_uri,
+        seq_len=16,
+        batch_size=2,
+        verify_checksums=True,
+        shuffle=False,
+        prefetch=False,
+    )
+    assert loader.manifest["has_domains"] is True
+    assert loader.manifest["fim_metadata"]["fim_applied_docs"] == 6
+    assert loader.manifest["decontamination"]["zero_overlap_verified"] is True
+    batches = list(loader.epoch())
+    assert len(batches) > 0
+    for inp, tgt in batches:
+        assert inp.shape == (2, 16)
+        assert tgt.shape == (2, 16)
+    loader.close()
+
+    # 3. Mid-upload failure aborts without writing manifest.json
+    fail_uri = f"memory://gorgon-test-atomic-fail-{tmp_path.name}/shards"
+    fail_fs, fail_root = _fs_for(fail_uri)
+    call_count = {"n": 0}
+
+    def _failing_put_file(lpath, rpath, *args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise OSError("Simulated R2 network failure on second shard payload")
+        return orig_put_file(lpath, rpath, *args, **kwargs)
+
+    monkeypatch.setattr(fail_fs, "put_file", _failing_put_file)
+
+    with pytest.raises(OSError, match="Simulated R2 network failure"):
+        run_tokenization_packing(
+            docs=docs,
+            shards_out_uri=fail_uri,
+            tokenize_bin=tmp_path / "missing-bin",
+            seq_len=32,
+            shard_size_mb=1,
+            pack_chunk_docs=2,
+            r2_upload=True,
+            allow_fallback=True,
+        )
+    assert not fail_fs.exists(f"{fail_root.rstrip('/')}/manifest.json")
+
+
+def test_build_corpus_cli_stage_composition_and_new_flags(tmp_path, monkeypatch):
+    """Verify build_corpus.py --help exposes #544 flags and composes --stage with --extract-raw/--pretokenize/--tokenize-pack."""
+    import scripts.build_corpus as bc
+    import src.data.datatrove_pipeline as dt
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "build_corpus.py"
+    res = subprocess.run(
+        [sys.executable, str(script_path), "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    for flag in (
+        "--official-docs-dir",
+        "--skip-official-docs",
+        "--output-format",
+        "--pack-chunk-docs",
+        "--pack-chunk-bytes",
+    ):
+        assert flag in res.stdout
+
+    calls: list[tuple[str, dict]] = []
+
+    monkeypatch.setattr(
+        dt,
+        "run_raw_extraction",
+        lambda **kw: (calls.append(("extract", kw)), {"document_count": 1})[1],
+    )
+    monkeypatch.setattr(
+        dt,
+        "run_pretokenization",
+        lambda **kw: (calls.append(("pretok", kw)), {"document_count": 1})[1],
+    )
+    monkeypatch.setattr(
+        dt,
+        "run_tokenization_packing",
+        lambda **kw: (calls.append(("pack", kw)), {"n_tokens": 64, "shards": []})[1],
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_corpus.py",
+            "--stage",
+            "base",
+            "--extract-raw",
+            "--pretokenize",
+            "--tokenize-pack",
+            "--skip-official-docs",
+            "--output-format",
+            "parquet",
+            "--pack-chunk-docs",
+            "1234",
+            "--pack-chunk-bytes",
+            "65536",
+            "--fim-mode",
+            "ast",
+            "--out",
+            "s3://gorgon-training/stage-a",
+        ],
+    )
+    bc.main()
+
+    assert [name for name, _ in calls] == ["extract", "pretok", "pack"]
+    assert calls[0][1]["stage"] == "base"
+    assert calls[0][1]["skip_official_docs"] is True
+    assert calls[0][1]["output_format"] == "parquet"
+    assert calls[0][1]["out_uri"] == "s3://gorgon-training/stage-a/raw"
+    assert calls[1][1]["stage"] == "base"
+    assert calls[1][1]["input_uri"] == "s3://gorgon-training/stage-a/raw"
+    assert calls[1][1]["output_format"] == "parquet"
+    assert calls[2][1]["pack_chunk_docs"] == 1234
+    assert calls[2][1]["pack_chunk_bytes"] == 65536
+    assert calls[2][1]["fim_mode"] == "ast"

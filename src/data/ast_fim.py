@@ -504,14 +504,20 @@ def apply_ast_fim_to_docs(
     domain_key: str = "domain",
     code_domains: Optional[Sequence[str]] = None,
     parser: Optional[Any] = None,
+    doc_index_offset: int = 0,
 ) -> Tuple[List[Dict[str, Any] | str], Dict[str, Any]]:
     """Apply deterministic AST-FIM across an iterable of documents.
 
     Non-code dict documents (e.g. ``domain="prose"``) are passed through unchanged.
-    Input dicts are never mutated in place.
+    Input dicts are never mutated in place. ``doc_index_offset`` offsets the
+    per-document deterministic index so chunked streaming passes derive the exact
+    same PRNG state as an unchunked pass.
 
     Returns ``(transformed_docs, stats_dict)``.
     """
+    if doc_index_offset < 0:
+        raise ValueError(f"doc_index_offset must be >= 0, got {doc_index_offset}")
+
     code_domain_set = (
         frozenset(d.strip().lower() for d in code_domains)
         if code_domains is not None
@@ -526,7 +532,7 @@ def apply_ast_fim_to_docs(
     fallback_cut_docs = 0
     skipped_non_code_docs = 0
 
-    for doc_index, doc in enumerate(docs):
+    for doc_index, doc in enumerate(docs, start=doc_index_offset):
         total_docs += 1
         if isinstance(doc, str):
             code_docs += 1
