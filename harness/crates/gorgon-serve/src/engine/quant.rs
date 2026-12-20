@@ -19,16 +19,22 @@ pub fn view_to_f32_tensor(name: &str, view: &TensorView<'_>, device: &Device) ->
     let data = view.data();
     let vals: Vec<f32> = match view.dtype() {
         StDtype::F32 => data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect(),
         StDtype::F16 => data
-            .chunks_exact(2)
-            .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_le_bytes(c).to_f32())
             .collect(),
         StDtype::BF16 => data
-            .chunks_exact(2)
-            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c).to_f32())
             .collect(),
         other => {
             return Err(ServeError::InvalidWeight {
@@ -50,8 +56,10 @@ pub fn view_to_u32_vec(name: &str, view: &TensorView<'_>) -> Result<(Vec<u32>, V
     }
     let vals: Vec<u32> = view
         .data()
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
         .collect();
     Ok((vals, view.shape().to_vec()))
 }
@@ -73,16 +81,22 @@ pub fn view_to_f32_vec(name: &str, view: &TensorView<'_>) -> Result<(Vec<f32>, V
     let data = view.data();
     let vals: Vec<f32> = match view.dtype() {
         StDtype::F32 => data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect(),
         StDtype::F16 => data
-            .chunks_exact(2)
-            .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_le_bytes(c).to_f32())
             .collect(),
         StDtype::BF16 => data
-            .chunks_exact(2)
-            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c).to_f32())
             .collect(),
         other => {
             return Err(ServeError::InvalidWeight {
