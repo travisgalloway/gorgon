@@ -12,8 +12,8 @@
 # Launch with environment-injected secrets (never commit credentials):
 #   set -a; . ./.env; set +a
 #   sky jobs launch -n gorgon-mvp-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
-#     --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY \
-#     --env AWS_ENDPOINT_URL_S3 --env HF_TOKEN
+#     --env R2_ACCESS_KEY_ID --env R2_SECRET_ACCESS_KEY \
+#     --env R2_ENDPOINT_URL_S3 --env HF_TOKEN
 
 name: gorgon-spot-pretrain
 
@@ -44,12 +44,12 @@ envs:
   GORGON_TRACKER: trackio
   GORGON_TRACKIO_PROJECT: gorgon-mvp
   GORGON_OUT_DIR: /tmp/gorgon-spot-run
-  AWS_DEFAULT_REGION: auto
+  R2_DEFAULT_REGION: auto
   TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
   # Secret placeholders — inject via `--env` / secret manager at launch time.
-  AWS_ACCESS_KEY_ID: ""
-  AWS_SECRET_ACCESS_KEY: ""
-  AWS_ENDPOINT_URL_S3: ""
+  R2_ACCESS_KEY_ID: ""
+  R2_SECRET_ACCESS_KEY: ""
+  R2_ENDPOINT_URL_S3: ""
   HF_TOKEN: ""
 
 setup: |
@@ -61,9 +61,9 @@ setup: |
 
 run: |
   set -euo pipefail
-  : "${AWS_ACCESS_KEY_ID:?Inject AWS_ACCESS_KEY_ID via --env at launch time}"
-  : "${AWS_SECRET_ACCESS_KEY:?Inject AWS_SECRET_ACCESS_KEY via --env at launch time}"
-  : "${AWS_ENDPOINT_URL_S3:?Inject AWS_ENDPOINT_URL_S3 via --env at launch time}"
+  : "${R2_ACCESS_KEY_ID:?Inject R2_ACCESS_KEY_ID via --env at launch time}"
+  : "${R2_SECRET_ACCESS_KEY:?Inject R2_SECRET_ACCESS_KEY via --env at launch time}"
+  : "${R2_ENDPOINT_URL_S3:?Inject R2_ENDPOINT_URL_S3 via --env at launch time}"
 
   NPROC="${SKYPILOT_NUM_GPUS_PER_NODE:-4}"
   mkdir -p "${GORGON_OUT_DIR}"

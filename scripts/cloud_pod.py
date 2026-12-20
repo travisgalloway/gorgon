@@ -1146,11 +1146,17 @@ def main() -> None:
             pub_key = get_ssh_key()
             pod_env = {
                 "PUBLIC_KEY": pub_key,
-                "AWS_ENDPOINT_URL_S3": env.get("AWS_ENDPOINT_URL_S3", ""),
+                "R2_ACCESS_KEY_ID": env.get("R2_ACCESS_KEY_ID", ""),
+                "R2_SECRET_ACCESS_KEY": env.get("R2_SECRET_ACCESS_KEY", ""),
+                "R2_ENDPOINT_URL_S3": env.get("R2_ENDPOINT_URL_S3", ""),
+                "R2_DEFAULT_REGION": env.get("R2_DEFAULT_REGION", "auto"),
+                "R2_BUCKET": env.get("R2_BUCKET", "gorgon-training"),
+                "R2_TOKEN": env.get("R2_TOKEN", ""),
                 "AWS_ACCESS_KEY_ID": env.get("AWS_ACCESS_KEY_ID", ""),
                 "AWS_SECRET_ACCESS_KEY": env.get("AWS_SECRET_ACCESS_KEY", ""),
-                "AWS_DEFAULT_REGION": "auto",
-                "R2_BUCKET": env.get("R2_BUCKET", "gorgon-training"),
+                "AWS_DEFAULT_REGION": env.get("AWS_DEFAULT_REGION", "us-east-1"),
+                "AWS_ENDPOINT_URL_S3": env.get("AWS_ENDPOINT_URL_S3", "https://s3.amazonaws.com"),
+                "HF_TOKEN": env.get("HF_TOKEN", ""),
             }
             if gpu_count > 1:
                 pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")

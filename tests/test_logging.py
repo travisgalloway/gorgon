@@ -413,7 +413,7 @@ def test_skypilot_spot_pretrain_yaml_schema_and_secret_hygiene() -> None:
     assert str(envs.get("GORGON_R2_CKPT_URI", "")).startswith("s3://")
 
     # Secret placeholders must stay empty (never hardcoded)
-    for secret_key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL_S3", "HF_TOKEN"):
+    for secret_key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT_URL_S3", "HF_TOKEN"):
         assert secret_key in envs, f"SkyPilot recipe must declare secret placeholder {secret_key}"
         assert envs[secret_key] in ("", None), f"Secret {secret_key} must not be hardcoded in YAML"
 

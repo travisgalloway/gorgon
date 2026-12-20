@@ -588,8 +588,8 @@ def test_iter_source_records_data_files_multiconfig_and_row_extraction(monkeypat
     assert edu_recs[3].lang == "rust"
 
 
-def test_build_stage_blend_records_skips_unavailable_live_source_and_fails_if_all_fail(monkeypatch, caplog):
-    """Verify live HF blend skips single gated/broken source but raises if all live sources fail."""
+def test_build_stage_blend_records_strict_default_and_explicit_skip(monkeypatch, caplog):
+    """Verify strict=True (default) fails immediately on any broken source; strict=False skips."""
     import logging
     import sys
     import types
@@ -607,20 +607,168 @@ def test_build_stage_blend_records_skips_unavailable_live_source_and_fails_if_al
         return [{"text": f"valid document from {dataset}", "detected_licenses": ["MIT"]}]
 
     monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_partial_load_dataset))
+
+    # Default strict=True MUST NOT silently skip failing sources.
+    with pytest.raises(RuntimeError, match=r"Live HF source .* failed in stage 'base'"):
+        list(dt.build_stage_blend_records("base", skip_official_docs=True, limit=100, seed=42))
+
+    # Explicit strict=False allows skipping individual unavailable live sources.
     with caplog.at_level(logging.WARNING):
-        recs = list(dt.build_stage_blend_records("base", skip_official_docs=True, limit=10, seed=42))
+        recs = list(
+            dt.build_stage_blend_records(
+                "base", skip_official_docs=True, limit=10, seed=42, strict=False
+            )
+        )
     assert len(recs) == 10
     assert all(r.source != "folio" for r in recs)
 
-    # If ALL live HF sources fail, raise RuntimeError immediately instead of returning empty.
+    # If ALL live HF sources fail even with strict=False, raise RuntimeError immediately.
     def _always_fail(dataset, config=None, *, split="train", streaming=True, data_files=None):
         raise RuntimeError(f"404 unavailable: {dataset}")
 
     monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_always_fail))
     with pytest.raises(RuntimeError, match="All .* live HF sources failed"):
-        list(dt.build_stage_blend_records("base", skip_official_docs=True, limit=5, seed=42))
+        list(
+            dt.build_stage_blend_records(
+                "base", skip_official_docs=True, limit=5, seed=42, strict=False
+            )
+        )
 
     # Misconfigured official-docs still fails fast with ValueError.
     with pytest.raises(ValueError, match="--official-docs-dir"):
         list(dt.build_stage_blend_records("base"))
+
+
+def test_iter_source_records_retries_transient_open_and_resumes_mid_stream_expiry(monkeypatch):
+    """Verify exponential backoff retry on transient open errors and .skip() resume on mid-stream 403."""
+    import sys
+    import types
+    import pytest
+    from src.data.corpus_registry import SourceSpec
+    from src.data import datatrove_pipeline as dt
+
+    spec = SourceSpec("stack-v3-train", "HuggingFaceCode/stack-v3-train", "odc-by", "code", "filtered_repo_code", 1.0, is_code=True)
+    all_rows = [
+        {"text": f"const x{i} = {i};\n", "lang": "typescript", "detected_licenses": ["MIT"]}
+        for i in range(6)
+    ]
+
+    class _FakeIterableDataset:
+        def __init__(self, rows, *, fail_at=None, error=None):
+            self._rows = list(rows)
+            self._fail_at = fail_at
+            self._error = error
+            self.skip_calls = []
+
+        def skip(self, n):
+            self.skip_calls.append(n)
+            return _FakeIterableDataset(self._rows[n:], fail_at=self._fail_at, error=self._error)
+
+        def __iter__(self):
+            for idx, r in enumerate(self._rows):
+                if self._fail_at is not None and idx == self._fail_at:
+                    raise self._error
+                yield r
+
+    open_attempts = 0
+    skip_history = []
+    sleeps = []
+    monkeypatch.setattr(dt.time, "sleep", lambda s: sleeps.append(s))
+
+    def _flaky_load_dataset(dataset, config=None, *, split="train", streaming=True, data_files=None):
+        nonlocal open_attempts
+        open_attempts += 1
+        if open_attempts == 1:
+            raise RuntimeError("429 Too Many Requests")
+        if open_attempts == 2:
+            raise ConnectionError("connection reset by peer")
+        if open_attempts == 3:
+            # Yield 2 rows, then simulate 1-hour HF CloudFront presigned URL 403 expiry
+            ds = _FakeIterableDataset(all_rows, fail_at=2, error=RuntimeError("403 Forbidden: AccessDenied"))
+        elif open_attempts == 4:
+            # Resume after 2 rows, yield 2 more, then simulate transient 503
+            ds = _FakeIterableDataset(all_rows, fail_at=2, error=RuntimeError("503 Service Unavailable"))
+        else:
+            ds = _FakeIterableDataset(all_rows)
+        orig_skip = ds.skip
+
+        def _tracked_skip(n):
+            skip_history.append(n)
+            return orig_skip(n)
+
+        ds.skip = _tracked_skip
+        return ds
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_flaky_load_dataset))
+    recs = list(dt.iter_source_records(spec, max_stream_refreshes=5, retry_base_delay=0.1, retry_max_delay=2.0))
+    assert [r.text for r in recs] == [r["text"] for r in all_rows]
+    assert open_attempts == 5
+    assert skip_history == [2, 4]
+    assert len(sleeps) == 4
+    assert all(s > 0 for s in sleeps)
+
+    # Initial 403/401 before any rows yielded must fail immediately without retrying.
+    fail_calls = 0
+
+    def _initial_403(*args, **kwargs):
+        nonlocal fail_calls
+        fail_calls += 1
+        raise PermissionError("403 Forbidden: gated repository")
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_initial_403))
+    with pytest.raises(PermissionError, match="403 Forbidden"):
+        list(dt.iter_source_records(spec, max_stream_refreshes=5, retry_base_delay=0.0))
+    assert fail_calls == 1
+
+
+def test_iter_source_records_gzip_hf_chain_fallback(monkeypatch):
+    """Verify FileNotFoundError(gzip://...::hf://...) falls back to HfFileSystem + gzip streaming."""
+    import gzip
+    import io
+    import json
+    import sys
+    import types
+    from src.data.corpus_registry import SourceSpec
+    from src.data import datatrove_pipeline as dt
+
+    spec = SourceSpec(
+        "common-pile-comma",
+        "common-pile/comma_v0.1_training_dataset",
+        "odc-by",
+        "web_prose",
+        "recent_web_prose",
+        0.02,
+    )
+
+    def _broken_gzip_load(*args, **kwargs):
+        raise FileNotFoundError(
+            "gzip://chunk.00.jsonl.gz::hf://datasets/common-pile/comma_v0.1_training_dataset@main/a.jsonl.gz"
+        )
+
+    payload = (
+        json.dumps({"text": "First comma document"}) + "\n"
+        + json.dumps({"text": "Second comma document"}) + "\n"
+    ).encode("utf-8")
+    gz_bytes = gzip.compress(payload)
+
+    class _FakeHfApi:
+        def list_repo_files(self, dataset, repo_type="dataset"):
+            assert dataset == "common-pile/comma_v0.1_training_dataset"
+            return ["README.md", "arxiv/chunk.00.jsonl.gz"]
+
+    class _FakeHfFs:
+        def open(self, path, mode="rb"):
+            assert path == "datasets/common-pile/comma_v0.1_training_dataset/arxiv/chunk.00.jsonl.gz"
+            return io.BytesIO(gz_bytes)
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_broken_gzip_load))
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(HfApi=_FakeHfApi, HfFileSystem=_FakeHfFs),
+    )
+
+    recs = list(dt.iter_source_records(spec, retry_base_delay=0.0))
+    assert [r.text for r in recs] == ["First comma document", "Second comma document"]
+    assert all(r.source == "common-pile-comma" for r in recs)
 

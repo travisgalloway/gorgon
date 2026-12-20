@@ -35,15 +35,27 @@ def resolve_swh_s3():
     """Return a boto3 S3 client for the Software Heritage bucket, or ``None`` if ``boto3``
     isn't installed or no AWS credentials are configured (graceful-skip idiom, mirrors
     ``src.lsp.tsc.resolve_tsc``: callers check for ``None`` and skip Stage 1 cleanly rather
-    than crashing on a missing optional dependency / missing creds)."""
+    than crashing on a missing optional dependency / missing creds).
+
+    Explicitly passes ``AWS_*`` credentials, region, and endpoint so Software Heritage S3
+    always targets AWS S3 even when Cloudflare ``R2_*`` variables are configured.
+    """
     try:
         import boto3
     except ImportError:
         return None
-    if not (os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY")):
+    access_key = os.environ.get("AWS_ACCESS_KEY_ID")
+    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
+    if not (access_key and secret_key):
         return None
     try:
-        return boto3.client("s3")
+        return boto3.client(
+            "s3",
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name=os.environ.get("AWS_DEFAULT_REGION") or "us-east-1",
+            endpoint_url=os.environ.get("AWS_ENDPOINT_URL_S3") or "https://s3.amazonaws.com",
+        )
     except Exception:
         return None
 

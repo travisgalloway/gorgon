@@ -8,10 +8,10 @@ storage" step (docs/infrastructure.md): nothing in the hot data path changes; th
 shards are simply mirrored under the same `src/data/storage.py` prefix on R2.
 
 Addressing is storage-URI agnostic (the `corpus.py` writers already are): `file://` / bare paths
-resolve to the local FS, `s3://bucket/prefix` resolves to R2 via `s3fs`. R2 is not AWS-default, so
-its **endpoint** is injected from the environment (`AWS_ENDPOINT_URL_S3`); the key/secret are read
-by `botocore`/`s3fs` from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (never committed — see
-`.env.example`).
+resolve to the local FS, `s3://bucket/prefix` resolves to R2 via `s3fs`. Cloudflare R2 credentials
+and endpoint are read from `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ENDPOINT_URL_S3` /
+`R2_DEFAULT_REGION` (falling back to legacy `AWS_*` vars only when `R2_*` vars are unset, keeping
+`AWS_*` isolated for Software Heritage S3 — see `.env.example`).
 
 ABOVE THE SEAM — no `mlx`/`torch`. `fsspec`/`s3fs` are imported LAZILY inside the functions, so
 importing this module stays cheap and the seam guard (tests/test_import_guard.py) needs nothing
@@ -39,9 +39,9 @@ from typing import Any, Callable, List, Optional
 #: Default Cloudflare R2 prefix for MVP pretraining checkpoints (#431).
 DEFAULT_R2_CKPT_URI = "s3://gorgon-training/ckpt/mvp/"
 
-#: Environment variables that hold the R2 S3 endpoint, in precedence order. (`s3fs` reads the
-#: key/secret itself from the standard `AWS_*` vars; only the non-AWS endpoint must be injected.)
-_ENDPOINT_ENV = ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "R2_ENDPOINT")
+#: Environment variables that hold the R2 S3 endpoint, in precedence order.
+#: `R2_*` variables take priority so `AWS_*` remains isolated for AWS S3 (Software Heritage).
+_ENDPOINT_ENV = ("R2_ENDPOINT_URL_S3", "R2_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL")
 
 #: Basenames treated as commit/pointer markers and uploaded only after all payload files succeed.
 #: Ordered by publication precedence so `LATEST` is always written very last (#440).
@@ -63,19 +63,68 @@ def r2_endpoint() -> str | None:
     return None
 
 
+def r2_storage_options(endpoint_url: str | None = None) -> dict[str, Any]:
+    """Build fsspec/s3fs storage options for Cloudflare R2.
+
+    Uses `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` when set, falling back to
+    `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` only when both `R2_*` credential vars
+    are unset. Uses `R2_DEFAULT_REGION` (defaulting to `"auto"` when an R2 endpoint is
+    configured) and omits empty/None entries cleanly.
+    """
+    endpoint = endpoint_url if endpoint_url is not None else r2_endpoint()
+    r2_key = os.environ.get("R2_ACCESS_KEY_ID")
+    r2_secret = os.environ.get("R2_SECRET_ACCESS_KEY")
+    if r2_key or r2_secret:
+        key = r2_key or ""
+        secret = r2_secret or ""
+    else:
+        key = os.environ.get("AWS_ACCESS_KEY_ID") or ""
+        secret = os.environ.get("AWS_SECRET_ACCESS_KEY") or ""
+
+    opts: dict[str, Any] = {}
+    if key:
+        opts["key"] = key
+    if secret:
+        opts["secret"] = secret
+
+    region = os.environ.get("R2_DEFAULT_REGION") or ("auto" if endpoint else "")
+    client_kwargs: dict[str, Any] = {}
+    if endpoint:
+        client_kwargs["endpoint_url"] = endpoint
+    if region:
+        client_kwargs["region_name"] = region
+    if client_kwargs:
+        opts["client_kwargs"] = client_kwargs
+    return opts
+
+
+def r2_boto3_client(endpoint_url: str | None = None):
+    """Return a boto3 S3 client configured for Cloudflare R2 (`R2_*` env vars)."""
+    import boto3
+
+    opts = r2_storage_options(endpoint_url=endpoint_url)
+    client_kwargs = dict(opts.get("client_kwargs") or {})
+    kwargs: dict[str, Any] = {
+        "region_name": client_kwargs.get("region_name") or "auto",
+    }
+    if opts.get("key"):
+        kwargs["aws_access_key_id"] = opts["key"]
+    if opts.get("secret"):
+        kwargs["aws_secret_access_key"] = opts["secret"]
+    if client_kwargs.get("endpoint_url"):
+        kwargs["endpoint_url"] = client_kwargs["endpoint_url"]
+    return boto3.client("s3", **kwargs)
+
+
 def _fs_for(uri):
-    """Resolve an fsspec URI to (filesystem, path). For `s3://` inject the R2 endpoint from the
-    env; everything else (bare paths, `file://`, `memory://`) resolves with no extra options."""
+    """Resolve an fsspec URI to (filesystem, path). For `s3://` inject R2 credentials and
+    endpoint via `r2_storage_options()`; everything else (bare paths, `file://`, `memory://`)
+    resolves with no extra options."""
     import fsspec
 
-    opts: dict = {}
+    opts: dict[str, Any] = {}
     if str(uri).startswith("s3://"):
-        endpoint = r2_endpoint()
-        if endpoint:
-            opts["client_kwargs"] = {
-                "endpoint_url": endpoint,
-                "region_name": os.environ.get("AWS_DEFAULT_REGION", "auto"),
-            }
+        opts = r2_storage_options()
     return fsspec.core.url_to_fs(str(uri), **opts)
 
 

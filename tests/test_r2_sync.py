@@ -59,18 +59,86 @@ def test_upload_dir_rejects_missing_source(tmp_path):
 
 
 def test_r2_endpoint_reads_env(monkeypatch):
+    monkeypatch.delenv("R2_ENDPOINT_URL_S3", raising=False)
+    monkeypatch.delenv("R2_ENDPOINT", raising=False)
     monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
-    monkeypatch.delenv("R2_ENDPOINT", raising=False)
     assert r2_endpoint() is None
-    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://acc.r2.cloudflarestorage.com")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://s3.amazonaws.com")
+    assert r2_endpoint() == "https://s3.amazonaws.com"
+    monkeypatch.setenv("R2_ENDPOINT", "https://r2-alt.r2.cloudflarestorage.com")
+    assert r2_endpoint() == "https://r2-alt.r2.cloudflarestorage.com"
+    monkeypatch.setenv("R2_ENDPOINT_URL_S3", "https://acc.r2.cloudflarestorage.com")
     assert r2_endpoint() == "https://acc.r2.cloudflarestorage.com"
+
+
+def test_r2_storage_options_and_boto3_client_prefer_r2_over_aws(monkeypatch):
+    import sys
+    import types
+    import fsspec.core
+    from src.data.r2_sync import _fs_for, r2_boto3_client, r2_storage_options
+
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2-key")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "r2-secret")
+    monkeypatch.setenv("R2_ENDPOINT_URL_S3", "https://r2.r2.cloudflarestorage.com")
+    monkeypatch.setenv("R2_DEFAULT_REGION", "auto")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "aws-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://s3.amazonaws.com")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+    opts = r2_storage_options()
+    assert opts == {
+        "key": "r2-key",
+        "secret": "r2-secret",
+        "client_kwargs": {
+            "endpoint_url": "https://r2.r2.cloudflarestorage.com",
+            "region_name": "auto",
+        },
+    }
+
+    captured_kwargs = {}
+    orig_url_to_fs = fsspec.core.url_to_fs
+
+    def mock_url_to_fs(url, **kwargs):
+        captured_kwargs.update(kwargs)
+        return orig_url_to_fs("memory://dummy")
+
+    monkeypatch.setattr(fsspec.core, "url_to_fs", mock_url_to_fs)
+    _fs_for("s3://gorgon-training/data")
+    assert captured_kwargs == opts
+
+    boto_calls = []
+
+    def fake_boto_client(service, **kwargs):
+        boto_calls.append((service, kwargs))
+        return ("fake-r2-client", kwargs)
+
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=fake_boto_client))
+    client = r2_boto3_client()
+    assert client[0] == "fake-r2-client"
+    assert boto_calls == [
+        (
+            "s3",
+            {
+                "aws_access_key_id": "r2-key",
+                "aws_secret_access_key": "r2-secret",
+                "endpoint_url": "https://r2.r2.cloudflarestorage.com",
+                "region_name": "auto",
+            },
+        )
+    ]
 
 
 def test_r2_region_defaults_to_auto(monkeypatch):
     import fsspec.core
+    monkeypatch.delenv("R2_ENDPOINT_URL_S3", raising=False)
+    monkeypatch.delenv("R2_ENDPOINT", raising=False)
+    monkeypatch.delenv("R2_DEFAULT_REGION", raising=False)
+    monkeypatch.delenv("R2_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("R2_SECRET_ACCESS_KEY", raising=False)
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://acc.r2.cloudflarestorage.com")
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
 
     captured_kwargs = {}
     orig_url_to_fs = fsspec.core.url_to_fs
