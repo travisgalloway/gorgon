@@ -116,8 +116,36 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--init-loss-scale", type=float, default=2.0 ** 13)
     ap.add_argument("--resume", type=Path, default=None,
                     help="resume bundle dir; if omitted, auto-detects <out>/resume")
+    ap.add_argument(
+        "--multi-turn",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="record multi_turn provenance in stage_meta (default: auto-detect from SFT dataset)",
+    )
     ap.add_argument("--seed", type=int, default=0)
     return ap.parse_args()
+
+
+def _detect_multi_turn(records, manifests=None) -> bool:
+    """Return True if any SFT manifest or record exhibits multi-turn assistant spans."""
+    if manifests:
+        for man in manifests.values():
+            if isinstance(man, dict) and man.get("multi_turn") is True:
+                return True
+    for rec in records:
+        if rec.get("multi_turn") is True:
+            return True
+        mask = rec.get("loss_mask") or ()
+        spans = 0
+        in_span = False
+        for v in mask:
+            active = float(v) > 0.0
+            if active and not in_span:
+                spans += 1
+                if spans >= 2:
+                    return True
+            in_span = active
+    return False
 
 
 def main() -> None:
@@ -133,7 +161,8 @@ def main() -> None:
     from src.train.moe_balance import attach_balancer, balancer_for_config
     from src.train.loop import TrainConfig, train
     from src.train.logging import JsonlLogger
-    from src.train.checkpoint import CheckpointStore, check_weight_keys, load_weights_dict
+    from src.train.checkpoint import (CheckpointStore, check_weight_keys,
+                                      load_weights_dict, save_stage_provenance)
     from src.eval.val_loss import evaluate_masked
 
     cfg = load_config(str(args.config))                 # validates (vocab < 2**32, head_dim | d_inner, ...)
@@ -245,6 +274,21 @@ def main() -> None:
     if total_steps % tcfg.ckpt_every != 0:
         on_checkpoint(total_steps)
     model.save(weights_path)            # canonical portable weights for downstream
+    multi_turn = (
+        bool(args.multi_turn)
+        if args.multi_turn is not None
+        else _detect_multi_turn(train_loader.records, getattr(corpus, "manifests", None))
+    )
+    save_stage_provenance(
+        weights_path,
+        {
+            "stage": "sft",
+            "sft_completed": True,
+            "sft_steps": int(total_steps),
+            "multi_turn": multi_turn,
+            "source_checkpoint": str(args.init),
+        },
+    )
     final = evaluate_masked(model, val_loader, max_batches=max_b, to_numpy=np_to)
     logger.close()
     print(f"[done] step={total_steps}  val_loss={final['val_loss']:.4f}  "

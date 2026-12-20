@@ -1,0 +1,21 @@
+# Tasks
+
+## 1. Post-SFT Checkpoint Provenance & Ordering Guard (`arXiv:2504.13837`)
+
+- [x] 1.1 Extend `src/train/checkpoint.py` (`_NON_CONFIG_SIDECAR_KEYS`, `save_weights(..., stage_meta=...)`, `save_stage_provenance()`, `load_stage_provenance()`) and wire `scripts/sft.py` to write `stage_meta` (`stage="sft"`, `sft_completed=True`, `sft_steps`, `multi_turn=True`, `source_checkpoint`) on canonical checkpoint save; verify existing checkpoint tests and new round-trip assertions pass via `.venv/bin/python -m pytest tests/test_stage4_post_sft_guard.py -k provenance`.
+- [x] 1.2 Implement portable `src/train/post_sft_guard.py` (`StageProvenanceError`, `verify_post_sft_checkpoint()`), register `src.train.post_sft_guard` in `tests/test_import_guard.py::PORTABLE_MODULES`, wire `--enforce-post-sft` into `scripts/rlvr.py` and `MVPRLVRPlan.enforce_post_sft` in `src/train/mvp_rlvr.py`, and verify zero-SFT rejection and seam guard via `.venv/bin/python -m pytest tests/test_stage4_post_sft_guard.py tests/test_import_guard.py`.
+
+## 2. Clean-License AZR Proposer–Solver Self-Play (`arXiv:2505.03335`)
+
+- [x] 2.1 Implement portable `src/train/azr.py` with `AZRConfig`, `AZRTask` (`deduction`, `abduction`, `induction` for Python and TypeScript), clean-license provenance validation (`validate_clean_provenance`), bounded `AZRTaskBuffer` seeded strictly from CC0 primitives and verified self-play outputs, and `compute_proposer_reward()` (peaking at intermediate $0 < p < 1$, `0.0` at $p \in \{0, 1\}$, negative penalty for invalid/non-deterministic tasks); verify via `.venv/bin/python -m pytest tests/test_stage4_azr.py -k "task or proposer_reward or provenance"`.
+- [x] 2.2 Implement `AZRVerifier` and `AZRSelfPlayOrchestrator` in `src/train/azr.py` wiring disjoint read-only test harness mounts through `src/runtime/sandbox.py`, lazy RLVR-only `src/lsp/` static verification gated via `execution_gated_reward`, `AsyncVerifierQueue` (`src/train/async_rlvr.py`) with staleness drops, and GSPO + R3 + DAPO (`src/train/grpo.py`) batch preparation; register `src.train.azr` in `tests/test_import_guard.py::PORTABLE_MODULES` and verify via `.venv/bin/python -m pytest tests/test_stage4_azr.py tests/test_import_guard.py`.
+
+## 3. On-Policy Self-Distillation (`SDPO` / `GKD`) & Telemetry
+
+- [x] 3.1 Implement portable `src/train/sdpo.py` (`SDPOConfig`, `sdpo_token_kl` supporting `reverse_kl`, `forward_kl`, and `jsd`, `compute_pass_at_k`, `token_entropy_from_logits`, `evaluate_coverage_and_entropy`, and post-SFT guard enforcement), register `src.train.sdpo` in `tests/test_import_guard.py::PORTABLE_MODULES`, and verify portable math, coverage, and entropy-collapse detection via `.venv/bin/python -m pytest tests/test_stage4_sdpo.py -k "portable or pass_at_k or entropy" tests/test_import_guard.py`.
+- [x] 3.2 Implement `make_sdpo_train_step` in `src/model/mlx_train_step.py` and `src/model/cuda_train_step.py` and expose it lazily via `src/model/backend.py::Backend.make_sdpo_train_step` (frozen Gorgon teacher snapshot, zero external teacher, `balancer` targeting student only); add backend parity & gradient-flow tests in `tests/test_stage4_sdpo.py` guarded with `@pytest.mark.skipif(not HAVE_MLX, ...)` / `@pytest.mark.skipif(not HAVE_TORCH, ...)` and verify via `.venv/bin/python -m pytest tests/test_stage4_sdpo.py tests/test_import_guard.py`.
+
+## 4. Stage 4 Driver, Integration Verification & Living Docs
+
+- [x] 4.1 Implement `scripts/azr_sdpo.py` driver orchestrating post-SFT verification, AZR proposer–solver self-play (`AsyncVerifierQueue` + sandbox + GSPO/R3/DAPO), and on-policy SDPO self-distillation with `pass@k` + entropy telemetry JSONL output; verify end-to-end hermetic dry-run / stub-model execution via `.venv/bin/python -m pytest tests/test_stage4_azr.py tests/test_stage4_sdpo.py tests/test_stage4_post_sft_guard.py`.
+- [x] 4.2 Update `docs/design/27-capacity-and-small-model-scaling.md` (§3.2), `docs/feature-matrix.md`, and `docs/test-plan.md` to record `#551` implementation status and test coverage, then run the full portable + backend verification gate: `.venv/bin/python -m pytest tests/test_import_guard.py tests/test_stage4_post_sft_guard.py tests/test_stage4_azr.py tests/test_stage4_sdpo.py tests/test_async_rlvr.py tests/test_grpo.py`.

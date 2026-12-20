@@ -148,6 +148,7 @@ class MVPRLVRPlan:
     rope_base: Optional[float] = None
     enforce_kl_stability: bool = True
     enforce_anti_hacking: bool = True
+    enforce_post_sft: bool = True
 
     def validate(self) -> MambaConfig:
         """Validate hyperparameters, KL/anti-hacking guards, and config; return `MambaConfig`."""
@@ -307,6 +308,7 @@ class MVPRLVRPlan:
             "--tis-cap",
             str(self.tis_cap),
             "--track-router-drift" if self.track_router_drift else "--no-track-router-drift",
+            "--enforce-post-sft" if self.enforce_post_sft else "--no-enforce-post-sft",
             "--group-size",
             str(self.group_size),
             "--steps",
@@ -366,6 +368,7 @@ class MVPRLVRPlan:
             "use_tis": self.use_tis,
             "tis_cap": self.tis_cap,
             "track_router_drift": self.track_router_drift,
+            "enforce_post_sft": self.enforce_post_sft,
             "group_size": self.group_size,
             "steps": self.steps,
             "lr": self.lr,

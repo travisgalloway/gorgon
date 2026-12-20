@@ -663,6 +663,70 @@ To run GRPO/RLVR against repository-scale compiler blast-radius predictions (`Bl
   degenerate/escape-hatch outputs to `-1.0`, and records compiler timeouts in `telemetry.json`
   (`n_timeouts`) without aborting GRPO steps.
 
+#### Stage 4 post-SFT provenance, AZR self-play & on-policy SDPO (#551)
+
+Stage 4 enforces post-SFT ordering (`arXiv:2504.13837`) before RLVR, AZR proposer–solver self-play,
+or on-policy token-level SDPO/GKD self-distillation (`docs/design/27-capacity-and-small-model-scaling.md`):
+
+1. **Durable post-SFT provenance (`scripts/sft.py` & `scripts/rlvr.py --enforce-post-sft`)**:
+   - `scripts/sft.py` atomically writes `stage_meta` (`stage="sft"`, `sft_completed=True`,
+     `sft_steps`, `multi_turn=True`, `source_checkpoint`) into `<weights>.config.json` via
+     `save_stage_provenance` (`src/train/checkpoint.py`).
+   - Pass `--enforce-post-sft` on `scripts/rlvr.py` (default off on CLI; `MVPRLVRPlan.enforce_post_sft=True`
+     by default in `src/train/mvp_rlvr.py`) to run `src/train/post_sft_guard.py::verify_post_sft_checkpoint`
+     before model loading:
+
+```bash
+.venv/bin/python scripts/rlvr.py --config config/code-large-v2.yaml \
+    --init runs/sft/weights.safetensors \
+    --problems data/shared/rlvr/mvp_coding_train.jsonl --out runs/rlvr_post_sft \
+    --enforce-post-sft --use-gspo --use-r3 --dapo-filter --steps 200
+```
+
+2. **AZR proposer–solver self-play + on-policy SDPO (`scripts/azr_sdpo.py`)**:
+
+```bash
+# Real post-SFT checkpoint mode (MLX or CUDA via --backend auto|mlx|cuda):
+.venv/bin/python scripts/azr_sdpo.py --config config/code-large-v2.yaml \
+    --backend auto \
+    --init runs/sft/weights.safetensors \
+    --out runs/stage4_azr_sdpo \
+    --steps 100 --group-size 4 --lr 1e-6 \
+    --proposer-reward-mode balanced --kl-mode reverse_kl \
+    --use-sdpo --use-gspo --use-r3 --dapo-filter
+
+# Hermetic offline dry-run (CI / no-backend verification; --init still requires valid post-SFT stage_meta):
+.venv/bin/python scripts/azr_sdpo.py \
+    --init runs/sft/weights.safetensors \
+    --out runs/stage4_dry \
+    --steps 4 --group-size 4 --stub-model
+```
+
+- **Key CLI flags (`scripts/azr_sdpo.py`)**: `--teacher` (frozen Gorgon teacher snapshot, default
+  `--init`), `--proposer-reward-mode {balanced,azr_learnability}`, `--invalid-task-penalty`,
+  `--kl-mode {reverse_kl,forward_kl,jsd}`, `--sdpo-temperature`, `--jsd-beta`, `--ce-weight`,
+  `--min-entropy-threshold`, `--use-sdpo`/`--no-use-sdpo`, `--use-lsp-oracle`/`--no-use-lsp-oracle`
+  (default off), `--use-gspo`/`--no-use-gspo`, `--use-r3`/`--no-use-r3`, `--dapo-filter`/`--no-dapo-filter`,
+  `--use-tis`/`--no-use-tis`, `--async-queue-size`, `--verifier-workers`, `--max-staleness`,
+  `--require-multi-turn-sft`/`--no-require-multi-turn-sft`, and `--stub-model`.
+- **Outputs (`<out>/`)**: `metrics.jsonl` (per-step `policy_version`, `proposer_reward`,
+  `solver_pass_rate`, `dapo_skipped`, `buffer_size`, `train_metrics`, `pass_at_k`,
+  `mean_token_entropy`, `entropy_collapsed`), `telemetry.json` (run summary with `init_provenance`
+  and `coverage_and_entropy`), plus `weights.safetensors` and updated `<weights>.config.json`
+  (`stage="sdpo"` or `"azr"`, `sft_completed=True`) in real-backend mode.
+- **Stage 4 invariants**:
+  - **Zero-SFT rejection**: `src/train/post_sft_guard.py` unconditionally rejects missing/corrupted
+    `stage_meta`, `stage="pretrain"`, `sft_completed != True`, and missing `multi_turn=True` when
+    `--require-multi-turn-sft` is enabled — including under `--stub-model`.
+  - **Clean-license & zero-external-teacher boundary**: `src/train/azr.py` seeds only from CC0
+    tasks (`CC0_SEED_TASKS`) and rejects proprietary/non-Gorgon provenance markers (e.g., Claude,
+    Anthropic, OpenAI, GPT); `src/train/sdpo.py` distills strictly on-policy from a frozen Gorgon
+    snapshot (`--teacher`, default `--init`) with zero external teacher.
+  - **RLVR-only LSP & sandbox isolation**: `--use-lsp-oracle` is opt-in, lazy, execution-gated, and
+    confined strictly to Python RLVR verification (`src/lsp/` never runs in live user-facing
+    inference or the Rust harness); real-backend execution runs in isolated sandboxes
+    (`src/runtime/sandbox.py`) with disjoint read-only `/tests:ro` mounts.
+
 ### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
 
 For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert

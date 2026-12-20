@@ -243,6 +243,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="log per-step MoE rollout-vs-train top-k router agreement telemetry (#533)")
     ap.add_argument("--measure-r3-kl-delta", action=argparse.BooleanOptionalAction, default=False,
                     help="when --use-r3 is active, also log train-vs-rollout KL without R3 and r3_kl_delta (#533)")
+    ap.add_argument("--enforce-post-sft", action=argparse.BooleanOptionalAction, default=False,
+                    help="verify SFT completion provenance in --init sidecar before RLVR (rejects zero-SFT base checkpoints, #551)")
     args = ap.parse_args(argv)
 
     if args.use_gspo and args.use_sapo:
@@ -259,6 +261,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ap.error(f"--max-staleness must be >= 0, got {args.max_staleness}")
     if not math.isfinite(args.tis_cap) or args.tis_cap <= 0.0:
         ap.error(f"--tis-cap must be finite and > 0, got {args.tis_cap}")
+
+    if args.enforce_post_sft:
+        from src.train.post_sft_guard import verify_post_sft_checkpoint
+        verify_post_sft_checkpoint(args.init)
 
     # Fail fast BEFORE any model load — an --reward lsp run with no toolchain
     # should not pay the checkpoint-load cost only to die on step 0's first reward.

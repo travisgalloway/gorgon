@@ -74,20 +74,23 @@ def _atomic_write_text(path: str, text: str) -> None:
 # A sidecar key that lives alongside `config.to_dict()` but is NOT a `MambaConfig`
 # field — `load_config_sidecar` must drop these SILENTLY (no "dropping fields unknown
 # to this MambaConfig" note), because they are expected, not a stale/mismatched sidecar.
-# `"quant"` (#168) is the first member.
-_NON_CONFIG_SIDECAR_KEYS = {"quant"}
+# `"quant"` (#168) and `"stage_meta"` (#551) live here.
+_NON_CONFIG_SIDECAR_KEYS = {"quant", "stage_meta"}
 
 
 # --- portable weights -------------------------------------------------------
 def save_weights(state_dict: Dict[str, np.ndarray], path: str,
                  config: Optional[Any] = None,
-                 quant: Optional[dict] = None) -> None:
+                 quant: Optional[dict] = None,
+                 stage_meta: Optional[dict] = None) -> None:
     """Save weights as safetensors + a `<path>.config.json` sidecar (atomically).
 
     `quant` (#168), if given, is merged into the sidecar JSON as `{"quant": quant}` —
     the on-disk record of `quantize_portable_state_dict`'s `quant_block` (`mode`,
-    `group_size`, `targets`). Absent (`None`, the default) leaves the sidecar
-    byte-identical to before #168: an fp checkpoint carries no `quant` key at all."""
+    `group_size`, `targets`). `stage_meta` (#551), if given, is merged into the sidecar
+    JSON as `{"stage_meta": stage_meta}` to record durable training stage provenance
+    (e.g. `stage="sft"`, `sft_completed=True`). Absent (`None`, the default), the
+    sidecar is byte-identical to prior versions."""
     from safetensors.numpy import save_file  # lazy
 
     path = str(path)
@@ -112,11 +115,18 @@ def save_weights(state_dict: Dict[str, np.ndarray], path: str,
         cfg = config.to_dict() if hasattr(config, "to_dict") else dict(config)
         if quant is not None:
             cfg = {**cfg, "quant": quant}
+        if stage_meta is not None:
+            cfg = {**cfg, "stage_meta": dict(stage_meta)}
         _atomic_write_text(path + ".config.json", json.dumps(cfg, indent=2))
-    elif quant is not None:
-        # No MambaConfig sidecar requested, but a quant block was — write a
-        # quant-only sidecar rather than silently dropping it.
-        _atomic_write_text(path + ".config.json", json.dumps({"quant": quant}, indent=2))
+    elif quant is not None or stage_meta is not None:
+        # No MambaConfig sidecar requested, but metadata was — write a metadata-only
+        # sidecar rather than silently dropping it.
+        sidecar: Dict[str, Any] = {}
+        if quant is not None:
+            sidecar["quant"] = quant
+        if stage_meta is not None:
+            sidecar["stage_meta"] = dict(stage_meta)
+        _atomic_write_text(path + ".config.json", json.dumps(sidecar, indent=2))
 
 
 def load_weights_dict(path: str) -> Dict[str, np.ndarray]:
@@ -219,6 +229,36 @@ def load_quant_sidecar(weights_path: str) -> Optional[dict]:
         return None
     raw = json.loads(p.read_text())
     return raw.get("quant")
+
+
+def save_stage_provenance(weights_path: str, stage_meta: Dict[str, Any]) -> None:
+    """Atomically attach or update `stage_meta` in `<weights_path>.config.json` (#551).
+
+    Preserves any existing MambaConfig fields and `quant` metadata already present in the
+    sidecar, creating the sidecar if it does not yet exist.
+    """
+    if not isinstance(stage_meta, dict):
+        raise ValueError(f"stage_meta must be a dict, got {type(stage_meta).__name__}")
+    sidecar_path = Path(str(weights_path) + ".config.json")
+    raw: Dict[str, Any] = {}
+    if sidecar_path.exists():
+        loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = loaded
+    raw["stage_meta"] = dict(stage_meta)
+    _atomic_write_text(str(sidecar_path), json.dumps(raw, indent=2))
+
+
+def load_stage_provenance(weights_path: str) -> Optional[Dict[str, Any]]:
+    """Read `stage_meta` from `<weights_path>.config.json`, or `None` if absent (#551)."""
+    sidecar_path = Path(str(weights_path) + ".config.json")
+    if not sidecar_path.exists():
+        return None
+    raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return None
+    meta = raw.get("stage_meta")
+    return dict(meta) if isinstance(meta, dict) else None
 
 
 def check_weight_keys(weights: Dict[str, Any], expected: Dict[str, Any], *,
