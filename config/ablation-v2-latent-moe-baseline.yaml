@@ -1,0 +1,39 @@
+# Small-rung Stage 2 Stable LatentMoE A/B ablation — Baseline 32 top-4 full-width (#548).
+# Matched routed parameter & active-FLOP budget vs. 64 top-8 at moe_latent_dim = d_model // 2.
+
+block_mode: paired
+recurrent_mixer: mamba2
+
+d_model: 192
+n_layers: 4
+d_state: 64
+expand: 2
+d_conv: 4
+head_dim: 32
+dt_rank: auto
+
+attn_every: 4
+n_attn_heads: 6
+n_kv_heads: 2
+attn_qk_norm: true
+attn_output_gate: true
+
+n_experts: 32
+top_k: 4
+n_shared_experts: 1
+moe_d_ff: 128
+moe_latent_dim: null
+moe_balance_rate: 0.001
+moe_balance_mode: id
+
+vocab_size: 256
+seq_len: 128
+tie_embeddings: true
+
+precision: fp32
+chunk_size: null
+grad_checkpoint: false
+
+dt_min: 0.001
+dt_max: 0.1
+dt_init_floor: 0.0001

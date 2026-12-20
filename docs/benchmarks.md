@@ -174,6 +174,33 @@ Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/pyt
 - **Local decode throughput & state gate:** `paired_mamba2` sustains **174.38 tok/s** (90.3% of the sequential baseline, clearing the `>= 85%` Apple Silicon decode floor and running **1.79x faster** than unfused `paired_gdn2`'s 97.42 tok/s) while reducing session state+KV footprint by **28.0%** (`1.401 MB` vs `1.945 MB`), and pairs directly with production `mamba-ssm`/`causal-conv1d` CUDA kernels for Stage 3 cloud pretraining.
 - **Quality & recall findings:** Both paired Gated-GQA arms outperform the Drop-Upcycled sequential baseline on `code_recall` MRR (`0.3889` and `0.5278` vs `0.2778`), and `paired_mamba2` achieves the lowest `code_needle` cross-entropy (`7.1707` vs `7.3151` nats). `paired_gdn2` leads substantially on small-rung held-out TS val BPB (`4.1594`, `-0.6093` vs sequential) and symbol recall (`MRR 0.5278`, `top-1 0.3333`), keeping `recurrent_mixer: "gdn2"` as the top v2.1 candidate once a fused Metal/Triton GDN-2 decode kernel closes its 0.50x decode gap (`#464`).
 
+### Stage 2 small-rung Block AttnRes & Stable LatentMoE A/B gates (`#547`, `#548`)
+
+Measured on **developer Apple Silicon** (MLX backend, `fp32`, `steps=15`, `seq_len=128`, `prompt_len=128`, `decode_tokens=16`, `seed=7`) on the synthetic TypeScript corpus. Production `config/code-large-v2.yaml` remains **untouched** (`use_block_attn_res: false`, `moe_latent_dim: null`, `32 top-4`) pending Stage 2 A/B gate sign-off on GPU/M1 Pro full small-rung.
+
+#### Block Attention Residuals (`scripts/eval_attnres_ablation.py`, `#547`)
+
+Reproduce via `.venv/bin/python scripts/eval_attnres_ablation.py --backend mlx --steps 15 --seq-len 128 --prompt-len 128 --decode-tokens 16 --seed 7` (add `--out <path.json>` to persist the promote/reject report):
+
+| Arm | Config | Total / Active Params | Val BPB (held-out TS) | `code_recall` Top-1 / MRR | Train Step (ms / overhead) | Decode `M=1` (tok/s / overhead) | Gate Verdict |
+|---|---|---|---|---|---|---|---|
+| `baseline` (PreNorm) | `config/ablation-v2-attnres-baseline.yaml` | 9.96M / 4.65M | 4.9677 | 0.5000 / 0.6250 | 66.659 (baseline) | 263.67 (baseline) | baseline |
+| `layer` (`block_size=4`) | `config/ablation-v2-attnres-layer.yaml` | 9.96M / 4.65M | 4.9927 (+0.0250) | 0.5000 / **0.6667** | 71.014 (+6.53%) | 231.73 (+13.84%) | `reject` (toy rung) |
+| `sublayer` (`block_size=4`) | `config/ablation-v2-attnres-sublayer.yaml` | 9.96M / 4.66M | **4.3468** (**-0.6209**) | 0.0000 / 0.5000 | 74.554 (+11.84%) | 193.27 (+36.54%) | `reject` (toy rung) |
+
+*Note:* On the 15-step `d_model=192` toy rung, `sublayer` Block AttnRes improves val BPB by `-0.6209`, while per-read Python/Metal dispatch latency dominates wall-clock overhead (`< 4%` train / `< 2%` decode gates). Full Stage 2 A/B gate evaluation on GPU/M1 Pro full small-rung (`d_model >= 1024`) is required before deciding whether to flip `config/code-large-v2.yaml`.
+
+#### Stable LatentMoE (`scripts/eval_latent_moe_ablation.py`, `#548`)
+
+Reproduce via `.venv/bin/python scripts/eval_latent_moe_ablation.py --backend mlx --steps 15 --seq-len 128 --prompt-len 128 --decode-tokens 16 --seed 7` (add `--out <path.json>` to persist the go/no-go report):
+
+| Arm | Config | Experts / Active (`l`) | Total / Active Params | Val BPB (held-out TS) | `code_recall` Top-1 / MRR | Decode `M=1` (Metal MLX tok/s) | Gate Decision |
+|---|---|---|---|---|---|---|---|
+| `baseline_32top4` | `config/ablation-v2-latent-moe-baseline.yaml` | 32 top-4 (`d=192`) | 10.77M / 2.52M | **3.1346** | **0.5000 / 0.7500** | **460.26** | baseline |
+| `latent_64top8` | `config/ablation-v2-latent-moe-64top8.yaml` | 64 top-8 (`l=96`) | 10.95M / 2.69M | 4.2559 (+1.1213) | 0.0000 / 0.3750 | 303.65 (0.66x) | `no_go` (toy rung) |
+
+*Note:* `config/code-large-v2.yaml` remains unchanged (`32 top-4`, `moe_latent_dim: null`) until Stage 2 A/B gate sign-off on GPU/M1 Pro full small-rung (including EP All-to-All on CUDA) clears the go/no-go gate.
+
 ### Option C GDN-2 vs. Mamba-2 state-tracking, $1\times \to 16\times$ state-norm & scalar stability audit (`#484`)
 
 Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/python scripts/eval_state_tracking.py --mode all --include-gdn2-no-rope --steps 300 --batch-size 32 --eval-batch-size 128 --train-seq-len 16 --eval-multiples 1,2,4 --norm-multiples 1,2,4,8,16 --d-model 64 --n-layers 2 --gdn-head-dim 16 --chunk-size 16 --lr 3e-3 --seed 0`:

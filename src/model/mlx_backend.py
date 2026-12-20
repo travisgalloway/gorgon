@@ -457,7 +457,7 @@ class MambaBlock(nn.Module):
             acc = mx.zeros((B_, L, x.shape[-1]), dtype=cd)
         return acc + c.bias.astype(cd)
 
-    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
+    def forward_seq(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         L = x.shape[1]
         cd = _DTYPES[self.config.precision]
         xn = self.norm(x)
@@ -471,9 +471,13 @@ class MambaBlock(nn.Module):
         xc = _silu(xc)
         y = self.ssm.parallel(xc, seg_ids)
         y = y * _silu(z)
-        return x + _linear(self.out_proj, y, cd)
+        delta = _linear(self.out_proj, y, cd)
+        return delta if return_delta else (x + delta)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+    def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
+        return self.forward_seq(x, seg_ids, return_delta=True)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
         """`forward_seq` plus the (conv_state, ssm_state) pair `step` would have left (#165).
 
         Same math as `forward_seq` — the only additions are the SSD carry-out state and the
@@ -486,7 +490,8 @@ class MambaBlock(nn.Module):
         xc = _silu(self._conv_seq(x_main, cd)[:, :L])
         y, ssm_state = self.ssm.parallel(xc, seg_ids, return_state=True, fused=True)
         y = y * _silu(z)
-        out = x + _linear(self.out_proj, y, cd)
+        delta = _linear(self.out_proj, y, cd)
+        out = delta if return_delta else (x + delta)
         return out, (_conv_window(x_main, self.config.d_conv), ssm_state)
 
     def mixing_matrix(self, x: Array) -> Array:
@@ -501,7 +506,7 @@ class MambaBlock(nn.Module):
         return self.ssm.mixing_matrix(xc)
 
     def step(self, x: Array, state: State, *,
-             fused: bool | None = None) -> Tuple[Array, State]:
+             fused: bool | None = None, return_delta: bool = False) -> Tuple[Array, State]:
         conv_state, ssm_state = state                        # (B,k-1,di), (B,di,ds)
         cd = _DTYPES[self.config.precision]
         xn = self.norm(x)
@@ -517,7 +522,8 @@ class MambaBlock(nn.Module):
             )
             y, new_ssm = self.ssm.recurrence(xc, ssm_state, fused=True)
             y = y * _silu(z)
-            out = x + _linear(self.out_proj, y, cd)
+            delta = _linear(self.out_proj, y, cd)
+            out = delta if return_delta else (x + delta)
             return out, (new_conv, new_ssm)
 
         window = mx.concatenate([conv_state, x_main[:, None, :]], axis=1)  # (B,k,di)
@@ -529,7 +535,8 @@ class MambaBlock(nn.Module):
         xc = _silu(conv_out)
         y, new_ssm = self.ssm.recurrence(xc, ssm_state, fused=False)
         y = y * _silu(z)
-        out = x + _linear(self.out_proj, y, cd)
+        delta = _linear(self.out_proj, y, cd)
+        out = delta if return_delta else (x + delta)
         return out, (window[:, 1:], new_ssm)
 
 
@@ -819,7 +826,7 @@ class GDN2Block(nn.Module):
         y_out = y_out.transpose(0, 2, 3, 1, 4).reshape(B_, L_pad, H, D)[:, :L]
         return y_out, S
 
-    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False):
+    def _run_seq(self, x: Array, seg_ids: Array = None, *, return_state: bool = False, return_delta: bool = False):
         if return_state and seg_ids is not None:
             raise NotImplementedError("GDN2Block.forward_prefill does not support seg_ids")
         B_, L, _ = x.shape
@@ -879,7 +886,8 @@ class GDN2Block(nn.Module):
         y, S_last = self._chunkwise_scan(q, k, v_bar, alpha, b, w, seg=seg)
         y = self.out_norm(y).reshape(B_, L, self.d_gdn)
         y = _cast(y, cd) * _silu(g_gate)
-        out = x + _linear(self.out_proj, y, cd)
+        delta = _linear(self.out_proj, y, cd)
+        out = delta if return_delta else (x + delta)
         if not return_state:
             return out
         conv_state = _conv_window(qkv_pre, self.conv_width)
@@ -887,11 +895,14 @@ class GDN2Block(nn.Module):
         pos_state = mx.full((B_,), L, dtype=mx.int32)
         return out, (conv_state, S_last, prev_v_state, pos_state)
 
-    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
-        return self._run_seq(x, seg_ids, return_state=False)
+    def forward_seq(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
+        return self._run_seq(x, seg_ids, return_state=False, return_delta=return_delta)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
-        return self._run_seq(x, seg_ids, return_state=True)
+    def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
+        return self._run_seq(x, seg_ids, return_state=False, return_delta=True)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+        return self._run_seq(x, seg_ids, return_state=True, return_delta=return_delta)
 
     def step(
         self,
@@ -900,6 +911,7 @@ class GDN2Block(nn.Module):
         *,
         reset_mask: Array = None,
         fused: bool | None = None,
+        return_delta: bool = False,
     ) -> Tuple[Array, State]:
         conv_state, S_state, prev_v, pos_offset = state
         B_ = x.shape[0]
@@ -969,7 +981,8 @@ class GDN2Block(nn.Module):
 
         y = self.out_norm(y).reshape(B_, self.d_gdn)
         y = _cast(y, cd) * _silu(g_gate)
-        out = x + _linear(self.out_proj, y, cd)
+        delta = _linear(self.out_proj, y, cd)
+        out = delta if return_delta else (x + delta)
         return out, (new_conv_state, S_new, new_prev_v, pos_offset + 1)
 
 
@@ -1111,7 +1124,7 @@ class AttentionBlock(nn.Module):
         gate = _f32(_linear(self.g_proj, xn, cd))
         return _f32(out) * mx.sigmoid(gate)
 
-    def _forward_seq_mla(self, x: Array, seg_ids: Array = None) -> Array:
+    def _forward_seq_mla(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         cd = _DTYPES[self.config.precision]
         B, L = x.shape[0], x.shape[1]
         xn = self.norm(x)
@@ -1155,9 +1168,10 @@ class AttentionBlock(nn.Module):
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
-        return x + _linear(self.o_proj, _cast(out, cd), cd)
+        delta = _linear(self.o_proj, _cast(out, cd), cd)
+        return delta if return_delta else (x + delta)
 
-    def _forward_prefill_mla(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+    def _forward_prefill_mla(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
         cd = _DTYPES[self.config.precision]
         B, L = x.shape[0], x.shape[1]
         xn = self.norm(x)
@@ -1193,9 +1207,10 @@ class AttentionBlock(nn.Module):
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
-        return x + _linear(self.o_proj, _cast(out, cd), cd), (c_kv_f32, kr)
+        delta = _linear(self.o_proj, _cast(out, cd), cd)
+        return (delta if return_delta else (x + delta)), (c_kv_f32, kr)
 
-    def _step_mla(self, x: Array, state: State) -> Tuple[Array, State]:
+    def _step_mla(self, x: Array, state: State, *, return_delta: bool = False) -> Tuple[Array, State]:
         cd = _DTYPES[self.config.precision]
         c_kv_cache, k_r_cache = state
         t = c_kv_cache.shape[2]
@@ -1236,11 +1251,12 @@ class AttentionBlock(nn.Module):
         out = _softmax_lastdim(scores) @ v
         out = out.transpose(0, 2, 1, 3).reshape(B, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
-        return x + _linear(self.o_proj, _cast(out, cd), cd), (c_kv_cache, k_r_cache)
+        delta = _linear(self.o_proj, _cast(out, cd), cd)
+        return (delta if return_delta else (x + delta)), (c_kv_cache, k_r_cache)
 
-    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
+    def forward_seq(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         if self.use_mla:
-            return self._forward_seq_mla(x, seg_ids)
+            return self._forward_seq_mla(x, seg_ids, return_delta=return_delta)
         cd = _DTYPES[self.config.precision]
         L = x.shape[1]
         xn = self.norm(x)
@@ -1268,9 +1284,13 @@ class AttentionBlock(nn.Module):
         out = _softmax_lastdim(scores) @ v_attn              # (B,H,L,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
-        return x + _linear(self.o_proj, _cast(out, cd), cd)
+        delta = _linear(self.o_proj, _cast(out, cd), cd)
+        return delta if return_delta else (x + delta)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+    def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
+        return self.forward_seq(x, seg_ids, return_delta=True)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
         """`forward_seq` plus the (k_cache, v_cache) pair `step` would have built (#165).
 
         The emitted `k` is POST-QK-Norm and POST-RoPE — the same tensor that built `scores`
@@ -1278,7 +1298,7 @@ class AttentionBlock(nn.Module):
         accumulates. RoPE positions run from 0, so this is valid only from a fresh
         (zero-length) cache; see `ModelInterface.prefill`."""
         if self.use_mla:
-            return self._forward_prefill_mla(x, seg_ids)
+            return self._forward_prefill_mla(x, seg_ids, return_delta=return_delta)
         cd = _DTYPES[self.config.precision]
         L = x.shape[1]
         xn = self.norm(x)
@@ -1295,11 +1315,12 @@ class AttentionBlock(nn.Module):
         out = _softmax_lastdim(scores) @ v_attn              # (B,H,L,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
-        return x + _linear(self.o_proj, _cast(out, cd), cd), (k, v)
+        delta = _linear(self.o_proj, _cast(out, cd), cd)
+        return (delta if return_delta else (x + delta)), (k, v)
 
-    def step(self, x: Array, state: State) -> Tuple[Array, State]:
+    def step(self, x: Array, state: State, *, return_delta: bool = False) -> Tuple[Array, State]:
         if self.use_mla:
-            return self._step_mla(x, state)
+            return self._step_mla(x, state, return_delta=return_delta)
         cd = _DTYPES[self.config.precision]
         k_cache, v_cache = state                             # (B,H_kv,T,Dh) each, fp32
         t = k_cache.shape[2]                                 # absolute position
@@ -1317,7 +1338,8 @@ class AttentionBlock(nn.Module):
         out = _softmax_lastdim(scores) @ v_attn              # (B,H,1,Dh)
         out = out.transpose(0, 2, 1, 3).reshape(x.shape[0], self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
-        return x + _linear(self.o_proj, _cast(out, cd), cd), (k_cache, v_cache)
+        delta = _linear(self.o_proj, _cast(out, cd), cd)
+        return (delta if return_delta else (x + delta)), (k_cache, v_cache)
 
 
 # --------------------------------------------------------------------------- #
@@ -1371,7 +1393,13 @@ class MoEBlock(nn.Module):
         self.norm = RMSNorm(config.d_model)
         self.router = nn.Linear(config.d_model, config.n_experts, bias=False)
         d_ff = config.moe_d_ff_resolved
-        self.experts = [_Expert(config.d_model, d_ff) for _ in range(config.n_experts)]
+        self._latent_dim = config.moe_latent_dim
+        d_expert = config.moe_expert_dim
+        if self._latent_dim is not None:
+            self.latent_down = nn.Linear(config.d_model, d_expert, bias=False)
+            self.latent_norm = RMSNorm(d_expert)
+            self.latent_up = nn.Linear(d_expert, config.d_model, bias=False)
+        self.experts = [_Expert(d_expert, d_ff) for _ in range(config.n_experts)]
         # Shared experts (#214, DeepSeek-V2/V3 form): plain Python list exactly like
         # `self.experts`, so `tree_flatten` gives `layers.{i}.shared_experts.{j}.*` for
         # free. Combined ADDITIVELY in `_moe`, outside the router softmax/top-k
@@ -1766,6 +1794,7 @@ class MoEBlock(nn.Module):
                         seq_aux = mx.zeros((), dtype=mx.float32)
                 else:
                     seq_aux = mx.zeros((), dtype=mx.float32)
+            x_routed = _linear(self.latent_down, _cast(xn, cd), cd) if self._latent_dim is not None else xn
             if self._use_gather:
                 flat_probs = probs.reshape(-1, E)
                 flat_ids = topk_ids.reshape(-1, k)
@@ -1775,22 +1804,25 @@ class MoEBlock(nn.Module):
                     denom = mx.maximum(denom, 1e-12)
                 flat_gate = flat_gate / denom
                 if use_switch and is_switch_glu_available() and self._experts_are_dense_linear():
-                    y = self._moe_switch_glu(xn, cd, topk_ids, flat_gate)
+                    y = self._moe_switch_glu(x_routed, cd, topk_ids, flat_gate)
                 else:
                     if self._switch_weight_refs is not None and not self._experts_are_dense_linear():
                         self._clear_switch_cache()
-                    y = self._moe_gather(xn, cd, topk_ids, flat_gate)
+                    y = self._moe_gather(x_routed, cd, topk_ids, flat_gate)
             else:
                 gate = mx.where(mask, probs, mx.zeros_like(probs))
                 denom = mx.sum(gate, axis=-1, keepdims=True)
                 if replaying:
                     denom = mx.maximum(denom, 1e-12)
                 gate = gate / denom   # renormalize the kept gates
-                y = self._moe_dense(xn, cd, gate)
+                y = self._moe_dense(x_routed, cd, gate)
         else:
             if return_aux:
                 seq_aux = mx.zeros((), dtype=mx.float32)
-            y = self._moe_dense(xn, cd, probs)            # softmax already sums to 1
+            x_routed = _linear(self.latent_down, _cast(xn, cd), cd) if self._latent_dim is not None else xn
+            y = self._moe_dense(x_routed, cd, probs)            # softmax already sums to 1
+        if self._latent_dim is not None:
+            y = _f32(_linear(self.latent_up, _cast(self.latent_norm(y), cd), cd))
         if self.shared_experts:
             # Additive, OUTSIDE the router softmax/top-k renormalization (DeepSeek-V2/V3
             # form): shared experts see every token and are never gated. Guarded by the
@@ -1802,23 +1834,32 @@ class MoEBlock(nn.Module):
             return out, seq_aux
         return out
 
-    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
-        return x + self._moe(self.norm(x))                   # pointwise: seg_ids irrelevant
+    def forward_seq(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
+        delta = self._moe(self.norm(x))                      # pointwise: seg_ids irrelevant
+        return delta if return_delta else (x + delta)
 
-    def forward_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+    def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
+        return self._moe(self.norm(x))
+
+    def forward_with_aux(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, Array]:
         y, aux = self._moe(self.norm(x), return_aux=True)
-        return x + y, aux
+        return (y if return_delta else (x + y)), aux
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+    def forward_delta_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+        return self._moe(self.norm(x), return_aux=True)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
         # Stateless: emit the SAME placeholder pair `init_state` builds for a MoE layer,
         # so a prefilled state and a stepped state agree element-wise (and clone_state's
         # 2-tuple unpack stays valid).
         B_ = x.shape[0]
         z = mx.zeros((B_, 0))
-        return x + self._moe(self.norm(x), use_switch=True), (z, z)
+        delta = self._moe(self.norm(x), use_switch=True)
+        return (delta if return_delta else (x + delta)), (z, z)
 
-    def step(self, x: Array, state: State) -> Tuple[Array, State]:
-        return x + self._moe(self.norm(x), use_switch=True), state  # stateless: pass state through
+    def step(self, x: Array, state: State, *, return_delta: bool = False) -> Tuple[Array, State]:
+        delta = self._moe(self.norm(x), use_switch=True)
+        return (delta if return_delta else (x + delta)), state  # stateless: pass state through
 
 
 class PairedBlock(nn.Module):
@@ -1834,20 +1875,45 @@ class PairedBlock(nn.Module):
         self.mixer = mixer
         self.moe = moe
 
-    def forward_seq(self, x: Array, seg_ids: Array = None) -> Array:
+    def forward_seq(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
+        if return_delta:
+            d_mix = self.mixer.forward_seq(x, seg_ids, return_delta=True)
+            d_moe = self.moe.forward_seq(x + d_mix, seg_ids, return_delta=True)
+            return d_mix + d_moe
         h = self.mixer.forward_seq(x, seg_ids) if seg_ids is not None else self.mixer.forward_seq(x)
         return self.moe.forward_seq(h, seg_ids) if seg_ids is not None else self.moe.forward_seq(h)
 
-    def forward_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+    def forward_delta(self, x: Array, seg_ids: Array = None) -> Array:
+        return self.forward_seq(x, seg_ids, return_delta=True)
+
+    def forward_with_aux(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, Array]:
+        if return_delta:
+            d_mix = self.mixer.forward_seq(x, seg_ids, return_delta=True)
+            d_moe, aux = self.moe.forward_with_aux(x + d_mix, seg_ids, return_delta=True)
+            return d_mix + d_moe, aux
         h = self.mixer.forward_seq(x, seg_ids) if seg_ids is not None else self.mixer.forward_seq(x)
         return self.moe.forward_with_aux(h, seg_ids) if seg_ids is not None else self.moe.forward_with_aux(h)
 
-    def forward_prefill(self, x: Array, seg_ids: Array = None) -> Tuple[Array, State]:
+    def forward_delta_with_aux(self, x: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+        return self.forward_with_aux(x, seg_ids, return_delta=True)
+
+    def forward_prefill(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Tuple[Array, State]:
+        if return_delta:
+            d_mix, mixer_state = self.mixer.forward_prefill(x, seg_ids, return_delta=True)
+            d_moe, _ = self.moe.forward_prefill(x + d_mix, seg_ids, return_delta=True)
+            return d_mix + d_moe, mixer_state
         h, mixer_state = self.mixer.forward_prefill(x, seg_ids)
         h, _ = self.moe.forward_prefill(h, seg_ids)
         return h, mixer_state
 
-    def step(self, x: Array, state: State, *, reset_mask: Array = None) -> Tuple[Array, State]:
+    def step(self, x: Array, state: State, *, reset_mask: Array = None, return_delta: bool = False) -> Tuple[Array, State]:
+        if return_delta:
+            if isinstance(self.mixer, GDN2Block):
+                d_mix, mixer_state = self.mixer.step(x, state, reset_mask=reset_mask, return_delta=True)
+            else:
+                d_mix, mixer_state = self.mixer.step(x, state, return_delta=True)
+            d_moe, _ = self.moe.step(x + d_mix, None, return_delta=True)
+            return d_mix + d_moe, mixer_state
         if isinstance(self.mixer, GDN2Block):
             h, mixer_state = self.mixer.step(x, state, reset_mask=reset_mask)
         else:
@@ -2237,30 +2303,35 @@ class EngramBlock(nn.Module):
             acc = mx.zeros((B_, L, x.shape[-1]), dtype=cd)
         return acc + c.bias.astype(cd)
 
-    def forward_seq(self, h: Array, indices: Array, seg_ids: Array = None) -> Array:
+    def forward_seq(self, h: Array, indices: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         cd = _DTYPES[self.config.precision]
         e = self._gather(indices, cd)
         u = self._gate_and_mul(h, e, cd)
         if self.conv_width == 0:
-            return h + u
+            return u if return_delta else (h + u)
         L = h.shape[1]
         un = self.norm_u(u)
         if seg_ids is None:
             uc = self._conv_seq(un, cd)[:, :L]
         else:
             uc = self._conv_seq_seg(un, cd, seg_ids)
-        return h + u + _silu(uc)
+        delta = u + _silu(uc)
+        return delta if return_delta else (h + delta)
 
-    def forward_prefill(self, h: Array, indices: Array) -> Tuple[Array, Array]:
+    def forward_delta(self, h: Array, indices: Array, seg_ids: Array = None) -> Array:
+        return self.forward_seq(h, indices, seg_ids, return_delta=True)
+
+    def forward_prefill(self, h: Array, indices: Array, *, return_delta: bool = False) -> Tuple[Array, Array]:
         cd = _DTYPES[self.config.precision]
         e = self._gather(indices, cd)
         u = self._gate_and_mul(h, e, cd)
         if self.conv_width == 0:
-            return h + u, mx.zeros((h.shape[0], 0), dtype=mx.float32)
+            return (u if return_delta else (h + u)), mx.zeros((h.shape[0], 0), dtype=mx.float32)
         L = h.shape[1]
         un = self.norm_u(u)
         uc = self._conv_seq(un, cd)[:, :L]
-        return h + u + _silu(uc), _conv_window(un, self.conv_width)
+        delta = u + _silu(uc)
+        return (delta if return_delta else (h + delta)), _conv_window(un, self.conv_width)
 
     def step(
         self,
@@ -2270,12 +2341,13 @@ class EngramBlock(nn.Module):
         *,
         reset_mask: Array = None,
         fused: bool | None = None,
+        return_delta: bool = False,
     ) -> Tuple[Array, Array]:
         cd = _DTYPES[self.config.precision]
         e = self._gather(indices, cd)
         u = self._gate_and_mul(h, e, cd)
         if self.conv_width == 0:
-            return h + u, conv_state
+            return (u if return_delta else (h + u)), conv_state
         if reset_mask is not None:
             rm = mx.array(reset_mask).astype(mx.bool_).reshape(-1, 1, 1)
             conv_state = mx.where(rm, mx.zeros_like(conv_state), conv_state)
@@ -2286,14 +2358,51 @@ class EngramBlock(nn.Module):
             xc, new_conv = fused_conv_step(
                 conv_state, un, wk, self.conv.bias, h.shape[0], self.config.d_model, self.conv_width
             )
-            return h + u + _cast(xc, cd), new_conv
+            delta = u + _cast(xc, cd)
+            return (delta if return_delta else (h + delta)), new_conv
         window = mx.concatenate([conv_state, _f32(un)[:, None, :]], axis=1)
         wk = self.conv.weight[:, :, 0].T
         conv_out = (
             mx.sum(window.astype(cd) * wk.astype(cd)[None], axis=1)
             + self.conv.bias.astype(cd)
         )
-        return h + u + _silu(conv_out), window[:, 1:]
+        delta = u + _silu(conv_out)
+        return (delta if return_delta else (h + delta)), window[:, 1:]
+
+
+# --------------------------------------------------------------------------- #
+# Block Attention Residuals (#547, Moonshot Block AttnRes)
+# --------------------------------------------------------------------------- #
+class _AttnResQuery(nn.Module):
+    """Single 1D zero-initialized pseudo-query vector w_l ∈ R^d for Block AttnRes (#547).
+
+    Stored as a 1D parameter (`weight: (d_model,)`) so `is_muon_param(name, ndim)` routes
+    every pseudo-query to AdamW and portable `safetensors` keys match across MLX/CUDA.
+    """
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.weight = mx.zeros((d_model,), dtype=mx.float32)
+
+
+class BlockAttnRes(nn.Module):
+    """Block Attention Residuals (#547): fp32 depth-wise softmax attention over an O(N * d)
+    residual bank of completed block summaries plus the intra-block partial sum."""
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.key_norm = RMSNorm(config.d_model)
+        self.queries = [_AttnResQuery(config.d_model) for _ in range(config.attn_res_n_reads)]
+
+    def read(self, read_idx: int, bank: List[Array], partial: Optional[Array], cd) -> Array:
+        entries = bank if partial is None else [*bank, partial]
+        V = mx.stack([_f32(e) for e in entries], axis=0)            # (M, ..., d_model) fp32
+        K = _f32(self.key_norm(V))                                  # (M, ..., d_model) fp32
+        w = _f32(self.queries[read_idx].weight)                     # (d_model,) fp32
+        logits = mx.sum(K * w, axis=-1)                             # (M, ...) fp32
+        alpha = mx.softmax(logits, axis=0)                          # (M, ...) fp32
+        out = mx.sum(alpha[..., None] * V, axis=0)                  # (..., d_model) fp32
+        return _cast(out, cd)
 
 
 class MLXMambaModel(ModelInterface, nn.Module):
@@ -2328,6 +2437,9 @@ class MLXMambaModel(ModelInterface, nn.Module):
             self._engram_layer_map = {
                 layer_idx: e_idx for e_idx, layer_idx in enumerate(config.engram_layers)
             }
+        self._use_block_attn_res = bool(config.use_block_attn_res)
+        if self._use_block_attn_res:
+            self.attn_res = BlockAttnRes(config)
         self._state = None
         self._last_seq_aux_loss: Optional[Array] = None
         self._use_seq_aux = float(getattr(config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0
@@ -2350,6 +2462,27 @@ class MLXMambaModel(ModelInterface, nn.Module):
             )
             if self._use_engram:
                 self._engram_fns = [_checkpoint(b, b.forward_seq) for b in self.engram_blocks]
+                if self._use_block_attn_res:
+                    self._engram_delta_fns = [_checkpoint(b, b.forward_delta) for b in self.engram_blocks]
+            if self._use_block_attn_res:
+                if config.attn_res_granularity == "sublayer":
+                    self._mixer_delta_fns = [_checkpoint(l.mixer, l.mixer.forward_delta) for l in self.layers]
+                    self._moe_delta_fns = [_checkpoint(l.moe, l.moe.forward_delta) for l in self.layers]
+                    self._moe_delta_aux_fns = (
+                        [_checkpoint(l.moe, l.moe.forward_delta_with_aux) for l in self.layers]
+                        if self._use_seq_aux
+                        else None
+                    )
+                else:
+                    self._layer_delta_fns = [_checkpoint(l, l.forward_delta) for l in self.layers]
+                    self._layer_delta_aux_fns = (
+                        [
+                            _checkpoint(l, l.forward_delta_with_aux) if has_aux else fn
+                            for l, has_aux, fn in zip(self.layers, self._layer_has_aux, self._layer_delta_fns)
+                        ]
+                        if self._use_seq_aux
+                        else None
+                    )
         else:
             self._layer_fns = [l.forward_seq for l in self.layers]
             self._layer_aux_fns = (
@@ -2362,6 +2495,27 @@ class MLXMambaModel(ModelInterface, nn.Module):
             )
             if self._use_engram:
                 self._engram_fns = [b.forward_seq for b in self.engram_blocks]
+                if self._use_block_attn_res:
+                    self._engram_delta_fns = [b.forward_delta for b in self.engram_blocks]
+            if self._use_block_attn_res:
+                if config.attn_res_granularity == "sublayer":
+                    self._mixer_delta_fns = [l.mixer.forward_delta for l in self.layers]
+                    self._moe_delta_fns = [l.moe.forward_delta for l in self.layers]
+                    self._moe_delta_aux_fns = (
+                        [l.moe.forward_delta_with_aux for l in self.layers]
+                        if self._use_seq_aux
+                        else None
+                    )
+                else:
+                    self._layer_delta_fns = [l.forward_delta for l in self.layers]
+                    self._layer_delta_aux_fns = (
+                        [
+                            l.forward_delta_with_aux if has_aux else fn
+                            for l, has_aux, fn in zip(self.layers, self._layer_has_aux, self._layer_delta_fns)
+                        ]
+                        if self._use_seq_aux
+                        else None
+                    )
 
     def _engram_indices_seq(self, ids: Array, seg: Array = None) -> Array:
         """Compute boundary-safe uint64 multi-head hash indices of shape `(n_tables, B, L)`."""
@@ -2415,7 +2569,82 @@ class MLXMambaModel(ModelInterface, nn.Module):
         stacked = mx.concatenate(order_hashes, axis=0)                   # (n_tables, B)
         return (stacked % self._engram_prime).astype(mx.int32), window[:, 1:]
 
+    def _run_layers_attn_res(self, ids: Array, h: Array, seg: Array = None) -> Array:
+        bank: List[Array] = [h]
+        partial: Optional[Array] = None
+        block_size = self.config.attn_res_block_size
+        engram_indices = self._engram_indices_seq(ids, seg) if self._use_engram else None
+        aux_losses: list[Array] = []
+        n_layers = len(self.layers)
+
+        if self.config.attn_res_granularity == "sublayer":
+            for i in range(n_layers):
+                h_mix = self.attn_res.read(2 * i, bank, partial, self._cd)
+                e_delta = None
+                if engram_indices is not None:
+                    e_idx = self._engram_layer_map.get(i)
+                    if e_idx is not None:
+                        efn = self._engram_delta_fns[e_idx]
+                        e_delta = efn(h_mix, engram_indices) if seg is None else efn(h_mix, engram_indices, seg)
+                        h_mix = h_mix + e_delta
+                mfn = self._mixer_delta_fns[i]
+                d_mix = mfn(h_mix) if seg is None else mfn(h_mix, seg)
+                if e_delta is not None:
+                    d_mix = e_delta + d_mix
+                partial = d_mix if partial is None else (partial + d_mix)
+
+                h_moe = self.attn_res.read(2 * i + 1, bank, partial, self._cd)
+                if self._use_seq_aux:
+                    d_moe, aux = (
+                        self._moe_delta_aux_fns[i](h_moe)
+                        if seg is None
+                        else self._moe_delta_aux_fns[i](h_moe, seg)
+                    )
+                    aux_losses.append(aux)
+                else:
+                    d_moe = (
+                        self._moe_delta_fns[i](h_moe)
+                        if seg is None
+                        else self._moe_delta_fns[i](h_moe, seg)
+                    )
+                partial = partial + d_moe
+
+                if (i + 1) % block_size == 0:
+                    bank.append(partial)
+                    partial = None
+
+            self._last_seq_aux_loss = mx.mean(mx.stack(aux_losses)) if aux_losses else None
+            return self.attn_res.read(2 * n_layers, bank, partial, self._cd)
+
+        for i in range(n_layers):
+            h_in = self.attn_res.read(i, bank, partial, self._cd)
+            e_delta = None
+            if engram_indices is not None:
+                e_idx = self._engram_layer_map.get(i)
+                if e_idx is not None:
+                    efn = self._engram_delta_fns[e_idx]
+                    e_delta = efn(h_in, engram_indices) if seg is None else efn(h_in, engram_indices, seg)
+                    h_in = h_in + e_delta
+            if self._use_seq_aux and self._layer_has_aux[i]:
+                lfn = self._layer_delta_aux_fns[i]
+                delta, aux = lfn(h_in) if seg is None else lfn(h_in, seg)
+                aux_losses.append(aux)
+            else:
+                lfn = self._layer_delta_fns[i]
+                delta = lfn(h_in) if seg is None else lfn(h_in, seg)
+            if e_delta is not None:
+                delta = e_delta + delta
+            partial = delta if partial is None else (partial + delta)
+            if (i + 1) % block_size == 0:
+                bank.append(partial)
+                partial = None
+
+        self._last_seq_aux_loss = mx.mean(mx.stack(aux_losses)) if aux_losses else None
+        return self.attn_res.read(n_layers, bank, partial, self._cd)
+
     def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
+        if self._use_block_attn_res:
+            return self._run_layers_attn_res(ids, h, seg)
         if not self._use_seq_aux:
             self._last_seq_aux_loss = None
             if not self._use_engram:
@@ -2588,6 +2817,8 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 "Use forward(token_batch, seg_ids) for packed training sequences.")
         ids = mx.array(token_batch)
         h = _cast(self.embedding(ids), self._cd)
+        if self._use_block_attn_res:
+            return self._prefill_attn_res(ids, h, last_only=last_only)
         state = []
         if not self._use_engram:
             # Raw layers, NOT self._layer_fns: grad checkpointing is a training concern
@@ -2620,10 +2851,165 @@ class MLXMambaModel(ModelInterface, nn.Module):
             h = h[:, -1]
         return self._head(h), (state, engram_hist, engram_conv_states)
 
+    def _prefill_attn_res(self, ids: Array, h0: Array, *, last_only: bool = False) -> Tuple[Array, State]:
+        bank: List[Array] = [h0]
+        partial: Optional[Array] = None
+        block_size = self.config.attn_res_block_size
+        n_layers = len(self.layers)
+        state = []
+        engram_indices = self._engram_indices_seq(ids, None) if self._use_engram else None
+        engram_conv_states = []
+
+        if self.config.attn_res_granularity == "sublayer":
+            for i, layer in enumerate(self.layers):
+                h_mix = self.attn_res.read(2 * i, bank, partial, self._cd)
+                e_delta = None
+                if engram_indices is not None:
+                    e_idx = self._engram_layer_map.get(i)
+                    if e_idx is not None:
+                        e_delta, est = self.engram_blocks[e_idx].forward_prefill(
+                            h_mix, engram_indices, return_delta=True
+                        )
+                        engram_conv_states.append(est)
+                        h_mix = h_mix + e_delta
+                d_mix, st = layer.mixer.forward_prefill(h_mix, return_delta=True)
+                state.append(st)
+                if e_delta is not None:
+                    d_mix = e_delta + d_mix
+                partial = d_mix if partial is None else (partial + d_mix)
+
+                h_moe = self.attn_res.read(2 * i + 1, bank, partial, self._cd)
+                d_moe, _ = layer.moe.forward_prefill(h_moe, return_delta=True)
+                partial = partial + d_moe
+
+                if (i + 1) % block_size == 0:
+                    bank.append(partial)
+                    partial = None
+            h_out = self.attn_res.read(2 * n_layers, bank, partial, self._cd)
+        else:
+            for i, layer in enumerate(self.layers):
+                h_in = self.attn_res.read(i, bank, partial, self._cd)
+                e_delta = None
+                if engram_indices is not None:
+                    e_idx = self._engram_layer_map.get(i)
+                    if e_idx is not None:
+                        e_delta, est = self.engram_blocks[e_idx].forward_prefill(
+                            h_in, engram_indices, return_delta=True
+                        )
+                        engram_conv_states.append(est)
+                        h_in = h_in + e_delta
+                delta, st = layer.forward_prefill(h_in, return_delta=True)
+                state.append(st)
+                if e_delta is not None:
+                    delta = e_delta + delta
+                partial = delta if partial is None else (partial + delta)
+                if (i + 1) % block_size == 0:
+                    bank.append(partial)
+                    partial = None
+            h_out = self.attn_res.read(n_layers, bank, partial, self._cd)
+
+        h_out = self.norm_f(h_out)
+        if last_only:
+            h_out = h_out[:, -1]
+        if not self._use_engram:
+            return self._head(h_out), state
+        L = ids.shape[1]
+        hist_len = self.config.engram_max_order - 1
+        if L >= hist_len:
+            engram_hist = ids[:, -hist_len:].astype(mx.int64)
+        else:
+            engram_hist = mx.pad(ids.astype(mx.int64), [(0, 0), (hist_len - L, 0)])
+        return self._head(h_out), (state, engram_hist, engram_conv_states)
+
+    def _step_attn_res(
+        self, ids: Array, h0: Array, state: State, *, return_hidden: bool = False, reset_mask: Array = None
+    ) -> Union[Tuple[Array, State], Tuple[Array, State, Array]]:
+        bank: List[Array] = [h0]
+        partial: Optional[Array] = None
+        block_size = self.config.attn_res_block_size
+        n_layers = len(self.layers)
+
+        if self._use_engram:
+            layer_states, engram_hist, engram_convs = state
+            engram_indices, new_hist = self._engram_indices_step(ids, engram_hist, reset_mask=reset_mask)
+            engram_idx_list = [engram_indices[t] for t in range(engram_indices.shape[0])]
+            new_engram_convs = []
+        else:
+            layer_states = state
+            engram_idx_list = None
+            new_hist = None
+            new_engram_convs = None
+        new_layer_states = []
+
+        if self.config.attn_res_granularity == "sublayer":
+            for i, (layer, st) in enumerate(zip(self.layers, layer_states)):
+                h_mix = self.attn_res.read(2 * i, bank, partial, self._cd)
+                e_delta = None
+                if self._use_engram:
+                    e_idx = self._engram_layer_map.get(i)
+                    if e_idx is not None:
+                        e_delta, est = self.engram_blocks[e_idx].step(
+                            h_mix, engram_idx_list, engram_convs[e_idx],
+                            reset_mask=reset_mask, return_delta=True
+                        )
+                        new_engram_convs.append(est)
+                        h_mix = h_mix + e_delta
+                if isinstance(layer.mixer, GDN2Block):
+                    d_mix, st2 = layer.mixer.step(h_mix, st, reset_mask=reset_mask, return_delta=True)
+                else:
+                    d_mix, st2 = layer.mixer.step(h_mix, st, return_delta=True)
+                new_layer_states.append(st2)
+                if e_delta is not None:
+                    d_mix = e_delta + d_mix
+                partial = d_mix if partial is None else (partial + d_mix)
+
+                h_moe = self.attn_res.read(2 * i + 1, bank, partial, self._cd)
+                d_moe, _ = layer.moe.step(h_moe, None, return_delta=True)
+                partial = partial + d_moe
+
+                if (i + 1) % block_size == 0:
+                    bank.append(partial)
+                    partial = None
+            h_out = self.attn_res.read(2 * n_layers, bank, partial, self._cd)
+        else:
+            for i, (layer, st) in enumerate(zip(self.layers, layer_states)):
+                h_in = self.attn_res.read(i, bank, partial, self._cd)
+                e_delta = None
+                if self._use_engram:
+                    e_idx = self._engram_layer_map.get(i)
+                    if e_idx is not None:
+                        e_delta, est = self.engram_blocks[e_idx].step(
+                            h_in, engram_idx_list, engram_convs[e_idx],
+                            reset_mask=reset_mask, return_delta=True
+                        )
+                        new_engram_convs.append(est)
+                        h_in = h_in + e_delta
+                if isinstance(layer, (GDN2Block, PairedBlock)):
+                    delta, st2 = layer.step(h_in, st, reset_mask=reset_mask, return_delta=True)
+                else:
+                    delta, st2 = layer.step(h_in, st, return_delta=True)
+                new_layer_states.append(st2)
+                if e_delta is not None:
+                    delta = e_delta + delta
+                partial = delta if partial is None else (partial + delta)
+                if (i + 1) % block_size == 0:
+                    bank.append(partial)
+                    partial = None
+            h_out = self.attn_res.read(n_layers, bank, partial, self._cd)
+
+        h_norm = self.norm_f(h_out)
+        logits = self._head(h_norm)
+        new_state = (new_layer_states, new_hist, new_engram_convs) if self._use_engram else new_layer_states
+        if return_hidden:
+            return logits, new_state, h_norm
+        return logits, new_state
+
     def step(self, token: Array, state: State, *, return_hidden: bool = False,
              reset_mask: Array = None) -> Union[Tuple[Array, State], Tuple[Array, State, Array]]:
         ids = mx.array(token)
         h = _cast(self.embedding(ids), self._cd)
+        if self._use_block_attn_res:
+            return self._step_attn_res(ids, h, state, return_hidden=return_hidden, reset_mask=reset_mask)
         if not self._use_engram:
             new_state = []
             for layer, st in zip(self.layers, state):

@@ -81,6 +81,8 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-19 | A person can benchmark the Option C Phase-Rotated Trapezoidal GDN-2 backbone vs Mamba-2 | done | done | done | n/a | Shipped | #464 | design/22 |
 | MODEL-20 | A person can build and train a paired `[Mixer + MoE]` v2 backbone (`code-large-v2.yaml`) with GQA, per-head QK-Norm, and SDPA Output Gating | done | done | done | n/a | Shipped | #489 | design/24 |
 | MODEL-21 | A person gets auto-detected `flash-linear-attention` (`fla`) Triton kernels (`chunk_gated_delta_rule`, `fused_recurrent_gated_delta_rule`, optional Mamba-2) with native `cu_seqlens` varlen doc-boundary masking and `GORGON_DISABLE_FLA=1` fallback behind `cuda_backend.py` | n/a | n/a | done | n/a | Shipped | #531 | design/22, design/25 |
+| MODEL-22 | A person can enable config-gated Block Attention Residuals (`use_block_attn_res`, `attn_res_block_size`, `attn_res_granularity` `"layer"` / `"sublayer"`) with `O(N * d)` residual bank, fp32 depth-wise softmax attention, and Stage 2 A/B gate tooling | done | done | done | n/a | Shipped | #547 | design/27 |
+| MODEL-23 | A person can enable config-gated Stable LatentMoE (`moe_latent_dim`) with `d -> l` down-projection, latent-width routed experts, post-aggregation `RMSNorm(l)` before `l -> d` up-projection, full-width shared experts, ID Balancing preservation, and Stage 2 A/B gate tooling | done | done | done | n/a | Shipped | #548 | design/27 |
 
 ## Training
 
