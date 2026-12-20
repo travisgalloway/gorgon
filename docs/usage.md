@@ -1188,6 +1188,66 @@ Recorded smoke-rung Apple Silicon baselines and gate verdicts live in
 
 ---
 
+## Local Candle model server (`gorgon-serve`, `#552`)
+
+`harness/crates/gorgon-serve` is a zero-Python, single-binary Rust/Candle inference server for
+portable Gorgon v2 `.safetensors` + `.config.json` checkpoints and frozen HuggingFace
+`tokenizer.json` files (workspace `unsafe_code = "forbid"` across `harness/`):
+
+```bash
+# Build & launch directly via Cargo (default CPU-safe; add `--features metal` on macOS
+# with `--device metal`, or `--features cuda` on CUDA hosts with `--device cuda`):
+(cd harness && cargo run --release -p gorgon-serve -- \
+    --weights ../runs/v2/weights.safetensors \
+    --tokenizer ../data/tokenizer/tokenizer.json \
+    --host 127.0.0.1 --port 8080 --device cpu \
+    --model-id gorgon-v2 --cache-entries 64 --quantum-tokens 6 \
+    --spec-max-k 3 --moe-spec-budget 8)
+
+# Optional: pass `--config <path.config.json>` if the sidecar is not co-located with `--weights`.
+# Build only (produces `./harness/target/release/gorgon-serve`):
+(cd harness && cargo build --release -p gorgon-serve)                 # CPU
+(cd harness && cargo build --release -p gorgon-serve --features metal) # macOS Metal
+(cd harness && cargo build --release -p gorgon-serve --features cuda)  # Linux/Windows CUDA
+```
+
+CLI flags (`harness/crates/gorgon-serve/src/main.rs`): `--weights`, `--config` (optional sidecar
+override), `--tokenizer`, `--host` (`127.0.0.1`), `--port` (`8080`), `--device` (`cpu|metal|cuda`),
+`--model-id` (`gorgon-v2`), `--cache-entries` (`64`), `--quantum-tokens` (`6`), `--spec-max-k`
+(`3`; `0` disables speculative decoding), `--moe-spec-budget` (`8`; applied when `K >= 3`), and
+`--parity-fixture <dir>`.
+
+Connecting external agents & clients:
+- **Antigravity CLI / Gemini CLI (Phase 1 — Google GenAI `v1beta`):**
+  ```bash
+  export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8080"
+  export GEMINI_API_KEY="local"
+  ```
+  Endpoints: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`,
+  `POST /v1beta/models/{model}:streamGenerateContent?alt=sse`, `POST /v1beta/models/{model}:countTokens`
+  (aliases any `gemini-*` model slug, echoes opaque `thoughtSignature`, supports
+  `responseMimeType: "application/json"` + `responseSchema`).
+- **Claude Code (Phase 2 — Anthropic Messages):**
+  ```bash
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+  export ANTHROPIC_API_KEY="local"
+  ```
+  Endpoint: `POST /v1/messages` (streaming SSE `thinking`/`text`/`tool_use` lifecycle + non-streaming JSON).
+- **OpenAI-compatible clients & Antigravity SDK (Phase 3 — OpenAI Chat Completions):**
+  Point `base_url` to `http://127.0.0.1:8080/v1` (e.g., `OPENAI_BASE_URL="http://127.0.0.1:8080/v1"`,
+  `OPENAI_API_KEY="local"`). Endpoints: `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`.
+
+Cross-language Python → Rust fp32 parity verification (`<= 1e-4` rel across dense fp32 and W4A16 + INT8 Engram checkpoints):
+```bash
+# End-to-end pytest harness (exports tiny fixtures and invokes `gorgon-serve --parity-fixture`):
+.venv/bin/python -m pytest tests/test_gorgon_serve_parity.py -q
+
+# Direct CLI run against an exported fixture directory:
+(cd harness && cargo run -p gorgon-serve -- --parity-fixture /path/to/fixture-dir)
+```
+
+---
+
 ## Troubleshooting
 
 - **`mlx not found`** — you're not on Apple Silicon, or not using the venv interpreter. Use

@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-**Status:** Design specification (`v0.1.0` target — post-Stage 3/4 weights).
+**Status:** Shipped (`#552`, `harness/crates/gorgon-serve` — pure-Rust `candle-core`/`candle-nn` engine with safe W4A16 affine MoE, INT8 Engram, ReplaySSM speculative decoding, Tier 1 token-quantum scheduling, and Phases 1–3 HTTP/SSE shims; Metal/CUDA throughput benchmarking awaits Stage 3/4 trained v2 weights).
 
 This specification defines **`harness/crates/gorgon-serve`**, a minimal, high-performance local inference server built on **Candle** (`candle-core` + `mistralrs-quant`) that exposes Gorgon v2 directly to external coding agents (**Antigravity CLI / Gemini CLI**, **Claude Code**, and **ChatGPT / OpenAI-compatible clients**) over standard HTTP/SSE protocols.
 
