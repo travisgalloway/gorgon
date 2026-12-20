@@ -28,6 +28,10 @@ is absent.
 
 from __future__ import annotations
 
+import itertools
+import random
+import threading
+import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from pathlib import Path
 
@@ -50,22 +54,14 @@ def to_record(doc) -> Record:
 
 
 def _folder(uri):
-    """A datatrove output_folder spec for an fsspec URI. For `s3://` inject the R2 endpoint from the
-    env (key/secret come from `AWS_*` via s3fs); local paths pass through unchanged."""
+    """A datatrove output_folder spec for an fsspec URI. For `s3://` inject R2 credentials
+    and endpoint via `r2_sync.r2_storage_options()`; local paths pass through unchanged."""
     if str(uri).startswith("s3://"):
-        import os
-        from .r2_sync import r2_endpoint
-        endpoint = r2_endpoint()
-        if endpoint:
-            return (
-                str(uri),
-                {
-                    "client_kwargs": {
-                        "endpoint_url": endpoint,
-                        "region_name": os.environ.get("AWS_DEFAULT_REGION", "auto"),
-                    }
-                },
-            )
+        from .r2_sync import r2_storage_options
+
+        opts = r2_storage_options()
+        if opts:
+            return (str(uri), opts)
     return str(uri)
 
 
@@ -453,14 +449,49 @@ def run_minhash_dedup(cleaned_uri, base_uri, *, kind: str = "local", tasks: int 
     }
 
 
+_SWH_CLIENT_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_SWH_CLIENT_LOCK = threading.Lock()
+
+
+def _get_cached_swh_client():
+    """Return a cached Software Heritage S3 boto3 client keyed by resolver + AWS env vars.
+
+    Reuses a single keep-alive boto3 client per process when streaming `HuggingFaceTB/stack-edu`
+    instead of constructing a new client per row, while respecting credential changes or
+    monkeypatched resolvers in tests.
+    """
+    import os
+    from .stack_v2 import resolve_swh_s3
+
+    cache_key = (
+        resolve_swh_s3,
+        os.environ.get("AWS_ACCESS_KEY_ID"),
+        os.environ.get("AWS_SECRET_ACCESS_KEY"),
+        os.environ.get("AWS_ENDPOINT_URL_S3"),
+        os.environ.get("AWS_DEFAULT_REGION"),
+    )
+    with _SWH_CLIENT_LOCK:
+        cached = _SWH_CLIENT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    client = resolve_swh_s3()
+    if client is not None:
+        with _SWH_CLIENT_LOCK:
+            _SWH_CLIENT_CACHE.setdefault(cache_key, client)
+            return _SWH_CLIENT_CACHE[cache_key]
+    return None
+
+
 def _download_swh_blob(blob_id: str, src_encoding: str = "utf-8", s3_client=None, s3_fs=None) -> str:
     """Fetch and gzip-decompress a blob from Software Heritage S3 (#418, #469).
 
     Unifies SWH authentication with `src.data.stack_v2.resolve_swh_s3()` / `download_contents()`
     so both standalone and datatrove readers use authenticated boto3 requests instead of
-    incompatible anonymous `s3fs` calls. An explicit `s3_fs` may still be injected in tests.
+    incompatible anonymous `s3fs` calls. Reuses a module-level cached boto3 client when
+    `s3_client` is omitted. An explicit `s3_fs` may still be injected in tests.
     """
-    from .stack_v2 import download_contents, resolve_swh_s3
+    from .stack_v2 import download_contents
 
     if s3_client is not None:
         return download_contents(blob_id, src_encoding, s3_client=s3_client)
@@ -471,7 +502,7 @@ def _download_swh_blob(blob_id: str, src_encoding: str = "utf-8", s3_client=None
             body = gzip.decompress(f.read())
         return body.decode(src_encoding, errors="replace")
 
-    client = resolve_swh_s3()
+    client = _get_cached_swh_client()
     if client is None:
         raise RuntimeError(
             "Software Heritage S3 requires authenticated AWS credentials — set "
@@ -2653,6 +2684,187 @@ def _resolve_stack_v3_file_license(
     return None
 
 
+_TRANSIENT_EXC_NAMES = frozenset({
+    "ReadTimeout",
+    "ConnectTimeout",
+    "ReadTimeoutError",
+    "ConnectTimeoutError",
+    "TimeoutException",
+    "IncompleteRead",
+    "ChunkedEncodingError",
+    "ProtocolError",
+    "RemoteDisconnected",
+    "ServerTimeoutError",
+    "ConnectionResetError",
+    "BrokenPipeError",
+})
+
+_TRANSIENT_MSG_MARKERS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "500",
+    "502",
+    "503",
+    "504",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "incompleteread",
+    "incomplete read",
+    "read timed out",
+    "timed out",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "remote end closed",
+    "temporarily unavailable",
+    "chunkedencodingerror",
+    "slowdown",
+    "throttl",
+)
+
+_PRESIGNED_EXPIRY_MARKERS = (
+    "403",
+    "401",
+    "accessdenied",
+    "access denied",
+    "forbidden",
+    "expired",
+    "presigned",
+)
+
+
+def _is_gzip_hf_chain_error(exc: BaseException) -> bool:
+    """Detect `datasets` >=5.2 `FileNotFoundError: gzip://...::hf://...` chained protocol failures."""
+    if not isinstance(exc, FileNotFoundError):
+        return False
+    msg = str(exc).lower()
+    return "gzip://" in msg and ("::hf://" in msg or "hf://" in msg)
+
+
+def _is_transient_stream_error(exc: BaseException, *, mid_stream: bool = False) -> bool:
+    """Return True when `exc` is a retryable network/rate-limit/5xx error (or mid-stream 403/401 expiry)."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    exc_name = type(exc).__name__
+    if exc_name in _TRANSIENT_EXC_NAMES:
+        return True
+    if exc_name == "ClientError" and mid_stream:
+        return True
+
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None) or getattr(exc, "code", None)
+    if isinstance(status, int):
+        if status == 429 or 500 <= status <= 599:
+            return True
+        if mid_stream and status in (401, 403):
+            return True
+
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _TRANSIENT_MSG_MARKERS):
+        return True
+    if mid_stream and any(marker in msg for marker in _PRESIGNED_EXPIRY_MARKERS):
+        return True
+    return False
+
+
+def _backoff_delay(attempt: int, base_delay: float, max_delay: float) -> float:
+    """Compute bounded jittered exponential backoff delay in seconds."""
+    if base_delay <= 0.0:
+        return 0.0
+    raw = min(max_delay, base_delay * (2 ** attempt))
+    return raw * (0.5 + 0.5 * random.random())
+
+
+def _iter_hf_jsonl_gz_fallback(
+    dataset: str,
+    *,
+    cfg: Optional[str] = None,
+    data_files: Any = None,
+    rank: int = 0,
+    world_size: int = 1,
+    skip_rows: int = 0,
+    max_retries: int = 5,
+    base_delay: float = 1.0,
+    max_delay: float = 60.0,
+    on_sharded: Optional[Any] = None,
+) -> Iterator[Tuple[Optional[str], Dict[str, Any]]]:
+    """Stream `.jsonl.gz` files directly via `huggingface_hub.HfFileSystem` + `gzip.open`.
+
+    Bypasses `datasets==5.2.0`'s broken `gzip://...::hf://...` chained fsspec handler
+    (e.g. `common-pile/comma_v0.1_training_dataset`) while preserving `HF_TOKEN` auth,
+    deterministic file sharding, and per-file transient retry/resume.
+    """
+    import fnmatch
+    import gzip
+    import json
+    import logging
+    from huggingface_hub import HfApi, HfFileSystem
+
+    logger = logging.getLogger(__name__)
+    api = HfApi()
+    repo_files = sorted(
+        f for f in api.list_repo_files(dataset, repo_type="dataset")
+        if f.endswith(".jsonl.gz")
+    )
+    if data_files:
+        patterns = [data_files] if isinstance(data_files, str) else list(data_files)
+        repo_files = [
+            f for f in repo_files
+            if any(fnmatch.fnmatch(f, pat) for pat in patterns)
+        ]
+    if not repo_files:
+        raise FileNotFoundError(
+            f"No .jsonl.gz files found in HF dataset {dataset!r} (data_files={data_files!r})"
+        )
+
+    if world_size > 1 and len(repo_files) >= world_size:
+        repo_files = repo_files[rank::world_size]
+        if on_sharded is not None:
+            on_sharded(True)
+
+    fs = HfFileSystem()
+    remaining_skip = max(0, int(skip_rows))
+    for rel_path in repo_files:
+        hf_path = f"datasets/{dataset}/{rel_path}"
+        seen_in_file = 0
+        attempt = 0
+        while True:
+            try:
+                with fs.open(hf_path, "rb") as raw:
+                    with gzip.open(raw, "rt", encoding="utf-8") as gz:
+                        for line_idx, line in enumerate(gz):
+                            if line_idx < seen_in_file:
+                                continue
+                            seen_in_file = line_idx + 1
+                            stripped = line.strip()
+                            if not stripped:
+                                continue
+                            row = json.loads(stripped)
+                            if remaining_skip > 0:
+                                remaining_skip -= 1
+                                continue
+                            yield (cfg, row)
+                break
+            except Exception as exc:  # noqa: BLE001
+                retryable = _is_transient_stream_error(exc, mid_stream=(seen_in_file > 0))
+                if retryable and attempt < max_retries:
+                    delay = _backoff_delay(attempt, base_delay, max_delay)
+                    attempt += 1
+                    logger.warning(
+                        "Transient HfFileSystem gzip error on %s (%s) at line %d "
+                        "(retry %d/%d in %.2fs): %s",
+                        dataset, rel_path, seen_in_file, attempt, max_retries, delay, exc,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
+
+
 def iter_source_records(
     spec,
     *,
@@ -2662,6 +2874,10 @@ def iter_source_records(
     official_docs_uri: str | Path | None = None,
     rank: int = 0,
     world_size: int = 1,
+    max_stream_refreshes: int = 5,
+    retry_base_delay: float = 1.0,
+    retry_max_delay: float = 60.0,
+    strict: bool = True,
 ) -> Iterator[Record]:
     """Stream normalized `Record`s for one `corpus_registry.SourceSpec` (#469, #494, #544).
 
@@ -2677,6 +2893,11 @@ def iter_source_records(
     and apply permissive license filtering whenever `detected_licenses` / `repo_license` /
     `repository_license` is present (and always for `HuggingFaceCode/stack-v3-train` and
     `FayeZC/SkillMD-138K`).
+
+    Live HF streams automatically retry transient network/rate-limit/5xx errors on open and
+    mid-stream (plus mid-stream `403`/`401`/`AccessDenied` presigned CloudFront URL expiry)
+    up to `max_stream_refreshes` times with jittered exponential backoff, resuming from the
+    exact consumed row index via `.skip(seen_rows)`.
     """
     import logging
 
@@ -2727,20 +2948,87 @@ def iter_source_records(
         splits: List[str] = list(spec_splits) if spec_splits else [spec.split]
         pairs: List[Tuple[Optional[str], str]] = [(cfg, sp) for cfg in configs for sp in splits]
 
+        def _set_sharded(flag: bool) -> None:
+            nonlocal sharded_upstream
+            sharded_upstream = flag
+
+        def _iter_hf_pair(
+            cfg: Optional[str],
+            sp: str,
+            *,
+            apply_shard: bool,
+        ) -> Iterator[Tuple[Optional[str], Dict[str, Any]]]:
+            seen_rows = 0
+            attempt = 0
+            while True:
+                try:
+                    ds = (
+                        load_dataset(spec.dataset, cfg, split=sp, **load_kwargs)
+                        if cfg is not None
+                        else load_dataset(spec.dataset, split=sp, **load_kwargs)
+                    )
+                    if apply_shard and world_size > 1 and hasattr(ds, "shard"):
+                        try:
+                            ds = ds.shard(num_shards=world_size, index=rank)
+                            _set_sharded(True)
+                        except Exception:
+                            _set_sharded(False)
+                    if seen_rows > 0:
+                        if hasattr(ds, "skip"):
+                            ds = ds.skip(seen_rows)
+                        else:
+                            ds = itertools.islice(iter(ds), seen_rows, None)
+                    for r in ds:
+                        seen_rows += 1
+                        yield (cfg, r)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if _is_gzip_hf_chain_error(exc):
+                        logger.warning(
+                            "datasets gzip://::hf:// chain error for %s (%s); "
+                            "falling back to HfFileSystem gzip streaming: %s",
+                            spec.name,
+                            spec.dataset,
+                            exc,
+                        )
+                        yield from _iter_hf_jsonl_gz_fallback(
+                            spec.dataset,
+                            cfg=cfg,
+                            data_files=data_files,
+                            rank=rank if apply_shard else 0,
+                            world_size=world_size if apply_shard else 1,
+                            skip_rows=seen_rows,
+                            max_retries=max_stream_refreshes,
+                            base_delay=retry_base_delay,
+                            max_delay=retry_max_delay,
+                            on_sharded=_set_sharded if apply_shard else None,
+                        )
+                        return
+                    retryable = _is_transient_stream_error(exc, mid_stream=(seen_rows > 0))
+                    if retryable and attempt < max_stream_refreshes:
+                        delay = _backoff_delay(attempt, retry_base_delay, retry_max_delay)
+                        attempt += 1
+                        logger.warning(
+                            "Transient stream error on %s (%s, cfg=%s, split=%s) after %d rows "
+                            "(retry %d/%d in %.2fs): %s",
+                            spec.name,
+                            spec.dataset,
+                            cfg,
+                            sp,
+                            seen_rows,
+                            attempt,
+                            max_stream_refreshes,
+                            delay,
+                            exc,
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    raise
+
         if len(pairs) == 1:
             cfg, sp = pairs[0]
-            ds = (
-                load_dataset(spec.dataset, cfg, split=sp, **load_kwargs)
-                if cfg is not None
-                else load_dataset(spec.dataset, split=sp, **load_kwargs)
-            )
-            if world_size > 1 and hasattr(ds, "shard"):
-                try:
-                    ds = ds.shard(num_shards=world_size, index=rank)
-                    sharded_upstream = True
-                except Exception:
-                    sharded_upstream = False
-            tagged_rows = ((cfg, r) for r in ds)
+            tagged_rows = _iter_hf_pair(cfg, sp, apply_shard=True)
         else:
             if world_size > 1 and len(pairs) >= world_size:
                 active_pairs = pairs[rank::world_size]
@@ -2753,15 +3041,15 @@ def iter_source_records(
                 succeeded = 0
                 for cfg, sp in active_pairs:
                     try:
-                        ds = (
-                            load_dataset(spec.dataset, cfg, split=sp, **load_kwargs)
-                            if cfg is not None
-                            else load_dataset(spec.dataset, split=sp, **load_kwargs)
-                        )
+                        pair_iter = _iter_hf_pair(cfg, sp, apply_shard=False)
+                        first_item = next(pair_iter, None)
                         succeeded += 1
-                        for r in ds:
-                            yield (cfg, r)
+                        if first_item is not None:
+                            yield first_item
+                            yield from pair_iter
                     except Exception as exc:  # noqa: BLE001
+                        if strict:
+                            raise
                         last_exc = exc
                         logger.warning(
                             "Skipping failed config/split (%s, %s) for %s (%s): %s",
@@ -2931,8 +3219,15 @@ def build_stage_blend_records(
     streaming: bool = True,
     rank: int = 0,
     world_size: int = 1,
+    strict: bool = True,
 ) -> Iterator[Record]:
-    """Yield weighted `Record`s for Stage A (`base`) or Stage B (`anneal`) (#469, #544)."""
+    """Yield weighted `Record`s for Stage A (`base`) or Stage B (`anneal`) (#469, #544).
+
+    When `strict=True` (the default), any failure opening or streaming a live source in the
+    blend raises a `RuntimeError` immediately (naming `spec.name`, `spec.dataset`, and the
+    root error) rather than silently skipping datasets. Pass `strict=False` explicitly to
+    allow skipping unavailable live sources.
+    """
     import logging
 
     logger = logging.getLogger(__name__)
@@ -2946,7 +3241,7 @@ def build_stage_blend_records(
     failed_live_sources: List[Tuple[str, Exception]] = []
     live_hf_source_count = 0
 
-    def _resilient_live_source(spec) -> Iterator[Record]:
+    def _live_source(spec) -> Iterator[Record]:
         try:
             yield from iter_source_records(
                 spec,
@@ -2954,8 +3249,13 @@ def build_stage_blend_records(
                 official_docs_uri=official_docs_uri,
                 rank=rank,
                 world_size=world_size,
+                strict=strict,
             )
         except Exception as exc:  # noqa: BLE001
+            if strict:
+                raise RuntimeError(
+                    f"Live HF source {spec.name!r} ({spec.dataset}) failed in stage {stage!r}: {exc}"
+                ) from exc
             logger.warning(
                 "Skipping unavailable live HF source %s (%s): %s",
                 spec.name,
@@ -2975,6 +3275,7 @@ def build_stage_blend_records(
                         official_docs_uri=official_docs_uri,
                         rank=rank,
                         world_size=world_size,
+                        strict=strict,
                     ),
                 )
             )
@@ -2985,12 +3286,18 @@ def build_stage_blend_records(
             weighted_iters.append(
                 (
                     spec.weight,
-                    iter_source_records(spec, rows=src_rows, rank=rank, world_size=world_size),
+                    iter_source_records(
+                        spec,
+                        rows=src_rows,
+                        rank=rank,
+                        world_size=world_size,
+                        strict=strict,
+                    ),
                 )
             )
         else:
             live_hf_source_count += 1
-            weighted_iters.append((spec.weight, _resilient_live_source(spec)))
+            weighted_iters.append((spec.weight, _live_source(spec)))
 
     blend_seed = seed + rank if world_size > 1 else seed
     yielded = 0
@@ -2999,7 +3306,8 @@ def build_stage_blend_records(
         yield rec
 
     if (
-        rows_by_source is None
+        not strict
+        and rows_by_source is None
         and live_hf_source_count > 0
         and len(failed_live_sources) == live_hf_source_count
         and yielded == 0

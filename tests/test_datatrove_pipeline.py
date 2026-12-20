@@ -335,7 +335,12 @@ def test_run_raw_extraction_end_to_end(tmp_path):
 
 
 def test_r2_folder_configuration(monkeypatch):
-    """Verify _folder helper configures region_name auto and custom endpoint for R2 URIs (#418)."""
+    """Verify _folder helper configures R2 credentials, region_name auto, and custom endpoint (#418)."""
+    monkeypatch.delenv("R2_ENDPOINT_URL_S3", raising=False)
+    monkeypatch.delenv("R2_ENDPOINT", raising=False)
+    monkeypatch.delenv("R2_DEFAULT_REGION", raising=False)
+    monkeypatch.delenv("R2_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("R2_SECRET_ACCESS_KEY", raising=False)
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://test.r2.cloudflarestorage.com")
     monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
 
@@ -344,6 +349,22 @@ def test_r2_folder_configuration(monkeypatch):
     assert spec[0] == "s3://gorgon-training/data/raw"
     assert spec[1]["client_kwargs"]["endpoint_url"] == "https://test.r2.cloudflarestorage.com"
     assert spec[1]["client_kwargs"]["region_name"] == "auto"
+
+    # R2_* vars take priority over AWS_* vars when both are set.
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2-key")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "r2-secret")
+    monkeypatch.setenv("R2_ENDPOINT_URL_S3", "https://r2-primary.r2.cloudflarestorage.com")
+    monkeypatch.setenv("R2_DEFAULT_REGION", "auto")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "aws-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://s3.amazonaws.com")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+    spec2 = dt._folder("s3://gorgon-training/data/raw")
+    assert spec2[1]["key"] == "r2-key"
+    assert spec2[1]["secret"] == "r2-secret"
+    assert spec2[1]["client_kwargs"]["endpoint_url"] == "https://r2-primary.r2.cloudflarestorage.com"
+    assert spec2[1]["client_kwargs"]["region_name"] == "auto"
 
 
 def test_clean_pipeline_with_prettier_formats_code(tmp_path):

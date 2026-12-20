@@ -180,15 +180,61 @@ def test_datatrove_swh_blob_uses_unified_authenticated_client(monkeypatch):
     from src.data import datatrove_pipeline, stack_v2
 
     fake_client = _FakeS3Client({"b99": _gzip_blob("export const ok = true;\n")})
-    monkeypatch.setattr(stack_v2, "resolve_swh_s3", lambda: fake_client)
-    text = datatrove_pipeline._download_swh_blob("b99")
-    assert text == "export const ok = true;\n"
-    assert fake_client.calls == [("softwareheritage", "content/b99")]
+    resolver_calls = 0
+
+    def _counting_resolver():
+        nonlocal resolver_calls
+        resolver_calls += 1
+        return fake_client
+
+    monkeypatch.setattr(stack_v2, "resolve_swh_s3", _counting_resolver)
+    text1 = datatrove_pipeline._download_swh_blob("b99")
+    text2 = datatrove_pipeline._download_swh_blob("b99")
+    assert text1 == "export const ok = true;\n"
+    assert text2 == "export const ok = true;\n"
+    assert resolver_calls == 1, "resolve_swh_s3 client should be cached across rows"
+    assert fake_client.calls == [("softwareheritage", "content/b99"), ("softwareheritage", "content/b99")]
 
     # Without credentials or injected client, must fail explicitly (never silent anon s3fs).
     monkeypatch.setattr(stack_v2, "resolve_swh_s3", lambda: None)
     with pytest.raises(RuntimeError, match="AWS credentials"):
         datatrove_pipeline._download_swh_blob("b99")
+
+
+def test_resolve_swh_s3_isolates_aws_from_r2_env(monkeypatch):
+    import sys
+    import types
+    from src.data import stack_v2
+
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2-key")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "r2-secret")
+    monkeypatch.setenv("R2_ENDPOINT_URL_S3", "https://r2.r2.cloudflarestorage.com")
+    monkeypatch.setenv("R2_DEFAULT_REGION", "auto")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "aws-swh-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-swh-secret")
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+
+    calls = []
+
+    def _fake_client(service, **kwargs):
+        calls.append((service, kwargs))
+        return ("swh-client", kwargs)
+
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=_fake_client))
+    client = stack_v2.resolve_swh_s3()
+    assert client[0] == "swh-client"
+    assert calls == [
+        (
+            "s3",
+            {
+                "aws_access_key_id": "aws-swh-key",
+                "aws_secret_access_key": "aws-swh-secret",
+                "region_name": "us-east-1",
+                "endpoint_url": "https://s3.amazonaws.com",
+            },
+        )
+    ]
 
 
 def test_iter_stack_v3_all_langs_filters_permissive_and_preserves_arbitrary_langs():

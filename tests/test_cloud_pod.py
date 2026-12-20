@@ -744,7 +744,7 @@ def test_main_stop_and_terminate_subcommands(capsys: pytest.CaptureFixture[str],
 
 
 def test_main_launch_subcommand(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
-    """Verify launch command resolves template, calls client, and registers tracker."""
+    """Verify launch command resolves template, injects split R2+AWS env, and registers tracker."""
     tracker_file = tmp_path / "tracker.json"
     mock_new_pod = {
         "id": "pod-new-777",
@@ -752,11 +752,25 @@ def test_main_launch_subcommand(capsys: pytest.CaptureFixture[str], tmp_path: Pa
         "desiredStatus": "RUNNING",
         "costPerHr": 0.40,
     }
+    mock_env = {
+        "RUNPOD_API_KEY": "dummy_key",
+        "R2_ACCESS_KEY_ID": "r2-key",
+        "R2_SECRET_ACCESS_KEY": "r2-secret",
+        "R2_ENDPOINT_URL_S3": "https://acc.r2.cloudflarestorage.com",
+        "R2_DEFAULT_REGION": "auto",
+        "R2_BUCKET": "gorgon-training",
+        "R2_TOKEN": "r2-tok",
+        "AWS_ACCESS_KEY_ID": "aws-key",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "AWS_DEFAULT_REGION": "us-east-1",
+        "AWS_ENDPOINT_URL_S3": "https://s3.amazonaws.com",
+        "HF_TOKEN": "hf-tok",
+    }
     with mock.patch("scripts.cloud_pod.DEFAULT_TRACKER_FILE", tracker_file), mock.patch(
-        "scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "dummy_key"}
+        "scripts.cloud_pod.load_env", return_value=mock_env
     ), mock.patch.object(RunPodClient, "get_pods", return_value=[]), mock.patch.object(
         RunPodClient, "create_pod", return_value=mock_new_pod
-    ):
+    ) as mock_create:
         with mock.patch(
             "sys.argv",
             [
@@ -776,6 +790,22 @@ def test_main_launch_subcommand(capsys: pytest.CaptureFixture[str], tmp_path: Pa
         captured = capsys.readouterr()
         assert "Pod created! ID: pod-new-777" in captured.out
         assert "Hard budget cap: $12.50" in captured.out
+
+        sent_env = mock_create.call_args.kwargs["env"]
+        for key in (
+            "R2_ACCESS_KEY_ID",
+            "R2_SECRET_ACCESS_KEY",
+            "R2_ENDPOINT_URL_S3",
+            "R2_DEFAULT_REGION",
+            "R2_BUCKET",
+            "R2_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_DEFAULT_REGION",
+            "AWS_ENDPOINT_URL_S3",
+            "HF_TOKEN",
+        ):
+            assert sent_env[key] == mock_env[key]
 
         tracker = LifecycleTracker(tracker_file)
         rec = tracker.get_pod("pod-new-777")

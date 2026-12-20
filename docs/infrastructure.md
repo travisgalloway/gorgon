@@ -131,8 +131,11 @@ train-time pulls. Concretely:
 ### Syncing an artifact tree to R2 (#80, first piece)
 
 The builders write **local directory trees**; `src/data/r2_sync.py` mirrors one to/from any
-fsspec backend (`file://` locally, `s3://` on R2), reading R2 creds from the env and the endpoint
-from `AWS_ENDPOINT_URL_S3` (see `.env.example`). Build locally, then push:
+fsspec backend (`file://` locally, `s3://` on R2), reading Cloudflare R2 credentials and endpoint
+from `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT_URL_S3`, and `R2_DEFAULT_REGION`
+(falling back to legacy `AWS_*` vars only when `R2_*` vars are unset, keeping `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, and `AWS_ENDPOINT_URL_S3` isolated for Software
+Heritage S3 — see `.env.example`). Build locally, then push:
 
 ```bash
 set -a; . ./.env; set +a                                   # load HF/R2 secrets
@@ -824,9 +827,9 @@ set -a; . ./.env; set +a
 
 # 3. Launch a Managed Spot Job with automatic FAILOVER recovery:
 sky jobs launch -n gorgon-mvp-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
-    --env AWS_ACCESS_KEY_ID \
-    --env AWS_SECRET_ACCESS_KEY \
-    --env AWS_ENDPOINT_URL_S3 \
+    --env R2_ACCESS_KEY_ID \
+    --env R2_SECRET_ACCESS_KEY \
+    --env R2_ENDPOINT_URL_S3 \
     --env HF_TOKEN
 
 # Optional GPU/cloud overrides at launch time:
