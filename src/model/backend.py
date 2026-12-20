@@ -41,6 +41,7 @@ class Backend:
     make_contrastive_sft_train_step: Optional[Callable[..., Callable]] = None
     make_dpo_train_step: Optional[Callable[..., Callable]] = None
     make_grpo_train_step: Optional[Callable[..., Callable]] = None
+    make_sdpo_train_step: Optional[Callable[..., Callable]] = None
 
 
 def get_backend(name: str = "auto") -> Backend:
@@ -98,6 +99,10 @@ def _mlx_backend() -> Backend:
         from .mlx_train_step import make_grpo_train_step
         return make_grpo_train_step(*args, **kwargs)
 
+    def _make_sdpo_train_step(*args, **kwargs):
+        from .mlx_train_step import make_sdpo_train_step
+        return make_sdpo_train_step(*args, **kwargs)
+
     def _make_optimizer(model, base_lr):
         # MLX AdamW holds no parameter refs at construction (params arrive at update);
         # `model` is read only for `.config.optimizer` (a uniform signature otherwise).
@@ -141,6 +146,7 @@ def _mlx_backend() -> Backend:
         make_contrastive_sft_train_step=_make_contrastive_sft_train_step,
         make_dpo_train_step=_make_dpo_train_step,
         make_grpo_train_step=_make_grpo_train_step,
+        make_sdpo_train_step=_make_sdpo_train_step,
     )
 
 
@@ -191,6 +197,10 @@ def _cuda_backend() -> Backend:
     def _make_grpo_train_step(*args, **kwargs):
         from .cuda_train_step import make_grpo_train_step
         return make_grpo_train_step(*args, **kwargs)
+
+    def _make_sdpo_train_step(*args, **kwargs):
+        from .cuda_train_step import make_sdpo_train_step
+        return make_sdpo_train_step(*args, **kwargs)
 
     _dev = "cuda:0" if torch.cuda.is_available() else "cpu"
 
@@ -311,4 +321,5 @@ def _cuda_backend() -> Backend:
         make_contrastive_sft_train_step=_make_contrastive_sft_train_step,
         make_dpo_train_step=_make_dpo_train_step,
         make_grpo_train_step=_make_grpo_train_step,
+        make_sdpo_train_step=_make_sdpo_train_step,
     )

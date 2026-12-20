@@ -33,6 +33,7 @@ from ..train.grpo import (
     train_rollout_kl_stats,
 )
 from ..train.moe_balance import moe_routing_metrics
+from ..train.sdpo import validate_sdpo_params
 
 
 def _ep_routed_expert_params(model) -> list:
@@ -794,6 +795,81 @@ def make_grpo_train_step(model, optimizer, *, grad_clip: float = 1.0,
             step_tis_old_lps.clear()
             step_tis_seq_lens.clear()
             step_router_pairs.clear()
+
+    return train_step
+
+
+def make_sdpo_train_step(student_model, teacher_model, optimizer, *,
+                         grad_clip: float = 1.0, scaler=None, balancer=None,
+                         load_reduce=None, ep_group=None,
+                         kl_mode: str = "reverse_kl",
+                         temperature: float = 1.0,
+                         jsd_beta: float = 0.5,
+                         ce_weight: float = 0.0) -> Callable:
+    """Build an on-policy SDPO / GKD `train_step(model, micro_batches, lr) -> dict` (#551).
+
+    Torch mirror of `mlx_train_step.make_sdpo_train_step`. Distills token-level
+    distributions strictly from a frozen Gorgon self-teacher (`teacher_model`) into
+    `student_model` over masked response tokens `(inputs, targets, mask)`. Teacher
+    forward runs under `torch.no_grad()`, and `balancer` targets `student_model` only.
+    """
+    validate_sdpo_params(
+        kl_mode=kl_mode,
+        temperature=temperature,
+        jsd_beta=jsd_beta,
+        ce_weight=ce_weight,
+    )
+    if student_model is teacher_model:
+        raise ValueError(
+            "student_model and teacher_model must be distinct instances so the frozen "
+            "self-teacher parameters are never mutated by student optimizer steps"
+        )
+    params = list(student_model.parameters())
+    inv_t = 1.0 / float(temperature)
+    t_sq = float(temperature) ** 2
+    beta = float(jsd_beta)
+    one_minus_beta = 1.0 - beta
+    log_beta = float(np.log(beta))
+    log_one_minus_beta = float(np.log(one_minus_beta))
+
+    def _loss(mb) -> torch.Tensor:
+        inputs, targets, mask = mb
+        s_logits = student_model.forward(inputs).float()                      # (B, L, V)
+        with torch.no_grad():
+            t_logits = teacher_model.forward(inputs).float()
+        log_p_s = F.log_softmax(s_logits * inv_t, dim=-1)
+        log_p_t = F.log_softmax(t_logits * inv_t, dim=-1)
+        p_s = torch.exp(log_p_s)
+        p_t = torch.exp(log_p_t)
+
+        if kl_mode == "reverse_kl":
+            tok_div = torch.sum(p_s * (log_p_s - log_p_t), dim=-1)
+        elif kl_mode == "forward_kl":
+            tok_div = torch.sum(p_t * (log_p_t - log_p_s), dim=-1)
+        else:
+            log_mix = torch.logaddexp(log_beta + log_p_t, log_one_minus_beta + log_p_s)
+            kl_t_m = torch.sum(p_t * (log_p_t - log_mix), dim=-1)
+            kl_s_m = torch.sum(p_s * (log_p_s - log_mix), dim=-1)
+            tok_div = beta * kl_t_m + one_minus_beta * kl_s_m
+
+        m = torch.as_tensor(np.asarray(mask), dtype=torch.float32, device=s_logits.device)
+        denom = torch.clamp(m.sum(), min=1.0)
+        loss = t_sq * ((tok_div * m).sum() / denom)
+
+        if ce_weight > 0.0:
+            V = s_logits.shape[-1]
+            t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
+                                device=s_logits.device).reshape(-1)
+            ce = F.cross_entropy(s_logits.reshape(-1, V), t, reduction="none")
+            ce_loss = (ce * m.reshape(-1)).sum() / denom
+            loss = loss + float(ce_weight) * ce_loss
+
+        return loss
+
+    def train_step(model, micro_batches, lr: float) -> dict:
+        return _accumulate_and_step(student_model, optimizer, params, _loss, micro_batches,
+                                    lr, grad_clip, scaler, balancer, load_reduce,
+                                    ep_group=ep_group)
 
     return train_step
 
