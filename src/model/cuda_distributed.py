@@ -150,11 +150,11 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if not model._tie_embeddings:
         fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)
-    # `model.norm_f` is intentionally left unsharded (a 1D vector with no memory savings
-    # from sharding, and sharding would impose `d_model % dp_size == 0`). Register a
-    # post-accumulate grad hook so its gradients are averaged across `mesh` (DP) on every
-    # backward pass — using SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
-    if mesh.size() > 1 and hasattr(model, "norm_f") and model.norm_f is not None:
+    # `model.norm_f` and `model.attn_res` (#547) are intentionally left unsharded (1D
+    # vectors with negligible memory and no `d_model % dp_size == 0` constraint). Register
+    # a post-accumulate grad hook so their gradients are averaged across `mesh` (DP) on
+    # every backward pass — using SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
+    if mesh.size() > 1:
         dp_group = mesh.get_group()
         dp_size = mesh.size()
 
@@ -165,9 +165,16 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
                     param.grad.div_(size)
             return _hook
 
-        for p in model.norm_f.parameters():
-            if p.requires_grad:
-                p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
+        unsharded_modules = []
+        if hasattr(model, "norm_f") and model.norm_f is not None:
+            unsharded_modules.append(model.norm_f)
+        if getattr(model, "_use_block_attn_res", False) and hasattr(model, "attn_res"):
+            unsharded_modules.append(model.attn_res)
+
+        for mod in unsharded_modules:
+            for p in mod.parameters():
+                if p.requires_grad:
+                    p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
     return model
 
 

@@ -164,6 +164,17 @@ class MambaConfig:
     #   (including a trailing MoE sublayer after every attention layer).
     block_mode: str = "sequential"
 
+    # --- Block Attention Residuals (#547, Moonshot Block AttnRes) ---
+    # Default False: zero parameters allocated, byte-identical to standard PreNorm.
+    # When True, partitions layers into N = ceil(n_layers / attn_res_block_size) blocks,
+    # snapshots completed block outputs into an O(N * d) residual bank, and computes
+    # fp32 depth-wise softmax attention over RMSNormed bank keys + intra-block partial
+    # sum using 1 zero-initialized pseudo-query vector w_l ∈ R^d per layer ("layer")
+    # or per Mixer/MoE sublayer ("sublayer", paired mode only).
+    use_block_attn_res: bool = False
+    attn_res_block_size: int = 4
+    attn_res_granularity: str = "layer"
+
     # --- Multi-Head Latent Attention (#355) ---
     # Low-rank key-value latent compression (DeepSeek-style) for hybrid attention layers.
     # When enabled, attention layers project keys and values into a compressed latent
@@ -185,6 +196,12 @@ class MambaConfig:
     top_k: int = 2              # experts routed per token (1 <= top_k <= n_experts)
     # Expert FFN hidden width. None => d_inner (the Mamba inner width), a natural scale.
     moe_d_ff: Optional[int] = None
+    # Stable LatentMoE (#548): optional latent bottleneck width l < d_model for routed
+    # experts. None (default) = full-width d_model routed experts (byte-identical).
+    # When set, routed inputs project d_model -> l, routed experts run in width l,
+    # aggregated routed outputs pass through RMSNorm(l) before l -> d_model up-projection,
+    # while the router and shared_experts stay at full width d_model.
+    moe_latent_dim: Optional[int] = None
     # Loss-Free-Balancing (#213, DeepSeek-V3 style) bias-update rate, in LOGIT units.
     # None = balancing OFF and the router is byte-identical to pre-#213 behavior (every
     # config in the tree today, including the smoke gate's dense toy.yaml). When set, a
@@ -374,10 +391,28 @@ class MambaConfig:
             return 0
         return self.n_layers // self.attn_every
 
-    # --- MoE derived params (#53) ---
+    # --- MoE derived params (#53, #548) ---
     @property
     def moe_d_ff_resolved(self) -> int:
         return int(self.moe_d_ff) if self.moe_d_ff is not None else self.d_inner
+
+    @property
+    def moe_expert_dim(self) -> int:
+        """Input/output width of routed experts (`moe_latent_dim` if set, else `d_model`)."""
+        return int(self.moe_latent_dim) if self.moe_latent_dim is not None else self.d_model
+
+    # --- Block Attention Residuals derived params (#547) ---
+    @property
+    def attn_res_n_blocks(self) -> int:
+        return math.ceil(self.n_layers / self.attn_res_block_size)
+
+    @property
+    def attn_res_n_reads(self) -> int:
+        if not self.use_block_attn_res:
+            return 0
+        if self.attn_res_granularity == "sublayer":
+            return 2 * self.n_layers + 1
+        return self.n_layers + 1
 
     def is_moe_layer(self, i: int) -> bool:
         """True if block `i` has a sparse-MoE FFN sublayer.
@@ -558,6 +593,10 @@ class MambaConfig:
         if self.use_engram and self.engram_layers:
             bd["engram"] = len(self.engram_layers) * self._engram_layer_params(active_only=False)
 
+        # Block Attention Residuals (#547): 1 shared key_norm (d_model) + n_reads pseudo-queries (d_model each)
+        if self.use_block_attn_res:
+            bd["attn_res"] = (1 + self.attn_res_n_reads) * d_model
+
         # Tied embedding reuses the input matrix as the LM head -> no extra params.
         if not self.tie_embeddings:
             bd["lm_head"] = self.vocab_size * d_model
@@ -568,12 +607,21 @@ class MambaConfig:
         shared expert (SwiGLU gate+up+down, bias-free — shared experts run on EVERY
         token, so they count in full regardless of whether this call is for total
         capacity (n_active_experts = n_experts) or active compute (= top_k)), plus the
-        pre-norm + router. Default `n_shared_experts=0` leaves this arithmetic
-        unchanged from pre-#214."""
+        pre-norm + router (and latent_down / latent_norm / latent_up when `moe_latent_dim`
+        is set, #548). Default `n_shared_experts=0` and `moe_latent_dim=None` leave this
+        arithmetic unchanged from pre-#214."""
         d_model, d_ff = self.d_model, self.moe_d_ff_resolved
-        expert = 3 * d_model * d_ff
-        return (d_model + self.n_experts * d_model
-                + (n_active_experts + self.n_shared_experts) * expert)
+        d_routed = self.moe_expert_dim
+        routed_expert = 3 * d_routed * d_ff
+        shared_expert = 3 * d_model * d_ff
+        latent_proj = (2 * d_model * d_routed + d_routed) if self.moe_latent_dim is not None else 0
+        return (
+            d_model
+            + self.n_experts * d_model
+            + latent_proj
+            + n_active_experts * routed_expert
+            + self.n_shared_experts * shared_expert
+        )
 
     def num_parameters(self) -> int:
         """Total trainable parameters (sum of `parameter_breakdown()`)."""
@@ -748,6 +796,24 @@ class MambaConfig:
             raise ValueError(
                 f"unknown block_mode {self.block_mode!r} (expected 'sequential' or 'paired')"
             )
+        if not isinstance(self.use_block_attn_res, bool):
+            raise ValueError(
+                f"use_block_attn_res must be a bool, got {type(self.use_block_attn_res).__name__}"
+            )
+        if not _is_int(self.attn_res_block_size) or self.attn_res_block_size <= 0:
+            raise ValueError(
+                f"attn_res_block_size={self.attn_res_block_size!r} must be a positive integer (>= 1)"
+            )
+        if self.attn_res_granularity not in ("layer", "sublayer"):
+            raise ValueError(
+                f"unknown attn_res_granularity {self.attn_res_granularity!r} "
+                "(expected 'layer' or 'sublayer')"
+            )
+        if self.use_block_attn_res and self.attn_res_granularity == "sublayer" and self.block_mode != "paired":
+            raise ValueError(
+                "attn_res_granularity='sublayer' requires block_mode='paired' "
+                f"(got block_mode={self.block_mode!r})"
+            )
         if not isinstance(self.attn_qk_norm, bool):
             raise ValueError(
                 f"attn_qk_norm must be a bool, got {type(self.attn_qk_norm).__name__}"
@@ -792,6 +858,20 @@ class MambaConfig:
                 "(set moe_every or block_mode='paired' so at least one layer is MoE); "
                 "a shared expert with no routed MoE block to attach it to is meaningless."
             )
+        if self.moe_latent_dim is not None:
+            if not _is_int(self.moe_latent_dim) or self.moe_latent_dim <= 0:
+                raise ValueError(
+                    f"moe_latent_dim={self.moe_latent_dim!r} must be a positive integer (< d_model) or None"
+                )
+            if self.moe_latent_dim >= self.d_model:
+                raise ValueError(
+                    f"moe_latent_dim={self.moe_latent_dim} must be strictly less than d_model={self.d_model}"
+                )
+            if self.n_moe_layers == 0:
+                raise ValueError(
+                    f"moe_latent_dim={self.moe_latent_dim} requires an MoE model "
+                    "(set moe_every or block_mode='paired' so at least one layer is MoE)"
+                )
         if self.block_mode == "paired" and self.moe_every is not None and self.moe_every != 1:
             raise ValueError(
                 f"moe_every={self.moe_every} is incompatible with block_mode='paired' "
@@ -1012,6 +1092,8 @@ def is_muon_param(name: str, ndim: int) -> bool:
     3D conv weights, and the excluded 2D matrices) stays on AdamW.
     """
     if ndim != 2:
+        return False
+    if name.startswith("attn_res.") or ".attn_res." in name:
         return False
     if name in _MUON_EXCLUDE_EXACT:
         return False

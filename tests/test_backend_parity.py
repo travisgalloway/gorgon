@@ -68,6 +68,12 @@ CROSS_BACKEND_TESTS = (
     "test_backend_grad_parity_engram",
     "test_backend_grad_parity_paired_gdn2_gated_gqa",
     "test_backend_grad_parity_seg_ids_grad_checkpoint",
+    "test_backend_parity_block_attn_res_layer",
+    "test_backend_parity_block_attn_res_sublayer",
+    "test_backend_grad_parity_block_attn_res",
+    "test_backend_parity_latent_moe",
+    "test_backend_grad_parity_latent_moe",
+    "test_backend_parity_block_attn_res_plus_latent_moe",
 )
 
 
@@ -865,6 +871,273 @@ def test_backend_grad_parity_seg_ids_grad_checkpoint(tmp_path):
         context="grad-parity/seg-ids-grad-checkpoint",
     )
     assert res["ok"], res
+
+
+def _block_attn_res_cfg(*, granularity="layer", grad_checkpoint=False, moe_latent_dim=None):
+    from src.model.blocks import MambaConfig
+
+    cfg = MambaConfig(
+        block_mode="paired",
+        recurrent_mixer="mamba2",
+        d_model=32,
+        n_layers=4,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=16,
+        attn_every=2,
+        n_attn_heads=2,
+        n_kv_heads=1,
+        attn_qk_norm=True,
+        attn_output_gate=True,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=32,
+        moe_latent_dim=moe_latent_dim,
+        vocab_size=64,
+        seq_len=32,
+        precision="fp32",
+        chunk_size=8,
+        grad_checkpoint=grad_checkpoint,
+        use_block_attn_res=True,
+        attn_res_block_size=2,
+        attn_res_granularity=granularity,
+    )
+    cfg.validate()
+    return cfg
+
+
+@requires_both_backends
+def test_backend_parity_block_attn_res_layer(tmp_path):
+    """Block AttnRes (granularity='layer'): MLX<->CUDA fp32 forward, seg_ids, prefill, step & round-trip (#547)."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = _block_attn_res_cfg(granularity="layer")
+    torch.manual_seed(31)
+    src = CUDAMambaModel(cfg)
+    # Perturb pseudo-queries to non-zero so depth-wise softmax attention is non-trivial
+    with torch.no_grad():
+        for idx, q in enumerate(src.attn_res.queries):
+            q.weight.copy_(torch.linspace(-0.2, 0.2, cfg.d_model) * (idx + 1) * 0.25)
+    p1 = str(tmp_path / "attnres_layer.safetensors")
+    src.save(p1)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(p1)
+    p2 = str(tmp_path / "attnres_layer_rt.safetensors")
+    mlx_m.save(p2)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(p2)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=31)
+    res = check_backend_parity(mlx_m, cuda_m, tokens, _mlx_np, _torch_np)
+    assert res["ok"], res
+
+    # Cross-backend prefill + step parity
+    ml_pre, ml_st = mlx_m.prefill(tokens[:, :10], last_only=True)
+    cu_pre, cu_st = cuda_m.prefill(tokens[:, :10], last_only=True)
+    np.testing.assert_allclose(_mlx_np(ml_pre), _torch_np(cu_pre), rtol=1e-4, atol=1e-5)
+    ml_s, _ = mlx_m.step(tokens[:, 10], ml_st)
+    cu_s, _ = cuda_m.step(tokens[:, 10], cu_st)
+    np.testing.assert_allclose(_mlx_np(ml_s), _torch_np(cu_s), rtol=1e-4, atol=1e-5)
+
+    seg = np.array([[0] * 8 + [1] * 8, [0] * 6 + [1] * 10], dtype=np.int32)
+    np.testing.assert_allclose(
+        _mlx_np(mlx_m.forward(tokens, seg)),
+        _torch_np(cuda_m.forward(tokens, seg)),
+        rtol=1e-4, atol=1e-5,
+    )
+
+
+@requires_both_backends
+def test_backend_parity_block_attn_res_sublayer(tmp_path):
+    """Block AttnRes (granularity='sublayer'): MLX<->CUDA fp32 forward, seg_ids, prefill, step & round-trip (#547)."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = _block_attn_res_cfg(granularity="sublayer")
+    torch.manual_seed(32)
+    src = CUDAMambaModel(cfg)
+    with torch.no_grad():
+        for idx, q in enumerate(src.attn_res.queries):
+            q.weight.copy_(torch.linspace(-0.15, 0.15, cfg.d_model) * (idx + 1) * 0.2)
+    p1 = str(tmp_path / "attnres_sub.safetensors")
+    src.save(p1)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(p1)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(p1)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=32)
+    res = check_backend_parity(mlx_m, cuda_m, tokens, _mlx_np, _torch_np)
+    assert res["ok"], res
+
+    ml_pre, ml_st = mlx_m.prefill(tokens[:, :10], last_only=True)
+    cu_pre, cu_st = cuda_m.prefill(tokens[:, :10], last_only=True)
+    np.testing.assert_allclose(_mlx_np(ml_pre), _torch_np(cu_pre), rtol=1e-4, atol=1e-5)
+    ml_s, _ = mlx_m.step(tokens[:, 10], ml_st)
+    cu_s, _ = cuda_m.step(tokens[:, 10], cu_st)
+    np.testing.assert_allclose(_mlx_np(ml_s), _torch_np(cu_s), rtol=1e-4, atol=1e-5)
+
+    seg = np.array([[0] * 8 + [1] * 8, [0] * 5 + [1] * 11], dtype=np.int32)
+    np.testing.assert_allclose(
+        _mlx_np(mlx_m.forward(tokens, seg)),
+        _torch_np(cuda_m.forward(tokens, seg)),
+        rtol=1e-4, atol=1e-5,
+    )
+
+
+@requires_both_backends
+def test_backend_grad_parity_block_attn_res(tmp_path):
+    """Block AttnRes backward parity (layer & sublayer, grad_checkpoint=False & True) (#547)."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    for granularity, ckpt in (("layer", False), ("layer", True), ("sublayer", False), ("sublayer", True)):
+        cfg = _block_attn_res_cfg(granularity=granularity, grad_checkpoint=ckpt)
+        torch.manual_seed(33)
+        src = CUDAMambaModel(cfg)
+        with torch.no_grad():
+            for idx, q in enumerate(src.attn_res.queries):
+                q.weight.copy_(torch.linspace(-0.1, 0.1, cfg.d_model) * (idx + 1) * 0.2)
+        path = str(tmp_path / f"attnres_grad_{granularity}_{ckpt}.safetensors")
+        src.save(path)
+
+        mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+        cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+        tokens = _tokens(cfg, B=2, L=16, seed=33)
+        res = compare_param_grads(
+            _mlx_param_grads(mlx_m, tokens),
+            _torch_param_grads(cuda_m, tokens),
+            context=f"grad-parity/block-attn-res-{granularity}-ckpt={ckpt}",
+        )
+        assert res["ok"], res
+
+
+def _latent_moe_parity_cfg():
+    from src.model.blocks import MambaConfig
+
+    cfg = MambaConfig(
+        block_mode="paired",
+        recurrent_mixer="mamba2",
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        expand=2,
+        d_conv=4,
+        head_dim=16,
+        attn_every=2,
+        n_attn_heads=2,
+        n_kv_heads=1,
+        attn_qk_norm=True,
+        attn_output_gate=True,
+        n_experts=8,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=32,
+        moe_latent_dim=16,
+        moe_balance_rate=0.01,
+        moe_balance_mode="id",
+        vocab_size=64,
+        seq_len=32,
+        precision="fp32",
+        chunk_size=8,
+    )
+    cfg.validate()
+    return cfg
+
+
+@requires_both_backends
+def test_backend_parity_latent_moe(tmp_path):
+    """Stable LatentMoE (with shared experts & active route biases): MLX<->CUDA fp32 parity & round-trip (#548)."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = _latent_moe_parity_cfg()
+    torch.manual_seed(41)
+    src = CUDAMambaModel(cfg)
+    src.set_moe_biases([[0.03 * (e - 3.5) for e in range(cfg.n_experts)] for _ in range(cfg.n_layers)])
+    p1 = str(tmp_path / "latent_moe.safetensors")
+    src.save(p1)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(p1)
+    p2 = str(tmp_path / "latent_moe_rt.safetensors")
+    mlx_m.save(p2)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(p2)
+
+    np.testing.assert_allclose(mlx_m.moe_biases(), cuda_m.moe_biases(), rtol=1e-6, atol=1e-6)
+    tokens = _tokens(cfg, B=2, L=16, seed=41)
+    res = check_backend_parity(mlx_m, cuda_m, tokens, _mlx_np, _torch_np)
+    assert res["ok"], res
+
+    ml_pre, ml_st = mlx_m.prefill(tokens[:, :10], last_only=True)
+    cu_pre, cu_st = cuda_m.prefill(tokens[:, :10], last_only=True)
+    np.testing.assert_allclose(_mlx_np(ml_pre), _torch_np(cu_pre), rtol=1e-4, atol=1e-5)
+    ml_s, _ = mlx_m.step(tokens[:, 10], ml_st)
+    cu_s, _ = cuda_m.step(tokens[:, 10], cu_st)
+    np.testing.assert_allclose(_mlx_np(ml_s), _torch_np(cu_s), rtol=1e-4, atol=1e-5)
+
+
+@requires_both_backends
+def test_backend_grad_parity_latent_moe(tmp_path):
+    """Stable LatentMoE backward parity: MLX<->CUDA fp32 per-param gradients (#548)."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = _latent_moe_parity_cfg()
+    torch.manual_seed(42)
+    src = CUDAMambaModel(cfg)
+    src.set_moe_biases([[0.03 * (e - 3.5) for e in range(cfg.n_experts)] for _ in range(cfg.n_layers)])
+    path = str(tmp_path / "latent_moe_grad.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=42)
+    res = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens),
+        _torch_param_grads(cuda_m, tokens),
+        context="grad-parity/latent-moe",
+    )
+    assert res["ok"], res
+
+
+@requires_both_backends
+def test_backend_parity_block_attn_res_plus_latent_moe(tmp_path):
+    """Combined Block AttnRes (sublayer) + Stable LatentMoE (d/2): forward, step, prefill & grad parity."""
+    from src.model.mlx_backend import MLXMambaModel
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = _block_attn_res_cfg(granularity="sublayer", grad_checkpoint=True, moe_latent_dim=16)
+    torch.manual_seed(51)
+    src = CUDAMambaModel(cfg)
+    with torch.no_grad():
+        for idx, q in enumerate(src.attn_res.queries):
+            q.weight.copy_(torch.linspace(-0.1, 0.1, cfg.d_model) * (idx + 1) * 0.2)
+    path = str(tmp_path / "combined.safetensors")
+    src.save(path)
+
+    mlx_m = MLXMambaModel(cfg); mlx_m.load(path)
+    cuda_m = CUDAMambaModel(cfg); cuda_m.load(path)
+
+    tokens = _tokens(cfg, B=2, L=16, seed=51)
+    res = check_backend_parity(mlx_m, cuda_m, tokens, _mlx_np, _torch_np)
+    assert res["ok"], res
+
+    ml_pre, ml_st = mlx_m.prefill(tokens[:, :10], last_only=True)
+    cu_pre, cu_st = cuda_m.prefill(tokens[:, :10], last_only=True)
+    np.testing.assert_allclose(_mlx_np(ml_pre), _torch_np(cu_pre), rtol=1e-4, atol=1e-5)
+    ml_s, _ = mlx_m.step(tokens[:, 10], ml_st)
+    cu_s, _ = cuda_m.step(tokens[:, 10], cu_st)
+    np.testing.assert_allclose(_mlx_np(ml_s), _torch_np(cu_s), rtol=1e-4, atol=1e-5)
+
+    gres = compare_param_grads(
+        _mlx_param_grads(mlx_m, tokens),
+        _torch_param_grads(cuda_m, tokens),
+        context="grad-parity/block-attn-res-plus-latent-moe",
+    )
+    assert gres["ok"], gres
 
 
 @pytest.mark.skipif(not HAVE_TORCH, reason="needs torch")

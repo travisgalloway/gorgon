@@ -998,6 +998,52 @@ and returns numbers,"** not leaderboard position. Long-context and retrieval pro
 [`scripts/probes.py`](../scripts/probes.py) — these become the headline metric vs a same-size
 Transformer once a student layout validates.
 
+### Stage 2 v2+ Backbone A/B Gates: Block AttnRes (`#547`) & Stable LatentMoE (`#548`)
+
+Two opt-in `MambaConfig` architecture knobs (design:
+[`design/27-capacity-and-small-model-scaling.md`](design/27-capacity-and-small-model-scaling.md))
+are implemented behind both MLX and CUDA backends with zero overhead when disabled. Production
+`config/code-large-v2.yaml` remains **unchanged** (`use_block_attn_res: false`,
+`moe_latent_dim: null`, `32 top-4`) pending Stage 2 A/B gate sign-off on GPU/M1 Pro full
+small-rung.
+
+- **Block Attention Residuals (`#547`):**
+  - Config keys: `use_block_attn_res` (default `false`), `attn_res_block_size` (default `4`,
+    positive integer), `attn_res_granularity` (`"layer"` default, or `"sublayer"` — requires
+    `block_mode: "paired"`).
+  - Run the 3-arm A/B gate (`baseline` vs. `layer` vs. `sublayer`, using
+    `config/ablation-v2-attnres-{baseline,layer,sublayer}.yaml`):
+    ```bash
+    .venv/bin/python scripts/eval_attnres_ablation.py \
+        --backend auto --steps 30 --seq-len 128 --prompt-len 128 \
+        --decode-tokens 16 --trials 2 --seed 7 --out runs/attnres_gate.json
+    ```
+  - Emits a structured JSON `promote`/`reject` report checking held-out TypeScript val BPB,
+    `src/eval/code_recall.py`, training step overhead (`< 4%`), and local `M=1` decode overhead
+    (`< 2%`) without modifying `config/code-large-v2.yaml`.
+
+- **Stable LatentMoE (`#548`):**
+  - Config key: `moe_latent_dim` (default `null` = full-width `d_model` routed experts; when set,
+    must satisfy `0 < moe_latent_dim < d_model` on a config with at least one MoE layer). Routes
+    inputs via `d_model -> l` down-projection, runs routed experts in width `l`, applies
+    post-aggregation `RMSNorm(l)` before `l -> d_model` up-projection, and keeps the router and
+    `shared_experts` at full `d_model`.
+  - Run the 2-arm matched-budget A/B gate (`baseline_32top4` vs. `latent_64top8` at `l = d // 2`,
+    using `config/ablation-v2-latent-moe-{baseline,64top8}.yaml`):
+    ```bash
+    .venv/bin/python scripts/eval_latent_moe_ablation.py \
+        --backend auto --steps 30 --seq-len 128 --prompt-len 128 \
+        --decode-tokens 16 --trials 2 --seed 7 --out runs/latent_moe_gate.json
+    ```
+  - Emits a structured JSON `go`/`no_go` report checking held-out TypeScript val BPB,
+    `src/eval/code_recall.py`, and local `M=1` decode throughput (`>= 0.90x` baseline) without
+    modifying `config/code-large-v2.yaml`.
+
+Recorded toy-rung Apple Silicon baselines and gate verdicts live in
+[`benchmarks.md`](benchmarks.md#stage-2-small-rung-block-attnres--stable-latentmoe-ab-gates-547-548)
+([`scripts/eval_attnres_ablation.py`](../scripts/eval_attnres_ablation.py),
+[`scripts/eval_latent_moe_ablation.py`](../scripts/eval_latent_moe_ablation.py)).
+
 ---
 
 ## Troubleshooting
