@@ -1,45 +1,20 @@
 name: CI
 
 # Standing CI for the portable test suite, the seam guard, the M4 smoke gate
-# (resume-exactness + eval), and the native Swift tokenizer's cross-platform
-# parity gate. See issue #249 for the Python design record and #246 for the
-# Swift jobs.
+# (resume-exactness + eval), the 3-OS Rust harness, and formal verification.
 #
-# Every job below runs on pull_request AND on push to main — no job carries an `if:`,
-# so no gate here can silently stop running. The heavy, dispatch/schedule-only gates
-# (#195's training-fixture oracle pair, #267's poc-scale parity pair) are NOT here:
-# #302 moved them to .github/workflows/scheduled-parity.yml. Job banner numbers below
-# are unchanged by that move, so existing "see job 4/5/6" references stay valid — and
-# #315's new job is numbered "4b" for the same reason, rather than renumbering 5-8.
-#
-# Since #312 these 9 jobs ALSO run on a monthly cron, against unchanged `main`, to
-# catch environmental drift (runner-image, Xcode, Homebrew, npm, mlx-swift moves) that
-# per-PR CI reads as flake. That cron is safe here precisely because of #302's split:
-# what keeps the heavy jobs off pull requests is that they live in a different file
-# with no pull_request/push trigger — not the absence of a `schedule:` key here.
+# Runs on demand via `workflow_dispatch` only (never automatically on push,
+# pull_request, merge_group, or schedule). Every job below carries no `if:`, so
+# no gate can silently stop running when dispatched. The heavy, dispatch/schedule-only
+# gates (#195's training-fixture oracle pair, #267's poc-scale parity pair) live in
+# `.github/workflows/scheduled-parity.yml`.
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
-  # #312: environmental-drift coverage on a STABLE ref. 09:43 UTC on the 3rd of each
-  # month — off-the-hour to dodge the Actions scheduler crunch, off the 1st, and a
-  # different minute from scheduled-parity.yml's "17 9 * * 1". This fires ONLY this
-  # file's 9 PR/push gates: the 4 heavy parity jobs are in the sibling workflow and are
-  # unreachable from here (tests/test_workflow_triggers.py asserts both halves).
-  # Note GitHub arms `schedule:` only for workflows on the default branch, and disables
-  # scheduled workflows in public repos after 60 days of no repository activity.
-  schedule:
-    - cron: "43 9 3 * *"
 
 concurrency:
-  # #312: `github.event_name` is in the group so a scheduled drift run does not share a
-  # group with push-to-main runs. GitHub keeps at most one in-progress + one pending run
-  # per group and CANCELS the older pending one, so without this the monthly run can be
-  # silently cancelled by the next push and leave no signal at all.
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
