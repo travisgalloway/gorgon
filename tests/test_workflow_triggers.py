@@ -156,80 +156,41 @@ def _jobs_for(name: str, event: str) -> set[str]:
 
 # ── DoD-1 ─────────────────────────────────────────────────────────────────────
 def test_schedule_fires_the_right_job_set_in_each_workflow() -> None:
-    """Each file's cron fires exactly its own jobs, and ci.yml's can never reach a heavy one.
-
-    Each workflow now carries a cron: scheduled-parity.yml's weekly one for the 5 heavy
-    gates, ci.yml's monthly one for #312's drift coverage over the 9 PR/push gates. #302's
-    guarantee is the third assertion — a `schedule` in ci.yml cannot fire a heavy job,
-    because the heavy jobs are in another file. That is the *property* #302 protected;
-    "ci.yml has no `schedule:`" was merely the *mechanism* it happened to use, and asserting
-    the property directly is strictly stronger than asserting the mechanism.
-    """
+    """scheduled-parity.yml's weekly cron fires HEAVY_JOBS; ci.yml has no schedule trigger."""
     assert _jobs_for(SCHEDULED, "schedule") == HEAVY_JOBS
-    assert _jobs_for(CI, "schedule") == PR_PUSH_JOBS, (
-        "ci.yml's monthly drift cron (#312) must fire exactly the 9 PR/push gates"
+    assert _jobs_for(CI, "schedule") == set(), (
+        "ci.yml must run on demand via workflow_dispatch only (no schedule trigger)"
     )
-    assert HEAVY_JOBS & _jobs_for(CI, "schedule") == set(), (
-        "a heavy parity job became reachable from ci.yml's cron — #302's split is the only "
-        "thing keeping it off pull requests too"
-    )
+    assert HEAVY_JOBS & _jobs_for(CI, "schedule") == set()
 
 
-# ── DoD-1b (#312) ─────────────────────────────────────────────────────────────
-def test_ci_drift_cadence_is_the_recorded_monthly_cron() -> None:
-    """ci.yml's drift cadence is monthly, and retiming it takes a deliberate edit here.
-
-    The literal is written out for the same reason the job-id sets are: this is a contract,
-    not a mirror. Turning "43 9 3 * *" into "* * * * *" — 9 jobs, four of them macOS, every
-    minute — must fail a test rather than merge as a one-character YAML change.
-    """
-    schedule = _triggers(_load(CI), CI)["schedule"]
-    assert isinstance(schedule, list) and len(schedule) == 1, (
-        f"ci.yml should declare exactly one cron entry, found {schedule!r}"
-    )
-    cron = schedule[0]["cron"]
-    assert cron == "43 9 3 * *", f"ci.yml's drift cadence changed to {cron!r} (#312 recorded 43 9 3 * *)"
-    day_of_month = cron.split()[2]
-    assert day_of_month != "*", (
-        f"ci.yml's cron day-of-month is {day_of_month!r} — the cadence is no longer monthly"
+# ── DoD-1b ────────────────────────────────────────────────────────────────────
+def test_ci_triggers_only_on_workflow_dispatch() -> None:
+    """ci.yml must only trigger on demand via workflow_dispatch (no automatic triggers)."""
+    triggers = _triggers(_load(CI), CI)
+    assert set(triggers.keys()) == {"workflow_dispatch"}, (
+        f"ci.yml must declare only workflow_dispatch, found {sorted(triggers.keys())!r}"
     )
 
 
-# ── DoD-5b (#312) ─────────────────────────────────────────────────────────────
-def test_scheduled_ci_run_cannot_be_cancelled_by_a_push() -> None:
-    """The monthly run gets its own concurrency group, so a push cannot silently eat it.
-
-    GitHub keeps at most one in-progress plus one pending run per concurrency group, and
-    queuing a third **cancels the older pending one**. With the group keyed only on workflow
-    and ref, a drift run queued behind an in-flight push-to-main run is cancellable by the
-    next push: no failure, no signal, a monitor that reads healthy while blind. Keying the
-    group on `github.event_name` separates the two populations.
-    """
+# ── DoD-5b ────────────────────────────────────────────────────────────────────
+def test_ci_concurrency_does_not_cancel_dispatched_runs() -> None:
+    """Manual workflow_dispatch runs share a ref/event group without cancelling in-progress runs."""
     concurrency = _load(CI)["concurrency"]
     assert "github.event_name" in concurrency["group"], (
-        f"ci.yml's concurrency group is {concurrency['group']!r} — without github.event_name "
-        f"a scheduled drift run shares a group with push-to-main runs and can be cancelled "
-        f"pending, leaving no signal (#312)"
+        f"ci.yml's concurrency group is {concurrency['group']!r}"
     )
-    # PR-supersede behaviour is unchanged: every run on a PR ref carries the same event name,
-    # so they still share a group and still cancel in progress.
-    assert _evaluates_true(str(concurrency["cancel-in-progress"]), "pull_request")
-    for event in ("push", "schedule", "workflow_dispatch"):
-        assert not _evaluates_true(str(concurrency["cancel-in-progress"]), event), (
-            f"ci.yml would now cancel an in-progress {event} run"
-        )
+    assert concurrency["cancel-in-progress"] is False, (
+        f"ci.yml must not cancel in-progress workflow_dispatch runs, got "
+        f"{concurrency['cancel-in-progress']!r}"
+    )
 
 
 # ── DoD-2 ─────────────────────────────────────────────────────────────────────
-@pytest.mark.parametrize("event", ["pull_request", "push"])
-def test_pull_request_and_push_job_sets_unchanged(event: str) -> None:
-    """PR/push behaviour is what it was before #302, plus #315's split: 9 jobs, no heavy job.
-
-    #298's `mlx-buffer-reuse-probe` is the newest heavy job and this is the assertion that
-    keeps it off pull requests — not by an `if:` on the job, but because the file holding it
-    declares no `pull_request`/`push` trigger at all (see DoD-5 below).
-    """
-    assert _jobs_for(CI, event) == PR_PUSH_JOBS
+@pytest.mark.parametrize("event", ["pull_request", "push", "merge_group"])
+def test_automatic_triggers_absent_from_both_workflows(event: str) -> None:
+    """Neither ci.yml nor scheduled-parity.yml triggers automatically on PR/push/merge_group."""
+    assert _jobs_for(CI, event) == set()
     assert _jobs_for(SCHEDULED, event) == set()
 
 
