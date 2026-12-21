@@ -33,7 +33,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | DATA-4 | A person can split a packed corpus into train/val | done | n/a | n/a | n/a | Shipped | — | design/04 |
 | DATA-5 | A person can sync a corpus to and from R2/S3 | done | n/a | n/a | n/a | Shipped | — | infrastructure |
 | DATA-6 | A person can build a scale corpus with datatrove | done | n/a | n/a | n/a | Shipped | #193 | design/08 |
-| DATA-7 | A person can build the TS LSP-clean Stack-v2 corpus | done | n/a | n/a | n/a | In progress | #252, #418, #419, #420 | design/08 |
+| DATA-7 | A person can build the clean-license 2026 pretrain + anneal corpus (`54.56B` Stage A + `8.37B` Stage B = `62.93B` tokens, `zero_overlap_verified: true`), frozen `49,152`-vocab BBPE tokenizer (`s3://gorgon-training/tokenizer/`), AST-FIM `uint16` WSD shards (`stage1-8k`, `stage2-32k`, `stage3-64k`), and 12-domain validation sets (`data/val/`) on R2 | done | n/a | n/a | n/a | Shipped | #252, #418, #419, #420, #545, #546 | design/08, design/24 |
 | DATA-8 | A person can build an SFT corpus (instruct/reasoning/tool/dual_mode, including FIM direct + multi-turn code reasoning, MCP naming/deferred discovery, Firecrawl extraction schemas, and `SKILL.md` progressive disclosure) and train on it | done | n/a | n/a | n/a | Shipped | #306, #424, #496 | design/11, design/17 |
 | DATA-9 | A person can build a DPO preference set | done | n/a | n/a | n/a | Shipped | — | design/11 |
 | DATA-10 | A person can build a decontamination blocklist | done | n/a | n/a | n/a | Shipped | — | design/08 |
