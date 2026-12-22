@@ -45,6 +45,7 @@ PORTABLE_MODULES = [
     "src.data.r2_sync",
     "src.data.r2_shard_stream",
     "src.data.datatrove_pipeline",
+    "src.data.official_docs_stager",
     "src.data.filters",
     "src.data.dedup",
     "src.data.shard",

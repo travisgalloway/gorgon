@@ -953,4 +953,227 @@ def test_elastic_8x_to_4x_gpu_resume_zero_duplicate_tokens(tmp_path: Path) -> No
             ldr.close()
 
 
+def _write_memory_merged_stage(
+    mem_fs,
+    stage_uri: str,
+    *,
+    seq_len: int = 16,
+    n_base_shards: int = 2,
+    delta_prefix: str = "delta-569-stage1-part-",
+    zero_overlap_verified: bool = True,
+) -> dict:
+    """Populate a merged memory:// stage manifest with aligned .bin, .bounds, .domains and SHA-256s."""
+    import hashlib
+
+    root = stage_uri.replace("memory://", "").rstrip("/")
+    mem_fs.makedirs(root, exist_ok=True)
+    n_tokens = (seq_len + 1) * 4
+
+    def _put(name: str, dom_id: int, source: str) -> dict:
+        toks = np.arange(n_tokens, dtype=np.uint16) % 256
+        bin_bytes = toks.tobytes()
+        bounds_bytes = np.zeros(n_tokens, dtype=np.uint8).tobytes()
+        domains_bytes = np.full(n_tokens, dom_id, dtype=np.uint8).tobytes()
+        with mem_fs.open(f"{root}/{name}.bin", "wb") as f:
+            f.write(bin_bytes)
+        with mem_fs.open(f"{root}/{name}.bounds", "wb") as f:
+            f.write(bounds_bytes)
+        with mem_fs.open(f"{root}/{name}.domains", "wb") as f:
+            f.write(domains_bytes)
+        return {
+            "name": name,
+            "source": source,
+            "n_tokens": n_tokens,
+            "bytes": len(bin_bytes),
+            "size_bytes": len(bin_bytes),
+            "sha256": hashlib.sha256(bin_bytes).hexdigest(),
+            "bounds_sha256": hashlib.sha256(bounds_bytes).hexdigest(),
+            "domains_sha256": hashlib.sha256(domains_bytes).hexdigest(),
+        }
+
+    shards = [_put(f"part-{i:05d}", 1, "stack-edu") for i in range(n_base_shards)]
+    delta_name = f"{delta_prefix}00000"
+    shards.append(_put(delta_name, 6, "official-docs"))
+    manifest = {
+        "dtype": "uint16",
+        "seq_len": seq_len,
+        "n_tokens": sum(s["n_tokens"] for s in shards),
+        "has_domains": True,
+        "domain_map": {"code": 1, "official_docs": 6},
+        "decontamination": {
+            "applied": True,
+            "overlap_count": 0,
+            "zero_overlap_verified": zero_overlap_verified,
+        },
+        "delta_merges": [
+            {"stage_name": root.rsplit("/", 1)[-1], "added_shards": [delta_name], "added_tokens": n_tokens}
+        ],
+        "shards": shards,
+    }
+    with mem_fs.open(f"{root}/manifest.json", "wb") as f:
+        f.write(json.dumps(manifest).encode("utf-8"))
+    return manifest
+
+
+def test_verify_merged_stage_shards_passes_across_all_three_stages(capsys) -> None:
+    """verify_merged_stage_shards and CLI pass on valid merged memory:// stage1/stage2/stage3 manifests (#570)."""
+    import uuid
+    import fsspec
+    from src.data.r2_shard_stream import main as r2_stream_main, verify_merged_stage_shards
+
+    mem = fsspec.filesystem("memory")
+    ns = f"verify_ok_{uuid.uuid4().hex}"
+    stage_configs = (
+        ("stage1-8k", 16, "delta-569-stage1-part-"),
+        ("stage2-32k", 32, "delta-569-stage2-part-"),
+        ("stage3-64k", 64, "delta-569-stage3-part-"),
+    )
+    for st_name, seq_len, prefix in stage_configs:
+        uri = f"memory://{ns}/{st_name}"
+        _write_memory_merged_stage(mem, uri, seq_len=seq_len, delta_prefix=prefix)
+        summary = verify_merged_stage_shards(
+            uri,
+            seq_len=seq_len,
+            batch_size=2,
+            max_batches=2,
+            max_cache_shards=2,
+        )
+        assert summary["batches_streamed"] == 2
+        assert summary["has_domains"] is True
+        assert summary["zero_overlap_verified"] is True
+        assert summary["delta_shards_verified"] == [f"{prefix}00000"]
+        assert "part-00000" in summary["verified_shards"]
+
+    # CLI entrypoint --verify-uri smoke test
+    cli_uri = f"memory://{ns}/stage1-8k"
+    r2_stream_main(["--verify-uri", cli_uri, "--seq-len", "16", "--max-batches", "1", "--max-cache-shards", "2"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["data_uri"] == cli_uri
+    assert out["zero_overlap_verified"] is True
+
+
+def test_verify_merged_stage_shards_failure_modes() -> None:
+    """verify_merged_stage_shards rejects missing sidecars, length mismatch, bad checksums, and unverified overlap (#570)."""
+    import uuid
+    import fsspec
+    from src.data.r2_shard_stream import verify_merged_stage_shards
+
+    mem = fsspec.filesystem("memory")
+    ns = f"verify_fail_{uuid.uuid4().hex}"
+
+    # 1. Missing .bounds sidecar
+    u1 = f"memory://{ns}/missing_bounds"
+    _write_memory_merged_stage(mem, u1, seq_len=16)
+    mem.rm(f"{ns}/missing_bounds/delta-569-stage1-part-00000.bounds")
+    with pytest.raises(FileNotFoundError, match=r"delta-569-stage1-part-00000.*\.bounds"):
+        verify_merged_stage_shards(u1, seq_len=16, max_batches=1)
+
+    # 2. Missing .domains sidecar
+    u2 = f"memory://{ns}/missing_domains"
+    _write_memory_merged_stage(mem, u2, seq_len=16)
+    mem.rm(f"{ns}/missing_domains/delta-569-stage1-part-00000.domains")
+    with pytest.raises(FileNotFoundError, match=r"delta-569-stage1-part-00000.*\.domains"):
+        verify_merged_stage_shards(u2, seq_len=16, max_batches=1)
+
+    # 3. Length mismatch on .domains sidecar
+    u3 = f"memory://{ns}/len_mismatch"
+    _write_memory_merged_stage(mem, u3, seq_len=16)
+    with mem.open(f"{ns}/len_mismatch/delta-569-stage1-part-00000.domains", "wb") as f:
+        f.write(b"\x06" * 5)
+    with pytest.raises(ValueError, match=r"\.domains byte length"):
+        verify_merged_stage_shards(u3, seq_len=16, max_batches=1)
+
+    # 4. Checksum mismatch on .bounds sidecar
+    u4 = f"memory://{ns}/bad_sha"
+    _write_memory_merged_stage(mem, u4, seq_len=16)
+    bpath = f"{ns}/bad_sha/delta-569-stage1-part-00000.bounds"
+    orig = mem.cat(bpath)
+    with mem.open(bpath, "wb") as f:
+        f.write(b"\x01" + orig[1:])
+    with pytest.raises(ValueError, match=r"bounds_sha256 mismatch"):
+        verify_merged_stage_shards(u4, seq_len=16, max_batches=1)
+
+    # 5. decontamination.zero_overlap_verified: False
+    u5 = f"memory://{ns}/bad_decon"
+    _write_memory_merged_stage(mem, u5, seq_len=16, zero_overlap_verified=False)
+    with pytest.raises(ValueError, match="zero_overlap_verified"):
+        verify_merged_stage_shards(u5, seq_len=16, max_batches=1)
+
+    # 6. Out-of-range .bounds flag (> 1) rejected even when bounds_sha256 is absent
+    u6 = f"memory://{ns}/oob_bounds"
+    m6 = _write_memory_merged_stage(mem, u6, seq_len=16)
+    m6["shards"][0].pop("bounds_sha256", None)
+    with mem.open(f"{ns}/oob_bounds/manifest.json", "wb") as f:
+        f.write(json.dumps(m6).encode("utf-8"))
+    b6_path = f"{ns}/oob_bounds/part-00000.bounds"
+    orig6 = mem.cat(b6_path)
+    with mem.open(b6_path, "wb") as f:
+        f.write(b"\x02" + orig6[1:])
+    with pytest.raises(ValueError, match=r"out-of-range flag value"):
+        verify_merged_stage_shards(u6, seq_len=16, max_batches=1)
+
+    # 7. Corrupted .domains checksum rejected
+    u7 = f"memory://{ns}/bad_domains_sha"
+    _write_memory_merged_stage(mem, u7, seq_len=16)
+    d7_path = f"{ns}/bad_domains_sha/delta-569-stage1-part-00000.domains"
+    orig7 = mem.cat(d7_path)
+    with mem.open(d7_path, "wb") as f:
+        f.write(b"\x09" + orig7[1:])
+    with pytest.raises(ValueError, match=r"domains_sha256 mismatch"):
+        verify_merged_stage_shards(u7, seq_len=16, max_batches=1)
+
+    # 8. delta_merges.added_shards referencing a shard absent from manifest["shards"] rejected in both modes
+    u8 = f"memory://{ns}/missing_recorded_delta"
+    m8 = _write_memory_merged_stage(mem, u8, seq_len=16)
+    m8["delta_merges"][0]["added_shards"].append("delta-569-stage1-part-99999")
+    with mem.open(f"{ns}/missing_recorded_delta/manifest.json", "wb") as f:
+        f.write(json.dumps(m8).encode("utf-8"))
+    with pytest.raises(ValueError, match=r"absent from manifest\['shards'\]"):
+        verify_merged_stage_shards(u8, seq_len=16, max_batches=1, verify_all_sidecars=False)
+    with pytest.raises(ValueError, match=r"absent from manifest\['shards'\]"):
+        verify_merged_stage_shards(u8, seq_len=16, max_batches=1, verify_all_sidecars=True)
+
+    # 9. Non-uint16 manifest (e.g. uint32 with aligned sidecars) rejected by expected_dtype='uint16'
+    import hashlib
+    u9 = f"memory://{ns}/wrong_dtype"
+    m9 = _write_memory_merged_stage(mem, u9, seq_len=16)
+    m9["dtype"] = "uint32"
+    for s in m9["shards"]:
+        n_tok = s["n_tokens"]
+        u32_bytes = (np.arange(n_tok, dtype=np.uint32) % 256).tobytes()
+        with mem.open(f"{ns}/wrong_dtype/{s['name']}.bin", "wb") as f:
+            f.write(u32_bytes)
+        s["bytes"] = len(u32_bytes)
+        s["size_bytes"] = len(u32_bytes)
+        s["sha256"] = hashlib.sha256(u32_bytes).hexdigest()
+    with mem.open(f"{ns}/wrong_dtype/manifest.json", "wb") as f:
+        f.write(json.dumps(m9).encode("utf-8"))
+    with pytest.raises(ValueError, match=r"dtype='uint16'"):
+        verify_merged_stage_shards(u9, seq_len=16, max_batches=1)
+
+    # 10. Legacy baseline shard missing bounds_sha256/domains_sha256 is reported explicitly in default mode
+    #     and rejected under strict_sidecar_checksums=True; delta shard missing them is always rejected.
+    u10 = f"memory://{ns}/legacy_baseline_no_sidecar_sha"
+    m10 = _write_memory_merged_stage(mem, u10, seq_len=16)
+    m10["shards"][0].pop("bounds_sha256", None)
+    m10["shards"][0].pop("domains_sha256", None)
+    with mem.open(f"{ns}/legacy_baseline_no_sidecar_sha/manifest.json", "wb") as f:
+        f.write(json.dumps(m10).encode("utf-8"))
+    s10 = verify_merged_stage_shards(u10, seq_len=16, max_batches=1)
+    assert s10["skipped_baseline_sidecar_checksums"] == ["part-00000"]
+    assert s10["missing_sidecar_checksums"] == 1
+    assert "part-00000" not in s10["sidecar_checksums_verified"]
+    assert "delta-569-stage1-part-00000" in s10["sidecar_checksums_verified"]
+    with pytest.raises(ValueError, match=r"part-00000.*bounds_sha256"):
+        verify_merged_stage_shards(u10, seq_len=16, max_batches=1, strict_sidecar_checksums=True)
+
+    u11 = f"memory://{ns}/delta_no_sidecar_sha"
+    m11 = _write_memory_merged_stage(mem, u11, seq_len=16)
+    m11["shards"][-1].pop("domains_sha256", None)
+    with mem.open(f"{ns}/delta_no_sidecar_sha/manifest.json", "wb") as f:
+        f.write(json.dumps(m11).encode("utf-8"))
+    with pytest.raises(ValueError, match=r"Delta shard 'delta-569-stage1-part-00000'.*domains_sha256"):
+        verify_merged_stage_shards(u11, seq_len=16, max_batches=1)
+
+
 

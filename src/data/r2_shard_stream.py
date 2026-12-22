@@ -712,3 +712,269 @@ class R2ShardStreamLoader:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+
+def _stream_hash_and_size(
+    fs: Any,
+    remote_path: str,
+    *,
+    validate_binary_bounds: bool = False,
+) -> tuple[str, int]:
+    """Compute `(sha256_hex, size_bytes)` by streaming from an fsspec filesystem.
+
+    When `validate_binary_bounds=True`, also validates that every byte is in `{0, 1}`.
+    """
+    h = hashlib.sha256()
+    total = 0
+    with fs.open(remote_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            if validate_binary_bounds and chunk:
+                max_val = int(np.frombuffer(chunk, dtype=np.uint8).max())
+                if max_val > 1:
+                    raise ValueError(
+                        f"Corrupt .bounds sidecar {remote_path!r}: found out-of-range flag value {max_val} (expected 0 or 1)"
+                    )
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def verify_merged_stage_shards(
+    data_uri: str,
+    *,
+    seq_len: int = 8192,
+    batch_size: int = 2,
+    max_batches: int = 2,
+    max_cache_shards: int = 2,
+    verify_all_sidecars: bool = False,
+    sample_shards: int = 4,
+    require_zero_overlap: bool = True,
+    expected_dtype: str = "uint16",
+    strict_sidecar_checksums: bool = False,
+) -> dict[str, Any]:
+    """Bounded-cache streaming smoke verifier for merged R2/fsspec stage manifests (#570).
+
+    Streams up to `max_batches` via `R2ShardStreamLoader(..., verify_checksums=True,
+    max_cache_shards=max_cache_shards)` and verifies `.bin`, `.bounds`, and `.domains`
+    existence, `expected_dtype` (default `"uint16"`), exact token-to-sidecar byte alignment,
+    `.bin` SHA-256 digests (`sha256`), `has_domains: True`, and
+    `decontamination.zero_overlap_verified: True`. Sidecar digests (`bounds_sha256`,
+    `domains_sha256`) are always required for delta shards (`delta_merges.added_shards`)
+    and are also required for baseline shards when `strict_sidecar_checksums=True`; legacy
+    baseline shards lacking sidecar digests are reported explicitly in
+    `skipped_baseline_sidecar_checksums` and `missing_sidecar_checksums`.
+    """
+    if max_batches < 1:
+        raise ValueError(f"max_batches must be >= 1, got {max_batches}")
+    if sample_shards < 0:
+        raise ValueError(f"sample_shards must be >= 0, got {sample_shards}")
+
+    with R2ShardStreamLoader(
+        data_uri,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        max_cache_shards=max_cache_shards,
+        verify_checksums=True,
+        shuffle=False,
+        drop_last=False,
+    ) as loader:
+        manifest = loader.manifest
+        expected_np_dtype = np.dtype(expected_dtype)
+        if loader.dtype != expected_np_dtype:
+            raise ValueError(
+                f"Merged stage manifest at {data_uri} must have dtype={expected_np_dtype.name!r}, "
+                f"got {loader.dtype.name!r}"
+            )
+        if manifest.get("has_domains") is not True:
+            raise ValueError(
+                f"Merged stage manifest at {data_uri} must have has_domains=True, "
+                f"got {manifest.get('has_domains')!r}"
+            )
+
+        decon = manifest.get("decontamination")
+        zero_overlap = isinstance(decon, dict) and decon.get("zero_overlap_verified") is True
+        if require_zero_overlap and not zero_overlap:
+            raise ValueError(
+                f"Merged stage manifest at {data_uri} failed decontamination.zero_overlap_verified check: "
+                f"{decon!r}"
+            )
+
+        # 1. Stream sample batches through bounded-cache loader with SHA-256 verification.
+        batches_streamed = 0
+        for x, y in loader.epoch(reseed=0):
+            if x.shape != y.shape or x.ndim != 2 or x.shape[1] != seq_len:
+                raise ValueError(
+                    f"Unexpected batch shapes from {data_uri}: x={x.shape}, y={y.shape}, seq_len={seq_len}"
+                )
+            cached_bins = list(loader.cache_dir.glob("*.bin"))
+            if len(cached_bins) > max_cache_shards:
+                raise RuntimeError(
+                    f"Cache limit exceeded for {data_uri}: {len(cached_bins)} > max_cache_shards={max_cache_shards}"
+                )
+            batches_streamed += 1
+            if batches_streamed >= max_batches:
+                break
+
+        if batches_streamed < 1:
+            raise ValueError(f"No batches could be streamed from {data_uri} with seq_len={seq_len}")
+
+        # 2. Select shards to verify sidecars & checksums: all delta shards + baseline sample (or all).
+        raw_shards: list[dict[str, Any]] = list(manifest.get("shards") or [])
+        manifest_shard_names = {str(s.get("name", "")) for s in raw_shards}
+        delta_names: set[str] = set()
+        for merge_rec in manifest.get("delta_merges") or []:
+            if isinstance(merge_rec, dict):
+                for s_name in merge_rec.get("added_shards") or []:
+                    delta_names.add(str(s_name))
+
+        missing_delta_shards = sorted(delta_names - manifest_shard_names)
+        if missing_delta_shards:
+            raise ValueError(
+                f"Merged stage manifest at {data_uri} records delta_merges.added_shards absent from "
+                f"manifest['shards']: {missing_delta_shards}"
+            )
+
+        if verify_all_sidecars:
+            target_entries = raw_shards
+        else:
+            delta_entries = [s for s in raw_shards if str(s.get("name", "")) in delta_names]
+            baseline_entries = [s for s in raw_shards if str(s.get("name", "")) not in delta_names]
+            if sample_shards <= 0:
+                sampled_baseline: list[dict[str, Any]] = []
+            elif len(baseline_entries) <= sample_shards:
+                sampled_baseline = baseline_entries
+            else:
+                half = max(1, sample_shards // 2)
+                tail_n = sample_shards - half
+                sampled_baseline = baseline_entries[:half] + (baseline_entries[-tail_n:] if tail_n > 0 else [])
+            seen_names: set[str] = set()
+            target_entries = []
+            for entry in sampled_baseline + delta_entries:
+                ename = str(entry.get("name", ""))
+                if ename not in seen_names:
+                    seen_names.add(ename)
+                    target_entries.append(entry)
+
+        # 3. Verify .bin, .bounds, .domains presence, exact token-length alignment, and SHA-256 digests.
+        itemsize = int(loader.dtype.itemsize)
+        verified_names: list[str] = []
+        sidecar_checksums_verified: list[str] = []
+        skipped_baseline_sidecar_checksums: list[str] = []
+        for entry in target_entries:
+            name = str(entry["name"])
+            bin_path = f"{loader._remote_root}/{name}.bin"
+            bounds_path = f"{loader._remote_root}/{name}.bounds"
+            domains_path = f"{loader._remote_root}/{name}.domains"
+
+            for ext, remote_path in ((".bin", bin_path), (".bounds", bounds_path), (".domains", domains_path)):
+                if not loader._fs.exists(remote_path):
+                    raise FileNotFoundError(
+                        f"Shard {name!r} missing required {ext} sidecar in {data_uri} ({remote_path})"
+                    )
+
+            bin_sha, bin_bytes = _stream_hash_and_size(loader._fs, bin_path)
+            bounds_sha, bounds_bytes = _stream_hash_and_size(
+                loader._fs, bounds_path, validate_binary_bounds=True
+            )
+            domains_sha, domains_bytes = _stream_hash_and_size(loader._fs, domains_path)
+
+            if bin_bytes % itemsize != 0:
+                raise ValueError(
+                    f"Shard {name!r} .bin byte length {bin_bytes} not divisible by {loader.dtype.name} itemsize {itemsize}"
+                )
+            bin_tokens = bin_bytes // itemsize
+            if bounds_bytes != bin_tokens:
+                raise ValueError(
+                    f"Shard {name!r} .bounds byte length {bounds_bytes} != .bin token count {bin_tokens}"
+                )
+            if domains_bytes != bin_tokens:
+                raise ValueError(
+                    f"Shard {name!r} .domains byte length {domains_bytes} != .bin token count {bin_tokens}"
+                )
+            if "n_tokens" in entry and int(entry["n_tokens"]) != bin_tokens:
+                raise ValueError(
+                    f"Shard {name!r} manifest n_tokens={entry['n_tokens']} != .bin token count {bin_tokens}"
+                )
+
+            expected_bin_sha = entry.get("sha256")
+            if not expected_bin_sha:
+                raise ValueError(f"Shard {name!r} missing required 'sha256' in manifest {data_uri}")
+            if str(expected_bin_sha) != bin_sha:
+                raise ValueError(
+                    f"Shard {name!r} .bin sha256 mismatch: expected {expected_bin_sha}, got {bin_sha}"
+                )
+
+            require_sidecar_sha = (name in delta_names) or strict_sidecar_checksums
+            expected_bounds_sha = entry.get("bounds_sha256")
+            if require_sidecar_sha and not expected_bounds_sha:
+                kind = "Delta shard" if name in delta_names else "Shard"
+                raise ValueError(f"{kind} {name!r} missing required 'bounds_sha256' in manifest {data_uri}")
+            if expected_bounds_sha and str(expected_bounds_sha) != bounds_sha:
+                raise ValueError(
+                    f"Shard {name!r} .bounds bounds_sha256 mismatch: expected {expected_bounds_sha}, got {bounds_sha}"
+                )
+
+            expected_domains_sha = entry.get("domains_sha256")
+            if require_sidecar_sha and not expected_domains_sha:
+                kind = "Delta shard" if name in delta_names else "Shard"
+                raise ValueError(f"{kind} {name!r} missing required 'domains_sha256' in manifest {data_uri}")
+            if expected_domains_sha and str(expected_domains_sha) != domains_sha:
+                raise ValueError(
+                    f"Shard {name!r} .domains domains_sha256 mismatch: expected {expected_domains_sha}, got {domains_sha}"
+                )
+
+            if expected_bounds_sha and expected_domains_sha:
+                sidecar_checksums_verified.append(name)
+            else:
+                skipped_baseline_sidecar_checksums.append(name)
+
+            verified_names.append(name)
+
+        return {
+            "data_uri": str(data_uri),
+            "seq_len": int(seq_len),
+            "n_shards": len(loader._shards),
+            "n_tokens": int(loader.n_tokens),
+            "batches_streamed": batches_streamed,
+            "max_cache_shards": int(max_cache_shards),
+            "verified_shards": verified_names,
+            "delta_shards_verified": sorted(n for n in verified_names if n in delta_names),
+            "sidecar_checksums_verified": sidecar_checksums_verified,
+            "skipped_baseline_sidecar_checksums": skipped_baseline_sidecar_checksums,
+            "missing_sidecar_checksums": len(skipped_baseline_sidecar_checksums),
+            "has_domains": True,
+            "zero_overlap_verified": zero_overlap,
+        }
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Bounded-cache R2/fsspec merged shard smoke verifier (#570)")
+    ap.add_argument("--verify-uri", required=True, help="Stage shard directory URI to smoke-verify")
+    ap.add_argument("--seq-len", type=int, default=8192, help="Sequence length for streaming smoke read")
+    ap.add_argument("--batch-size", type=int, default=2, help="Batch size for streaming smoke read")
+    ap.add_argument("--max-batches", type=int, default=2, help="Number of batches to stream (default: 2)")
+    ap.add_argument("--max-cache-shards", type=int, default=2, help="Bounded shard cache limit (default: 2)")
+    ap.add_argument("--sample-shards", type=int, default=4, help="Baseline shards to sidecar-verify in addition to all delta shards")
+    ap.add_argument("--verify-all-sidecars", action="store_true", help="Verify .bin/.bounds/.domains sidecars for every shard")
+    ap.add_argument("--strict-sidecar-checksums", action="store_true", help="Require bounds_sha256 and domains_sha256 on baseline shards as well as delta shards")
+    ap.add_argument("--no-require-zero-overlap", action="store_true", help="Skip decontamination.zero_overlap_verified check")
+    args = ap.parse_args(argv)
+
+    summary = verify_merged_stage_shards(
+        args.verify_uri,
+        seq_len=args.seq_len,
+        batch_size=args.batch_size,
+        max_batches=args.max_batches,
+        max_cache_shards=args.max_cache_shards,
+        verify_all_sidecars=args.verify_all_sidecars,
+        sample_shards=args.sample_shards,
+        require_zero_overlap=not args.no_require_zero_overlap,
+        strict_sidecar_checksums=args.strict_sidecar_checksums,
+    )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

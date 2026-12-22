@@ -1282,4 +1282,526 @@ def test_stage_blend_reader_upstream_sharding_disjoint_and_zero_duplicates(tmp_p
     assert len(r0_texts) + len(r1_texts) == len(single_texts)
 
 
+def test_shard_prefix_collision_free_determinism_and_rejection(tmp_path):
+    """run_tokenization_packing supports collision-free shard_prefix + source_tag, is deterministic,
+    and rejects invalid prefixes with path separators (#570)."""
+    docs = [
+        {
+            "text": f"def compute_{i}(x: int) -> int:\n    return x * {i + 1} + {i}\n" * 6,
+            "domain": "code",
+            "language": "python",
+            "is_code": True,
+        }
+        for i in range(6)
+    ]
+
+    for bad_prefix in (
+        "",
+        "   ",
+        "a/b-",
+        r"a\b-",
+        "../evil-",
+        "foo..bar-",
+        "part ",
+        " part-",
+        "part\n-",
+        "part;rm",
+        "part$(id)",
+        "part$HOME",
+        ".hidden-",
+    ):
+        with pytest.raises(ValueError, match="shard_prefix"):
+            dt.run_tokenization_packing(
+                docs=docs,
+                shards_out_uri=tmp_path / "should_not_exist",
+                seq_len=32,
+                shard_size_mb=1,
+                shard_prefix=bad_prefix,
+                fim_mode="ast",
+                fim_rate=0.5,
+                fim_seed=42,
+                allow_fallback=True,
+                target_token_count=0,
+            )
+
+    out1 = tmp_path / "run1"
+    out2 = tmp_path / "run2"
+    m1 = dt.run_tokenization_packing(
+        docs=docs,
+        shards_out_uri=out1,
+        seq_len=32,
+        shard_size_mb=1,
+        shard_prefix="delta-569-stage1-part-",
+        source_tag="stack-github-issues,finepdfs-edu",
+        fim_mode="ast",
+        fim_rate=0.5,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        pack_chunk_docs=3,
+        allow_fallback=True,
+        target_token_count=0,
+    )
+    m2 = dt.run_tokenization_packing(
+        docs=docs,
+        shards_out_uri=out2,
+        seq_len=32,
+        shard_size_mb=1,
+        shard_prefix="delta-569-stage1-part-",
+        source_tag="stack-github-issues,finepdfs-edu",
+        fim_mode="ast",
+        fim_rate=0.5,
+        ast_node_rate=0.70,
+        fim_seed=42,
+        pack_chunk_docs=3,
+        allow_fallback=True,
+        target_token_count=0,
+    )
+
+    assert len(m1["shards"]) >= 1
+    assert m1["shards"][0]["name"] == "delta-569-stage1-part-00000"
+    assert m1["shards"][0]["source"] == "stack-github-issues,finepdfs-edu"
+    assert (out1 / "delta-569-stage1-part-00000.bin").is_file()
+    assert (out1 / "delta-569-stage1-part-00000.bounds").is_file()
+    assert (out1 / "delta-569-stage1-part-00000.domains").is_file()
+    assert [s["sha256"] for s in m1["shards"]] == [s["sha256"] for s in m2["shards"]]
+    assert [s["bounds_sha256"] for s in m1["shards"]] == [s["bounds_sha256"] for s in m2["shards"]]
+    assert [s["domains_sha256"] for s in m1["shards"]] == [s["domains_sha256"] for s in m2["shards"]]
+    assert m1["fim_metadata"] == m2["fim_metadata"]
+
+
+def test_delta_publish_atomic_fsspec_collision_idempotency_and_multistage(tmp_path):
+    """publish_delta_shards_atomic handles memory:// URIs, rejects collisions without mutating target,
+    is idempotent on retry, and merges Stage B into both stage2-32k and stage3-64k (#570)."""
+    import uuid
+    import fsspec
+
+    mem = fsspec.filesystem("memory")
+    ns = f"dt_delta_{uuid.uuid4().hex}"
+    s2_uri = f"memory://{ns}/stage2-32k"
+    s3_uri = f"memory://{ns}/stage3-64k"
+
+    base_docs = [
+        {"text": "export function add(a: number, b: number): number { return a + b; }\n" * 8, "domain": "code", "language": "typescript", "is_code": True}
+        for _ in range(3)
+    ]
+    for st_uri in (s2_uri, s3_uri):
+        dt.run_tokenization_packing(
+            docs=base_docs,
+            shards_out_uri=st_uri,
+            seq_len=16,
+            shard_size_mb=1,
+            shard_prefix="part-",
+            source_tag="stack-edu-anneal",
+            fim_mode="ast",
+            fim_rate=0.5,
+            allow_fallback=True,
+            target_token_count=0,
+            extra_manifest_metadata={
+                "decontamination": {"applied": True, "overlap_count": 0, "zero_overlap_verified": True},
+                "blend_weights": {"stack-edu-anneal": 1.0},
+            },
+        )
+
+    delta_uri = f"memory://{ns}/delta-b"
+    dt.run_tokenization_packing(
+        docs=[
+            {"text": "# Commit: fix edge case\ndef fix(v: int) -> int:\n    return v + 1\n" * 8, "domain": "code", "language": "python", "is_code": True}
+            for _ in range(2)
+        ],
+        shards_out_uri=delta_uri,
+        seq_len=16,
+        shard_size_mb=1,
+        shard_prefix="delta-569-stageb-part-",
+        source_tag="commitpackft",
+        fim_mode="ast",
+        fim_rate=0.5,
+        allow_fallback=True,
+        target_token_count=0,
+        extra_manifest_metadata={
+            "decontamination": {"applied": True, "overlap_count": 0, "zero_overlap_verified": True},
+            "blend_weights": {"commitpackft": 1.0},
+        },
+    )
+
+    m2 = dt.publish_delta_shards_atomic(delta_uri, s2_uri, stage_name="stage2-32k")
+    m3 = dt.publish_delta_shards_atomic(delta_uri, s3_uri, stage_name="stage3-64k")
+    assert [s["name"] for s in m2["shards"]] == ["part-00000", "delta-569-stageb-part-00000"]
+    assert [s["name"] for s in m3["shards"]] == ["part-00000", "delta-569-stageb-part-00000"]
+    assert m2["has_domains"] is True
+    assert m2["decontamination"]["zero_overlap_verified"] is True
+    assert sum(m2["blend_weights"].values()) == pytest.approx(1.0)
+
+    # Idempotent retry
+    m2_retry = dt.publish_delta_shards_atomic(delta_uri, s2_uri, stage_name="stage2-32k")
+    assert len(m2_retry["shards"]) == 2
+    assert m2_retry["n_tokens"] == m2["n_tokens"]
+
+    # Unprefixed collision with different digest must fail before modifying manifest.json
+    colliding_uri = f"memory://{ns}/colliding"
+    dt.run_tokenization_packing(
+        docs=[{"text": "different payload content entirely for collision test " * 20, "domain": "web_prose", "is_code": False}],
+        shards_out_uri=colliding_uri,
+        seq_len=16,
+        shard_size_mb=1,
+        shard_prefix="part-",
+        allow_fallback=True,
+        target_token_count=0,
+    )
+    before_manifest = mem.cat(f"{ns}/stage2-32k/manifest.json")
+    with pytest.raises(ValueError, match="collision"):
+        dt.publish_delta_shards_atomic(colliding_uri, s2_uri, stage_name="stage2-32k")
+    assert mem.cat(f"{ns}/stage2-32k/manifest.json") == before_manifest
+
+
+def test_official_docs_stager_and_end_to_end_ingestion(tmp_path):
+    """official_docs_stager stages nodejs/nextjs/docker/llvm docs from local mirrors and feeds
+    stage_blend_reader via official_docs_uri with exact UPSTREAM_OFFICIAL_DOCS_LICENSES (#570)."""
+    from src.data.official_docs_stager import stage_official_docs, validate_only_doc_sources
+
+    mirrors = {}
+    doc_specs = {
+        "nodejs-docs": ("doc/api/streams.md", "lib/internal/streams.js", "mit"),
+        "nextjs-docs": ("docs/app-router.mdx", "packages/next/router.ts", "mit"),
+        "docker-docs": ("content/compose/spec.md", "cli/command/up.go", "apache-2.0"),
+        "llvm-docs": ("clang/docs/UsersManual.rst", "clang/lib/AST/Decl.cpp", "apache-2.0-with-llvm-exception"),
+    }
+    for name, (doc_rel, code_rel, _lic) in doc_specs.items():
+        repo_dir = tmp_path / "mirrors" / name
+        (repo_dir / doc_rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo_dir / doc_rel).write_text(
+            f"# {name} Reference\nComprehensive documentation for {name} covering streaming, routing, and compilation.\n" * 4,
+            encoding="utf-8",
+        )
+        (repo_dir / code_rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo_dir / code_rel).write_text("// source code outside doc subtree\n", encoding="utf-8")
+        mirrors[name] = repo_dir
+
+    staged_dir = tmp_path / "staged"
+    manifest = stage_official_docs(
+        staged_dir,
+        only_doc_sources="nodejs-docs,nextjs-docs,docker-docs,llvm-docs",
+        local_mirrors=mirrors,
+    )
+    assert manifest["document_count"] == 4
+
+    reader = dt.stage_blend_reader(
+        "base",
+        official_docs_uri=staged_dir,
+        only_sources=["official-docs"],
+    )
+    docs = list(reader.run())
+    assert len(docs) == 4
+    by_src = {d.metadata["doc_source"]: d for d in docs}
+    for name, (_doc_rel, _code_rel, expected_lic) in doc_specs.items():
+        assert by_src[name].metadata["license"] == expected_lic
+        assert by_src[name].metadata["domain"] == "official_docs"
+
+    with pytest.raises(ValueError, match="Unknown --only-doc-sources"):
+        validate_only_doc_sources(["nodejs-docs", "bogus-docs-repo"])
+
+
+def test_e2e_delta_569_memory_corpus_merge_and_verify(tmp_path):
+    """End-to-end offline #570 integration: baseline memory:// corpus (stage1/2/3) + staged official docs
+    + Stage A delta + Stage B delta (commitpackft with secret preserving commitpack_new_offset)
+    -> atomic R2 merge -> verify_merged_stage_shards across all three stages (#570)."""
+    import uuid
+    import fsspec
+    from src.data.official_docs_stager import stage_official_docs
+    from src.data.r2_shard_stream import verify_merged_stage_shards
+
+    mem = fsspec.filesystem("memory")
+    ns = f"e2e_delta_569_{uuid.uuid4().hex}"
+    s1_uri = f"memory://{ns}/stage1-8k"
+    s2_uri = f"memory://{ns}/stage2-32k"
+    s3_uri = f"memory://{ns}/stage3-64k"
+    docs_uri = f"memory://{ns}/official-docs-delta-569"
+
+    # 1. Seed baseline 3-stage memory:// corpus with part-00000 shards
+    base_docs = [
+        {"text": f"export function baseFn{i}(x: number): number {{\n  return x * {i + 2};\n}}\n" * 10, "domain": "code", "language": "typescript", "is_code": True}
+        for i in range(4)
+    ]
+    baseline_shas: dict[str, str] = {}
+    for st_name, st_uri, seq_len in (("stage1-8k", s1_uri, 16), ("stage2-32k", s2_uri, 32), ("stage3-64k", s3_uri, 64)):
+        bm = dt.run_tokenization_packing(
+            docs=base_docs,
+            shards_out_uri=st_uri,
+            seq_len=seq_len,
+            shard_size_mb=1,
+            shard_prefix="part-",
+            source_tag="stack-edu",
+            fim_mode="ast",
+            fim_rate=0.5,
+            allow_fallback=True,
+            target_token_count=0,
+            extra_manifest_metadata={
+                "decontamination": {"applied": True, "overlap_count": 0, "zero_overlap_verified": True},
+                "blend_weights": {"stack-edu": 1.0},
+            },
+        )
+        baseline_shas[st_name] = bm["shards"][0]["sha256"]
+
+    # 2. Stage the 4 new #569 official-docs repos into memory://
+    mirrors = {}
+    for name, rel in (
+        ("nodejs-docs", "doc/api/http.md"),
+        ("nextjs-docs", "docs/server-actions.mdx"),
+        ("docker-docs", "content/build/cache.md"),
+        ("llvm-docs", "llvm/docs/Passes.rst"),
+    ):
+        mdir = tmp_path / "mirrors" / name
+        (mdir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (mdir / rel).write_text(
+            f"# {name} Guide\nOfficial {name} engineering guide explaining architecture, caching, and runtime APIs in detail.\n" * 6,
+            encoding="utf-8",
+        )
+        mirrors[name] = mdir
+    stage_official_docs(
+        docs_uri,
+        only_doc_sources="nodejs-docs,nextjs-docs,docker-docs,llvm-docs",
+        local_mirrors=mirrors,
+    )
+
+    # 3. Stage A delta (stack-github-issues, finepdfs-edu, official-docs) -> pretok -> pack -> stage1-8k
+    stage_a_rows = {
+        "stack-github-issues": [
+            {
+                "content": "Issue: Streaming parser drops trailing newline on UTF-8 boundary when buffer size is 4096 bytes. Adding explicit flush resolves the truncation reliably.\n" * 4,
+                "license": "mit",
+            }
+        ],
+        "finepdfs-edu": [
+            {
+                "text": "Linear-time state space recurrences allow sequence models to process long technical documents with constant memory per step while preserving high recall.\n" * 4,
+                "license": "odc-by",
+            }
+        ],
+    }
+    a_clean_uri = f"memory://{ns}/cleaned/base-delta-569"
+    a_clean_m = dt.run_pretokenization(
+        out_uri=a_clean_uri,
+        stage="base",
+        rows_by_source=stage_a_rows,
+        official_docs_uri=docs_uri,
+        only_sources=["stack-github-issues", "finepdfs-edu", "official-docs"],
+        decontam=False,
+        enforce_canaries=True,
+        dedup=False,
+        prettier=False,
+        logging_dir=tmp_path / "logs_a",
+    )
+    assert a_clean_m["decontamination"]["zero_overlap_verified"] is True
+
+    a_delta_uri = f"memory://{ns}/delta/stage1-8k"
+    dt.run_tokenization_packing(
+        cleaned_uri=a_clean_uri,
+        shards_out_uri=a_delta_uri,
+        seq_len=16,
+        shard_size_mb=1,
+        shard_prefix="delta-569-stage1-part-",
+        source_tag="stack-github-issues,finepdfs-edu,official-docs",
+        fim_mode="ast",
+        fim_rate=0.5,
+        allow_fallback=True,
+        target_token_count=0,
+    )
+    m_s1 = dt.publish_delta_shards_atomic(a_delta_uri, s1_uri, stage_name="stage1-8k")
+    assert m_s1["shards"][0]["name"] == "part-00000"
+    assert m_s1["shards"][0]["sha256"] == baseline_shas["stage1-8k"]
+    assert m_s1["shards"][1]["name"] == "delta-569-stage1-part-00000"
+    assert m_s1["decontamination"]["zero_overlap_verified"] is True
+
+    # 4. Stage B delta (commitpackft with AWS secret in old_contents -> preserved commitpack_new_offset,
+    #    plus expanded official-docs-anneal) -> pretok -> pack at 32 & 64 -> merge into stage2-32k & stage3-64k
+    stage_b_rows = {
+        "commitpackft": [
+            {
+                "subject": "Remove hardcoded AWS key from config loader",
+                "old_file": "src/config.py",
+                "new_file": "src/config.py",
+                "old_contents": f"KEY = '{FAKE_AWS_KEY}'\ndef load_key():\n    return KEY\n",
+                "new_contents": "import os\n\ndef load_key() -> str:\n    return os.environ.get('APP_KEY', '')\n" * 6,
+                "lang": "python",
+                "license": "mit",
+            }
+        ],
+    }
+    b_clean_uri = f"memory://{ns}/cleaned/anneal-delta-569"
+    b_clean_m = dt.run_pretokenization(
+        out_uri=b_clean_uri,
+        stage="anneal",
+        rows_by_source=stage_b_rows,
+        official_docs_uri=docs_uri,
+        only_sources=["commitpackft", "official-docs-anneal"],
+        decontam=False,
+        enforce_canaries=True,
+        dedup=False,
+        prettier=False,
+        logging_dir=tmp_path / "logs_b",
+    )
+    assert b_clean_m["decontamination"]["zero_overlap_verified"] is True
+    assert b_clean_m["pii_scrubbing"]["secrets_scrubbed"] >= 1
+    # Verify scrubbed commitpackft record survived syntax filter (proving commitpack_new_offset preserved)
+    b_fs, b_files, _ = dt._discover_cleaned_partitions(b_clean_uri)
+    b_cleaned_records = list(dt._iter_partition_records(b_fs, b_files))
+    cp_recs = [r for r in b_cleaned_records if (r.get("metadata") or {}).get("source") == "commitpackft"]
+    assert len(cp_recs) == 1
+    assert FAKE_AWS_KEY not in cp_recs[0]["text"]
+    assert "[AWS_KEY]" in cp_recs[0]["text"]
+    cp_off = cp_recs[0]["metadata"]["commitpack_new_offset"]
+    assert cp_recs[0]["text"][cp_off:].startswith("import os")
+
+    b_delta_s2_uri = f"memory://{ns}/delta/stage2-32k"
+    dt.run_tokenization_packing(
+        cleaned_uri=b_clean_uri,
+        shards_out_uri=b_delta_s2_uri,
+        seq_len=32,
+        shard_size_mb=1,
+        shard_prefix="delta-569-stage2-part-",
+        source_tag="commitpackft,official-docs-anneal",
+        fim_mode="ast",
+        fim_rate=0.5,
+        allow_fallback=True,
+        target_token_count=0,
+    )
+    m_s2 = dt.publish_delta_shards_atomic(b_delta_s2_uri, s2_uri, stage_name="stage2-32k")
+    assert m_s2["shards"][0]["sha256"] == baseline_shas["stage2-32k"]
+    assert m_s2["shards"][1]["name"] == "delta-569-stage2-part-00000"
+
+    b_delta_s3_uri = f"memory://{ns}/delta/stage3-64k"
+    dt.run_tokenization_packing(
+        cleaned_uri=b_clean_uri,
+        shards_out_uri=b_delta_s3_uri,
+        seq_len=64,
+        shard_size_mb=1,
+        shard_prefix="delta-569-stage3-part-",
+        source_tag="commitpackft,official-docs-anneal",
+        fim_mode="ast",
+        fim_rate=0.5,
+        allow_fallback=True,
+        target_token_count=0,
+    )
+    m_s3 = dt.publish_delta_shards_atomic(b_delta_s3_uri, s3_uri, stage_name="stage3-64k")
+    assert m_s3["shards"][0]["sha256"] == baseline_shas["stage3-64k"]
+    assert m_s3["shards"][1]["name"] == "delta-569-stage3-part-00000"
+
+    # 5. Bounded-cache streaming smoke verification across all three merged stages
+    for st_uri, seq_len, expected_delta in (
+        (s1_uri, 16, "delta-569-stage1-part-00000"),
+        (s2_uri, 32, "delta-569-stage2-part-00000"),
+        (s3_uri, 64, "delta-569-stage3-part-00000"),
+    ):
+        summary = verify_merged_stage_shards(
+            st_uri,
+            seq_len=seq_len,
+            batch_size=1,
+            max_batches=2,
+            max_cache_shards=2,
+        )
+        assert summary["batches_streamed"] >= 1
+        assert summary["has_domains"] is True
+        assert summary["zero_overlap_verified"] is True
+        assert summary["delta_shards_verified"] == [expected_delta]
+        assert "part-00000" in summary["verified_shards"]
+
+
+def test_run_tokenization_packing_remote_memory_tokenizer_uri(tmp_path, monkeypatch):
+    """Remote fsspec `--tokenizer` URIs (e.g. memory://, s3://) are materialized locally and cleaned up."""
+    import subprocess
+    import uuid
+    import fsspec
+    from src.data.tokenize import M12_VOCAB_SIZE
+
+    mem = fsspec.filesystem("memory")
+    ns = f"remote_tok_{uuid.uuid4().hex}"
+    tok_uri = f"memory://{ns}/tok/tokenizer.json"
+    tok_payload = json.dumps({"special_tokens": [], "merges": ["a b"] * (M12_VOCAB_SIZE - 256)})
+    mem.makedirs(f"{ns}/tok", exist_ok=True)
+    with mem.open(f"{ns}/tok/tokenizer.json", "wb") as f:
+        f.write(tok_payload.encode("utf-8"))
+
+    fake_bin = tmp_path / "gorgon-tokenize"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    captured_tok_paths: list[Path] = []
+
+    def _fake_run(cmd, *args, **kwargs):
+        tok_idx = cmd.index("--tokenizer") + 1
+        out_idx = cmd.index("--out") + 1
+        local_tok = Path(cmd[tok_idx])
+        captured_tok_paths.append(local_tok)
+        assert not str(local_tok).startswith("memory://")
+        assert local_tok.exists()
+        assert local_tok.read_text(encoding="utf-8") == tok_payload
+
+        out_dir = Path(cmd[out_idx])
+        (out_dir / "part-00000.bin").write_bytes(b"\x01\x00" * 16)
+        (out_dir / "part-00000.bounds").write_bytes(b"\x01" + b"\x00" * 15)
+        (out_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "dtype": "uint16",
+                    "tokenizer": "code",
+                    "n_documents": 1,
+                    "shards": [{"name": "part-00000", "n_tokens": 16, "n_sequences": 1}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    manifest = dt.run_tokenization_packing(
+        docs=[{"text": "export const answer = 42;\n", "domain": "code", "is_code": True}],
+        shards_out_uri=tmp_path / "out_shards",
+        tokenizer_path=tok_uri,
+        tokenize_bin=fake_bin,
+        seq_len=16,
+        shard_size_mb=1,
+        fim_mode="off",
+        fim_rate=0.0,
+        allow_fallback=False,
+        target_token_count=0,
+    )
+    assert manifest["n_tokens"] == 16
+    assert len(captured_tok_paths) == 1
+    # Materialized temporary tokenizer directory must be cleaned up on exit
+    assert not captured_tok_paths[0].exists()
+    assert not captured_tok_paths[0].parent.exists()
+
+
+def test_publish_delta_shards_atomic_rejects_traversal_before_fs_access(tmp_path, monkeypatch):
+    """`publish_delta_shards_atomic` rejects `../evil` shard names before any fs.exists/open outside delta_root."""
+    # Place bait files outside delta_root so a late check would read them
+    (tmp_path / "evil.bin").write_bytes(b"\x01\x00" * 16)
+    (tmp_path / "evil.bounds").write_bytes(b"\x00" * 16)
+    (tmp_path / "evil.domains").write_bytes(b"\x01" * 16)
+
+    delta_dir = tmp_path / "delta"
+    delta_dir.mkdir()
+    (delta_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "dtype": "uint16",
+                "n_tokens": 16,
+                "shards": [{"name": "../evil", "n_tokens": 16}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+
+    def _forbid_hash(*args, **kwargs):
+        raise AssertionError("_hash_and_size_fsspec_file must not be called for traversal shard names")
+
+    monkeypatch.setattr(dt, "_hash_and_size_fsspec_file", _forbid_hash)
+
+    with pytest.raises(ValueError, match="shard_prefix"):
+        dt.publish_delta_shards_atomic(delta_dir, target_dir, stage_name="stage1-8k")
+
+
+
 
