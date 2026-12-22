@@ -496,7 +496,7 @@ def verify_recall_acceptance(
     effective_non_trained: Optional[str] = None
     if provenance_kind is not None and provenance_kind != "trained_checkpoint":
         effective_non_trained = provenance_kind
-    elif provenance_kind is None and detected_has_checkpoint is False:
+    elif detected_has_checkpoint is False:
         effective_non_trained = "untrained_init"
 
     if effective_non_trained is not None:

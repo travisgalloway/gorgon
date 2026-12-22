@@ -363,6 +363,26 @@ def test_poc_post_train_plan_supports_32k_needle_and_fails_fast_on_invalid_confi
         ).validate()
 
 
+def _write_valid_safetensors(path: Path) -> str:
+    """Write a minimal structurally valid safetensors file and return its SHA-256 hex digest."""
+    import hashlib
+    import struct
+
+    tensor_bytes = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+    header = {
+        "__metadata__": {"format": "gorgon-test"},
+        "embed.weight": {
+            "dtype": "F32",
+            "shape": [2, 2],
+            "data_offsets": [0, len(tensor_bytes)],
+        },
+    }
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    payload = struct.pack("<Q", len(header_bytes)) + header_bytes + tensor_bytes
+    path.write_bytes(payload)
+    return hashlib.sha256(payload).hexdigest()
+
+
 def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed(tmp_path):
     from src.eval.poc_post_train_eval import (
         POCPostTrainEvalPlan,
@@ -370,7 +390,7 @@ def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed(tmp_path):
     )
 
     real_ckpt = tmp_path / "weights.safetensors"
-    real_ckpt.write_bytes(b"safetensors-test-fixture-bytes")
+    ckpt_sha = _write_valid_safetensors(real_ckpt)
 
     plan = POCPostTrainEvalPlan(
         config_path="config/code-small-moe.yaml",
@@ -385,6 +405,7 @@ def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed(tmp_path):
                 "kind": "cuda",
                 "config": "config/code-small-moe.yaml",
                 "checkpoint": str(real_ckpt),
+                "checkpoint_sha256": ckpt_sha,
             },
             "tokenizer": {"kind": "swift", "tokenizer_json": "artifacts/tokenizer.json"},
             "seed": 0,
@@ -414,19 +435,56 @@ def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed(tmp_path):
     assert rep_pass["provenance_kind"] == "trained_checkpoint"
     assert rep_pass["hardware_pending"] is False
     assert rep_pass["provenance"]["artifacts_verified_on_disk"] is True
-    assert rep_pass["provenance"]["checkpoint_sha256"] is not None
+    assert rep_pass["provenance"]["checkpoint_sha256"] == ckpt_sha
     assert rep_pass["poc_685m_signoff_status"] == "verified"
     assert rep_pass["acceptance"]["recall_check"]["passed"] is True
     assert rep_pass["acceptance"]["routing_check"]["passed"] is True
 
-    # Fabricated / non-existent checkpoint path in offline replay mode cannot clear hardware_pending
+    # Fabricated / non-existent checkpoint path in offline replay mode fails closed (accepted=False)
     fabricated_suite = json.loads(json.dumps(passing_suite))
     fabricated_suite["config"]["model"]["checkpoint"] = "runs/does_not_exist_685m/weights.safetensors"
     rep_fab = build_poc_post_train_report(plan, fabricated_suite, routing_report=passing_routing)
+    assert rep_fab["accepted"] is False
+    assert rep_fab["acceptance"]["accepted"] is False
+    assert rep_fab["gate_status"] == "HARDWARE_PENDING"
     assert rep_fab["hardware_pending"] is True
     assert rep_fab["provenance"]["artifacts_verified_on_disk"] is False
     assert rep_fab["provenance"]["checkpoint_sha256"] is None
     assert rep_fab["poc_685m_signoff_status"] == "hardware_pending"
+
+    # Arbitrary non-safetensors file cannot clear hardware_pending even with matching SHA-256
+    import hashlib
+    corrupt_ckpt = tmp_path / "corrupt.safetensors"
+    corrupt_bytes = b"safetensors-test-fixture-bytes"
+    corrupt_ckpt.write_bytes(corrupt_bytes)
+    corrupt_suite = json.loads(json.dumps(passing_suite))
+    corrupt_suite["config"]["model"]["checkpoint"] = str(corrupt_ckpt)
+    corrupt_suite["config"]["model"]["checkpoint_sha256"] = hashlib.sha256(corrupt_bytes).hexdigest()
+    rep_corrupt = build_poc_post_train_report(plan, corrupt_suite, routing_report=passing_routing)
+    assert rep_corrupt["accepted"] is False
+    assert rep_corrupt["gate_status"] == "HARDWARE_PENDING"
+    assert rep_corrupt["hardware_pending"] is True
+    assert rep_corrupt["provenance"]["artifacts_verified_on_disk"] is False
+
+    # Valid safetensors file without expected checkpoint_sha256 identity fails closed
+    no_sha_suite = json.loads(json.dumps(passing_suite))
+    del no_sha_suite["config"]["model"]["checkpoint_sha256"]
+    rep_no_sha = build_poc_post_train_report(plan, no_sha_suite, routing_report=passing_routing)
+    assert rep_no_sha["accepted"] is False
+    assert rep_no_sha["gate_status"] == "HARDWARE_PENDING"
+    assert rep_no_sha["hardware_pending"] is True
+    assert rep_no_sha["provenance"]["artifacts_verified_on_disk"] is False
+
+    # Spoofed code-small-moe.yaml with wrong dimensions fails closed
+    spoof_cfg = tmp_path / "code-small-moe.yaml"
+    spoof_cfg.write_text("d_model: 32\nn_layers: 2\nmoe_every: 3\nn_experts: 2\ntop_k: 1\nvocab_size: 256\n", encoding="utf-8")
+    spoof_suite = json.loads(json.dumps(passing_suite))
+    spoof_suite["config"]["model"]["config"] = str(spoof_cfg)
+    rep_spoof = build_poc_post_train_report(plan, spoof_suite, routing_report=passing_routing)
+    assert rep_spoof["accepted"] is False
+    assert rep_spoof["gate_status"] == "HARDWARE_PENDING"
+    assert rep_spoof["hardware_pending"] is True
+    assert rep_spoof["provenance"]["artifacts_verified_on_disk"] is False
 
     # Untrained initialization (missing checkpoint) fails closed even when MRR and routing pass
     untrained_suite = json.loads(json.dumps(passing_suite))

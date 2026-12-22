@@ -388,6 +388,13 @@ def test_recall_acceptance_verification():
     assert r_untrained_suite["passed"] is False
     assert r_untrained_suite["status"] == "UNTRAINED_INIT"
 
+    # Explicit provenance_kind="trained_checkpoint" must NOT override contradictory checkpoint=None metadata
+    r_untrained_override = verify_recall_acceptance(
+        untrained_suite, min_mrr=0.15, provenance_kind="trained_checkpoint"
+    )
+    assert r_untrained_override["passed"] is False
+    assert r_untrained_override["status"] == "UNTRAINED_INIT"
+
 
 def test_overall_small_moe_acceptance():
     """Verify combined acceptance gate requires both recall and routing to pass."""

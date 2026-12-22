@@ -13,10 +13,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 from pathlib import Path
+import struct
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import yaml
 
 from src.train.small_moe_run import (
     verify_recall_acceptance,
@@ -406,15 +410,129 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_SAFETENSORS_DTYPE_BYTES: Dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
+_EXPECTED_SMALL_MOE_CONFIG: Dict[str, int] = {
+    "d_model": 768,
+    "n_layers": 56,
+    "moe_every": 3,
+    "n_experts": 8,
+    "top_k": 2,
+    "vocab_size": 49152,
+}
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    """Return True if value is a 64-character hexadecimal SHA-256 digest string."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return len(stripped) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in stripped)
+
+
+def _validate_small_moe_config_file(path: Path) -> bool:
+    """Validate that a YAML file defines the expected 685M Small-MoE architecture."""
+    try:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    for key, expected in _EXPECTED_SMALL_MOE_CONFIG.items():
+        actual = parsed.get(key)
+        if isinstance(actual, bool) or actual != expected:
+            return False
+    return True
+
+
+def _validate_safetensors_file(path: Path) -> bool:
+    """Validate safetensors binary header, tensor metadata, and byte-range integrity."""
+    if path.suffix != ".safetensors":
+        return False
+    try:
+        file_size = path.stat().st_size
+        if file_size < 8:
+            return False
+        with path.open("rb") as fh:
+            header_len_raw = fh.read(8)
+            if len(header_len_raw) != 8:
+                return False
+            (header_len,) = struct.unpack("<Q", header_len_raw)
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return False
+            if 8 + header_len > file_size:
+                return False
+            header_bytes = fh.read(header_len)
+            if len(header_bytes) != header_len:
+                return False
+        header = json.loads(header_bytes.decode("utf-8"))
+    except (OSError, struct.error, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+
+    if not isinstance(header, dict):
+        return False
+
+    data_len = file_size - 8 - header_len
+    n_tensors = 0
+    for key, meta in header.items():
+        if key == "__metadata__":
+            if not isinstance(meta, dict):
+                return False
+            continue
+        if not isinstance(meta, dict):
+            return False
+        dtype = meta.get("dtype")
+        shape = meta.get("shape")
+        offsets = meta.get("data_offsets")
+        if dtype not in _SAFETENSORS_DTYPE_BYTES:
+            return False
+        if not isinstance(shape, list) or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape
+        ):
+            return False
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+        ):
+            return False
+        start, end = offsets
+        expected_bytes = math.prod(shape) * _SAFETENSORS_DTYPE_BYTES[dtype]
+        if start < 0 or end < start or end > data_len or (end - start) != expected_bytes:
+            return False
+        n_tensors += 1
+
+    return n_tensors > 0
+
+
 def _verify_full_scale_poc_artifacts(
     model_info: Dict[str, Any],
     *,
     repo_root: Path = REPO_ROOT,
 ) -> Tuple[bool, Optional[str], Optional[str]]:
-    """Verify that a real, non-empty 685M Small-MoE checkpoint and config exist on disk.
+    """Verify that a real, valid 685M Small-MoE checkpoint and config exist on disk.
 
     Returns ``(is_verified_full_scale, config_sha256, checkpoint_sha256)``.
-    In offline replay mode, fabricated or missing paths cannot clear ``hardware_pending``.
+    Validates the Small-MoE YAML config contents, safetensors binary header/tensor
+    integrity, and requires an expected ``checkpoint_sha256`` artifact identity in
+    ``model_info`` matching the on-disk checkpoint digest before clearing
+    ``hardware_pending``.
     """
     cfg_str = str(model_info.get("config") or "").strip()
     ckpt_str = str(model_info.get("checkpoint") or "").strip()
@@ -433,11 +551,15 @@ def _verify_full_scale_poc_artifacts(
         return False, cfg_sha, ckpt_sha
     if Path(cfg_str).name != "code-small-moe.yaml":
         return False, cfg_sha, ckpt_sha
-    if cfg_sha is None or ckpt_sha is None:
+    if cfg_path is None or ckpt_path is None or cfg_sha is None or ckpt_sha is None:
+        return False, cfg_sha, ckpt_sha
+    if not _validate_small_moe_config_file(cfg_path):
+        return False, cfg_sha, ckpt_sha
+    if not _validate_safetensors_file(ckpt_path):
         return False, cfg_sha, ckpt_sha
 
     recorded_sha = model_info.get("checkpoint_sha256")
-    if isinstance(recorded_sha, str) and recorded_sha.strip() and recorded_sha.strip() != ckpt_sha:
+    if not _is_valid_sha256_hex(recorded_sha) or recorded_sha.strip().lower() != ckpt_sha:
         return False, cfg_sha, ckpt_sha
 
     return True, cfg_sha, ckpt_sha
@@ -483,6 +605,11 @@ def build_poc_post_train_report(
     if not isinstance(tok_info, dict):
         tok_info = {}
 
+    full_scale_poc, config_sha256, checkpoint_sha256 = _verify_full_scale_poc_artifacts(
+        model_info, repo_root=repo_root
+    )
+    hardware_pending = not full_scale_poc
+
     recall_status = acceptance["recall_check"]["status"]
     routing_status = acceptance["routing_check"]["status"]
     if resolved_provenance == "stub_offline" or recall_status == "STUB_ONLY":
@@ -490,16 +617,19 @@ def build_poc_post_train_report(
     elif recall_status in ("UNTRAINED_INIT", "UNVERIFIED_PROVENANCE"):
         gate_status = recall_status
     elif acceptance["accepted"]:
-        gate_status = "PASSED"
+        if hardware_pending:
+            acceptance["accepted"] = False
+            gate_status = "HARDWARE_PENDING"
+            acceptance["summary"] = (
+                "ACCEPTANCE HARDWARE_PENDING: recall and routing checks passed, "
+                "but 685M Small-MoE checkpoint/config artifacts are not verified on disk."
+            )
+        else:
+            gate_status = "PASSED"
     elif recall_status == "BLIND" or routing_status == "BLIND":
         gate_status = "BLIND"
     else:
         gate_status = "FAILED"
-
-    full_scale_poc, config_sha256, checkpoint_sha256 = _verify_full_scale_poc_artifacts(
-        model_info, repo_root=repo_root
-    )
-    hardware_pending = not full_scale_poc
 
     sources = suite_results.get("sources") if isinstance(suite_results, dict) else {}
     needle_src = sources.get("needle") if isinstance(sources, dict) else {}

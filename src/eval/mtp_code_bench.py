@@ -254,7 +254,9 @@ def evaluate_mtp_code_benchmark(
     mean_prompt_accept_rate = float(np.mean([row["accept_rate"] for row in per_prompt]))
     tokens_per_round = (total_generated / total_rounds) if total_rounds > 0 else 0.0
     tokens_per_second = (total_generated / total_elapsed) if total_elapsed > 0 else 0.0
-    claim_eligible = provenance_kind in CLAIMABLE_PROVENANCE_KINDS
+    claim_eligible = bool(
+        provenance_kind in CLAIMABLE_PROVENANCE_KINDS and verify_greedy
+    )
     meets_60pct = bool(claim_eligible and accept_rate > ACCEPT_RATE_CLAIM_THRESHOLD)
 
     report: Dict[str, Any] = {

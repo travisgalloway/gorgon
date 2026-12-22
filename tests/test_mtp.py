@@ -1038,6 +1038,17 @@ def test_mtp_code_bench_portable_acceptance_and_greedy_equivalence():
         assert rep_nc["accept_rate"] == pytest.approx(1.0)
         assert rep_nc["claim_eligible"] is False
         assert rep_nc["meets_60pct_claim"] is False
+
+    # Disabling greedy equivalence verification (--no-verify-greedy) must also fail closed on >60% claim
+    rep_no_greedy = evaluate_mtp_code_benchmark(
+        perfect_model, prompts[:1], enc,
+        max_new=8, gamma=1, verify_greedy=False,
+        provenance_kind="trained_checkpoint",
+    )
+    assert rep_no_greedy["accept_rate"] == pytest.approx(1.0)
+    assert rep_no_greedy["greedy_verified"] is False
+    assert rep_no_greedy["claim_eligible"] is False
+    assert rep_no_greedy["meets_60pct_claim"] is False
     assert rep_hi["greedy_verified"] is True
     assert rep_hi["mtp_depth"] == 1
     assert rep_hi["mtp_soft_kl_weight"] == pytest.approx(1.0)
