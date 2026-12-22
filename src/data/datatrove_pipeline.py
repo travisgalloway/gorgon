@@ -1122,6 +1122,7 @@ def run_raw_extraction(
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     official_docs_uri: str | Path | None = None,
     skip_official_docs: bool = False,
+    only_sources: Optional[Sequence[str]] = None,
     output_format: str = "jsonl",
     stack_v2_limit: int = 1000,
     essential_web_limit: int = 1000,
@@ -1156,6 +1157,7 @@ def run_raw_extraction(
             official_docs_uri=official_docs_uri,
             skip_official_docs=skip_official_docs,
             rows_by_source=rows_by_source,
+            only_sources=only_sources,
         )
         extra_meta["stage"] = stage
         extra_meta.update(blend_prov)
@@ -1164,6 +1166,7 @@ def run_raw_extraction(
             rows_by_source=rows_by_source,
             official_docs_uri=official_docs_uri,
             skip_official_docs=skip_official_docs,
+            only_sources=only_sources,
             limit=limit,
             seed=seed,
         )
@@ -1460,6 +1463,7 @@ def run_pretokenization(
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     official_docs_uri: str | Path | None = None,
     skip_official_docs: bool = False,
+    only_sources: Optional[Sequence[str]] = None,
     output_format: str = "jsonl.gz",
     consolidate_single_file: Optional[bool] = None,
     enforce_canaries: bool = True,
@@ -1558,6 +1562,7 @@ def run_pretokenization(
             official_docs_uri=official_docs_uri,
             skip_official_docs=skip_official_docs,
             rows_by_source=rows_by_source,
+            only_sources=only_sources,
         )
         extra_meta.update(blend_prov)
         reader = stage_blend_reader(
@@ -1565,6 +1570,7 @@ def run_pretokenization(
             rows_by_source=rows_by_source,
             official_docs_uri=official_docs_uri,
             skip_official_docs=skip_official_docs,
+            only_sources=only_sources,
             limit=limit,
             seed=seed,
         )
@@ -2429,12 +2435,284 @@ def _extract_text_from_row(row: Dict[str, Any]) -> str:
     return str(prompt or answer or "")
 
 
+#: Default 0.1.0 lean 30B source/domain priority weights (#576).
+#: Higher weight = retained first under per-stage `--stage-token-cap`.
+DEFAULT_010_SOURCE_PRIORITY: Dict[str, float] = {
+    "stack-edu": 100.0,
+    "stack-edu-anneal": 100.0,
+    "stack-v3-train": 95.0,
+    "official-docs": 90.0,
+    "official-docs-anneal": 90.0,
+    "stack-github-issues": 85.0,
+    "finepdfs-edu": 80.0,
+    "commitpackft": 80.0,
+    "finemath": 75.0,
+    "megamath": 75.0,
+    "opc-fineweb-code": 70.0,
+    "opc-annealing": 70.0,
+    "common-pile-stackv2-edu": 65.0,
+    "skillmd-138k": 65.0,
+    "cosmopedia-v2": 60.0,
+    "folio": 55.0,
+    "proofwriter": 55.0,
+    "musr": 55.0,
+    "common-pile-stackexchange": 50.0,
+    "common-pile-peps": 50.0,
+    "common-pile-ubuntu-irc": 45.0,
+    "fineweb-edu": 35.0,
+    "essential-web": 30.0,
+    "finewiki": 25.0,
+    "dolma3": 20.0,
+    "common-pile-comma": 15.0,
+    "fineweb-v1.4": 10.0,
+}
+
+_VALID_DELTA_STAGE_NAMES = ("stage1-8k", "stage2-32k", "stage3-64k")
+
+
+def parse_only_sources(raw: Optional[str | Sequence[str]]) -> Optional[Tuple[str, ...]]:
+    """Parse a comma-separated string or sequence of source names into a deduplicated tuple."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in raw if str(part).strip()]
+    if not items:
+        raise ValueError("--only-sources must specify at least one source name")
+    seen: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.append(item)
+    return tuple(seen)
+
+
+def validate_only_sources(
+    only_sources: Sequence[str],
+    *,
+    stage: Optional[str] = None,
+) -> Tuple[str, ...]:
+    """Validate requested `--only-sources` names against the canonical corpus registry (#576)."""
+    from .corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND
+
+    parsed = parse_only_sources(only_sources)
+    assert parsed is not None
+    all_specs = BASE_PRETRAIN_BLEND + WSD_ANNEAL_BLEND
+    all_known = {s.name for s in all_specs}
+    unknown = [name for name in parsed if name not in all_known]
+    if unknown:
+        valid_list = ", ".join(sorted(all_known))
+        raise ValueError(
+            f"Unknown --only-sources entries: {unknown}. "
+            f"Must be registered in corpus_registry ({valid_list})"
+        )
+    if stage in ("base", "anneal"):
+        stage_specs = BASE_PRETRAIN_BLEND if stage == "base" else WSD_ANNEAL_BLEND
+        stage_known = {s.name for s in stage_specs}
+        if not any(name in stage_known for name in parsed):
+            raise ValueError(
+                f"None of --only-sources {list(parsed)} belong to stage {stage!r} "
+                f"(available: {sorted(stage_known)})"
+            )
+    return parsed
+
+
+def merge_delta_manifest(
+    base_manifest: Dict[str, Any],
+    delta_shards: Sequence[Dict[str, Any]],
+    *,
+    stage_name: str,
+    token_cap: Optional[int] = None,
+    priority_weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Atomically append delta shard entries into an existing R2 stage manifest (#576).
+
+    Preserves all existing shard entries untouched, validates SHA-256 checksums and
+    collision-free names, and optionally computes a priority-ordered `stage_selection`
+    view honoring `token_cap` and `priority_weights` without deleting underlying shards.
+    """
+    import copy
+
+    if not isinstance(stage_name, str) or not stage_name.strip():
+        raise ValueError(f"stage_name must be a non-empty string, got {stage_name!r}")
+    if token_cap is not None and (isinstance(token_cap, bool) or not isinstance(token_cap, int) or token_cap < 1):
+        raise ValueError(f"token_cap must be an int >= 1, got {token_cap!r}")
+
+    merged = copy.deepcopy(base_manifest) if base_manifest else {"dtype": "uint16", "n_tokens": 0, "shards": []}
+    existing_shards = list(merged.get("shards") or [])
+    existing_by_name = {str(s.get("name", "")): s for s in existing_shards}
+
+    appended: list[Dict[str, Any]] = []
+    for idx, entry in enumerate(delta_shards):
+        if not isinstance(entry, dict):
+            raise ValueError(f"delta_shards[{idx}] must be a dict, got {type(entry).__name__}")
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            raise ValueError(f"delta_shards[{idx}] missing required 'name'")
+        if "n_tokens" not in entry or int(entry["n_tokens"]) < 0:
+            raise ValueError(f"delta shard {name!r} missing valid 'n_tokens'")
+        if not entry.get("sha256"):
+            raise ValueError(f"delta shard {name!r} missing required 'sha256' checksum")
+        if name in existing_by_name:
+            prev = existing_by_name[name]
+            if (
+                str(prev.get("sha256", "")) == str(entry.get("sha256", ""))
+                and int(prev.get("n_tokens", -1)) == int(entry["n_tokens"])
+            ):
+                continue
+            raise ValueError(f"delta shard name collision with existing manifest shard: {name!r}")
+        existing_by_name[name] = entry
+        appended.append(copy.deepcopy(entry))
+
+    all_shards = existing_shards + appended
+    merged["shards"] = all_shards
+    merged["n_tokens"] = int(sum(int(s.get("n_tokens", 0)) for s in all_shards))
+    merged["stage_name"] = stage_name
+
+    history = list(merged.get("delta_merges") or [])
+    history.append(
+        {
+            "stage_name": stage_name,
+            "added_shards": [s["name"] for s in appended],
+            "added_tokens": int(sum(int(s.get("n_tokens", 0)) for s in appended)),
+            "timestamp": time.time(),
+        }
+    )
+    merged["delta_merges"] = history
+
+    weights = dict(DEFAULT_010_SOURCE_PRIORITY)
+    if priority_weights:
+        for k, v in priority_weights.items():
+            weights[str(k)] = float(v)
+
+    if token_cap is not None or priority_weights is not None:
+        indexed = list(enumerate(all_shards))
+        indexed.sort(
+            key=lambda pair: (
+                -weights.get(str(pair[1].get("source", "")), 0.0),
+                pair[0],
+            )
+        )
+        selected: list[str] = []
+        selected_tokens = 0
+        for _, shard in indexed:
+            s_tokens = int(shard.get("n_tokens", 0))
+            if token_cap is not None and selected_tokens >= token_cap:
+                break
+            if token_cap is not None and selected_tokens + s_tokens > token_cap and selected:
+                continue
+            selected.append(str(shard["name"]))
+            selected_tokens += s_tokens
+        merged["stage_token_cap"] = token_cap
+        merged["source_priority_weights"] = weights
+        merged["selected_shards"] = selected
+        merged["selected_n_tokens"] = selected_tokens
+
+    return merged
+
+
+def publish_delta_shards_atomic(
+    delta_dir: Path | str,
+    target_stage_uri: str,
+    *,
+    stage_name: str,
+    token_cap: Optional[int] = None,
+    priority_weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Upload delta shard payloads first, then atomically replace `manifest.json` at `target_stage_uri` (#576)."""
+    import hashlib
+    import json
+    import os
+    import shutil
+    import tempfile
+
+    delta_root = Path(delta_dir)
+    delta_manifest_path = delta_root / "manifest.json"
+    if not delta_manifest_path.is_file():
+        raise FileNotFoundError(f"Delta manifest not found: {delta_manifest_path}")
+    delta_manifest = json.loads(delta_manifest_path.read_text(encoding="utf-8"))
+    delta_shards = list(delta_manifest.get("shards") or [])
+
+    for shard in delta_shards:
+        bin_path = delta_root / f"{shard['name']}.bin"
+        if bin_path.is_file() and not shard.get("sha256"):
+            h = hashlib.sha256()
+            with bin_path.open("rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            shard["sha256"] = h.hexdigest()
+
+    is_remote = str(target_stage_uri).startswith("s3://")
+    if is_remote:
+        import fsspec
+        from .r2_sync import r2_storage_options, read_json_if_exists, upload_json_atomic
+
+        base_uri = str(target_stage_uri).rstrip("/")
+        manifest_uri = f"{base_uri}/manifest.json"
+        base_manifest = read_json_if_exists(manifest_uri) or {}
+        merged = merge_delta_manifest(
+            base_manifest,
+            delta_shards,
+            stage_name=stage_name,
+            token_cap=token_cap,
+            priority_weights=priority_weights,
+        )
+        fs, _ = fsspec.core.url_to_fs(base_uri, **r2_storage_options())
+        for shard in delta_shards:
+            name = shard["name"]
+            for ext in (".bin", ".bounds", ".domains"):
+                src_file = delta_root / f"{name}{ext}"
+                if src_file.is_file():
+                    dst_uri = f"{base_uri}/{name}{ext}"
+                    with src_file.open("rb") as fin, fs.open(dst_uri, "wb") as fout:
+                        shutil.copyfileobj(fin, fout, length=4 << 20)
+        upload_json_atomic(merged, manifest_uri)
+        return merged
+
+    target_root = Path(target_stage_uri)
+    target_root.mkdir(parents=True, exist_ok=True)
+    target_manifest_path = target_root / "manifest.json"
+    base_manifest = (
+        json.loads(target_manifest_path.read_text(encoding="utf-8"))
+        if target_manifest_path.is_file()
+        else {}
+    )
+    merged = merge_delta_manifest(
+        base_manifest,
+        delta_shards,
+        stage_name=stage_name,
+        token_cap=token_cap,
+        priority_weights=priority_weights,
+    )
+    for shard in delta_shards:
+        name = shard["name"]
+        for ext in (".bin", ".bounds", ".domains"):
+            src_file = delta_root / f"{name}{ext}"
+            if src_file.is_file():
+                shutil.copy2(src_file, target_root / f"{name}{ext}")
+    fd, tmp = tempfile.mkstemp(dir=str(target_root), prefix=".tmp-manifest-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target_manifest_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return merged
+
+
 def resolve_stage_blend(
     stage: str = "base",
     *,
     official_docs_uri: str | Path | None = None,
     skip_official_docs: bool = False,
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    only_sources: Optional[Sequence[str]] = None,
 ) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
     """Resolve active `SourceSpec`s and provenance metadata for Stage A (`base`) or Stage B (`anneal`) (#544).
 
@@ -2459,6 +2737,20 @@ def resolve_stage_blend(
         raise ValueError(f"Unknown corpus stage {stage!r}; expected 'base' or 'anneal'")
 
     validate_blend_specs(specs)
+
+    filtered_only_sources: Optional[Tuple[str, ...]] = None
+    if only_sources is not None:
+        filtered_only_sources = validate_only_sources(only_sources, stage=stage)
+        requested_set = set(filtered_only_sources)
+        all_specs_by_name = {s.name: s for s in (BASE_PRETRAIN_BLEND + WSD_ANNEAL_BLEND)}
+        subset = [s for s in specs if s.name in requested_set]
+        if not subset:
+            subset = [all_specs_by_name[name] for name in filtered_only_sources if name in all_specs_by_name]
+        weight_sum = sum(s.weight for s in subset)
+        if weight_sum <= 0:
+            raise ValueError(f"Selected --only-sources {list(filtered_only_sources)} have zero total weight")
+        specs = tuple(replace(s, weight=s.weight / weight_sum) for s in subset)
+        validate_blend_specs(specs)
 
     if official_docs_uri is not None and skip_official_docs:
         raise ValueError(
@@ -3308,6 +3600,7 @@ def build_stage_blend_records(
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     official_docs_uri: str | Path | None = None,
     skip_official_docs: bool = False,
+    only_sources: Optional[Sequence[str]] = None,
     limit: int = -1,
     seed: int = 42,
     streaming: bool = True,
@@ -3330,6 +3623,7 @@ def build_stage_blend_records(
         official_docs_uri=official_docs_uri,
         skip_official_docs=skip_official_docs,
         rows_by_source=rows_by_source,
+        only_sources=only_sources,
     )
 
     failed_live_sources: List[Tuple[str, Exception]] = []
@@ -3446,6 +3740,7 @@ def stage_blend_reader(
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     official_docs_uri: str | Path | None = None,
     skip_official_docs: bool = False,
+    only_sources: Optional[Sequence[str]] = None,
     limit: int = -1,
     seed: int = 42,
     streaming: bool = True,
@@ -3460,6 +3755,7 @@ def stage_blend_reader(
         official_docs_uri=official_docs_uri,
         skip_official_docs=skip_official_docs,
         rows_by_source=rows_by_source,
+        only_sources=only_sources,
     )
 
     class StageBlendReader(BaseReader):
@@ -3479,6 +3775,7 @@ def stage_blend_reader(
                     rows_by_source=rows_by_source,
                     official_docs_uri=official_docs_uri,
                     skip_official_docs=skip_official_docs,
+                    only_sources=only_sources,
                     limit=-1,
                     seed=seed,
                     streaming=streaming,
@@ -3525,6 +3822,7 @@ def build_stage_shards(
     rows_by_source: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
     official_docs_uri: str | Path | None = None,
     skip_official_docs: bool = False,
+    only_sources: Optional[Sequence[str]] = None,
     decontaminator=None,
     enforce_canaries: bool = True,
     seq_len: int = 64,
@@ -3563,6 +3861,7 @@ def build_stage_shards(
         official_docs_uri=official_docs_uri,
         skip_official_docs=skip_official_docs,
         rows_by_source=rows_by_source,
+        only_sources=only_sources,
     )
 
     active_decon = decontaminator
@@ -3579,6 +3878,7 @@ def build_stage_shards(
             rows_by_source=rows_by_source,
             official_docs_uri=official_docs_uri,
             skip_official_docs=skip_official_docs,
+            only_sources=only_sources,
             limit=limit,
             seed=seed,
         ):

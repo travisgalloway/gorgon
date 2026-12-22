@@ -1479,3 +1479,132 @@ def test_create_pod_sets_volume_mount_path_when_volume_positive() -> None:
     assert sdk_calls[1]["volume_in_gb"] == 0
     assert "volume_mount_path" not in sdk_calls[1]
 
+
+def test_build_self_terminating_command_and_verify_terminated() -> None:
+    """In-pod EXIT trap + idle watchdog flushes R2 and self-terminates via runpodctl + GraphQL fallback (#576)."""
+    from scripts.cloud_pod import (
+        RunPodClient,
+        build_self_terminating_command,
+        verify_pod_terminated,
+    )
+
+    script = build_self_terminating_command(
+        "torchrun --standalone --nproc_per_node=4 scripts/train_dist.py --config config/gorgon-0.1.0.yaml",
+        r2_ckpt_uri="s3://gorgon-training/ckpt/0.1.0/",
+        local_ckpt_dir="/tmp/gorgon-spot-run",
+        heartbeat_file="/tmp/gorgon-spot-run/heartbeat.json",
+        idle_timeout_seconds=900,
+    )
+    assert "trap '_gorgon_on_exit' EXIT TERM INT" in script
+    assert 'runpodctl remove pod "$RUNPOD_POD_ID"' in script
+    assert "podTerminate(input: $input)" in script
+    assert "sync_checkpoint_to_r2" in script
+    assert "GORGON_IDLE_TIMEOUT_SECONDS=900" in script
+    # API key must be sent in Authorization Bearer header, never in URL query string
+    assert "api_key={" not in script
+    assert '"Authorization": f"Bearer {api_key}"' in script
+
+    # shlex.quote wrapping must single-quote the script so outer shells cannot expand $RUNPOD_POD_ID or $(date +%s)
+    import shlex
+    docker_args = f"bash -c {shlex.quote(script)}"
+    assert docker_args.startswith("bash -c '")
+    assert "$RUNPOD_POD_ID" in docker_args
+    assert "$(date +%s)" in docker_args
+    # Verify bash parses shlex.quote(script) back to the exact unexpanded script
+    import subprocess as _sp
+    echoed = _sp.run(
+        ["bash", "-c", f"printf '%s' {shlex.quote(script)}"],
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "RUNPOD_POD_ID": "SHOULD_NOT_EXPAND"},
+        check=True,
+    )
+    assert "SHOULD_NOT_EXPAND" not in echoed.stdout
+    assert "$RUNPOD_POD_ID" in echoed.stdout
+    assert "$(date +%s)" in echoed.stdout
+
+    with pytest.raises(ValueError, match="non-empty"):
+        build_self_terminating_command("   ")
+
+    # verify_pod_terminated succeeds when pod transitions to TERMINATED or disappears
+    states = iter([{"id": "p1", "desiredStatus": "RUNNING"}, {"id": "p1", "desiredStatus": "TERMINATED"}])
+
+    def _transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        return {"data": {"pod": next(states)}}
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=_transport)
+    assert verify_pod_terminated(client, "p1", retries=3, delay_seconds=0.0) is True
+
+    # verify_pod_terminated retries across transient API errors and returns False on persistent failure
+    flaky_calls = {"n": 0}
+
+    def _flaky_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        flaky_calls["n"] += 1
+        if flaky_calls["n"] == 1:
+            raise RuntimeError("transient 502")
+        return {"data": {"pod": {"id": "p2", "desiredStatus": "TERMINATED"}}}
+
+    flaky_client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=_flaky_transport)
+    assert verify_pod_terminated(flaky_client, "p2", retries=2, delay_seconds=0.0) is True
+
+    def _err_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        raise RuntimeError("api unreachable")
+
+    err_client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=_err_transport)
+    assert verify_pod_terminated(err_client, "p3", retries=2, delay_seconds=0.0) is False
+
+    # Live bash execution check: exported env vars preserve special chars/spaces and teardown is immediate
+    import subprocess
+    live_script = build_self_terminating_command(
+        "python3 -c \"import os; print(os.environ['GORGON_LOCAL_CKPT_DIR'], os.environ['GORGON_VERIFY_TERMINATED'])\"",
+        r2_ckpt_uri="s3://bucket/ckpt/",
+        local_ckpt_dir="/tmp/dir with spaces $HOME",
+        heartbeat_file="/tmp/nonexistent-hb.json",
+        idle_timeout_seconds=60,
+        verify_terminated=False,
+    )
+    syntax = subprocess.run(["bash", "-n"], input=live_script, text=True, capture_output=True)
+    assert syntax.returncode == 0, syntax.stderr
+    t0 = time.monotonic()
+    ran = subprocess.run(["bash", "-c", live_script], text=True, capture_output=True, env={"PATH": "/usr/bin:/bin"})
+    elapsed = time.monotonic() - t0
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip() == "/tmp/dir with spaces $HOME 0"
+    assert elapsed < 3.0, f"Watchdog teardown hung for {elapsed:.2f}s"
+
+
+def test_prebaked_dockerfile_and_skypilot_010_recipe() -> None:
+    """Pre-baked CUDA Dockerfile and SkyPilot spot recipe satisfy 0.1.0 readiness invariants (#576)."""
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    dockerfile = (repo_root / "deploy" / "docker" / "Dockerfile.gorgon-cuda").read_text(encoding="utf-8")
+    for token in (
+        "runpod/pytorch:",
+        "flash-linear-attention",
+        "torchao",
+        "gorgon-tok",
+        "/tmp/gorgon-cache",
+        "ARG RUNPODCTL_VERSION=",
+        "runpodctl-linux-amd64",
+    ):
+        assert token in dockerfile, f"Missing {token!r} in Dockerfile.gorgon-cuda"
+    assert "|| true" not in dockerfile, "Dockerfile.gorgon-cuda must fail fast (no '|| true')"
+
+    sky_path = repo_root / "deploy" / "skypilot" / "gorgon-spot-pretrain.yaml"
+    sky = yaml.safe_load(sky_path.read_text(encoding="utf-8"))
+    assert sky["resources"]["use_spot"] is True
+    assert "gorgon-cuda" in str(sky["resources"].get("image_id", ""))
+    envs = sky["envs"]
+    assert envs["GORGON_CONFIG"] == "config/gorgon-0.1.0.yaml"
+    assert envs["GORGON_R2_CACHE_DIR"] == "/tmp/gorgon-cache"
+    assert int(envs["GORGON_CKPT_EVERY_MINUTES"]) in range(15, 21)
+    assert int(envs["GORGON_TOTAL_TOKENS"]) == 30_000_000_000
+    # Zero hardcoded secrets
+    for secret_key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT_URL_S3", "HF_TOKEN", "RUNPOD_API_KEY"):
+        assert envs.get(secret_key, "") == ""
+    run_script = sky["run"]
+    assert "trap '_gorgon_on_exit' EXIT TERM INT" in run_script
+    assert "--r2-cache-dir" in run_script
+    assert "--ckpt-every-minutes" in run_script
+

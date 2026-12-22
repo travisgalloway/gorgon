@@ -1114,7 +1114,51 @@ def main() -> None:
                     help="carve out a validation split with split_shards")
     ap.add_argument("--tokenize-bin", default=None,
                     help="path to gorgon-tokenize binary")
+    ap.add_argument("--only-sources", default=None,
+                    help="comma-separated subset of canonical corpus_registry sources to extract/pack incrementally (#576)")
+    ap.add_argument("--delta-merge-uri", default=None,
+                    help="existing R2/local stage shard directory URI to atomically merge delta shards into (#576)")
+    ap.add_argument("--delta-stage-name", choices=("stage1-8k", "stage2-32k", "stage3-64k"), default="stage1-8k",
+                    help="target WSD stage name for atomic R2 delta manifest merge (#576)")
+    ap.add_argument("--stage-token-cap", type=int, default=None,
+                    help="optional per-stage token cap enforcing source priority ordering in manifest.json (#576)")
+    ap.add_argument("--source-priority", default=None,
+                    help="optional JSON object overriding source priority weights (e.g. '{\"stack-edu\": 100}')")
     args = ap.parse_args()
+
+    parsed_only: Optional[Tuple[str, ...]] = None
+    if args.only_sources is not None:
+        from src.data.datatrove_pipeline import parse_only_sources, validate_only_sources
+        parsed_only = parse_only_sources(args.only_sources)
+        assert parsed_only is not None
+        parsed_only = validate_only_sources(parsed_only, stage=args.stage if args.stage in ("base", "anneal") else None)
+
+    priority_overrides = None
+    if args.source_priority is not None:
+        raw_prio = json.loads(args.source_priority)
+        if not isinstance(raw_prio, dict):
+            ap.error("--source-priority must be a JSON object mapping source name -> float weight")
+        priority_overrides = {str(k): float(v) for k, v in raw_prio.items()}
+
+    def _maybe_delta_merge(delta_shards_dir: str | Path) -> None:
+        if not args.delta_merge_uri:
+            return
+        from src.data.datatrove_pipeline import publish_delta_shards_atomic
+        merged = publish_delta_shards_atomic(
+            delta_shards_dir,
+            args.delta_merge_uri,
+            stage_name=args.delta_stage_name,
+            token_cap=args.stage_token_cap,
+            priority_weights=priority_overrides,
+        )
+        print(
+            f"Merged delta shards into {args.delta_merge_uri} "
+            f"(stage={args.delta_stage_name}, total_tokens={merged['n_tokens']:,})"
+        )
+
+    if args.delta_merge_uri and args.shards_out and not args.stage and not args.pack and not args.tokenize_pack:
+        _maybe_delta_merge(args.shards_out)
+        return
 
     def _join_uri(base: str | Path, child: str) -> str:
         s = str(base)
@@ -1141,6 +1185,7 @@ def main() -> None:
                         limit=args.limit,
                         official_docs_uri=args.official_docs_dir,
                         skip_official_docs=args.skip_official_docs,
+                        only_sources=parsed_only,
                         output_format=args.output_format,
                         executor_kind=args.executor,
                         tasks=args.tasks,
@@ -1165,6 +1210,7 @@ def main() -> None:
                         limit=args.limit,
                         official_docs_uri=args.official_docs_dir,
                         skip_official_docs=args.skip_official_docs,
+                        only_sources=parsed_only,
                         output_format=args.output_format,
                         decontam=args.decontam if args.decontam is not None else True,
                         decontam_file=args.decontam_file,
@@ -1217,6 +1263,7 @@ def main() -> None:
                         logging_dir=stage_log,
                     )
                     print(f"Stage {st} tokenization & packing completed -> {shards_dst} ({manifest.get('n_tokens', 0)} tokens, {len(manifest.get('shards', []))} shards)")
+                    _maybe_delta_merge(shards_dst)
             return
 
         from src.data.tokenize import M12Tokenizer, load_m12_tokenizer
@@ -1235,6 +1282,7 @@ def main() -> None:
                 stage_out,
                 official_docs_uri=args.official_docs_dir,
                 skip_official_docs=args.skip_official_docs,
+                only_sources=parsed_only,
                 decontaminator=decon,
                 seq_len=args.seq_len,
                 shard_size_mb=args.shard_size_mb,
@@ -1253,6 +1301,7 @@ def main() -> None:
                 scrub=args.scrub if args.scrub is not None else True,
             )
             print(f"Stage {st} completed -> {stage_out} ({manifest.get('n_tokens', 0)} tokens, domains={manifest.get('has_domains')})")
+            _maybe_delta_merge(stage_out)
         return
 
     if args.extract_raw or args.source == "pretrain-extract":
@@ -1320,6 +1369,7 @@ def main() -> None:
         )
         print(f"Tokenization & uint16 packing completed -> {shards_dst}")
         print(f"Total tokens documented: {manifest.get('total_token_count', 0)}, Shards: {len(manifest.get('shards', []))}")
+        _maybe_delta_merge(shards_dst)
         return
 
     run_corpus_pipeline(
@@ -1358,6 +1408,8 @@ def main() -> None:
         ast_node_rate=args.ast_node_rate,
         r2_sync_uri=args.r2_sync,
     )
+    if args.pack and args.delta_merge_uri:
+        _maybe_delta_merge(args.shards_out or str(Path(args.out) / "shards"))
 
     # A streaming HF reader truncated by --limit leaves a non-daemon prefetch thread alive, which
     # hangs the interpreter at teardown after all shards/markers are already flushed. Force a clean

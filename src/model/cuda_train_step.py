@@ -281,6 +281,74 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     return out
 
 
+_FUSED_CE_WARNED = False
+_FUSED_CE_BACKEND_CACHE: Optional[tuple[str, Any]] = None
+
+
+def _probe_fused_ce_backend() -> tuple[str, Any]:
+    """Detect optional Fused Linear Cross-Entropy kernel (`liger` -> `cce` -> `reference`) once (#576)."""
+    global _FUSED_CE_BACKEND_CACHE
+    if _FUSED_CE_BACKEND_CACHE is not None:
+        return _FUSED_CE_BACKEND_CACHE
+    try:
+        from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore[import-not-found]
+        _FUSED_CE_BACKEND_CACHE = ("liger", LigerFusedLinearCrossEntropyLoss())
+        return _FUSED_CE_BACKEND_CACHE
+    except ImportError:
+        pass
+    try:
+        from cut_cross_entropy import linear_cross_entropy  # type: ignore[import-not-found]
+        _FUSED_CE_BACKEND_CACHE = ("cce", linear_cross_entropy)
+        return _FUSED_CE_BACKEND_CACHE
+    except ImportError:
+        pass
+    _FUSED_CE_BACKEND_CACHE = ("reference", None)
+    return _FUSED_CE_BACKEND_CACHE
+
+
+def fused_linear_cross_entropy(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    bias: Optional[torch.Tensor] = None,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Compute scalar mean cross-entropy directly from post-norm hidden states (#576).
+
+    Uses `Liger-Kernel` or `Cut Cross-Entropy` when installed; falls back cleanly with a
+    one-time notice to fp32 PyTorch `F.cross_entropy(F.linear(...))` when neither optional
+    kernel package is available, matching reference within <= 1e-4 rel in fp32.
+    """
+    global _FUSED_CE_WARNED
+    kind, kernel = _probe_fused_ce_backend()
+    flat_h = hidden.reshape(-1, hidden.shape[-1])
+    flat_t = targets.reshape(-1)
+    if flat_t.numel() == 0 or not bool((flat_t != ignore_index).any().item()):
+        zero = flat_h.float().sum() * 0.0 + weight.float().sum() * 0.0
+        if bias is not None:
+            zero = zero + bias.float().sum() * 0.0
+        return zero
+    if kind == "liger" and kernel is not None:
+        if ignore_index != -100:
+            from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore[import-not-found]
+            kernel = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
+        return kernel(weight.float(), flat_h.float(), flat_t, bias=bias.float() if bias is not None else None)
+    if kind == "cce" and kernel is not None and bias is None:
+        return kernel(flat_h.float(), weight.float(), flat_t, ignore_index=ignore_index)
+    if not _FUSED_CE_WARNED:
+        _FUSED_CE_WARNED = True
+        import warnings
+        warnings.warn(
+            "fused_cross_entropy=True requested, but neither liger-kernel nor cut-cross-entropy "
+            "is installed; falling back to PyTorch fp32 reference cross-entropy.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    logits = F.linear(flat_h.float(), weight.float(), bias.float() if bias is not None else None)
+    return F.cross_entropy(logits, flat_t, ignore_index=ignore_index, reduction="mean")
+
+
 def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     scaler=None, balancer=None, load_reduce=None,
                     ep_group=None) -> Callable:
@@ -343,6 +411,13 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     ce_k = _weighted_ce(aux_logit.reshape(-1, V), t_k, w_all[:, k:])
                 mtp_loss = mtp_loss + ce_k
             loss = ce_next + float(model.config.mtp_loss_weight) * mtp_loss
+        elif bool(getattr(model.config, "fused_cross_entropy", False)) and loss_weights is None:
+            hidden = model.forward_hidden(inputs)                # (B, L, D)
+            device = hidden.device
+            t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
+                                device=device).reshape(-1)
+            lm_w, lm_b = model.lm_head_weight()
+            loss = fused_linear_cross_entropy(hidden, lm_w, t, bias=lm_b)
         else:
             logits = model.forward(inputs)                       # (B, L, V)
             V = logits.shape[-1]

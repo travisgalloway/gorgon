@@ -30,11 +30,17 @@ from typing import Any, Optional, Sequence
 from ..data.r2_shard_stream import DEFAULT_R2_SHARDS_URI
 from ..data.r2_sync import DEFAULT_R2_CKPT_URI
 from ..model.blocks import load_config
+from .curriculum import parse_curriculum_spec, parse_wsd_curriculum
 from .parallel import ParallelConfig
 
 MIN_MVP_TOKENS = 50_000_000_000
 MAX_MVP_TOKENS = 70_000_000_000
+RELEASE_010_TOKENS = 30_000_000_000
+RELEASE_010_STABLE_SNAPSHOT_TOKENS = 27_000_000_000
+RELEASE_010_SNAPSHOT_TAG = "0.1.0-stable-27B"
 DEFAULT_MIN_TOKENS_PER_SEC = 250_000.0
+DEFAULT_R2_CACHE_DIR = "/tmp/gorgon-cache"
+DEFAULT_CKPT_EVERY_MINUTES = 15.0
 
 #: Multi-GPU RunPod hardware profiles mirrored from `scripts/cloud_pod.py::POD_TEMPLATES`.
 MVP_HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -89,18 +95,21 @@ class MVPPretrainPlan:
     out_dir: str = "runs/mvp-pretrain"
     pod_name: str = "gorgon-mvp-pretrain"
     r2_cache_max_shards: int = 2
+    r2_cache_dir: str = DEFAULT_R2_CACHE_DIR
     verify_manifest: bool = True
     network_volume_id: Optional[str] = None
-    # #431 preemption/checkpoint-sync hooks (defaults: R2 sync every 1,000 steps)
+    # #431/#576 preemption/checkpoint-sync hooks (15-20 min wall-clock + step cadence)
     r2_ckpt_uri: Optional[str] = DEFAULT_R2_CKPT_URI
+    ckpt_every_minutes: Optional[float] = DEFAULT_CKPT_EVERY_MINUTES
     max_budget_usd: Optional[float] = None
     hourly_rate_usd: Optional[float] = None
     max_runtime_hours: Optional[float] = None
-    # Optional #432 WSD decay hooks
+    # Optional #432/#576 WSD decay & curriculum hooks
     lr_schedule: str = "wsd"
     decay_frac: float = 0.2
     decay_shape: str = "cosine"
     freeze_router_bias_at_decay: bool = True
+    curriculum: Optional[str] = None
     ckpt_every: int = 1000
     eval_every: int = 500
     log_every: int = 10
@@ -127,10 +136,13 @@ class ValidatedPlan:
     precision: str
     n_experts: int
     config_seq_len: int = 0
+    curriculum_spec: Optional[str] = None
+    pre_decay_snapshot_tag: Optional[str] = None
+    pre_decay_snapshot_tokens: Optional[int] = None
 
 
 def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
-    """Validate an `MVPPretrainPlan` against #430 hardware, topology, and budget invariants."""
+    """Validate an `MVPPretrainPlan` against #430/#576 hardware, topology, and budget invariants."""
     if plan.hardware_template not in MVP_HARDWARE_TEMPLATES:
         valid = ", ".join(sorted(MVP_HARDWARE_TEMPLATES))
         raise ValueError(
@@ -143,11 +155,6 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
 
     if plan.total_tokens <= 0:
         raise ValueError(f"total_tokens must be > 0, got {plan.total_tokens}")
-    if not plan.allow_non_mvp_budget and not (MIN_MVP_TOKENS <= plan.total_tokens <= MAX_MVP_TOKENS):
-        raise ValueError(
-            f"MVP total_tokens must be in [{MIN_MVP_TOKENS:,}, {MAX_MVP_TOKENS:,}] (50B-70B), "
-            f"got {plan.total_tokens:,} (set allow_non_mvp_budget=True to override)"
-        )
 
     if plan.batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {plan.batch_size}")
@@ -161,10 +168,16 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
         raise ValueError("data_uri must be a non-empty fsspec/R2 URI")
     if plan.lr_schedule not in ("cosine", "wsd"):
         raise ValueError(f"lr_schedule must be 'cosine' or 'wsd', got {plan.lr_schedule!r}")
-    if plan.decay_shape not in ("sqrt", "cosine"):
-        raise ValueError(f"decay_shape must be 'sqrt' or 'cosine', got {plan.decay_shape!r}")
+    if plan.decay_shape not in ("sqrt", "cosine", "linear"):
+        raise ValueError(f"decay_shape must be 'sqrt', 'cosine', or 'linear', got {plan.decay_shape!r}")
     if not (0.0 <= plan.decay_frac <= 1.0) or not math.isfinite(plan.decay_frac):
         raise ValueError(f"decay_frac must be in [0.0, 1.0], got {plan.decay_frac}")
+    if plan.ckpt_every_minutes is not None and (
+        not math.isfinite(plan.ckpt_every_minutes) or plan.ckpt_every_minutes <= 0.0
+    ):
+        raise ValueError(
+            f"ckpt_every_minutes must be finite and > 0, got {plan.ckpt_every_minutes}"
+        )
     if plan.max_budget_usd is not None and (plan.max_budget_usd <= 0.0 or not math.isfinite(plan.max_budget_usd)):
         raise ValueError(f"max_budget_usd must be finite and > 0, got {plan.max_budget_usd}")
     if plan.hourly_rate_usd is not None and (plan.hourly_rate_usd <= 0.0 or not math.isfinite(plan.hourly_rate_usd)):
@@ -181,6 +194,25 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
         raise ValueError(f"eval_every must be >= 0, got {plan.eval_every}")
 
     cfg = load_config(plan.config_path)
+    wsd_cfg = parse_wsd_curriculum(cfg.wsd_curriculum) if cfg.wsd_curriculum is not None else None
+    is_canonical_010 = (
+        plan.total_tokens == RELEASE_010_TOKENS
+        and (
+            (wsd_cfg is not None and wsd_cfg.total_tokens == RELEASE_010_TOKENS)
+            or Path(plan.config_path).name == "gorgon-0.1.0.yaml"
+        )
+    )
+    if (
+        not plan.allow_non_mvp_budget
+        and not is_canonical_010
+        and not (MIN_MVP_TOKENS <= plan.total_tokens <= MAX_MVP_TOKENS)
+    ):
+        raise ValueError(
+            f"MVP total_tokens must be in [{MIN_MVP_TOKENS:,}, {MAX_MVP_TOKENS:,}] (50B-70B) "
+            f"or the canonical 0.1.0 30B budget ({RELEASE_010_TOKENS:,} with gorgon-0.1.0.yaml), "
+            f"got {plan.total_tokens:,} (set allow_non_mvp_budget=True to override)"
+        )
+
     if cfg.optimizer != "muon":
         raise ValueError(
             f"MVP pretraining requires hybrid Muon+AdamW (optimizer='muon'), "
@@ -203,6 +235,24 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
     seq_len = int(plan.seq_len) if plan.seq_len is not None else cfg_seq_len
     if seq_len < 1:
         raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+
+    curriculum_spec: Optional[str] = None
+    if plan.curriculum is not None and plan.curriculum.strip():
+        parse_curriculum_spec(plan.curriculum.strip())
+        curriculum_spec = plan.curriculum.strip()
+    elif (
+        plan.seq_len is None
+        and wsd_cfg is not None
+        and (wsd_cfg.total_tokens is not None or wsd_cfg.pre_decay_snapshot_tag is not None)
+    ):
+        curriculum_spec = wsd_cfg.to_curriculum_spec()
+
+    pre_decay_snapshot_tag = wsd_cfg.pre_decay_snapshot_tag if wsd_cfg is not None else None
+    pre_decay_snapshot_tokens = (
+        wsd_cfg.pre_decay_snapshot_tokens(plan.total_tokens)
+        if wsd_cfg is not None and pre_decay_snapshot_tag is not None
+        else None
+    )
 
     global_tokens_per_step = plan.batch_size * seq_len * plan.grad_accum * parallel.dp_size
     total_steps = max(1, plan.total_tokens // global_tokens_per_step)
@@ -232,6 +282,9 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
         precision=str(cfg.precision),
         n_experts=n_experts,
         config_seq_len=cfg_seq_len,
+        curriculum_spec=curriculum_spec,
+        pre_decay_snapshot_tag=pre_decay_snapshot_tag,
+        pre_decay_snapshot_tokens=pre_decay_snapshot_tokens,
     )
 
 
@@ -302,8 +355,14 @@ def build_torchrun_command(validated: ValidatedPlan) -> list[str]:
         "--seed",
         str(p.seed),
     ]
-    if validated.config_seq_len and validated.seq_len != validated.config_seq_len:
+    if validated.curriculum_spec:
+        cmd.extend(["--curriculum", validated.curriculum_spec])
+    elif validated.config_seq_len and validated.seq_len != validated.config_seq_len:
         cmd.extend(["--curriculum", f"1.0:{validated.seq_len}:{p.batch_size}"])
+    if p.r2_cache_dir and p.r2_cache_dir.strip():
+        cmd.extend(["--r2-cache-dir", p.r2_cache_dir.strip()])
+    if p.ckpt_every_minutes is not None:
+        cmd.extend(["--ckpt-every-minutes", f"{p.ckpt_every_minutes:g}"])
     if p.verify_manifest:
         cmd.append("--verify-manifest")
     if p.freeze_router_bias_at_decay:

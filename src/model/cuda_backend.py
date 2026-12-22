@@ -3169,12 +3169,22 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         # mamba-ssm/causal-conv1d kernels graph-break inductor around them (safe).
         # CUDA graphs: DEFERRED (out of scope) — follow-up is to profile launch-overhead at
         # the small M12 rung and add mode="reduce-overhead" only if a stall shows.
-        if config.torch_compile is None:
-            self._compiled = self._device.type == "cuda" and _torch_ge_21()
+        self._compiled_regional = False
+        if bool(getattr(config, "torch_compile_regional", False)) and config.torch_compile is not False and _torch_ge_21():
+            # Regional per-block compile (#576): compile each layer independently so repeated
+            # blocks share compiled kernels and spot-instance JIT cold starts are ~10x faster.
+            # Mutually exclusive with full-model `_forward_compute` compile.
+            for layer in self.layers:
+                layer.compile()
+            self._compiled = True
+            self._compiled_regional = True
         else:
-            self._compiled = bool(config.torch_compile)
-        if self._compiled:
-            self._forward_compute = torch.compile(self._forward_compute)
+            if config.torch_compile is None:
+                self._compiled = self._device.type == "cuda" and _torch_ge_21()
+            else:
+                self._compiled = bool(config.torch_compile)
+            if self._compiled:
+                self._forward_compute = torch.compile(self._forward_compute)
 
     def _make_layer(self, i: int):
         """Attention -> MoE -> recurrent mixer precedence, mirroring `mlx_backend.MLXMambaModel.
@@ -3220,6 +3230,14 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if isinstance(module, PairedBlock):
             CUDAMambaModel._fsdp_unshard(module.mixer)
             CUDAMambaModel._fsdp_unshard(module.moe)
+
+    def lm_head_weight(self) -> Tuple[Array, Optional[Array]]:
+        """Return `(weight, bias)` for the LM head, unsharding under FSDP2 (#576)."""
+        if self._tie_embeddings:
+            self._fsdp_unshard(self.embedding)
+            return self.embedding.weight, None
+        self._fsdp_unshard(self.lm_head)
+        return self.lm_head.weight, getattr(self.lm_head, "bias", None)
 
     def _head(self, h: Array) -> Array:
         # Logits + cross-entropy run in fp32 (wide-vocab softmax stability); h is upcast

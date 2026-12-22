@@ -1,9 +1,11 @@
-# Optional SkyPilot Managed Jobs spot-GPU pretraining recipe (#534).
+# SkyPilot Managed Jobs spot-GPU pretraining recipe for Gorgon 0.1.0 (#534, #576).
 #
 # Stateless against Cloudflare R2:
-#   - Streams uint16 shards on demand with bounded local LRU caching (--stream-r2-shards)
-#   - Auto-restores latest Slot-A/Slot-B DCP + portable checkpoint from --r2-ckpt-uri on boot
-#   - Freezes preemption-safe rank-0 SQLite + Parquet metrics snapshots before R2 sync (--tracker trackio)
+#   - Uses pre-baked CUDA image (`deploy/docker/Dockerfile.gorgon-cuda`) for < 90s cold starts
+#   - Streams uint16 shards on demand into ephemeral local NVMe `/tmp/gorgon-cache`
+#   - Auto-restores latest Slot-A/Slot-B DCP + elastic shard cursor from --r2-ckpt-uri on boot
+#   - Commits periodic atomic R2 checkpoints every 15 minutes + immediately on SIGTERM
+#   - Installs an in-pod EXIT/TERM/INT trap to flush atomic R2 sync and self-terminate RunPod pods
 #   - Zero region-locked network volumes required; recovers automatically on spot preemption
 #
 # Dry-run validation:
@@ -11,18 +13,19 @@
 #
 # Launch with environment-injected secrets (never commit credentials):
 #   set -a; . ./.env; set +a
-#   sky jobs launch -n gorgon-mvp-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
+#   sky jobs launch -n gorgon-010-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
 #     --env R2_ACCESS_KEY_ID --env R2_SECRET_ACCESS_KEY \
-#     --env R2_ENDPOINT_URL_S3 --env HF_TOKEN
+#     --env R2_ENDPOINT_URL_S3 --env HF_TOKEN --env RUNPOD_API_KEY
 
 name: gorgon-spot-pretrain
 
 num_nodes: 1
 
 resources:
-  # Override at launch with e.g. --gpus H100:4 or --gpus H100:8
+  # Override at launch with e.g. --gpus H100:8 or --gpus H100:4 (elastic 8x <-> 4x resume)
   accelerators: A100-80GB:4
   use_spot: true
+  image_id: docker:ghcr.io/travisgalloway/gorgon-cuda:0.1.0
   # Remove `cloud: runpod` (or pass `--cloud any`) to allow multi-cloud failover across
   # RunPod, Lambda, GCP, and AWS spot pools.
   cloud: runpod
@@ -33,16 +36,20 @@ resources:
 workdir: .
 
 envs:
-  GORGON_CONFIG: config/code-large-v2.yaml
+  GORGON_CONFIG: config/gorgon-0.1.0.yaml
   GORGON_DATA_URI: s3://gorgon-training/data/shards/
-  GORGON_R2_CKPT_URI: s3://gorgon-training/ckpt/mvp/
-  GORGON_TOTAL_TOKENS: "50000000000"
+  GORGON_R2_CKPT_URI: s3://gorgon-training/ckpt/0.1.0/
+  GORGON_R2_CACHE_DIR: /tmp/gorgon-cache
+  GORGON_TOTAL_TOKENS: "30000000000"
   GORGON_EP_SIZE: "4"
   GORGON_BATCH_SIZE: "8"
   GORGON_GRAD_ACCUM: "4"
   GORGON_CKPT_EVERY: "1000"
+  GORGON_CKPT_EVERY_MINUTES: "15"
+  GORGON_DECAY_FRAC: "0.10"
+  GORGON_DECAY_SHAPE: linear
   GORGON_TRACKER: trackio
-  GORGON_TRACKIO_PROJECT: gorgon-mvp
+  GORGON_TRACKIO_PROJECT: gorgon-0.1.0
   GORGON_OUT_DIR: /tmp/gorgon-spot-run
   R2_DEFAULT_REGION: auto
   TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
@@ -51,13 +58,14 @@ envs:
   R2_SECRET_ACCESS_KEY: ""
   R2_ENDPOINT_URL_S3: ""
   HF_TOKEN: ""
+  RUNPOD_API_KEY: ""
 
 setup: |
   set -euo pipefail
-  python3 -m pip install --upgrade pip
-  python3 -m pip install -e ".[data,cuda-fast,logging]"
-  FSSPEC_VER=$(python3 -c "import fsspec; print(fsspec.__version__)")
-  python3 -m pip install "s3fs==${FSSPEC_VER}"
+  mkdir -p "${GORGON_R2_CACHE_DIR}" "${GORGON_OUT_DIR}"
+  # Pre-baked image already bundles PyTorch, FLA, torchao, s3fs, and gorgon-tok;
+  # install editable repo metadata only if not already present.
+  python3 -c "import src.train.mvp_pretrain" 2>/dev/null || python3 -m pip install --no-deps -e .
 
 run: |
   set -euo pipefail
@@ -65,13 +73,31 @@ run: |
   : "${R2_SECRET_ACCESS_KEY:?Inject R2_SECRET_ACCESS_KEY via --env at launch time}"
   : "${R2_ENDPOINT_URL_S3:?Inject R2_ENDPOINT_URL_S3 via --env at launch time}"
 
+  _GORGON_CLEANED_UP=0
+  _gorgon_on_exit() {
+    if [ "${_GORGON_CLEANED_UP}" = "1" ]; then
+      return 0
+    fi
+    _GORGON_CLEANED_UP=1
+    if [ -d "${GORGON_OUT_DIR}" ] && [ -n "${GORGON_R2_CKPT_URI:-}" ]; then
+      python3 -c "import os; from src.data.r2_sync import sync_checkpoint_to_r2; sync_checkpoint_to_r2(os.environ['GORGON_OUT_DIR'], os.environ['GORGON_R2_CKPT_URI'])" || true
+    fi
+    if [ -n "${RUNPOD_POD_ID:-}" ]; then
+      if command -v runpodctl >/dev/null 2>&1; then
+        runpodctl remove pod "${RUNPOD_POD_ID}" || true
+      fi
+    fi
+  }
+  trap '_gorgon_on_exit' EXIT TERM INT
+
   NPROC="${SKYPILOT_NUM_GPUS_PER_NODE:-4}"
-  mkdir -p "${GORGON_OUT_DIR}"
+  mkdir -p "${GORGON_OUT_DIR}" "${GORGON_R2_CACHE_DIR}"
 
   torchrun --standalone --nproc_per_node="${NPROC}" scripts/train_dist.py \
     --config "${GORGON_CONFIG}" \
     --data-uri "${GORGON_DATA_URI}" \
     --stream-r2-shards \
+    --r2-cache-dir "${GORGON_R2_CACHE_DIR}" \
     --verify-manifest \
     --out "${GORGON_OUT_DIR}" \
     --ep-size "${GORGON_EP_SIZE}" \
@@ -79,10 +105,11 @@ run: |
     --batch-size "${GORGON_BATCH_SIZE}" \
     --grad-accum "${GORGON_GRAD_ACCUM}" \
     --lr-schedule wsd \
-    --decay-frac 0.2 \
-    --decay-shape cosine \
+    --decay-frac "${GORGON_DECAY_FRAC}" \
+    --decay-shape "${GORGON_DECAY_SHAPE}" \
     --freeze-router-bias-at-decay \
     --ckpt-every "${GORGON_CKPT_EVERY}" \
+    --ckpt-every-minutes "${GORGON_CKPT_EVERY_MINUTES}" \
     --r2-ckpt-uri "${GORGON_R2_CKPT_URI}" \
     --tracker "${GORGON_TRACKER}" \
     --trackio-project "${GORGON_TRACKIO_PROJECT}"

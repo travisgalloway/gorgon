@@ -118,3 +118,26 @@ def test_torch_compile_explicit_true_compiles_on_cpu(_compile_works):
     cfg.torch_compile = True
     model = CUDAMambaModel(cfg)
     assert model._compiled is True
+
+
+def test_torch_compile_regional_per_block_parity(_compile_works):
+    """torch_compile_regional compiles each layer independently and matches eager fp32 within <= 1e-4 rel (#576)."""
+    cfg_eager = load_config("config/toy.yaml")
+    cfg_eager.torch_compile = False
+    cfg_reg = load_config("config/toy.yaml")
+    cfg_reg.torch_compile_regional = True
+
+    torch.manual_seed(11)
+    eager = CUDAMambaModel(cfg_eager)
+    torch.manual_seed(11)
+    regional = CUDAMambaModel(cfg_reg)
+
+    assert regional._compiled is True
+    assert regional._compiled_regional is True
+    assert list(eager.state_dict().keys()) == list(regional.state_dict().keys())
+
+    tokens = np.random.default_rng(3).integers(0, cfg_eager.vocab_size, size=(2, 16)).astype(np.int32)
+    with torch.no_grad():
+        y_eager = _np(eager.forward(tokens))
+        y_reg = _np(regional.forward(tokens))
+    assert np.allclose(y_eager, y_reg, rtol=1e-4, atol=1e-5)

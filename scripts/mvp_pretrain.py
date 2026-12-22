@@ -66,6 +66,7 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", default="runs/mvp-pretrain", help="Output run directory")
     parser.add_argument("--pod-name", default="gorgon-mvp-pretrain", help="RunPod instance name")
     parser.add_argument("--r2-cache-max-shards", type=int, default=2, help="Max locally cached shard .bin files per rank")
+    parser.add_argument("--r2-cache-dir", default="/tmp/gorgon-cache", help="Ephemeral local NVMe cache directory for R2 shards")
     parser.add_argument("--no-verify-manifest", action="store_true", help="Disable per-shard SHA-256 verification")
     parser.add_argument("--network-volume-id", default=None, help="Optional RunPod network volume ID")
     parser.add_argument(
@@ -79,12 +80,19 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
         help="Disable R2 checkpoint synchronization in the generated torchrun command",
     )
     parser.add_argument("--ckpt-every", type=int, default=1000, help="Checkpoint cadence in steps (default: 1000)")
+    parser.add_argument(
+        "--ckpt-every-minutes",
+        type=float,
+        default=15.0,
+        help="Wall-clock atomic R2 checkpoint cadence in minutes (default: 15.0)",
+    )
+    parser.add_argument("--curriculum", default=None, help="Optional explicit --curriculum spec override")
     parser.add_argument("--max-budget-usd", type=float, default=None, help="Optional hard USD budget cap")
     parser.add_argument("--hourly-rate-usd", type=float, default=None, help="Optional hourly rate override")
     parser.add_argument("--max-runtime-hours", type=float, default=None, help="Optional max runtime hours")
     parser.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="wsd")
     parser.add_argument("--decay-frac", type=float, default=0.2)
-    parser.add_argument("--decay-shape", choices=("sqrt", "cosine"), default="cosine")
+    parser.add_argument("--decay-shape", choices=("sqrt", "cosine", "linear"), default="cosine")
     parser.add_argument("--no-freeze-router-bias", action="store_true")
     parser.add_argument("--allow-non-mvp-budget", action="store_true", help="Allow token budgets outside 50B-70B")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -106,10 +114,13 @@ def _plan_from_args(args: argparse.Namespace) -> MVPPretrainPlan:
         out_dir=args.out,
         pod_name=args.pod_name,
         r2_cache_max_shards=args.r2_cache_max_shards,
+        r2_cache_dir=args.r2_cache_dir,
         verify_manifest=not args.no_verify_manifest,
         network_volume_id=args.network_volume_id,
         r2_ckpt_uri=None if args.no_r2_ckpt_sync else args.r2_ckpt_uri,
         ckpt_every=args.ckpt_every,
+        ckpt_every_minutes=args.ckpt_every_minutes,
+        curriculum=args.curriculum,
         max_budget_usd=args.max_budget_usd,
         hourly_rate_usd=args.hourly_rate_usd,
         max_runtime_hours=args.max_runtime_hours,
@@ -203,6 +214,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             payload = {
                 "projections": proj,
+                "curriculum_spec": validated.curriculum_spec,
+                "pre_decay_snapshot_tag": validated.pre_decay_snapshot_tag,
+                "pre_decay_snapshot_tokens": validated.pre_decay_snapshot_tokens,
                 "cloud_pod_argv": pod_cmd,
                 "cloud_pod_command": format_command(pod_cmd),
                 "torchrun_argv": train_cmd,

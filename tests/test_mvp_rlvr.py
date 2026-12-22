@@ -977,3 +977,99 @@ def test_scripts_rlvr_e2e_mutation_exec_lsp_with_kl(tmp_path: Path):
     assert "kl_stable" in tel["grpo"]
     assert "kl_history" in tel["grpo"]
     assert len(tel["grpo"]["kl_history"]) == 1
+
+
+def test_rlvr_cli_wires_greso_ar3po_and_active_heartbeat(tmp_path: Path):
+    """scripts/rlvr.py wires GRESO prompt skipping, AR3PO adaptive K/replay, and active heartbeat updates."""
+    if importlib.util.find_spec("mlx") is None and importlib.util.find_spec("torch") is None:
+        pytest.skip("no hardware backend (mlx or torch) installed")
+
+    from src.model.backend import get_backend
+
+    backend = get_backend("auto")
+    backend.seed(0)
+    cfg_path = REPO_ROOT / "config" / "toy.yaml"
+    cfg = load_config(str(cfg_path))
+    cfg.seq_len = 64
+    cfg.rope_base = 10000.0
+    model = backend.model_cls(cfg)
+    init_path = tmp_path / "init.safetensors"
+    model.save(str(init_path))
+
+    # Single problem repeated across 5 steps so GRESO builds a zero-var streak and skips
+    probs_path = tmp_path / "probs.jsonl"
+    probs_path.write_text(
+        json.dumps(
+            {
+                "id": "p_repeat",
+                "prompt": "Compute 2 + 2:",
+                "answer": "IMPOSSIBLE_EXACT_MATCH_TOKEN_XYZ",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "rlvr_greso_out"
+    hb_path = out_dir / "heartbeat.json"
+    res = subprocess.run(
+        [
+            sys.executable,
+            "scripts/rlvr.py",
+            "--config",
+            str(cfg_path),
+            "--seq-len",
+            "64",
+            "--rope-base",
+            "10000.0",
+            "--backend",
+            backend.name,
+            "--init",
+            str(init_path),
+            "--problems",
+            str(probs_path),
+            "--out",
+            str(out_dir),
+            "--reward",
+            "exact",
+            "--use-greso",
+            "--greso-probe-rate",
+            "0.0",
+            "--use-ar3po",
+            "--ar3po-k-min",
+            "2",
+            "--ar3po-k-max",
+            "4",
+            "--group-size",
+            "2",
+            "--steps",
+            "5",
+            "--max-new-tokens",
+            "6",
+            "--log-every",
+            "1",
+            "--heartbeat-file",
+            str(hb_path),
+            "--byte-fallback",
+            "--no-enforce-chat-eos",
+            "--seed",
+            "0",
+        ],
+        cwd=REPO_ROOT,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert hb_path.exists()
+    hb = json.loads(hb_path.read_text(encoding="utf-8"))
+    assert hb["status"] == "completed"
+    assert hb["step"] == 4
+
+    tel_path = out_dir / "telemetry.json"
+    assert tel_path.exists()
+    tel = json.loads(tel_path.read_text(encoding="utf-8"))
+    grpo_t = tel["grpo"]
+    assert grpo_t["greso_tracked_prompts"] == 1
+    assert grpo_t["greso_skipped"] >= 2
+    assert "ar3po_replay_hits" in grpo_t

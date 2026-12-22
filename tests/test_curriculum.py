@@ -451,3 +451,52 @@ def test_model_level_rope_base_parity(tmp_path):
             )
         assert parity["ok"], parity
 
+
+def test_gorgon_010_yaml_loads_and_expands_seq_len_warmup() -> None:
+    """config/gorgon-0.1.0.yaml locks 0.1.0 flags, 30B WSD budgets, and 2k->4k->8k Stage 1 warmup."""
+    from pathlib import Path
+    from src.model.blocks import MambaConfig, load_config
+    from src.train.curriculum import parse_wsd_curriculum, to_length_curriculum
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "gorgon-0.1.0.yaml"
+    cfg = load_config(cfg_path)
+    assert cfg.block_mode == "paired"
+    assert cfg.recurrent_mixer == "mamba2"
+    assert cfg.use_block_attn_res is True
+    assert cfg.use_engram is True
+    assert cfg.fused_cross_entropy is True
+    assert cfg.torch_compile_regional is True
+    assert cfg.moe_latent_dim is None
+    assert cfg.mtp_depth == 0
+
+    # Defaults on plain MambaConfig remain False
+    plain = MambaConfig(d_model=64, n_layers=2, head_dim=16)
+    plain.validate()
+    assert plain.fused_cross_entropy is False
+    assert plain.torch_compile_regional is False
+
+    wsd = parse_wsd_curriculum(cfg.wsd_curriculum)
+    assert wsd.total_tokens == 30_000_000_000
+    assert wsd.pre_decay_snapshot_tag == "0.1.0-stable-27B"
+    assert wsd.pre_decay_snapshot_tokens() == 27_000_000_000
+    assert wsd.stages[0].seq_len_warmup == (2048, 4096, 8192)
+
+    spec = wsd.to_curriculum_spec()
+    cur = to_length_curriculum(
+        wsd,
+        base_seq_len=8192,
+        base_batch_size=4,
+        grad_accum=8,
+        total_tokens=30_000_000_000,
+    )
+    seq_lens = [s.seq_len for s in cur.stages]
+    assert seq_lens == [2048, 4096, 8192, 32768, 65536]
+    assert cur.stages[-1].until_frac == pytest.approx(1.0)
+    assert spec.endswith(":65536")
+
+    # Validation rejects non-monotonic seq_len_warmup or mismatched final seq_len
+    with pytest.raises(ValueError, match="strictly increasing"):
+        parse_wsd_curriculum([{"name": "s", "fraction": 1.0, "seq_len": 8192, "seq_len_warmup": [4096, 2048, 8192]}])
+    with pytest.raises(ValueError, match="must end at stage seq_len"):
+        parse_wsd_curriculum([{"name": "s", "fraction": 1.0, "seq_len": 8192, "seq_len_warmup": [2048, 4096]}])
+

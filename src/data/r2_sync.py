@@ -175,6 +175,52 @@ def upload_dir(local_dir, dst_uri) -> List[str]:
     return written
 
 
+def sync_checkpoint_to_r2(
+    local_dir: Path | str,
+    dst_uri: str,
+    *,
+    max_retries: int = 3,
+    retry_backoff_seconds: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> List[str]:
+    """Synchronously mirror a local checkpoint directory to R2/fsspec with atomic ordering and retries.
+
+    Delegates to `upload_dir` (two-phase payload-first, `LATEST`/pointer-last publication)
+    with bounded exponential backoff so preemption/EXIT-trap flushes survive transient
+    object-store errors.
+    """
+    if not isinstance(dst_uri, str) or not dst_uri.strip():
+        raise ValueError("dst_uri must be a non-empty URI")
+    local_path = Path(local_dir)
+    if not local_path.is_dir():
+        raise NotADirectoryError(f"{local_path} is not a directory")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be an int >= 0, got {max_retries!r}")
+    if (
+        isinstance(retry_backoff_seconds, bool)
+        or not isinstance(retry_backoff_seconds, (int, float))
+        or not math.isfinite(float(retry_backoff_seconds))
+        or float(retry_backoff_seconds) < 0.0
+    ):
+        raise ValueError(
+            f"retry_backoff_seconds must be finite and >= 0, got {retry_backoff_seconds!r}"
+        )
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(max_retries + 1):
+        try:
+            return upload_dir(local_path, dst_uri.strip())
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt >= max_retries:
+                raise
+            delay = float(retry_backoff_seconds) * (2 ** attempt)
+            if delay > 0.0:
+                sleep_fn(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
 def download_dir(src_uri, local_dir) -> List[str]:
     """Pull every file under `src_uri` (a directory prefix on any fsspec backend) to local
     `local_dir`, preserving the relative tree. Reverses `upload_dir`; returns the local paths."""

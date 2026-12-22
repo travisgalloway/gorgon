@@ -1,0 +1,60 @@
+# Pre-baked Gorgon CUDA spot image (< 90s spot cold start, #576).
+# Bundles PyTorch, flash-linear-attention, torchao, Gorgon Python dependencies,
+# runpodctl, and the native Rust `gorgon-tok` binary so spot GPU pods boot
+# without compiling native wheels at runtime.
+#
+# Build:
+#   docker build -f deploy/docker/Dockerfile.gorgon-cuda -t ghcr.io/travisgalloway/gorgon-cuda:0.1.0 .
+
+# Stage 1: Build native Rust `gorgon-tok` binary
+FROM rust:1.83-slim-bookworm AS rust-builder
+
+WORKDIR /build/harness
+COPY harness/Cargo.toml harness/Cargo.lock ./
+COPY harness/crates ./crates
+
+RUN cargo build --release -p gorgon-tok --bin gorgon-tok
+
+# Stage 2: Pre-baked CUDA training runtime
+FROM runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TORCH_NCCL_ASYNC_ERROR_HANDLING=1 \
+    GORGON_R2_CACHE_DIR=/tmp/gorgon-cache
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git curl ca-certificates jq \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pinned runpodctl release for in-pod EXIT trap self-termination (fail fast on error)
+ARG RUNPODCTL_VERSION=1.14.4
+RUN curl -fsSL "https://github.com/runpod/runpodctl/releases/download/v${RUNPODCTL_VERSION}/runpodctl-linux-amd64" \
+      -o /usr/local/bin/runpodctl \
+    && chmod +x /usr/local/bin/runpodctl \
+    && runpodctl version
+
+# Copy native Rust tokenizer binary
+COPY --from=rust-builder /build/harness/target/release/gorgon-tok /usr/local/bin/gorgon-tok
+RUN ln -sf /usr/local/bin/gorgon-tok /usr/local/bin/gorgon-tokenize
+
+WORKDIR /workspace/gorgon
+COPY pyproject.toml ./
+COPY src ./src
+COPY scripts ./scripts
+COPY config ./config
+
+# Pre-install heavy CUDA & training packages to avoid spot cold-start compilation
+RUN python3 -m pip install --upgrade pip setuptools wheel \
+    && python3 -m pip install --no-build-isolation \
+         flash-linear-attention \
+         torchao \
+    && python3 -m pip install --no-build-isolation -e ".[data,cuda-fast,logging]" \
+    && FSSPEC_VER=$(python3 -c "import fsspec; print(fsspec.__version__)") \
+    && python3 -m pip install "s3fs==${FSSPEC_VER}"
+
+# Ephemeral local NVMe shard cache directory (zero region-locked volumes)
+RUN mkdir -p /tmp/gorgon-cache /tmp/gorgon-spot-run
+
+CMD ["bash"]

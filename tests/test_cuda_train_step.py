@@ -360,3 +360,82 @@ def test_cuda_contrastive_sft_step_6tuple_with_margin():
     out = step(model, [(pos_in, pos_tgt, pos_mask, neg_in, neg_tgt, neg_mask)], 0.0)
     assert out["loss"] > 0.0
     assert "grad_norm" in out
+
+
+def test_cuda_fused_linear_cross_entropy_fp32_parity_and_fallback():
+    """fused_cross_entropy matches standard CE loss & gradients within <= 1e-4 rel fp32 and falls back cleanly (#576)."""
+    import warnings
+    import src.model.cuda_train_step as cts
+
+    cfg_ref = load_config(TOY_CFG)
+    cfg_fused = load_config(TOY_CFG)
+    cfg_fused.fused_cross_entropy = True
+    inp, tgt = _rand_batch(cfg_ref, seed=7)
+
+    torch.manual_seed(42)
+    m_ref = CUDAMambaModel(cfg_ref)
+    torch.manual_seed(42)
+    m_fused = CUDAMambaModel(cfg_fused)
+
+    cts._FUSED_CE_WARNED = False
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out_ref = make_train_step(m_ref, _adam(m_ref, 1e-3), grad_clip=1.0)(m_ref, [(inp, tgt)], 1e-3)
+        out_fused = make_train_step(m_fused, _adam(m_fused, 1e-3), grad_clip=1.0)(m_fused, [(inp, tgt)], 1e-3)
+        # Second call must not emit a duplicate warning
+        _ = make_train_step(m_fused, _adam(m_fused, 1e-3), grad_clip=1.0)(m_fused, [(inp, tgt)], 1e-3)
+
+    assert np.isclose(out_ref["loss"], out_fused["loss"], rtol=1e-4, atol=1e-5)
+    assert np.isclose(out_ref["grad_norm"], out_fused["grad_norm"], rtol=1e-4, atol=1e-5)
+    # Fallback notice logged at most once when optional kernel packages are absent
+    fallback_warns = [w for w in caught if "fused_cross_entropy=True" in str(w.message)]
+    assert len(fallback_warns) <= 1
+
+    # All-masked ignore_index batch must yield finite zero loss & finite zero gradients (no NaN)
+    h_mask = torch.randn(2, 4, cfg_fused.d_model, requires_grad=True)
+    w_mask = torch.randn(cfg_fused.vocab_size, cfg_fused.d_model, requires_grad=True)
+    t_all_ignored = torch.full((2, 4), -100, dtype=torch.long)
+    loss_ignored = cts.fused_linear_cross_entropy(h_mask, w_mask, t_all_ignored, ignore_index=-100)
+    loss_ignored.backward()
+    assert torch.isfinite(loss_ignored) and loss_ignored.item() == 0.0
+    assert torch.isfinite(h_mask.grad).all() and (h_mask.grad == 0).all()
+    assert torch.isfinite(w_mask.grad).all() and (w_mask.grad == 0).all()
+
+
+def test_cuda_lm_head_weight_unshards_both_tied_and_untied():
+    """CUDAMambaModel.lm_head_weight() unshards self.lm_head when untied and self.embedding when tied."""
+    for tie in (True, False):
+        cfg = load_config(TOY_CFG)
+        cfg.tie_embeddings = tie
+        model = CUDAMambaModel(cfg)
+        unsharded: list[str] = []
+        if tie:
+            model.embedding.unshard = lambda: unsharded.append("embedding")  # type: ignore[attr-defined]
+        else:
+            model.lm_head.unshard = lambda: unsharded.append("lm_head")  # type: ignore[attr-defined]
+        w, _ = model.lm_head_weight()
+        assert w is not None
+        assert unsharded == (["embedding"] if tie else ["lm_head"])
+
+
+def test_probe_fused_ce_backend_is_cached(monkeypatch):
+    """_probe_fused_ce_backend() probes imports once and caches the result at module level."""
+    import builtins
+    import src.model.cuda_train_step as cts
+
+    monkeypatch.setattr(cts, "_FUSED_CE_BACKEND_CACHE", None)
+    import_probes = {"n": 0}
+    real_import = builtins.__import__
+
+    def _counting_import(name, *args, **kwargs):
+        if name in ("liger_kernel.transformers", "cut_cross_entropy"):
+            import_probes["n"] += 1
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _counting_import)
+    first = cts._probe_fused_ce_backend()
+    second = cts._probe_fused_ce_backend()
+    assert first == ("reference", None)
+    assert second == ("reference", None)
+    assert import_probes["n"] == 2  # liger + cce probed once, zero probes on second call

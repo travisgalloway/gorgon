@@ -1403,4 +1403,76 @@ def test_consolidate_dcp_meta_malformed_and_swift_verify_cmd_edge_cases(tmp_path
     assert "Consolidation verification error:" in capsys.readouterr().err
 
 
+def test_wall_clock_checkpoint_cadence_and_sigterm_flush(tmp_path: Path) -> None:
+    """15-min wall-clock cadence triggers on_checkpoint before ckpt_every, and SIGTERM flushes immediately (#576)."""
+    import signal
+    import numpy as np
+    from src.train.loop import TrainConfig, train
+    from src.train.preemption import PreemptionGuard
+
+    now = [0.0]
+
+    def fake_clock() -> float:
+        return now[0]
+
+    guard = PreemptionGuard(
+        heartbeat_path=tmp_path / "heartbeat.json",
+        ckpt_every_minutes=15.0,
+        install_signals=False,
+        clock=fake_clock,
+    )
+
+    class _DummyLoader:
+        seq_len = 4
+        batch_size = 2
+
+        def __len__(self):
+            return 100
+
+        def epoch(self, reseed=None, skip_batches=0):
+            for i in range(100):
+                if i < skip_batches:
+                    continue
+                x = np.full((2, 4), i, dtype=np.int32)
+                yield x, x
+
+    saved_steps: list[int] = []
+
+    def _train_step(_model, _mbs, _lr):
+        # Advance 10 minutes per optimizer step: step 2 crosses 15 min, step 3 gets SIGTERM
+        now[0] += 600.0
+        if len(saved_steps) == 1:
+            guard._handle_signal(signal.SIGTERM, None)
+        return {"loss": 1.0, "grad_norm": 0.5}
+
+    tcfg = TrainConfig(
+        total_steps=10,
+        base_lr=1e-3,
+        warmup_steps=1,
+        grad_accum=1,
+        ckpt_every=100,  # large step cadence so wall-clock cadence must fire first
+        ckpt_every_minutes=15.0,
+        log_every=1,
+        eval_every=100,
+        out_dir=str(tmp_path),
+    )
+
+    result = train(
+        model=object(),
+        train_loader=_DummyLoader(),
+        cfg=tcfg,
+        train_step=_train_step,
+        on_checkpoint=lambda s, ds: saved_steps.append(s),
+        stop_guard=guard,
+    )
+
+    assert result["stopped_early"] is True
+    assert result["stop_reason"] == "signal:SIGTERM"
+    # Step 2 saved via 15-min wall-clock timer (20m >= 15m); step 3 saved via SIGTERM
+    assert saved_steps == [2, 3]
+    hb = json.loads((tmp_path / "heartbeat.json").read_text(encoding="utf-8"))
+    assert hb["status"] == "preempted"
+    assert hb["stop_reason"] == "signal:SIGTERM"
+
+
 

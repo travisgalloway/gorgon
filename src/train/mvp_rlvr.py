@@ -128,6 +128,13 @@ class MVPRLVRPlan:
     use_r3: bool = True
     dapo_filter: bool = True
     normalize_std: bool = True
+    use_greso: bool = False
+    greso_probe_rate: float = 0.1
+    use_ar3po: bool = False
+    ar3po_k_min: int = 4
+    ar3po_k_max: int = 16
+    dr_grpo: bool = False
+    length_curriculum: Optional[str] = None
     async_verifier_queue: bool = False
     async_queue_size: int = 8
     max_staleness: int = 1
@@ -141,6 +148,8 @@ class MVPRLVRPlan:
     top_k: int = 50
     max_new_tokens: int = 512
     ckpt_every: int = 50
+    ckpt_every_minutes: Optional[float] = 15.0
+    r2_ckpt_uri: Optional[str] = None
     log_every: int = 10
     verifier_workers: int = 4
     seed: int = 0
@@ -229,6 +238,16 @@ class MVPRLVRPlan:
         _require_int("max_new_tokens", self.max_new_tokens, min_val=1)
         _require_int("log_every", self.log_every, min_val=1)
         _require_int("ckpt_every", self.ckpt_every, min_val=0)
+        if self.ckpt_every_minutes is not None:
+            _require_float("ckpt_every_minutes", self.ckpt_every_minutes, min_val=0.0, strict_gt=True)
+        _require_float("greso_probe_rate", self.greso_probe_rate, min_val=0.0)
+        if self.greso_probe_rate > 1.0:
+            raise ValueError(f"greso_probe_rate must be <= 1.0, got {self.greso_probe_rate}")
+        _require_int("ar3po_k_min", self.ar3po_k_min, min_val=2)
+        _require_int("ar3po_k_max", self.ar3po_k_max, min_val=self.ar3po_k_min)
+        if self.length_curriculum is not None:
+            from .grpo import parse_progressive_length_spec
+            parse_progressive_length_spec(self.length_curriculum)
         _require_int("top_k", self.top_k, min_val=0)
         _require_int("verifier_workers", self.verifier_workers, min_val=0)
         _require_int("async_queue_size", self.async_queue_size, min_val=1)
@@ -330,6 +349,18 @@ class MVPRLVRPlan:
             "--seed",
             str(self.seed),
         ])
+        if self.ckpt_every_minutes is not None:
+            cmd.extend(["--ckpt-every-minutes", f"{self.ckpt_every_minutes:g}"])
+        if self.r2_ckpt_uri and str(self.r2_ckpt_uri).strip():
+            cmd.extend(["--r2-ckpt-uri", str(self.r2_ckpt_uri).strip()])
+        if self.use_greso:
+            cmd.extend(["--use-greso", "--greso-probe-rate", str(self.greso_probe_rate)])
+        if self.use_ar3po:
+            cmd.extend(["--use-ar3po", "--ar3po-k-min", str(self.ar3po_k_min), "--ar3po-k-max", str(self.ar3po_k_max)])
+        if self.dr_grpo:
+            cmd.append("--dr-grpo")
+        if self.length_curriculum:
+            cmd.extend(["--length-curriculum", self.length_curriculum])
         return cmd
 
     def to_dict(self) -> Dict[str, Any]:

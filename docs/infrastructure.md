@@ -561,9 +561,9 @@ before spending cloud GPU hours:
    across DP ranks, prefetches the next shard in a background thread, verifies per-shard SHA-256
    digests when `--verify-manifest` is passed, and evicts completed shards in LRU order to keep
    per-rank local disk usage bounded by `--r2-cache-max-shards` (default `2`, minimum `1`; cached
-   under `<out>/shard_cache/rank_<rank>` or `--r2-cache-dir`). When `--data` is omitted, pass
-   `--eval-every 0` (the CLI default); setting `--eval-every > 0` requires `--data` containing
-   `val.bin` and otherwise fails fast at argument parsing.
+   under `--r2-cache-dir`, defaulting to `/tmp/gorgon-cache`, at `<r2-cache-dir>/rank_<rank>`).
+   When `--data` is omitted, pass `--eval-every 0` (the CLI default); setting `--eval-every > 0`
+   requires `--data` containing `val.bin` and otherwise fails fast at argument parsing.
 
 4. **Monitor sustained throughput, BPB curve, gradient norms, and LFB stability (`scripts/mvp_pretrain.py monitor`)**:
 
@@ -819,31 +819,39 @@ torchrun --standalone --nproc_per_node=4 scripts/train_dist.py \
 
 ### 2. Optional SkyPilot Managed Jobs spot failover (`deploy/skypilot/gorgon-spot-pretrain.yaml`)
 
-The checked-in SkyPilot recipe runs statelessly against Cloudflare R2 using bounded-cache shard streaming (`--stream-r2-shards`), elastic `(shard_idx, sample_offset, rng_state)` shard-cursor persistence in `MicroBatchStream`, automatic startup checkpoint restore (`--r2-ckpt-uri`), and rank-0 Trackio snapshotting:
+The checked-in SkyPilot recipe targets Gorgon `0.1.0` (`config/gorgon-0.1.0.yaml`, `30B` tokens,
+pre-baked image `docker:ghcr.io/travisgalloway/gorgon-cuda:0.1.0`, `--r2-cache-dir /tmp/gorgon-cache`,
+`--ckpt-every-minutes 15`, `--decay-frac 0.10 --decay-shape linear`, `GORGON_R2_CKPT_URI=s3://gorgon-training/ckpt/0.1.0/`,
+`GORGON_TRACKIO_PROJECT=gorgon-0.1.0`, and an in-pod `EXIT`/`TERM`/`INT` trap flushing R2 +
+calling `runpodctl remove pod "$RUNPOD_POD_ID"`). It runs statelessly against Cloudflare R2 using
+bounded-cache shard streaming (`--stream-r2-shards`), elastic `(shard_idx, sample_offset, rng_state)`
+shard-cursor persistence in `MicroBatchStream`, automatic startup checkpoint restore
+(`--r2-ckpt-uri`), and rank-0 Trackio snapshotting:
 
 ```bash
 # 1. Validate the SkyPilot Managed Jobs YAML locally without provisioning GPUs:
 sky jobs launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml
 # (or for a single-cluster dry run: sky launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml)
 
-# 2. Load R2 / HF credentials from your local .env (never hardcode secrets in YAML):
+# 2. Load R2 / HF / RunPod credentials from your local .env (never hardcode secrets in YAML):
 set -a; . ./.env; set +a
 
 # 3. Launch a Managed Spot Job with automatic FAILOVER recovery:
-sky jobs launch -n gorgon-mvp-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
+sky jobs launch -n gorgon-010-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
     --env R2_ACCESS_KEY_ID \
     --env R2_SECRET_ACCESS_KEY \
     --env R2_ENDPOINT_URL_S3 \
-    --env HF_TOKEN
+    --env HF_TOKEN \
+    --env RUNPOD_API_KEY
 
 # Optional GPU/cloud overrides at launch time:
-#   --gpus H100:4          (override default A100-80GB:4)
+#   --gpus H100:8          (or H100:4; elastic 8x <-> 4x cursor resume across restarts)
 #   --cloud any            (allow multi-cloud failover across RunPod/Lambda/GCP/AWS)
 
 # 4. Monitor logs, inspect managed job queue, or cancel:
 sky jobs queue
-sky jobs logs --name gorgon-mvp-spot
-sky jobs cancel -n gorgon-mvp-spot
+sky jobs logs --name gorgon-010-spot
+sky jobs cancel -n gorgon-010-spot
 ```
 
 When a spot instance is preempted, `PreemptionGuard` traps `SIGTERM`, commits a final checkpoint slot + frozen `metrics_snapshot/`, and flushes `BackgroundCheckpointSync` to `--r2-ckpt-uri`. SkyPilot's `FAILOVER` controller provisions a fresh spot host and re-runs `scripts/train_dist.py` against the same `--r2-ckpt-uri` and `--data-uri`, restoring weights, optimizer state, and exact elastic shard cursor position (preserving `_pending_cursor` so consecutive/double checkpoints without intermediate batch consumption remain exact) with zero duplicated or skipped batches. The checked-in YAML's `torchrun` flags are also validated directly against `scripts/train_dist.py`'s CLI parser in `tests/test_logging.py`.
@@ -915,3 +923,60 @@ below are the generic shape.
    chosen student (re-targets the M9 machinery).
 6. **Local (Mac / MLX):** serve the winner and measure the headline metric (context length +
    tokens/sec vs a same-size Transformer).
+
+---
+
+## Wave 0 (`0.1.0`) Pre-Cloud Spot Operations (#576)
+
+- **Pre-baked CUDA spot image (`deploy/docker/Dockerfile.gorgon-cuda`):** Builds on
+  `runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04` and bundles `flash-linear-attention`,
+  `torchao`, `s3fs`, `.[data,cuda-fast,logging]`, `runpodctl`, and the native Rust `gorgon-tok`
+  binary (symlinked to `gorgon-tokenize`) for `< 90s` spot cold starts. Default tag is
+  `ghcr.io/travisgalloway/gorgon-cuda:0.1.0` (overrideable via `GORGON_PREBAKED_IMAGE`):
+
+  ```bash
+  docker build -f deploy/docker/Dockerfile.gorgon-cuda -t ghcr.io/travisgalloway/gorgon-cuda:0.1.0 .
+  ```
+
+- **In-pod self-termination & idle watchdog (`scripts/cloud_pod.py launch --prebaked-image --wrap-command`):**
+  Passing `--prebaked-image` selects `PREBAKED_SPOT_IMAGE`, and `--wrap-command "<cmd>"` wraps the
+  workload with `build_self_terminating_command()` via `docker_args` (injecting `RUNPOD_API_KEY`):
+
+  ```bash
+  python scripts/cloud_pod.py launch \
+      --template 4x-h100-sxm --prebaked-image \
+      --r2-ckpt-uri s3://gorgon-training/ckpt/0.1.0/ \
+      --idle-timeout 30 --max-budget 300 \
+      --wrap-command "torchrun --standalone --nproc_per_node=4 scripts/train_dist.py --config config/gorgon-0.1.0.yaml --data-uri s3://gorgon-training/data/shards/ --stream-r2-shards --r2-cache-dir /tmp/gorgon-cache --verify-manifest --ep-size 4 --out /tmp/gorgon-spot-run --total-tokens 30000000000 --lr-schedule wsd --decay-frac 0.1 --decay-shape linear --freeze-router-bias-at-decay --ckpt-every-minutes 15 --r2-ckpt-uri s3://gorgon-training/ckpt/0.1.0/"
+  ```
+
+  The wrapper installs a POSIX `EXIT`/`TERM`/`INT` trap and an internal idle watchdog polling
+  `/tmp/gorgon-spot-run/heartbeat.json` against `--idle-timeout` minutes (defaults to `1800` s /
+  30 min in `build_self_terminating_command` when `--idle-timeout` is unset). On exit, preemption,
+  or idle timeout it flushes pending checkpoints from `/tmp/gorgon-spot-run` to `--r2-ckpt-uri`
+  via `src.data.r2_sync.sync_checkpoint_to_r2` and terminates the pod via
+  `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL `podTerminate`
+  fallback (verifying `TERMINATED` status via `GetPod`), even if the initiating laptop sleeps or
+  disconnects.
+
+- **Ephemeral `/tmp/gorgon-cache` R2 streaming & 15-min wall-clock checkpointing:**
+  `scripts/train_dist.py --stream-r2-shards` defaults `--r2-cache-dir` to `/tmp/gorgon-cache`
+  (per-rank `/tmp/gorgon-cache/rank_<rank>`, bounded by `--r2-cache-max-shards`, default `2`,
+  zero region-locked network volumes). `scripts/mvp_pretrain.py plan` defaults
+  `--r2-cache-dir /tmp/gorgon-cache` and `--ckpt-every-minutes 15.0`. Passing
+  `--ckpt-every-minutes 15` to `scripts/train_dist.py` commits periodic atomic R2 checkpoints on a
+  15-minute wall-clock cadence in addition to `--ckpt-every` step cadence and immediate `SIGTERM`
+  flushes.
+
+- **Elastic `8x <-> 4x` cursor resume:** On resume across changed DP world sizes (e.g. preempted
+  `8x H100` resuming on `4x H100` or vice versa), `scripts/train_dist.py` calls
+  `adapt_cursor_for_world_size()` on `R2ShardStreamLoader` / `PackedLoader` to remap rank-0's
+  saved `(shard_idx, sample_offset, rng_state)` cursor onto the new `dp_size` with zero duplicated
+  or skipped tokens.
+
+- **Incremental `--only-sources` R2 delta merges:** Append new canonical `corpus_registry` sources
+  (e.g. `--only-sources stack-github-issues,finepdfs-edu,commitpackft,official-docs`) atomically
+  into existing R2 stage manifests (`--delta-stage-name` in `stage1-8k` [default], `stage2-32k`,
+  `stage3-64k`) via `--delta-merge-uri`, with optional `--stage-token-cap` and `--source-priority`
+  overrides, without re-packing existing `62.93B` shards.
+

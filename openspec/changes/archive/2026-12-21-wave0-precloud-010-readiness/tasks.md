@@ -1,0 +1,34 @@
+# Tasks
+
+## 1. Frozen `0.1.0` Lean `30B` Config & WSD Curriculum Wiring
+
+- [x] 1.1 Create `config/gorgon-0.1.0.yaml` locking the paired Mamba-2/MoE backbone (`use_block_attn_res: true`, `use_engram: true`, `fused_cross_entropy: true`, `torch_compile_regional: true`, Stage 1 `2k -> 4k -> 8k` sequence-length warmup, and `30B` WSD budgets `23.4B` 8k [78%] + `3.6B` 32k [12%] -> `0.1.0-stable-27B` snapshot -> `3.0B` 64k [10%]) and add `fused_cross_entropy` and `torch_compile_regional` config fields (default `False`) to `src/model/blocks.py::MambaConfig`. Verify with `.venv/bin/python -m pytest tests/test_blocks.py tests/test_wsd_curriculum.py`.
+- [x] 1.2 Extend `src/train/curriculum.py` to parse Stage 1 `seq_len_warmup` (`2048 -> 4096 -> 8192`) and convert YAML `wsd_curriculum` into `--curriculum` specs, then wire `--curriculum` into `scripts/mvp_pretrain.py` and update `src/train/mvp_pretrain.py::validate_plan` to accept the canonical `30B` `0.1.0` budget (`23.4B / 3.6B / 3.0B` + `0.1.0-stable-27B` pre-decay snapshot) without `--allow-non-mvp-budget`. Add unit tests in `tests/test_mvp_pretrain.py` and `tests/test_wsd_curriculum.py`, and verify with `.venv/bin/python -m pytest tests/test_mvp_pretrain.py tests/test_wsd_curriculum.py`.
+
+## 2. Spot-Training Resilience, In-Pod Self-Termination & Pre-Baked CUDA Image
+
+- [x] 2.1 Add in-pod `EXIT`/`TERM`/`INT` trap and internal idle watchdog wrapper generation to `scripts/cloud_pod.py` (flushing atomic R2 sync and terminating via `runpodctl remove pod "$RUNPOD_POD_ID"` with parameterized RunPod GraphQL `podTerminate` fallback and `TERMINATED` status verification), and create `deploy/docker/Dockerfile.gorgon-cuda` pre-baking PyTorch, `flash-linear-attention`, `torchao`, Gorgon deps, and `gorgon-tok` (`< 90s` spot cold start). Update `deploy/skypilot/gorgon-spot-pretrain.yaml` and `docs/infrastructure.md`, add unit tests in `tests/test_cloud_pod.py` and `tests/test_skypilot_recipe.py`, and verify with `.venv/bin/python -m pytest tests/test_cloud_pod.py tests/test_skypilot_recipe.py`.
+- [x] 2.2 Add 15–20 min wall-clock periodic atomic R2 checkpoint cadence (`--ckpt-every-minutes`, default `15.0`) and immediate `SIGTERM` active-slot + elastic shard cursor flush to `src/train/preemption.py`, `src/train/loop.py`, `scripts/train_dist.py`, `scripts/mvp_pretrain.py`, `scripts/rlvr.py`, and `scripts/mvp_rlvr.py`. Default ephemeral shard cache to `/tmp/gorgon-cache` and add unit tests covering `SIGTERM` flush in pretraining & RLVR plus elastic `8x <-> 4x` GPU-count resume with adjusted `grad_accum` and `0` duplicate tokens; verify with `.venv/bin/python -m pytest tests/test_preemption_and_consolidation.py tests/test_r2_sync.py tests/test_r2_shard_stream.py tests/test_mvp_rlvr.py`.
+
+## 3. Incremental `--only-sources` & Atomic R2 Delta Manifest Merge
+
+- [x] 3.1 Extend `src/data/datatrove_pipeline.py` and `scripts/build_corpus.py` with `--only-sources` (validated against the corpus registry), atomic R2 delta manifest merge (`stage1-8k`, `stage2-32k`, `stage3-64k` — uploading delta payload shards before replacing `manifest.json` without touching existing `62.93B` shards), per-stage token capping (`--stage-token-cap`), and source/domain priority weighting (`stack-edu`, `official-docs`, `stack-github-issues`, `finepdfs-edu`, `commitpackft`, `finemath`/`MegaMath` prioritized over `fineweb-v1.4`). Add unit tests in `tests/test_build_corpus.py` and `tests/test_datatrove_pipeline.py` and verify with `.venv/bin/python -m pytest tests/test_build_corpus.py tests/test_datatrove_pipeline.py`.
+
+## 4. Pretraining Compute-Cost Optimizations (Fused Linear CE & Regional `torch.compile`)
+
+- [x] 4.1 Wire optional Fused Linear Cross-Entropy (`Liger-Kernel` / `Cut Cross-Entropy` with one-time warning and graceful PyTorch reference fallback) into `src/model/cuda_train_step.py` / `src/model/cuda_backend.py` (documenting the seam hook in `src/model/interface.py`) and enable regional per-block `torch.compile` (`torch_compile_regional`) in `src/model/cuda_backend.py`. Add fp32 parity (`<= 1e-4` rel) and fallback tests in `tests/test_cuda_train_step.py` and `tests/test_torch_compile.py`, and verify with `.venv/bin/python -m pytest tests/test_cuda_train_step.py tests/test_torch_compile.py tests/test_import_guard.py`.
+
+## 5. RLVR Compute-Cost Optimizations & Decoupled CPU Verifier Pool
+
+- [x] 5.1 Implement portable `GRESO` pre-rollout zero-variance prompt filtering (`GresoPromptFilter`), `AR3PO` adaptive group sizing + bounded verified-rollout replay buffer (`Ar3poController`, `VerifiedRolloutReplayBuffer`), `Dr. GRPO` length-unbiased loss (`dr_grpo_length_unbiased_loss`), and progressive max-length curriculum (`2k -> 4k -> 8k -> 16k`) in `src/train/grpo.py`, wired into `src/train/mvp_rlvr.py`, `scripts/mvp_rlvr.py`, and `scripts/rlvr.py`. Add unit tests in `tests/test_grpo.py` and `tests/test_mvp_rlvr.py` and verify with `.venv/bin/python -m pytest tests/test_grpo.py tests/test_mvp_rlvr.py tests/test_import_guard.py`.
+- [x] 5.2 Implement local AST/`tsc` fast syntax pre-filter (`fast_syntax_prefilter`) and `OverlayFSContainerPool` (`< 10 ms` workspace reset with graceful fallback on non-Linux hosts while preserving `:ro` `/tests` isolation) in `src/runtime/sandbox.py`, keeping the module strictly above the hardware seam. Add unit tests in `tests/test_sandbox.py` (and register any new portable module in `tests/test_import_guard.py::PORTABLE_MODULES`), and verify with `.venv/bin/python -m pytest tests/test_sandbox.py tests/test_import_guard.py`.
+
+## 6. Zero-Cost Synthetic `0.1.0` E2E Seam Verification & Documentation Sync
+
+- [x] 6.1 Create `tests/test_e2e_synthetic_010_seam.py` driving a tiny `0.1.0`-schema checkpoint (`paired` Mamba-2/MoE + `use_block_attn_res: true` + `use_engram: true`) sequentially through `mvp_pretrain -> mvp_sft -> mvp_dpo -> mvp_rlvr -> quantize_checkpoint.py (W4A16 + INT8 Engram) -> Rust/Candle gorgon-serve -> native gorgon CLI`, asserting `0` missing/unexpected keys and `<= 1e-4` rel fp32 logit parity (fixing any weight-key/config loading gap uncovered in `harness/crates/gorgon-serve/`). Verify with `.venv/bin/python -m pytest tests/test_e2e_synthetic_010_seam.py` and `(cd harness && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace)`.
+- [x] 6.2 Update `docs/feature-matrix.md` and `docs/test-plan.md` with the Wave 0 / P0 `0.1.0` readiness rows and test coverage, and run the final regression gates: `.venv/bin/python -m pytest tests/test_import_guard.py tests/test_workflow_triggers.py` and `.venv/bin/python -m pytest -q -rs`.
+
+## Workflow follow-up
+
+- Run adversarial QA and code review on the completed implementation before shipping the PR.
+- Sync delta specs to `openspec/specs/` and archive `wave0-precloud-010-readiness` after PR verification passes.
