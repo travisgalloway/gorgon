@@ -714,3 +714,102 @@ def test_refuses_to_publish_empty_sft_and_dpo_corpus_to_memory():
     assert dpo_uri in dpo_msg
     fs, dpo_manifest_path = fsspec.core.url_to_fs(f"{dpo_uri}/manifest.json")
     assert not fs.exists(dpo_manifest_path)
+
+
+def test_injected_rows_enforce_source_registry_and_authoritative_licenses(tmp_path: Path):
+    valid_sft_row = {
+        "messages": [
+            {"role": "user", "content": "Explain closures."},
+            {"role": "assistant", "content": "A closure captures its lexical scope."},
+        ],
+        "source": "oasst2",
+        "license": "apache-2.0",
+    }
+    valid_dpo_row = {
+        "prompt": "Explain closures.",
+        "chosen": "A closure captures its lexical scope.",
+        "rejected": "A closure closes a file.",
+        "source": "oasst2",
+        "license": "apache-2.0",
+    }
+
+    # 1. Unknown/typo source rejected even when `rows` is supplied
+    with pytest.raises(ValueError, match="unknown SFT source 'typo'"):
+        posttrain_delta.materialize_sft_delta(
+            tmp_path / "sft_typo", sources=("typo",), rows=[valid_sft_row], byte_fallback=True
+        )
+    with pytest.raises(ValueError, match="unknown DPO source 'typo'"):
+        posttrain_delta.materialize_dpo_delta(
+            tmp_path / "dpo_typo", sources=("typo",), rows=[valid_dpo_row], byte_fallback=True
+        )
+
+    # 2. Empty sources rejected even when `rows` is supplied
+    with pytest.raises(ValueError, match="at least one SFT source"):
+        posttrain_delta.materialize_sft_delta(
+            tmp_path / "sft_empty_src", sources=(), rows=[valid_sft_row], byte_fallback=True
+        )
+    with pytest.raises(ValueError, match="at least one DPO source"):
+        posttrain_delta.materialize_dpo_delta(
+            tmp_path / "dpo_empty_src", sources=(), rows=[valid_dpo_row], byte_fallback=True
+        )
+
+    # 3. Injected row with unrequested or missing source rejected
+    with pytest.raises(ValueError, match="is not in requested sources"):
+        posttrain_delta.materialize_sft_delta(
+            tmp_path / "sft_unreq",
+            sources=("oasst2",),
+            rows=[dict(valid_sft_row, source="aya_dataset")],
+            byte_fallback=True,
+        )
+    with pytest.raises(ValueError, match="missing required 'source'"):
+        posttrain_delta.materialize_sft_delta(
+            tmp_path / "sft_nosrc",
+            sources=("oasst2",),
+            rows=[{k: v for k, v in valid_sft_row.items() if k != "source"}],
+            byte_fallback=True,
+        )
+    with pytest.raises(ValueError, match="is not in requested sources"):
+        posttrain_delta.materialize_dpo_delta(
+            tmp_path / "dpo_unreq",
+            sources=("oasst2",),
+            rows=[dict(valid_dpo_row, source="helpsteer2", license="cc-by-4.0")],
+            byte_fallback=True,
+        )
+
+    # 4. Injected row with mismatched / forged / non-clean license rejected
+    for bad_lic in ("gpl-3.0", "mit", "", "unknown"):
+        with pytest.raises(ValueError, match="license"):
+            posttrain_delta.materialize_sft_delta(
+                tmp_path / f"sft_badlic_{bad_lic or 'empty'}",
+                sources=("oasst2",),
+                rows=[dict(valid_sft_row, license=bad_lic)],
+                byte_fallback=True,
+            )
+        with pytest.raises(ValueError, match="license"):
+            posttrain_delta.materialize_dpo_delta(
+                tmp_path / f"dpo_badlic_{bad_lic or 'empty'}",
+                sources=("oasst2",),
+                rows=[dict(valid_dpo_row, license=bad_lic)],
+                byte_fallback=True,
+            )
+
+    # 5. Omitting row license derives authoritative license from SOURCE_LICENSES
+    sft_derived = posttrain_delta.materialize_sft_delta(
+        tmp_path / "sft_derived_lic",
+        sources=("oasst2",),
+        rows=[{k: v for k, v in valid_sft_row.items() if k != "license"}],
+        byte_fallback=True,
+        seq_len=256,
+        max_seq_len=256,
+    )
+    assert sft_derived["licenses"] == {"oasst2": "apache-2.0"}
+
+    dpo_derived = posttrain_delta.materialize_dpo_delta(
+        tmp_path / "dpo_derived_lic",
+        sources=("oasst2",),
+        rows=[{k: v for k, v in valid_dpo_row.items() if k != "license"}],
+        byte_fallback=True,
+        seq_len=256,
+        max_seq_len=256,
+    )
+    assert dpo_derived["licenses"] == {"oasst2": "apache-2.0"}

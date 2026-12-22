@@ -515,6 +515,34 @@ def _load_local_m12_tokenizer(chosen: Path, *, source_label: str | None = None) 
                     f"M12 tokenizer {label} vocab_size {loaded.get_vocab_size()} exceeds uint16 M12 ceiling {M12_VOCAB_SIZE}"
                 )
             hf_tok = loaded
+        else:
+            model = raw_meta.get("model")
+            vocab = model.get("vocab") if isinstance(model, dict) else None
+            if (
+                not isinstance(model, dict)
+                or not isinstance(vocab, dict)
+                or not vocab
+                or not all(
+                    isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                    for k, v in vocab.items()
+                )
+            ):
+                raise ValueError(
+                    f"invalid HF tokenizer {label}: missing valid non-empty model.vocab"
+                )
+    else:
+        flat_vocab = raw_meta.get("vocab")
+        if (
+            not isinstance(flat_vocab, dict)
+            or not flat_vocab
+            or not all(
+                isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                for k, v in flat_vocab.items()
+            )
+        ):
+            raise ValueError(
+                f"invalid HF tokenizer {label}: missing valid non-empty vocab"
+            )
     tok = M12Tokenizer(
         vocab_path=chosen,
         vocab_size=hf_tok.get_vocab_size() if hf_tok is not None else M12_VOCAB_SIZE,

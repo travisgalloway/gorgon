@@ -215,3 +215,37 @@ def test_load_m12_tokenizer_remote_corrupt_non_utf8_and_tempdir_cleanup(monkeypa
     tok = load_m12_tokenizer(ok_uri)
     assert tok.vocab_size == 512
     assert not created_dirs[-1].exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"version": "1.0"},
+        {"version": "1.0", "model": "not-a-dict"},
+        {"version": "1.0", "model": {}},
+        {"version": "1.0", "model": {"vocab": {}}},
+        {"version": "1.0", "model": {"vocab": {"a": "bad-id"}}},
+        {"version": "1.0", "model": {"vocab": {"a": True}}},
+        {},
+    ],
+)
+def test_load_m12_tokenizer_fallback_rejects_malformed_schema_without_vocab(
+    payload: dict, monkeypatch: pytest.MonkeyPatch
+):
+    """Without `tokenizers`, malformed HF/flat JSON lacking a valid vocab must fail fast."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_tokenizers(name, *args, **kwargs):
+        if name == "tokenizers" or name.startswith("tokenizers."):
+            raise ImportError("blocked for fallback schema test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_tokenizers)
+
+    ns = f"m12-tok-malformed-{uuid.uuid4().hex[:8]}"
+    uri = f"memory://{ns}/tokenizer.json"
+    _put_memory_json(uri, payload)
+    with pytest.raises(ValueError, match="invalid HF tokenizer"):
+        load_m12_tokenizer(uri)

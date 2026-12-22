@@ -130,6 +130,39 @@ def _validate_sources(
             )
 
 
+def _validate_row_provenance(
+    rec: dict,
+    *,
+    selected_sources: set[str],
+    source_licenses: dict[str, str],
+    kind: str,
+) -> tuple[str, str]:
+    raw_src = rec.get("source")
+    if not isinstance(raw_src, str) or not raw_src.strip():
+        raise ValueError(f"{kind} row missing required 'source' metadata")
+    src = raw_src.strip()
+    assert_dataset_allowed(src)
+    if src not in selected_sources:
+        raise ValueError(
+            f"{kind} row source {src!r} is not in requested sources {sorted(selected_sources)}"
+        )
+    registry_lic = source_licenses.get(src)
+    if not registry_lic:
+        raise ValueError(f"missing authoritative license for {kind} source {src!r}")
+    if "license" in rec and rec["license"] is not None:
+        raw_lic = rec["license"]
+        if not isinstance(raw_lic, str) or not raw_lic.strip():
+            raise ValueError(
+                f"{kind} row for source {src!r} has invalid license metadata {raw_lic!r}"
+            )
+        if raw_lic.strip().lower() != registry_lic.lower():
+            raise ValueError(
+                f"{kind} row license {raw_lic!r} does not match authoritative "
+                f"license {registry_lic!r} for source {src!r}"
+            )
+    return src, registry_lic
+
+
 def _check_uint16_bounds(ids: Sequence[int], vocab_size: Optional[int], label: str) -> None:
     if not ids:
         return
@@ -203,9 +236,10 @@ def materialize_sft_delta(
     """Materialize, canary-decontaminate, uint16-tokenize, and atomically publish SFT delta-569."""
     _validate_sources(
         sources,
-        allowed_loaders=sft_sources._LOADERS if rows is None else None,
+        allowed_loaders=sft_sources._LOADERS,
         kind="SFT",
     )
+    selected_sources = set(sources)
 
     resolved_uri = _resolve_tokenizer_uri(tokenizer, tokenizer_uri, byte_fallback)
     tok = instruct_sft._load_tokenizer(tokenizer, resolved_uri, byte_fallback)
@@ -242,15 +276,18 @@ def materialize_sft_delta(
         n_decontam_dropped = 0
         with open(cleaned_path, "w", encoding="utf-8", newline="\n") as cf:
             for rec in row_stream:
+                src, lic = _validate_row_provenance(
+                    rec,
+                    selected_sources=selected_sources,
+                    source_licenses=sft_sources.SOURCE_LICENSES,
+                    kind="SFT",
+                )
                 messages = _messages_of(rec)
                 if not messages or messages[-1]["role"] != "assistant":
                     continue
                 if active_decon is not None and messages_contaminated(messages, active_decon):
                     n_decontam_dropped += 1
                     continue
-                src = str(rec.get("source") or "unknown")
-                assert_dataset_allowed(src)
-                lic = str(rec.get("license") or sft_sources.SOURCE_LICENSES.get(src, "unknown"))
                 cleaned_row = {"messages": messages, "source": src, "license": lic}
                 cf.write(json.dumps(cleaned_row) + "\n")
 
@@ -348,9 +385,10 @@ def materialize_dpo_delta(
     """Materialize, canary-decontaminate, uint16-tokenize, and atomically publish DPO delta-569."""
     _validate_sources(
         sources,
-        allowed_loaders=dpo_sources._LOADERS if rows is None else None,
+        allowed_loaders=dpo_sources._LOADERS,
         kind="DPO",
     )
+    selected_sources = set(sources)
 
     resolved_uri = _resolve_tokenizer_uri(tokenizer, tokenizer_uri, byte_fallback)
     tok = instruct_sft._load_tokenizer(tokenizer, resolved_uri, byte_fallback)
@@ -387,6 +425,12 @@ def materialize_dpo_delta(
         n_decontam_dropped = 0
         with open(cleaned_path, "w", encoding="utf-8", newline="\n") as cf:
             for rec in row_stream:
+                src, lic = _validate_row_provenance(
+                    rec,
+                    selected_sources=selected_sources,
+                    source_licenses=dpo_sources.SOURCE_LICENSES,
+                    kind="DPO",
+                )
                 prompt, chosen, rejected = _extract_dpo_triple(rec)
                 if not prompt or not chosen or not rejected:
                     continue
@@ -397,9 +441,6 @@ def materialize_dpo_delta(
                 ):
                     n_decontam_dropped += 1
                     continue
-                src = str(rec.get("source") or "unknown")
-                assert_dataset_allowed(src)
-                lic = str(rec.get("license") or dpo_sources.SOURCE_LICENSES.get(src, "unknown"))
                 cleaned_row = {
                     "prompt": prompt,
                     "chosen": chosen,
