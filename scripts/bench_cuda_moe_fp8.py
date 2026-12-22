@@ -35,7 +35,9 @@ executes cleanly on any host without pulling in hardware libraries.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import importlib
 import inspect
 import json
 import math
@@ -272,6 +274,39 @@ def _detect_gpu_peak_tflops(gpu_name: str) -> float:
     return GPU_PEAK_BF16_TFLOPS["H100-SXM"]
 
 
+def _import_sonic_moe():
+    """Import Dao-AILab/sonic-moe (`sonicmoe` published package name, with `sonic_moe` fallback)."""
+    for mod_name in ("sonicmoe", "sonic_moe"):
+        try:
+            return importlib.import_module(mod_name), mod_name
+        except ImportError:
+            continue
+    return None, None
+
+
+def _resolve_sonic_moe_activation(sonic_moe_mod, mod_name: Optional[str] = None):
+    """Resolve the SwiGLU activation enum/value expected by `sonicmoe.MoE`."""
+    act_enum = getattr(sonic_moe_mod, "ActivationType", None)
+    if act_enum is None:
+        enums_sub = getattr(sonic_moe_mod, "enums", None)
+        act_enum = getattr(enums_sub, "ActivationType", None) if enums_sub is not None else None
+    if act_enum is None:
+        for base in ([mod_name] if mod_name else []) + ["sonicmoe", "sonic_moe"]:
+            try:
+                enums_mod = importlib.import_module(f"{base}.enums")
+                act_enum = getattr(enums_mod, "ActivationType", None)
+                if act_enum is not None:
+                    break
+            except ImportError:
+                continue
+    if act_enum is not None:
+        for attr in ("SWIGLU", "swiglu", "SwiGLU"):
+            val = getattr(act_enum, attr, None)
+            if val is not None:
+                return val
+    return "swiglu"
+
+
 def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str, Any]]:
     """Lazily probe optional CUDA kernel and FP8 packages without raising ImportError."""
     on_cuda = device_type == "cuda"
@@ -315,28 +350,28 @@ def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str,
                 "install_hint": "Requires PyTorch >= 2.6 on CUDA SM80+ (bf16)",
             }
 
-    # 2. Dao-AILab/sonic-moe
-    try:
-        import sonic_moe  # type: ignore[import-not-found]  # noqa: F401
-
+    # 2. Dao-AILab/sonic-moe (published module name is `sonicmoe`; fallback `sonic_moe`)
+    sonic_mod, sonic_mod_name = _import_sonic_moe()
+    if sonic_mod is not None:
         if not on_cuda:
             probes["sonic_moe"] = {
                 "available": False,
                 "reason": "requires_cuda",
-                "detail": "sonic-moe requires an NVIDIA CUDA GPU",
+                "detail": f"{sonic_mod_name} imported, but requires an NVIDIA CUDA GPU",
                 "install_hint": "Run with --device cuda on an H100/A100 host",
             }
         else:
             probes["sonic_moe"] = {
                 "available": True,
                 "reason": "ok",
-                "detail": "sonic_moe imported on CUDA",
+                "detail": f"{sonic_mod_name} imported on CUDA",
+                "module_name": sonic_mod_name,
             }
-    except ImportError:
+    else:
         probes["sonic_moe"] = {
             "available": False,
             "reason": "missing_package",
-            "detail": "sonic_moe is not installed",
+            "detail": "sonicmoe (or sonic_moe) is not installed",
             "install_hint": "pip install git+https://github.com/Dao-AILab/sonic-moe.git",
         }
 
@@ -558,15 +593,18 @@ def _grouped_mm_swiglu(
     return x_in + y.to(compute_dtype)
 
 
-def _construct_sonic_moe_module(sonic_moe_mod, cfg, dev, dtype):
-    """Instantiate `sonic_moe.MoE` matching Gorgon's MoE dimensions, or raise `TypeError`/`AttributeError`."""
+def _construct_sonic_moe_module(sonic_moe_mod, cfg, dev, dtype, *, mod_name: Optional[str] = None):
+    """Instantiate `sonicmoe.MoE` matching Gorgon's MoE dimensions, or raise `TypeError`/`AttributeError`."""
     moe_cls = getattr(sonic_moe_mod, "MoE", None)
     if moe_cls is None or not callable(moe_cls):
-        raise AttributeError("sonic_moe does not expose a callable MoE entrypoint")
+        raise AttributeError("sonicmoe does not expose a callable MoE entrypoint")
 
     sig = inspect.signature(moe_cls)
     params = sig.parameters
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    swiglu_act = _resolve_sonic_moe_activation(sonic_moe_mod, mod_name=mod_name)
+    init_std = float(getattr(cfg, "init_std", 0.02))
 
     candidate_kwargs: dict[str, Any] = {
         "num_experts": cfg.n_experts,
@@ -577,6 +615,10 @@ def _construct_sonic_moe_module(sonic_moe_mod, cfg, dev, dtype):
         "d_model": cfg.d_model,
         "intermediate_size": cfg.moe_d_ff_resolved,
         "moe_d_ff": cfg.moe_d_ff_resolved,
+        "activation_function": swiglu_act,
+        "activation": swiglu_act,
+        "std": init_std,
+        "init_std": init_std,
         "add_bias": False,
         "bias": False,
     }
@@ -587,6 +629,9 @@ def _construct_sonic_moe_module(sonic_moe_mod, cfg, dev, dtype):
             "hidden_size": cfg.d_model,
             "intermediate_size": cfg.moe_d_ff_resolved,
         }
+        for opt_key in ("activation_function", "activation", "std", "init_std", "add_bias"):
+            if opt_key in params:
+                kwargs[opt_key] = candidate_kwargs[opt_key]
     else:
         kwargs = {k: v for k, v in candidate_kwargs.items() if k in params}
         # Ensure all required positional-or-keyword parameters are satisfied
@@ -599,17 +644,104 @@ def _construct_sonic_moe_module(sonic_moe_mod, cfg, dev, dtype):
         ]
         if missing:
             raise TypeError(
-                f"sonic_moe.MoE has unsupported required parameters: {missing}"
+                f"sonicmoe.MoE has unsupported required parameters: {missing}"
             )
         if not kwargs:
-            raise TypeError("sonic_moe.MoE signature does not match expected MoE dimension kwargs")
+            raise TypeError("sonicmoe.MoE signature does not match expected MoE dimension kwargs")
 
     mod = moe_cls(**kwargs)
     if not callable(mod):
-        raise TypeError("sonic_moe.MoE() did not return a callable module")
+        raise TypeError("sonicmoe.MoE() did not return a callable module")
     if hasattr(mod, "to"):
         mod = mod.to(device=dev, dtype=dtype)
     return mod
+
+
+def _dense_routed_moe_oracle(torch_mod, oracle, x_in):
+    """Routed-only SwiGLU dense oracle (no norm, residual, or shared experts) for standalone MoE layers."""
+    import torch.nn.functional as F
+
+    logits = F.linear(x_in.float(), oracle.router.weight.float())
+    probs = F.softmax(logits, dim=-1)
+    k = oracle.config.top_k
+    E = oracle.config.n_experts
+    order = torch_mod.argsort(-probs, dim=-1, stable=True)
+    topk_ids, _ = torch_mod.sort(order[..., :k], dim=-1)
+    gate_kept = torch_mod.gather(probs, -1, topk_ids)
+    gate_kept = gate_kept / gate_kept.sum(dim=-1, keepdim=True)
+
+    D = x_in.shape[-1]
+    lead_shape = x_in.shape[:-1]
+    flat_x = x_in.reshape(-1, D).float()
+    N = flat_x.shape[0]
+    flat_ids = topk_ids.reshape(N, k)
+    flat_gate = gate_kept.reshape(N, k)
+
+    y = torch_mod.zeros((N, D), device=x_in.device, dtype=torch_mod.float32)
+    for e in range(E):
+        mask = flat_ids == e
+        if not bool(mask.any().item()):
+            continue
+        tok_idx, slot_idx = torch_mod.nonzero(mask, as_tuple=True)
+        xe = flat_x.index_select(0, tok_idx)
+        exp = oracle.experts[str(e)]
+        ge = F.linear(xe, exp.gate.weight.float())
+        ue = F.linear(xe, exp.up.weight.float())
+        ye = F.linear(F.silu(ge) * ue, exp.down.weight.float())
+        weights = flat_gate[tok_idx, slot_idx].unsqueeze(-1)
+        y.index_add_(0, tok_idx, ye * weights)
+    return y.reshape(*lead_shape, D)
+
+
+def _try_transplant_gorgon_weights_to_sonic(torch_mod, oracle, sonic_mod) -> bool:
+    """Transplant Gorgon `oracle` router + SwiGLU expert weights into `sonic_mod` if layout matches."""
+    router = getattr(sonic_mod, "router", None)
+    c_fc = getattr(sonic_mod, "c_fc", None)
+    c_proj = getattr(sonic_mod, "c_proj", None)
+    if router is None or c_fc is None or c_proj is None:
+        return False
+    r_w = getattr(router, "weight", None)
+    fc_w = getattr(c_fc, "weight", None)
+    proj_w = getattr(c_proj, "weight", None)
+    if r_w is None or fc_w is None or proj_w is None:
+        return False
+
+    E = oracle.config.n_experts
+    D = oracle.config.d_model
+    I = oracle.config.moe_d_ff_resolved
+    if tuple(r_w.shape) != (E, D):
+        return False
+
+    # Build (E, 2*I, D) gate+up stacked tensor and (E, D, I) down stacked tensor
+    gate_up_e = torch_mod.stack(
+        [
+            torch_mod.cat(
+                [oracle.experts[str(e)].gate.weight.detach(), oracle.experts[str(e)].up.weight.detach()],
+                dim=0,
+            )
+            for e in range(E)
+        ],
+        dim=0,
+    )
+    down_e = torch_mod.stack(
+        [oracle.experts[str(e)].down.weight.detach() for e in range(E)],
+        dim=0,
+    )
+
+    if tuple(fc_w.shape) == (E, 2 * I, D) and tuple(proj_w.shape) == (E, D, I):
+        fc_src = gate_up_e
+        proj_src = down_e
+    elif tuple(fc_w.shape) == (2 * I, D, E) and tuple(proj_w.shape) == (D, I, E):
+        fc_src = gate_up_e.permute(1, 2, 0).contiguous()
+        proj_src = down_e.permute(1, 2, 0).contiguous()
+    else:
+        return False
+
+    with torch_mod.no_grad():
+        r_w.copy_(oracle.router.weight.detach().to(device=r_w.device, dtype=r_w.dtype))
+        fc_w.copy_(fc_src.to(device=fc_w.device, dtype=fc_w.dtype))
+        proj_w.copy_(proj_src.to(device=proj_w.device, dtype=proj_w.dtype))
+    return True
 
 
 def _invoke_sonic_moe_tile_rounded(torch_mod, sonic_mod, x_in, *, tile_multiple: int = 64):
@@ -886,23 +1018,33 @@ def run_moe_bench(
             "torch_version": torch_mod.__version__,
         }
 
-    # 4. Dao-AILab/sonic-moe arm (tile-aware token rounding, real timed fwd+bwd)
+    # 4. Dao-AILab/sonic-moe arm (tile-aware token rounding, real timed fwd+bwd + parity check)
     sonic_probe = probes["sonic_moe"]
     tile_multiple = 64
     if sonic_probe["available"]:
         try:
-            import sonic_moe  # type: ignore[import-not-found]
+            sonic_pkg, sonic_pkg_name = _import_sonic_moe()
+            if sonic_pkg is None:
+                raise ImportError("sonicmoe (or sonic_moe) could not be imported")
 
-            sonic_mod = _construct_sonic_moe_module(sonic_moe, cfg, dev, timing_dtype)
+            sonic_mod = _construct_sonic_moe_module(
+                sonic_pkg, cfg, dev, timing_dtype, mod_name=sonic_pkg_name
+            )
             sonic_params = list(sonic_mod.parameters()) if hasattr(sonic_mod, "parameters") else []
 
-            # Parity / finite forward+backward check on x_ref
+            # Attempt weight transplantation from `oracle` for real forward+backward dense-oracle parity.
+            # When the installed SonicMoE layout is incompatible, report performance-only/unverified.
             sonic_parity: dict[str, Any] = {
                 "passed": None,
+                "verified": False,
+                "mode": "performance_only_unverified",
                 "fwd_max_abs_diff": None,
                 "bwd_x_max_abs_diff": None,
             }
             try:
+                transplanted = _try_transplant_gorgon_weights_to_sonic(torch_mod, oracle, sonic_mod)
+                for p in sonic_params:
+                    p.grad = None
                 x_s = x_ref.detach().clone().to(dtype=timing_dtype).requires_grad_(True)
                 y_s = _invoke_sonic_moe_tile_rounded(
                     torch_mod, sonic_mod, x_s, tile_multiple=tile_multiple
@@ -918,12 +1060,40 @@ def run_moe_bench(
                         if p.grad is not None
                     )
                 )
-                # Direct dense-oracle comparison only valid when weights match oracle exactly;
-                # record finiteness and shape/gradient health when sonic_moe owns its own layout.
                 sonic_parity["fwd_bwd_finite"] = s_finite
-                sonic_parity["detail"] = (
-                    "independent weight layout; verified finite fwd+bwd with tile-rounded tokens"
-                )
+                if transplanted:
+                    x_routed = x_ref.detach().clone().requires_grad_(True)
+                    y_routed = _dense_routed_moe_oracle(torch_mod, oracle, x_routed)
+                    (y_routed * grad_out).sum().backward()
+                    fwd_diff = float((y_s.detach().float() - y_routed.detach().float()).abs().max().item())
+                    bwd_x_diff = float(
+                        (x_s.grad.detach().float() - x_routed.grad.detach().float()).abs().max().item()
+                    )
+                    rtol, atol = (1e-2, 1e-2) if timing_dtype == torch_mod.bfloat16 else (1e-4, 1e-5)
+                    passed = bool(
+                        s_finite
+                        and torch_mod.allclose(
+                            y_s.detach().float(), y_routed.detach().float(), rtol=rtol, atol=atol
+                        )
+                        and torch_mod.allclose(
+                            x_s.grad.detach().float(), x_routed.grad.detach().float(), rtol=rtol, atol=atol
+                        )
+                    )
+                    sonic_parity.update(
+                        {
+                            "passed": passed,
+                            "verified": True,
+                            "mode": "dense_oracle_parity",
+                            "fwd_max_abs_diff": fwd_diff,
+                            "bwd_x_max_abs_diff": bwd_x_diff,
+                            "detail": "transplanted Gorgon router/expert weights; compared fwd+bwd against routed dense oracle",
+                        }
+                    )
+                else:
+                    sonic_parity["detail"] = (
+                        "performance-only (unverified vs dense oracle): incompatible SonicMoE weight layout; "
+                        "verified finite fwd+bwd with tile-rounded tokens"
+                    )
             except Exception as exc:
                 sonic_parity["fwd_bwd_finite"] = False
                 sonic_parity["detail"] = f"{type(exc).__name__}: {exc}"
@@ -935,11 +1105,14 @@ def run_moe_bench(
                 params=sonic_params,
             )
             rounded_tokens = ((n_tokens + tile_multiple - 1) // tile_multiple) * tile_multiple
+            sonic_res["module_name"] = sonic_pkg_name
             sonic_res["speedup_vs_gather"] = (
                 gather_res["mean_ms"] / sonic_res["mean_ms"] if sonic_res["mean_ms"] > 0 else None
             )
             sonic_res["tile_rounding_multiple"] = tile_multiple
             sonic_res["tile_rounded_tokens"] = rounded_tokens
+            sonic_res["parity_verified"] = bool(sonic_parity.get("verified", False))
+            sonic_res["verification_mode"] = sonic_parity["mode"]
             sonic_res["parity_vs_dense_oracle"] = sonic_parity
         except (AttributeError, TypeError) as exc:
             sonic_res = {
@@ -981,6 +1154,227 @@ def run_moe_bench(
     }
 
 
+def _cosine_sim_flat(torch_mod, a, b) -> float:
+    import torch.nn.functional as F
+
+    a_f = a.detach().float().reshape(-1)
+    b_f = b.detach().float().reshape(-1)
+    if a_f.numel() == 0 or float(a_f.norm().item()) == 0.0 or float(b_f.norm().item()) == 0.0:
+        return 1.0 if bool(torch_mod.allclose(a_f, b_f, atol=1e-6)) else 0.0
+    return float(F.cosine_similarity(a_f, b_f, dim=0).item())
+
+
+def _evaluate_fp8_parity(
+    torch_mod,
+    mod,
+    x,
+    *,
+    ref_out,
+    ref_loss: float,
+    ref_x_grad,
+    ref_param_grads: list[Any],
+    forward_ctx=None,
+    loss_rel_tol: float = 0.05,
+    cos_sim_min: float = 0.98,
+) -> dict[str, Any]:
+    """Compare forward output, loss, input grad, and parameter grads against the BF16 baseline."""
+    mod.zero_grad(set_to_none=True)
+    x_p = x.detach().clone().requires_grad_(True)
+    ctx = forward_ctx() if forward_ctx is not None else contextlib.nullcontext()
+    with ctx:
+        out = mod(x_p)
+    loss = out.float().pow(2).mean()
+    loss.backward()
+
+    loss_val = float(loss.detach().item())
+    loss_rel_err = abs(loss_val - ref_loss) / max(abs(ref_loss), 1e-8)
+    out_f = out.detach().float()
+    out_max_abs_diff = float((out_f - ref_out).abs().max().item())
+    out_cos_sim = _cosine_sim_flat(torch_mod, out_f, ref_out)
+
+    x_grad_finite = x_p.grad is not None and bool(torch_mod.isfinite(x_p.grad).all().item())
+    bwd_x_max_abs_diff = (
+        float((x_p.grad.detach().float() - ref_x_grad).abs().max().item()) if x_grad_finite else float("inf")
+    )
+    bwd_x_cos_sim = _cosine_sim_flat(torch_mod, x_p.grad, ref_x_grad) if x_grad_finite else 0.0
+
+    mod_params = list(mod.parameters())
+    w_diffs: list[float] = []
+    w_cos_sims: list[float] = []
+    w_grads_finite = len(mod_params) == len(ref_param_grads)
+    for p, ref_g in zip(mod_params, ref_param_grads):
+        if p.grad is None:
+            w_grads_finite = False
+            continue
+        pg = p.grad.detach().to(torch_mod.float32)
+        if not bool(torch_mod.isfinite(pg).all().item()):
+            w_grads_finite = False
+            continue
+        w_diffs.append(float((pg - ref_g).abs().max().item()))
+        w_cos_sims.append(_cosine_sim_flat(torch_mod, pg, ref_g))
+
+    bwd_weight_max_abs_diff = max(w_diffs) if w_diffs else float("inf")
+    bwd_weight_min_cos_sim = min(w_cos_sims) if w_cos_sims else 0.0
+    grads_finite = bool(math.isfinite(loss_val) and x_grad_finite and w_grads_finite)
+    passed = bool(
+        grads_finite
+        and loss_rel_err <= loss_rel_tol
+        and out_cos_sim >= cos_sim_min
+        and bwd_x_cos_sim >= cos_sim_min
+        and bwd_weight_min_cos_sim >= cos_sim_min
+    )
+    return {
+        "passed": passed,
+        "grads_finite": grads_finite,
+        "loss": loss_val,
+        "ref_loss": ref_loss,
+        "loss_rel_err": loss_rel_err,
+        "out_max_abs_diff": out_max_abs_diff,
+        "out_cos_sim": out_cos_sim,
+        "bwd_x_max_abs_diff": bwd_x_max_abs_diff,
+        "bwd_x_cos_sim": bwd_x_cos_sim,
+        "bwd_weight_max_abs_diff": bwd_weight_max_abs_diff,
+        "bwd_weight_min_cos_sim": bwd_weight_min_cos_sim,
+    }
+
+
+def _run_fp8_grouped_gemm_expert_probe(
+    torch_mod,
+    cfg,
+    dev,
+    scaled_gmm_fn,
+    *,
+    dtype,
+    seed: int,
+    cos_sim_min: float = 0.95,
+) -> dict[str, Any]:
+    """Exercise Gorgon MoE SwiGLU expert shapes via `_scaled_grouped_mm` and compare fwd+bwd vs BF16."""
+    import torch.nn.functional as F
+
+    E = cfg.n_experts
+    D = cfg.d_model
+    I = cfg.moe_d_ff_resolved
+    tokens_per_expert = 16
+    total_tokens = E * tokens_per_expert
+    expert_shapes = {
+        "n_experts": E,
+        "d_model": D,
+        "moe_d_ff": I,
+        "tokens_per_expert": tokens_per_expert,
+    }
+
+    torch_mod.manual_seed(seed)
+    x_base = torch_mod.randn(total_tokens, D, device=dev, dtype=dtype) * 0.5
+    grad_out = torch_mod.randn(total_tokens, D, device=dev, dtype=dtype) * 0.5
+    w_gate_base = torch_mod.randn(E, D, I, device=dev, dtype=dtype) * (D**-0.5)
+    w_up_base = torch_mod.randn(E, D, I, device=dev, dtype=dtype) * (D**-0.5)
+    w_down_base = torch_mod.randn(E, I, D, device=dev, dtype=dtype) * (I**-0.5)
+    offs = torch_mod.arange(1, E + 1, device=dev, dtype=torch_mod.int32) * tokens_per_expert
+
+    # 1. BF16/reference SwiGLU expert forward + backward
+    x_ref = x_base.detach().clone().requires_grad_(True)
+    wg_ref = w_gate_base.detach().clone().requires_grad_(True)
+    wu_ref = w_up_base.detach().clone().requires_grad_(True)
+    wd_ref = w_down_base.detach().clone().requires_grad_(True)
+    ref_chunks = []
+    for e in range(E):
+        s, end = e * tokens_per_expert, (e + 1) * tokens_per_expert
+        xe = x_ref[s:end]
+        ge = xe @ wg_ref[e]
+        ue = xe @ wu_ref[e]
+        he = F.silu(ge.float()).to(dtype) * ue
+        ref_chunks.append(he @ wd_ref[e])
+    y_ref = torch_mod.cat(ref_chunks, dim=0)
+    (y_ref.float() * grad_out.float()).sum().backward()
+
+    # 2. FP8 `_scaled_grouped_mm` SwiGLU expert forward + backward
+    x_fp8 = x_base.detach().clone().requires_grad_(True)
+    wg_fp8 = w_gate_base.detach().clone().requires_grad_(True)
+    wu_fp8 = w_up_base.detach().clone().requires_grad_(True)
+    wd_fp8 = w_down_base.detach().clone().requires_grad_(True)
+    fp8_max = 448.0
+
+    def _fp8_gmm(a_t, b_t):
+        s_a = torch_mod.ones((a_t.shape[0], 1), device=dev, dtype=torch_mod.float32)
+        s_b = torch_mod.ones((b_t.shape[0], 1, b_t.shape[2]), device=dev, dtype=torch_mod.float32)
+        a_q = a_t.clamp(-fp8_max, fp8_max).to(torch_mod.float8_e4m3fn)
+        b_q = (
+            b_t.clamp(-fp8_max, fp8_max)
+            .to(torch_mod.float8_e4m3fn)
+            .transpose(-2, -1)
+            .contiguous()
+            .transpose(-2, -1)
+        )
+        return scaled_gmm_fn(
+            a_q,
+            b_q,
+            scale_a=s_a,
+            scale_b=s_b,
+            offs=offs,
+            out_dtype=dtype,
+        )
+
+    g_fp8 = _fp8_gmm(x_fp8, wg_fp8)
+    u_fp8 = _fp8_gmm(x_fp8, wu_fp8)
+    h_fp8 = F.silu(g_fp8.float()).to(dtype) * u_fp8
+    y_fp8 = _fp8_gmm(h_fp8, wd_fp8)
+    (y_fp8.float() * grad_out.float()).sum().backward()
+
+    tensors_fp8 = (x_fp8.grad, wg_fp8.grad, wu_fp8.grad, wd_fp8.grad)
+    tensors_ref = (x_ref.grad, wg_ref.grad, wu_ref.grad, wd_ref.grad)
+    finite = bool(
+        torch_mod.isfinite(y_fp8).all().item()
+        and all(t is not None and bool(torch_mod.isfinite(t).all().item()) for t in tensors_fp8)
+    )
+    fwd_max_abs_diff = float((y_fp8.detach().float() - y_ref.detach().float()).abs().max().item())
+    fwd_cos_sim = _cosine_sim_flat(torch_mod, y_fp8, y_ref)
+    if finite:
+        bwd_x_max_abs_diff = float((x_fp8.grad.detach().float() - x_ref.grad.detach().float()).abs().max().item())
+        bwd_x_cos_sim = _cosine_sim_flat(torch_mod, x_fp8.grad, x_ref.grad)
+        w_diffs = [
+            float((g_f.detach().float() - g_r.detach().float()).abs().max().item())
+            for g_f, g_r in zip(tensors_fp8[1:], tensors_ref[1:])
+        ]
+        w_cos = [
+            _cosine_sim_flat(torch_mod, g_f, g_r)
+            for g_f, g_r in zip(tensors_fp8[1:], tensors_ref[1:])
+        ]
+        bwd_weight_max_abs_diff = max(w_diffs)
+        bwd_weight_min_cos_sim = min(w_cos)
+    else:
+        bwd_x_max_abs_diff = float("inf")
+        bwd_x_cos_sim = 0.0
+        bwd_weight_max_abs_diff = float("inf")
+        bwd_weight_min_cos_sim = 0.0
+
+    parity_passed = bool(
+        finite
+        and fwd_cos_sim >= cos_sim_min
+        and bwd_x_cos_sim >= cos_sim_min
+        and bwd_weight_min_cos_sim >= cos_sim_min
+    )
+    return {
+        "status": "ok",
+        "supported": parity_passed,
+        "grads_finite": finite,
+        "parity_vs_bf16_experts": {
+            "passed": parity_passed,
+            "fwd_max_abs_diff": fwd_max_abs_diff,
+            "fwd_cos_sim": fwd_cos_sim,
+            "bwd_x_max_abs_diff": bwd_x_max_abs_diff,
+            "bwd_x_cos_sim": bwd_x_cos_sim,
+            "bwd_weight_max_abs_diff": bwd_weight_max_abs_diff,
+            "bwd_weight_min_cos_sim": bwd_weight_min_cos_sim,
+        },
+        "expert_shapes": expert_shapes,
+        "reason": "ok" if parity_passed else "parity_mismatch",
+        "detail": (
+            f"_scaled_grouped_mm SwiGLU expert fwd+bwd ({E}x[{D}->{I}->{D}]) "
+            f"compared against BF16 expert reference (parity_passed={parity_passed})"
+        ),
+    }
+
+
 def run_fp8_bench(
     torch_mod,
     cfg,
@@ -1014,10 +1408,12 @@ def run_fp8_bench(
 
     x = torch_mod.randn(batch, seq, d_model, device=dev, dtype=base_dtype)
 
-    def _bench_module(mod) -> dict[str, Any]:
+    def _bench_module(mod, *, forward_ctx=None) -> dict[str, Any]:
         for _ in range(warmup):
             mod.zero_grad(set_to_none=True)
-            out = mod(x)
+            ctx = forward_ctx() if forward_ctx is not None else contextlib.nullcontext()
+            with ctx:
+                out = mod(x)
             out.float().pow(2).mean().backward()
         _sync_device(torch_mod, device_type)
         _reset_peak_mem(torch_mod, device_type)
@@ -1026,7 +1422,9 @@ def run_fp8_bench(
         for _ in range(iters):
             mod.zero_grad(set_to_none=True)
             t0 = time.perf_counter()
-            out = mod(x)
+            ctx = forward_ctx() if forward_ctx is not None else contextlib.nullcontext()
+            with ctx:
+                out = mod(x)
             loss = out.float().pow(2).mean()
             loss.backward()
             _sync_device(torch_mod, device_type)
@@ -1047,13 +1445,27 @@ def run_fp8_bench(
             "grads_finite": finite,
         }
 
-    bf16_res = _bench_module(_make_dense_mlp())
+    # Build a single BF16 baseline module and capture its initial weights + reference fwd/bwd
+    bf16_mod = _make_dense_mlp()
+    ref_state = {k: v.detach().clone() for k, v in bf16_mod.state_dict().items()}
+    bf16_mod.zero_grad(set_to_none=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    ref_out_t = bf16_mod(x_ref)
+    ref_loss_t = ref_out_t.float().pow(2).mean()
+    ref_loss_t.backward()
+    ref_out = ref_out_t.detach().float()
+    ref_loss = float(ref_loss_t.detach().item())
+    ref_x_grad = x_ref.grad.detach().float()
+    ref_param_grads = [p.grad.detach().float().clone() for p in bf16_mod.parameters()]
+
+    bf16_res = _bench_module(bf16_mod)
     bf16_res["dtype"] = str(base_dtype).replace("torch.", "")
+    bf16_res["ref_loss"] = ref_loss
 
     arms: dict[str, dict[str, Any]] = {"bf16_baseline": bf16_res}
     best_sm90_speedup: Optional[float] = None
 
-    # torchao rowwise & tensorwise recipes
+    # torchao rowwise & tensorwise recipes (cloning exact BF16 weights for parity check)
     tao_probe = probes["torchao"]
     if tao_probe["available"]:
         from torchao.float8 import Float8LinearConfig, convert_to_float8_training  # type: ignore[import-not-found]
@@ -1062,13 +1474,29 @@ def run_fp8_bench(
             arm_key = f"torchao_{recipe}"
             try:
                 mod = _make_dense_mlp()
+                mod.load_state_dict(ref_state)
                 f8_cfg = Float8LinearConfig.from_recipe_name(recipe)
                 convert_to_float8_training(mod, config=f8_cfg)
+                parity = _evaluate_fp8_parity(
+                    torch_mod,
+                    mod,
+                    x,
+                    ref_out=ref_out,
+                    ref_loss=ref_loss,
+                    ref_x_grad=ref_x_grad,
+                    ref_param_grads=ref_param_grads,
+                )
                 res = _bench_module(mod)
                 speedup = bf16_res["mean_ms"] / res["mean_ms"] if res["mean_ms"] > 0 else None
                 res["speedup_vs_bf16"] = speedup
+                res["parity_vs_bf16"] = parity
                 arms[arm_key] = res
-                if speedup is not None and (best_sm90_speedup is None or speedup > best_sm90_speedup):
+                if (
+                    speedup is not None
+                    and res["grads_finite"]
+                    and parity["passed"]
+                    and (best_sm90_speedup is None or speedup > best_sm90_speedup)
+                ):
                     best_sm90_speedup = speedup
             except Exception as exc:
                 arms[arm_key] = {
@@ -1085,7 +1513,7 @@ def run_fp8_bench(
                 "install_hint": tao_probe.get("install_hint"),
             }
 
-    # Transformer Engine (cuda-fp8)
+    # Transformer Engine (cuda-fp8) — cloning exact BF16 weights for parity check
     te_probe = probes["transformer_engine"]
     if te_probe["available"]:
         try:
@@ -1096,47 +1524,32 @@ def run_fp8_bench(
                 nn.SiLU(),
                 te.Linear(d_hidden, d_model, bias=False),
             ).to(device=dev, dtype=base_dtype)
+            with torch_mod.no_grad():
+                te_mod[0].weight.copy_(ref_state["0.weight"].to(device=dev, dtype=base_dtype))
+                te_mod[2].weight.copy_(ref_state["2.weight"].to(device=dev, dtype=base_dtype))
 
-            def _bench_te():
-                for _ in range(warmup):
-                    te_mod.zero_grad(set_to_none=True)
-                    with te.fp8_autocast(enabled=True):
-                        out = te_mod(x)
-                    out.float().pow(2).mean().backward()
-                _sync_device(torch_mod, device_type)
-                _reset_peak_mem(torch_mod, device_type)
-                times_s: list[float] = []
-                finite = True
-                for _ in range(iters):
-                    te_mod.zero_grad(set_to_none=True)
-                    t0 = time.perf_counter()
-                    with te.fp8_autocast(enabled=True):
-                        out = te_mod(x)
-                    loss = out.float().pow(2).mean()
-                    loss.backward()
-                    _sync_device(torch_mod, device_type)
-                    times_s.append(time.perf_counter() - t0)
-                    if not bool(torch_mod.isfinite(loss).item()):
-                        finite = False
-                    elif not all(
-                        bool(torch_mod.isfinite(p.grad).all().item())
-                        for p in te_mod.parameters()
-                        if p.grad is not None
-                    ):
-                        finite = False
-                mean_ms = (sum(times_s) / len(times_s)) * 1000.0
-                return {
-                    "status": "ok",
-                    "mean_ms": mean_ms,
-                    "peak_vram_gb": _peak_mem_gb(torch_mod, device_type),
-                    "grads_finite": finite,
-                }
-
-            te_res = _bench_te()
+            te_ctx = lambda: te.fp8_autocast(enabled=True)
+            te_parity = _evaluate_fp8_parity(
+                torch_mod,
+                te_mod,
+                x,
+                ref_out=ref_out,
+                ref_loss=ref_loss,
+                ref_x_grad=ref_x_grad,
+                ref_param_grads=ref_param_grads,
+                forward_ctx=te_ctx,
+            )
+            te_res = _bench_module(te_mod, forward_ctx=te_ctx)
             te_speedup = bf16_res["mean_ms"] / te_res["mean_ms"] if te_res["mean_ms"] > 0 else None
             te_res["speedup_vs_bf16"] = te_speedup
+            te_res["parity_vs_bf16"] = te_parity
             arms["transformer_engine"] = te_res
-            if te_speedup is not None and (best_sm90_speedup is None or te_speedup > best_sm90_speedup):
+            if (
+                te_speedup is not None
+                and te_res["grads_finite"]
+                and te_parity["passed"]
+                and (best_sm90_speedup is None or te_speedup > best_sm90_speedup)
+            ):
                 best_sm90_speedup = te_speedup
         except Exception as exc:
             arms["transformer_engine"] = {
@@ -1152,12 +1565,18 @@ def run_fp8_bench(
             "install_hint": te_probe.get("install_hint"),
         }
 
-    # Explicit SM90 FP8 grouped-GEMM backward maturity probe
+    # Explicit SM90 FP8 grouped-GEMM backward maturity probe (Gorgon MoE expert shapes vs BF16)
     if device_type != "cuda" or tuple(torch_mod.cuda.get_device_capability(0)) < (9, 0):
         grouped_gemm_probe = {
             "status": "unavailable",
             "supported": False,
             "grads_finite": None,
+            "expert_shapes": {
+                "n_experts": cfg.n_experts,
+                "d_model": cfg.d_model,
+                "moe_d_ff": cfg.moe_d_ff_resolved,
+                "tokens_per_expert": 16,
+            },
             "reason": "requires_sm90",
             "detail": "SM90 FP8 grouped-GEMM backward probe requires an NVIDIA Hopper (SM90+) GPU",
         }
@@ -1168,6 +1587,12 @@ def run_fp8_bench(
                 "status": "unavailable",
                 "supported": False,
                 "grads_finite": None,
+                "expert_shapes": {
+                    "n_experts": cfg.n_experts,
+                    "d_model": cfg.d_model,
+                    "moe_d_ff": cfg.moe_d_ff_resolved,
+                    "tokens_per_expert": 16,
+                },
                 "reason": "missing_api",
                 "detail": (
                     f"torch {torch_mod.__version__} does not expose _scaled_grouped_mm; "
@@ -1176,38 +1601,25 @@ def run_fp8_bench(
             }
         else:
             try:
-                a = torch_mod.randn(32, 64, device=dev, dtype=torch_mod.bfloat16, requires_grad=True)
-                b = torch_mod.randn(2, 64, 64, device=dev, dtype=torch_mod.bfloat16, requires_grad=True)
-                offs = torch_mod.tensor([16, 32], device=dev, dtype=torch_mod.int32)
-                s_a = torch_mod.ones(32, 1, device=dev, dtype=torch_mod.float32)
-                s_b = torch_mod.ones(2, 1, 64, device=dev, dtype=torch_mod.float32)
-                out = scaled_gmm(
-                    a.to(torch_mod.float8_e4m3fn),
-                    b.to(torch_mod.float8_e4m3fn).transpose(-2, -1),
-                    scale_a=s_a,
-                    scale_b=s_b,
-                    offs=offs,
-                    out_dtype=torch_mod.bfloat16,
+                grouped_gemm_probe = _run_fp8_grouped_gemm_expert_probe(
+                    torch_mod,
+                    cfg,
+                    dev,
+                    scaled_gmm,
+                    dtype=torch_mod.bfloat16,
+                    seed=seed,
                 )
-                out.float().sum().backward()
-                finite = bool(
-                    a.grad is not None
-                    and b.grad is not None
-                    and torch_mod.isfinite(a.grad).all()
-                    and torch_mod.isfinite(b.grad).all()
-                )
-                grouped_gemm_probe = {
-                    "status": "ok",
-                    "supported": True,
-                    "grads_finite": finite,
-                    "reason": "ok",
-                    "detail": "_scaled_grouped_mm forward+backward executed on SM90",
-                }
             except Exception as exc:
                 grouped_gemm_probe = {
                     "status": "unavailable",
                     "supported": False,
                     "grads_finite": False,
+                    "expert_shapes": {
+                        "n_experts": cfg.n_experts,
+                        "d_model": cfg.d_model,
+                        "moe_d_ff": cfg.moe_d_ff_resolved,
+                        "tokens_per_expert": 16,
+                    },
                     "reason": "backward_unsupported",
                     "detail": f"{type(exc).__name__}: {exc}",
                 }
@@ -1429,23 +1841,212 @@ def run_ce_bench(
     }
 
 
-def run_ep_bench(cfg, *, ep_size: int) -> dict[str, Any]:
-    """Validate resident-EP partitioning and FSDP2 sharding policy."""
-    import inspect
-    from src.model.cuda_distributed import wrap_backbone
-    from src.train.parallel import expert_partition
+def run_ep_bench(
+    torch_mod,
+    cfg,
+    *,
+    device_type: str,
+    ep_size: int,
+    smoke: bool,
+    local_rank: int = 0,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Construct a real MoE model, apply `wrap_backbone(..., resident_ep_experts=True)`, and verify DTensor placement."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor
 
-    effective_ep = ep_size if (cfg.n_experts % ep_size == 0) else 1
-    partitions = expert_partition(cfg.n_experts, effective_ep)
+    from src.model.cuda_backend import CUDAMambaModel, MoEBlock, PairedBlock
+    from src.model.cuda_distributed import (
+        build_mesh,
+        get_rank,
+        get_world_size,
+        is_distributed,
+        wrap_backbone,
+    )
+    from src.train.parallel import ParallelConfig, expert_partition
+
     sig = inspect.signature(wrap_backbone)
     resident_default = sig.parameters.get("resident_ep_experts")
+    resident_default_bool = bool(resident_default.default) if resident_default else False
+
+    dist_active = is_distributed() and get_world_size() > 1
+    world_size = get_world_size() if dist_active else 1
+    rank = get_rank() if dist_active else 0
+
+    if dist_active:
+        effective_ep = (
+            ep_size
+            if (
+                ep_size >= 1
+                and world_size % ep_size == 0
+                and (not cfg.n_moe_layers or cfg.n_experts % ep_size == 0)
+            )
+            else 1
+        )
+        dp_size = world_size // effective_ep
+        ep_rank = rank % effective_ep
+        ep_cfg = dataclasses.replace(
+            cfg,
+            precision="bf16" if device_type == "cuda" else "fp32",
+            torch_compile=False,
+            torch_compile_regional=False,
+        )
+        verification_mode = "live_distributed"
+    else:
+        effective_ep = ep_size if (ep_size >= 1 and cfg.n_experts % ep_size == 0) else 1
+        dp_size = 1
+        ep_rank = 0
+        # Use a compact 2-layer MoE model preserving target expert count & block mode for fast local verification
+        ep_cfg = dataclasses.replace(
+            cfg,
+            n_layers=min(cfg.n_layers, 2),
+            d_model=min(cfg.d_model, 128),
+            d_state=min(cfg.d_state, 16),
+            head_dim=min(cfg.head_dim, 32),
+            n_attn_heads=min(cfg.n_attn_heads, 4),
+            n_kv_heads=min(cfg.n_kv_heads, 2),
+            moe_d_ff=min(cfg.moe_d_ff_resolved, 64),
+            vocab_size=min(cfg.vocab_size, 256),
+            seq_len=min(cfg.seq_len, 32),
+            precision="fp32",
+            use_engram=False,
+            torch_compile=False,
+            torch_compile_regional=False,
+        )
+        verification_mode = "single_rank_gloo_smoke"
+
+    partitions = expert_partition(ep_cfg.n_experts, effective_ep)
+    expected_local_keys = [str(e) for e in partitions[ep_rank]]
+
+    created_temp_pg = False
+    if not is_distributed():
+        dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
+        created_temp_pg = True
+
+    try:
+        torch_mod.manual_seed(seed)
+        dev_str = f"cuda:{local_rank}" if (dist_active and device_type == "cuda") else "cpu"
+        mesh_dev = "cuda" if (dist_active and device_type == "cuda") else "cpu"
+
+        model = CUDAMambaModel(
+            ep_cfg,
+            device=dev_str,
+            ep_size=effective_ep,
+            ep_rank=ep_rank,
+        )
+        if dev_str == "cpu":
+            model = model.to("cpu")
+            model._device = torch_mod.device("cpu")
+
+        if dist_active:
+            pcfg = ParallelConfig(
+                world_size=world_size,
+                ep_size=effective_ep,
+                n_experts=ep_cfg.n_experts if ep_cfg.n_moe_layers else None,
+            )
+            mesh = build_mesh(dp_size=pcfg.dp_size, ep_size=pcfg.ep_size)
+            target_dp_mesh = mesh["dp"]
+        else:
+            target_dp_mesh = init_device_mesh(mesh_dev, (1,), mesh_dim_names=("dp",))
+
+        wrap_backbone(
+            model,
+            target_dp_mesh,
+            reshard_after_forward=True,
+            resident_ep_experts=True,
+        )
+
+        resident_expert_params = 0
+        dtensor_expert_params = 0
+        fsdp_dense_params = 0
+        non_fsdp_dense_params = 0
+        local_keys_match = True
+        observed_local_keys: list[str] = []
+
+        for layer in model.layers:
+            if isinstance(layer, PairedBlock):
+                for p in layer.mixer.parameters():
+                    if isinstance(p, DTensor):
+                        fsdp_dense_params += 1
+                    else:
+                        non_fsdp_dense_params += 1
+                moe = layer.moe
+            elif isinstance(layer, MoEBlock):
+                moe = layer
+            else:
+                for p in layer.parameters():
+                    if isinstance(p, DTensor):
+                        fsdp_dense_params += 1
+                    else:
+                        non_fsdp_dense_params += 1
+                continue
+
+            keys = list(moe.experts.keys())
+            observed_local_keys = keys
+            if keys != expected_local_keys:
+                local_keys_match = False
+            for p in moe.experts.parameters():
+                if isinstance(p, DTensor):
+                    dtensor_expert_params += 1
+                else:
+                    resident_expert_params += 1
+            for dense_sub in (moe.router, moe.shared_experts):
+                for p in dense_sub.parameters():
+                    if isinstance(p, DTensor):
+                        fsdp_dense_params += 1
+                    else:
+                        non_fsdp_dense_params += 1
+
+        for p in model.embedding.parameters():
+            if isinstance(p, DTensor):
+                fsdp_dense_params += 1
+            else:
+                non_fsdp_dense_params += 1
+
+        local_experts_non_dtensor = resident_expert_params > 0 and dtensor_expert_params == 0
+        local_dense_fsdp = fsdp_dense_params > 0 and non_fsdp_dense_params == 0
+        local_passed = (
+            local_dense_fsdp and local_keys_match and (local_experts_non_dtensor if effective_ep > 1 else True)
+        )
+
+        if dist_active:
+            all_experts_non_dtensor = bool(
+                _dist_reduce_scalar(torch_mod, 1.0 if local_experts_non_dtensor else 0.0, "MIN") >= 0.5
+            )
+            all_dense_fsdp = bool(
+                _dist_reduce_scalar(torch_mod, 1.0 if local_dense_fsdp else 0.0, "MIN") >= 0.5
+            )
+            all_passed = bool(
+                _dist_reduce_scalar(torch_mod, 1.0 if local_passed else 0.0, "MIN") >= 0.5
+            )
+        else:
+            all_experts_non_dtensor = local_experts_non_dtensor
+            all_dense_fsdp = local_dense_fsdp
+            all_passed = local_passed
+    finally:
+        if created_temp_pg and is_distributed():
+            dist.destroy_process_group()
+
     return {
-        "status": "ok",
+        "status": "ok" if all_passed else "fail",
+        "verification_mode": verification_mode,
+        "model_verified": True,
         "requested_ep_size": ep_size,
         "effective_ep_size": effective_ep,
+        "dp_size": dp_size,
+        "world_size": world_size,
         "n_experts": cfg.n_experts,
         "experts_per_rank": [len(p) for p in partitions],
-        "resident_ep_experts_default": bool(resident_default.default) if resident_default else False,
+        "local_expert_keys": observed_local_keys,
+        "local_expert_keys_match": local_keys_match,
+        "resident_ep_experts_default": resident_default_bool,
+        "experts_are_non_dtensor": all_experts_non_dtensor,
+        "dense_submodules_fsdp_wrapped": all_dense_fsdp,
+        "resident_expert_param_count": resident_expert_params,
+        "dtensor_expert_param_count": dtensor_expert_params,
+        "fsdp_dense_param_count": fsdp_dense_params,
+        "non_fsdp_dense_param_count": non_fsdp_dense_params,
         "policy": (
             "sparse routed MoEBlock.experts stay resident on owning EP ranks "
             "(zero FSDP2 all-gather per microbatch); dense mixer/router/shared_experts "
@@ -1545,7 +2146,9 @@ def run_stability_bench(
         seed=seed,
     )
 
-    rng = np.random.default_rng(seed + get_rank())
+    dp_size = max(1, world_size // eff_ep)
+    dp_rank = get_rank() // eff_ep
+    rng = np.random.default_rng(seed + dp_rank)
     primary_seq = seq_lens[0]
     batch = 2 if smoke else 1
 
@@ -1567,8 +2170,10 @@ def run_stability_bench(
     local_elapsed_s = time.perf_counter() - t0
     elapsed_s = _dist_reduce_scalar(torch_mod, local_elapsed_s, "MAX")
     total_nan_inf = int(round(_dist_reduce_scalar(torch_mod, float(nan_inf_count), "SUM")))
+    # Only data-parallel replicas (`dp_size = world_size // eff_ep`) contribute independent
+    # tokens per step; EP ranks within the same DP group cooperate on the same batch.
     tokens_per_sec = (
-        (batch * primary_seq * steps * world_size) / elapsed_s if elapsed_s > 0 else 0.0
+        (batch * primary_seq * steps * dp_size) / elapsed_s if elapsed_s > 0 else 0.0
     )
 
     # CUDA-only measurements (strictly None on CPU — never fabricated)
@@ -1608,6 +2213,7 @@ def run_stability_bench(
         "peak_hbm_8k_gb": peak_hbm_by_seq.get(8192),
         "peak_hbm_64k_gb": peak_hbm_by_seq.get(65536),
         "world_size": world_size,
+        "dp_size": dp_size,
         "effective_ep_size": eff_ep,
     }
 
@@ -1694,11 +2300,15 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     warmup=warmup, iters=iters, seed=args.seed, smoke=args.smoke,
                     local_rank=local_rank,
                 )
-            if "ep" in modes:
-                results["ep"] = run_ep_bench(cfg, ep_size=args.ep_size)
         barrier()
 
         # Collective full-model arms execute across all ranks (FSDP2 + resident EP when world_size > 1).
+        if "ep" in modes:
+            results["ep"] = run_ep_bench(
+                torch, cfg, device_type=device_type, ep_size=args.ep_size,
+                smoke=args.smoke, local_rank=local_rank, seed=args.seed,
+            )
+            barrier()
         if "compile" in modes:
             results["compile"] = run_compile_bench(
                 torch, cfg, device_type=device_type, seed=args.seed, smoke=args.smoke,

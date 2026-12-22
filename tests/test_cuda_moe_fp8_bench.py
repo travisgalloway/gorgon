@@ -526,6 +526,84 @@ def test_sonic_moe_unsupported_api_and_real_timed_arm(monkeypatch: pytest.Monkey
     assert sonic_good["tile_rounding_multiple"] == 64
     assert sonic_good["tile_rounded_tokens"] % 64 == 0
     assert seen_token_counts and all(t % 64 == 0 for t in seen_token_counts)
+    # Incompatible weight layout must report performance_only_unverified honestly
+    assert sonic_good["parity_verified"] is False
+    assert sonic_good["verification_mode"] == "performance_only_unverified"
+    assert sonic_good["parity_vs_dense_oracle"]["passed"] is None
+
+    # Case C: published `sonicmoe` package name with required `activation_function` + `std`
+    # AND compatible router/c_fc/c_proj layout -> weight transplant + dense-oracle parity passes
+    import enum
+
+    class _FakeActivationType(enum.Enum):
+        SWIGLU = "swiglu"
+
+    class _CompatibleSonicMoE(nn.Module):
+        def __init__(
+            self,
+            num_experts: int,
+            num_experts_per_tok: int,
+            hidden_size: int,
+            intermediate_size: int,
+            activation_function,
+            std: float,
+        ):
+            super().__init__()
+            assert activation_function == _FakeActivationType.SWIGLU
+            assert std > 0.0
+            self.num_experts = num_experts
+            self.top_k = num_experts_per_tok
+            self.intermediate_size = intermediate_size
+            self.router = nn.Linear(hidden_size, num_experts, bias=False)
+            self.c_fc = nn.Module()
+            self.c_fc.weight = nn.Parameter(torch.empty(num_experts, 2 * intermediate_size, hidden_size))
+            self.c_proj = nn.Module()
+            self.c_proj.weight = nn.Parameter(torch.empty(num_experts, hidden_size, intermediate_size))
+            nn.init.normal_(self.c_fc.weight, std=std)
+            nn.init.normal_(self.c_proj.weight, std=std)
+
+        def forward(self, x):
+            import torch.nn.functional as F
+
+            logits = F.linear(x.float(), self.router.weight.float())
+            probs = F.softmax(logits, dim=-1)
+            order = torch.argsort(-probs, dim=-1, stable=True)
+            topk_ids, _ = torch.sort(order[..., : self.top_k], dim=-1)
+            gate = torch.gather(probs, -1, topk_ids)
+            gate = gate / gate.sum(dim=-1, keepdim=True)
+            flat_x = x.reshape(-1, x.shape[-1]).float()
+            flat_ids = topk_ids.reshape(-1, self.top_k)
+            flat_gate = gate.reshape(-1, self.top_k)
+            y = torch.zeros_like(flat_x)
+            for e in range(self.num_experts):
+                mask = flat_ids == e
+                if not bool(mask.any().item()):
+                    continue
+                tok_idx, slot_idx = torch.nonzero(mask, as_tuple=True)
+                xe = flat_x.index_select(0, tok_idx)
+                w_gate = self.c_fc.weight[e, : self.intermediate_size]
+                w_up = self.c_fc.weight[e, self.intermediate_size :]
+                w_down = self.c_proj.weight[e]
+                ye = F.linear(F.silu(F.linear(xe, w_gate)) * F.linear(xe, w_up), w_down)
+                y.index_add_(0, tok_idx, ye * flat_gate[tok_idx, slot_idx].unsqueeze(-1))
+            return y.reshape_as(x).to(x.dtype)
+
+    sonicmoe_pkg = types.ModuleType("sonicmoe")
+    sonicmoe_pkg.ActivationType = _FakeActivationType  # type: ignore[attr-defined]
+    sonicmoe_pkg.MoE = _CompatibleSonicMoE  # type: ignore[attr-defined]
+    monkeypatch.delitem(sys.modules, "sonic_moe", raising=False)
+    monkeypatch.setitem(sys.modules, "sonicmoe", sonicmoe_pkg)
+    res_compat = run_moe_bench(
+        torch, cfg, device_type="cpu", probes=base_probes, warmup=1, iters=1, seed=0, smoke=True
+    )
+    sonic_compat = res_compat["arms"]["sonic_moe"]
+    assert sonic_compat["status"] == "ok"
+    assert sonic_compat["module_name"] == "sonicmoe"
+    assert sonic_compat["parity_verified"] is True
+    assert sonic_compat["verification_mode"] == "dense_oracle_parity"
+    assert sonic_compat["parity_vs_dense_oracle"]["passed"] is True
+    assert sonic_compat["parity_vs_dense_oracle"]["fwd_max_abs_diff"] < 1e-4
+    assert sonic_compat["parity_vs_dense_oracle"]["bwd_x_max_abs_diff"] < 1e-4
 
 
 def test_grouped_mm_prestacked_weights_and_backward_parity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -646,5 +724,152 @@ def test_soft_mtp_compatibility_runs_single_trunk_forward(monkeypatch: pytest.Mo
     assert res["soft_mtp_compatibility"]["status"] == "ok"
     assert res["soft_mtp_compatibility"]["grads_finite"] is True
     assert trunk_calls == 1
+
+
+def test_fp8_arms_clone_bf16_weights_and_gate_speedup_on_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    torch = pytest.importorskip("torch")
+    from scripts.bench_cuda_moe_fp8 import _build_bench_config, run_fp8_bench
+
+    cfg = _build_bench_config(REPO_ROOT / "config" / "gorgon-0.1.0.yaml", smoke=True)
+
+    class _FakeFloat8Config:
+        def __init__(self, recipe: str):
+            self.recipe = recipe
+
+        @classmethod
+        def from_recipe_name(cls, recipe: str):
+            return cls(recipe)
+
+    def _fake_convert(mod, config):
+        # Corrupt tensorwise weights so its parity MUST fail and be excluded from best_sm90_fp8_speedup,
+        # while rowwise preserves the cloned BF16 weights so its parity passes.
+        if config.recipe == "tensorwise":
+            with torch.no_grad():
+                for p in mod.parameters():
+                    p.neg_()
+        return mod
+
+    tao_pkg = types.ModuleType("torchao")
+    tao_f8 = types.ModuleType("torchao.float8")
+    tao_f8.Float8LinearConfig = _FakeFloat8Config  # type: ignore[attr-defined]
+    tao_f8.convert_to_float8_training = _fake_convert  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torchao", tao_pkg)
+    monkeypatch.setitem(sys.modules, "torchao.float8", tao_f8)
+
+    probes = {
+        "torchao": {"available": True, "reason": "ok", "detail": "mocked torchao"},
+        "transformer_engine": {
+            "available": False,
+            "reason": "requires_sm90",
+            "detail": "mocked off",
+        },
+    }
+    res = run_fp8_bench(
+        torch, cfg, device_type="cpu", probes=probes, warmup=1, iters=2, seed=0, smoke=True
+    )
+    row_arm = res["arms"]["torchao_rowwise"]
+    ten_arm = res["arms"]["torchao_tensorwise"]
+    assert row_arm["status"] == "ok"
+    assert row_arm["parity_vs_bf16"]["passed"] is True
+    assert row_arm["parity_vs_bf16"]["loss_rel_err"] < 1e-5
+    assert row_arm["parity_vs_bf16"]["out_cos_sim"] > 0.9999
+    assert ten_arm["status"] == "ok"
+    assert ten_arm["parity_vs_bf16"]["passed"] is False
+    # Only the parity-passing rowwise arm is eligible for best_sm90_fp8_speedup
+    assert res["best_sm90_fp8_speedup"] == pytest.approx(row_arm["speedup_vs_bf16"])
+
+
+def test_fp8_grouped_gemm_expert_probe_matches_bf16_reference() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.bench_cuda_moe_fp8 import _build_bench_config, _run_fp8_grouped_gemm_expert_probe
+
+    cfg = _build_bench_config(REPO_ROOT / "config" / "gorgon-0.1.0.yaml", smoke=True)
+
+    # Differentiable mock `_scaled_grouped_mm` using dequantized fp8 tensors to test the SwiGLU expert probe
+    def _mock_scaled_grouped_mm(a_q, b_q, *, scale_a, scale_b, offs, out_dtype):
+        a_deq = a_q.float() * scale_a.float()
+        b_deq = b_q.float() * scale_b.float()
+        outs = []
+        start = 0
+        for e, end_t in enumerate(offs.tolist()):
+            end = int(end_t)
+            outs.append(a_deq[start:end] @ b_deq[e])
+            start = end
+        return torch.cat(outs, dim=0).to(out_dtype)
+
+    res = _run_fp8_grouped_gemm_expert_probe(
+        torch, cfg, torch.device("cpu"), _mock_scaled_grouped_mm, dtype=torch.float32, seed=0
+    )
+    assert res["status"] == "ok"
+    assert res["supported"] is True
+    assert res["grads_finite"] is True
+    assert res["expert_shapes"] == {
+        "n_experts": cfg.n_experts,
+        "d_model": cfg.d_model,
+        "moe_d_ff": cfg.moe_d_ff_resolved,
+        "tokens_per_expert": 16,
+    }
+    parity = res["parity_vs_bf16_experts"]
+    assert parity["passed"] is True
+    assert parity["fwd_cos_sim"] > 0.99
+    assert parity["bwd_x_cos_sim"] > 0.99
+    assert parity["bwd_weight_min_cos_sim"] > 0.99
+
+
+def test_ep_bench_verifies_real_model_resident_experts_vs_fsdp2_dense() -> None:
+    pytest.importorskip("torch")
+    from scripts.bench_cuda_moe_fp8 import parse_args, run_benchmark
+
+    args = parse_args(["--mode", "ep", "--device", "cpu", "--smoke", "--ep-size", "4"])
+    report = run_benchmark(args)
+    ep = report["results"]["ep"]
+    assert ep["status"] == "ok"
+    assert ep["model_verified"] is True
+    assert ep["verification_mode"] == "single_rank_gloo_smoke"
+    assert ep["effective_ep_size"] == 4
+    assert ep["experts_are_non_dtensor"] is True
+    assert ep["dense_submodules_fsdp_wrapped"] is True
+    assert ep["local_expert_keys_match"] is True
+    assert ep["resident_expert_param_count"] > 0
+    assert ep["dtensor_expert_param_count"] == 0
+    assert ep["fsdp_dense_param_count"] > 0
+    assert ep["non_fsdp_dense_param_count"] == 0
+
+
+def test_stability_bench_uses_dp_size_not_world_size_for_ep_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    import scripts.bench_cuda_moe_fp8 as bench_mod
+
+    cfg = bench_mod._build_bench_config(REPO_ROOT / "config" / "gorgon-0.1.0.yaml", smoke=True)
+
+    # Simulate world_size=4, eff_ep=4 => dp_size=1 (all 4 ranks cooperate on the same batch)
+    monkeypatch.setattr(
+        bench_mod,
+        "_build_training_model_and_step",
+        lambda *_a, **_kw: (
+            object(),
+            object(),
+            lambda _m, _b, lr: {"loss": 1.0, "grad_norm": 0.5},
+            4,
+            4,
+        ),
+    )
+    ticks = iter([100.0, 101.0])
+    monkeypatch.setattr(bench_mod.time, "perf_counter", lambda: next(ticks))
+
+    res = bench_mod.run_stability_bench(
+        torch, cfg, device_type="cpu", steps=2, seq_lens=[32], seed=0, smoke=True, ep_size=4
+    )
+    assert res["world_size"] == 4
+    assert res["effective_ep_size"] == 4
+    assert res["dp_size"] == 1
+    # batch=2 (smoke), seq=32, steps=2, dp_size=1 over 1.0s => 128 tok/s (not 512 tok/s)
+    assert res["tokens_per_sec"] == pytest.approx(128.0)
 
 
