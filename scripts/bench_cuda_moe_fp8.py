@@ -351,29 +351,38 @@ def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str,
             }
 
     # 2. Dao-AILab/sonic-moe (published module name is `sonicmoe`; fallback `sonic_moe`)
-    sonic_mod, sonic_mod_name = _import_sonic_moe()
-    if sonic_mod is not None:
-        if not on_cuda:
-            probes["sonic_moe"] = {
-                "available": False,
-                "reason": "requires_cuda",
-                "detail": f"{sonic_mod_name} imported, but requires an NVIDIA CUDA GPU",
-                "install_hint": "Run with --device cuda on an H100/A100 host",
-            }
-        else:
-            probes["sonic_moe"] = {
-                "available": True,
-                "reason": "ok",
-                "detail": f"{sonic_mod_name} imported on CUDA",
-                "module_name": sonic_mod_name,
-            }
-    else:
+    try:
+        sonic_mod, sonic_mod_name = _import_sonic_moe()
+    except Exception as exc:
         probes["sonic_moe"] = {
             "available": False,
-            "reason": "missing_package",
-            "detail": "sonicmoe (or sonic_moe) is not installed",
+            "reason": "import_error" if on_cuda else "requires_cuda",
+            "detail": f"sonicmoe import failed ({type(exc).__name__}: {exc})",
             "install_hint": "pip install git+https://github.com/Dao-AILab/sonic-moe.git",
         }
+    else:
+        if sonic_mod is not None:
+            if not on_cuda:
+                probes["sonic_moe"] = {
+                    "available": False,
+                    "reason": "requires_cuda",
+                    "detail": f"{sonic_mod_name} imported, but requires an NVIDIA CUDA GPU",
+                    "install_hint": "Run with --device cuda on an H100/A100 host",
+                }
+            else:
+                probes["sonic_moe"] = {
+                    "available": True,
+                    "reason": "ok",
+                    "detail": f"{sonic_mod_name} imported on CUDA",
+                    "module_name": sonic_mod_name,
+                }
+        else:
+            probes["sonic_moe"] = {
+                "available": False,
+                "reason": "missing_package",
+                "detail": "sonicmoe (or sonic_moe) is not installed",
+                "install_hint": "pip install git+https://github.com/Dao-AILab/sonic-moe.git",
+            }
 
     # 3. torchao float8_training
     try:
@@ -397,6 +406,14 @@ def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str,
             "available": False,
             "reason": "missing_package" if is_hopper else "requires_sm90",
             "detail": "torchao is not installed" + ("" if is_hopper else f" and sm={sm_cap} < (9, 0)"),
+            "install_hint": "pip install -e '.[cuda-torchao]' on an H100 (SM90+) host",
+        }
+    except Exception as exc:
+        probes["torchao"] = {
+            "available": False,
+            "reason": "import_error" if is_hopper else "requires_sm90",
+            "detail": f"torchao import failed ({type(exc).__name__}: {exc})"
+            + ("" if is_hopper else f"; sm={sm_cap} < (9, 0)"),
             "install_hint": "pip install -e '.[cuda-torchao]' on an H100 (SM90+) host",
         }
 
@@ -425,6 +442,14 @@ def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str,
             + ("" if is_hopper else f" and sm={sm_cap} < (9, 0)"),
             "install_hint": "pip install -e '.[cuda-fp8]' on an H100 (SM90+) host",
         }
+    except Exception as exc:
+        probes["transformer_engine"] = {
+            "available": False,
+            "reason": "import_error" if is_hopper else "requires_sm90",
+            "detail": f"transformer_engine import failed ({type(exc).__name__}: {exc})"
+            + ("" if is_hopper else f"; sm={sm_cap} < (9, 0)"),
+            "install_hint": "pip install -e '.[cuda-fp8]' on an H100 (SM90+) host",
+        }
 
     # 5. Liger-Kernel
     try:
@@ -442,6 +467,13 @@ def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str,
             "detail": "liger-kernel is not installed",
             "install_hint": "pip install liger-kernel",
         }
+    except Exception as exc:
+        probes["liger_kernel"] = {
+            "available": False,
+            "reason": "import_error",
+            "detail": f"liger-kernel import failed ({type(exc).__name__}: {exc})",
+            "install_hint": "pip install liger-kernel",
+        }
 
     # 6. Cut Cross-Entropy
     try:
@@ -457,6 +489,13 @@ def _probe_optional_packages(torch_mod, device_type: str) -> dict[str, dict[str,
             "available": False,
             "reason": "missing_package",
             "detail": "cut-cross-entropy is not installed",
+            "install_hint": "pip install cut-cross-entropy",
+        }
+    except Exception as exc:
+        probes["cut_cross_entropy"] = {
+            "available": False,
+            "reason": "import_error",
+            "detail": f"cut-cross-entropy import failed ({type(exc).__name__}: {exc})",
             "install_hint": "pip install cut-cross-entropy",
         }
 
@@ -1991,7 +2030,14 @@ def run_ep_bench(
                     dtensor_expert_params += 1
                 else:
                     resident_expert_params += 1
-            for dense_sub in (moe.router, moe.shared_experts):
+            for dense_sub in (
+                moe.router,
+                moe.shared_experts,
+                getattr(moe, "latent_down", None),
+                getattr(moe, "latent_up", None),
+            ):
+                if dense_sub is None:
+                    continue
                 for p in dense_sub.parameters():
                     if isinstance(p, DTensor):
                         fsdp_dense_params += 1
@@ -2003,6 +2049,14 @@ def run_ep_bench(
                 fsdp_dense_params += 1
             else:
                 non_fsdp_dense_params += 1
+
+        if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
+            for block in model.engram_blocks:
+                for p in block.parameters():
+                    if isinstance(p, DTensor):
+                        fsdp_dense_params += 1
+                    else:
+                        non_fsdp_dense_params += 1
 
         local_experts_non_dtensor = resident_expert_params > 0 and dtensor_expert_params == 0
         local_dense_fsdp = fsdp_dense_params > 0 and non_fsdp_dense_params == 0
@@ -2031,7 +2085,7 @@ def run_ep_bench(
     return {
         "status": "ok" if all_passed else "fail",
         "verification_mode": verification_mode,
-        "model_verified": True,
+        "model_verified": bool(all_passed),
         "requested_ep_size": ep_size,
         "effective_ep_size": effective_ep,
         "dp_size": dp_size,

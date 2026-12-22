@@ -488,6 +488,8 @@ def test_sonic_moe_unsupported_api_and_real_timed_arm(monkeypatch: pytest.Monkey
     }
 
     # Case A: sonic_moe present but lacks a matching callable MoE signature -> unavailable
+    # Mask published `sonicmoe` name so an installed package cannot bypass the mock.
+    monkeypatch.setitem(sys.modules, "sonicmoe", None)
     bad_mod = types.ModuleType("sonic_moe")
     bad_mod.MoE = lambda unknown_required_arg: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "sonic_moe", bad_mod)
@@ -871,5 +873,82 @@ def test_stability_bench_uses_dp_size_not_world_size_for_ep_tokens(
     assert res["dp_size"] == 1
     # batch=2 (smoke), seq=32, steps=2, dp_size=1 over 1.0s => 128 tok/s (not 512 tok/s)
     assert res["tokens_per_sec"] == pytest.approx(128.0)
+
+
+def test_probe_optional_packages_handles_non_import_error_load_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+    import importlib
+
+    torch = pytest.importorskip("torch")
+    from scripts.bench_cuda_moe_fp8 import _probe_optional_packages
+
+    real_import = builtins.__import__
+    real_import_module = importlib.import_module
+    broken_prefixes = (
+        "sonicmoe",
+        "sonic_moe",
+        "torchao",
+        "transformer_engine",
+        "liger_kernel",
+        "cut_cross_entropy",
+    )
+
+    def _failing_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if any(name == p or name.startswith(f"{p}.") for p in broken_prefixes):
+            raise OSError(f"simulated incompatible binary extension for {name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    def _failing_import_module(name, package=None):
+        if any(name == p or name.startswith(f"{p}.") for p in broken_prefixes):
+            raise OSError(f"simulated incompatible binary extension for {name}")
+        return real_import_module(name, package=package)
+
+    for key in list(sys.modules):
+        if any(key == p or key.startswith(f"{p}.") for p in broken_prefixes):
+            monkeypatch.delitem(sys.modules, key, raising=False)
+    monkeypatch.setattr(builtins, "__import__", _failing_import)
+    monkeypatch.setattr(importlib, "import_module", _failing_import_module)
+
+    probes = _probe_optional_packages(torch, "cpu")
+    for pkg in ("sonic_moe", "torchao", "transformer_engine", "liger_kernel", "cut_cross_entropy"):
+        assert probes[pkg]["available"] is False
+        assert "OSError" in probes[pkg]["detail"]
+    assert probes["torchao"]["reason"] == "requires_sm90"
+    assert probes["transformer_engine"]["reason"] == "requires_sm90"
+    assert probes["sonic_moe"]["reason"] == "requires_cuda"
+    assert probes["liger_kernel"]["reason"] == "import_error"
+    assert probes["cut_cross_entropy"]["reason"] == "import_error"
+
+
+def test_ep_bench_verifies_latent_projections_and_reports_unverified_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    torch = pytest.importorskip("torch")
+    import src.model.cuda_distributed as dist_mod
+    from scripts.bench_cuda_moe_fp8 import _build_bench_config, run_ep_bench
+
+    cfg = dataclasses.replace(
+        _build_bench_config(REPO_ROOT / "config" / "gorgon-0.1.0.yaml", smoke=True),
+        moe_latent_dim=64,
+    )
+    ep_ok = run_ep_bench(torch, cfg, device_type="cpu", ep_size=4, seed=0, smoke=True)
+    assert ep_ok["status"] == "ok"
+    assert ep_ok["model_verified"] is True
+    assert ep_ok["dense_submodules_fsdp_wrapped"] is True
+    assert ep_ok["non_fsdp_dense_param_count"] == 0
+
+    # If wrap_backbone fails to shard dense submodules (e.g., latent projections),
+    # status must be "fail" and model_verified must be False.
+    monkeypatch.setattr(dist_mod, "wrap_backbone", lambda model, *_a, **_kw: model)
+    ep_fail = run_ep_bench(torch, cfg, device_type="cpu", ep_size=4, seed=0, smoke=True)
+    assert ep_fail["status"] == "fail"
+    assert ep_fail["model_verified"] is False
+    assert ep_fail["dense_submodules_fsdp_wrapped"] is False
+    assert ep_fail["non_fsdp_dense_param_count"] > 0
+
 
 
