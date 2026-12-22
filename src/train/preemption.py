@@ -58,6 +58,7 @@ class PreemptionGuard:
         max_budget_usd: Optional[float] = None,
         hourly_rate_usd: float = 0.0,
         max_runtime_seconds: Optional[float] = None,
+        ckpt_every_minutes: Optional[float] = None,
         install_signals: bool = True,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -85,6 +86,14 @@ class PreemptionGuard:
             raise ValueError(
                 f"max_runtime_seconds must be finite and > 0, got {max_runtime_seconds}"
             )
+        if ckpt_every_minutes is not None and (
+            isinstance(ckpt_every_minutes, bool)
+            or not math.isfinite(float(ckpt_every_minutes))
+            or float(ckpt_every_minutes) <= 0.0
+        ):
+            raise ValueError(
+                f"ckpt_every_minutes must be finite and > 0, got {ckpt_every_minutes}"
+            )
 
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path is not None else None
         self.heartbeat_uri = str(heartbeat_uri) if heartbeat_uri else None
@@ -96,11 +105,15 @@ class PreemptionGuard:
         self.max_runtime_seconds = (
             float(max_runtime_seconds) if max_runtime_seconds is not None else None
         )
+        self.ckpt_every_minutes = (
+            float(ckpt_every_minutes) if ckpt_every_minutes is not None else None
+        )
         self._install_signals = bool(install_signals)
         self._clock = clock
         self._wall_clock = wall_clock
         self._distributed_reduce = distributed_reduce
         self._start_mono = self._clock()
+        self._last_ckpt_mono = self._start_mono
         self._lock = threading.Lock()
         self._stop_requested = False
         self._stop_reason: Optional[str] = None
@@ -119,6 +132,19 @@ class PreemptionGuard:
 
     def elapsed_seconds(self) -> float:
         return max(0.0, self._clock() - self._start_mono)
+
+    def should_checkpoint_now(self) -> bool:
+        """Return True when wall-clock time since the last checkpoint reaches `ckpt_every_minutes`."""
+        if self.ckpt_every_minutes is None:
+            return False
+        local_due = (self._clock() - self._last_ckpt_mono) >= (self.ckpt_every_minutes * 60.0)
+        if self._distributed_reduce is not None:
+            return bool(self._distributed_reduce(local_due))
+        return local_due
+
+    def mark_checkpoint_committed(self) -> None:
+        """Record that an atomic checkpoint was just committed."""
+        self._last_ckpt_mono = self._clock()
 
     def estimated_cost_usd(self) -> float:
         return (self.elapsed_seconds() / 3600.0) * self.hourly_rate_usd

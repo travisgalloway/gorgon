@@ -399,6 +399,60 @@ class R2ShardStreamLoader:
                 pass
         return adapted
 
+    def adapt_cursor_for_world_size(self, cursor: dict[str, Any]) -> dict[str, Any]:
+        """Adapt a rank-0 cursor across elastic `dp_size` changes (e.g. `8x <-> 4x`) with 0 duplicate tokens (#576).
+
+        When `old_dp_size` ranks consumed `old_sample_offset` samples each in lockstep, the exact
+        global prefix consumed is `global_consumed = old_sample_offset * old_dp_size`. Provided
+        `global_consumed` is divisible by `self.dp_size` (guaranteed when `dp_size * grad_accum`
+        is preserved across `8x <-> 4x`), each rank in the new topology resumes at
+        `new_sample_offset = global_consumed // self.dp_size`, yielding the exact disjoint tail.
+        """
+        if not isinstance(cursor, dict):
+            return cursor
+        raw_dp_size = cursor.get("dp_size")
+        raw_offset = cursor.get("sample_offset")
+        if (
+            isinstance(raw_dp_size, bool)
+            or not isinstance(raw_dp_size, int)
+            or raw_dp_size < 1
+            or isinstance(raw_offset, bool)
+            or not isinstance(raw_offset, int)
+            or raw_offset < 0
+        ):
+            raise ValueError(
+                f"invalid cursor for elastic world_size adaptation: dp_size={raw_dp_size!r}, "
+                f"sample_offset={raw_offset!r}"
+            )
+        if raw_dp_size == self.dp_size:
+            return self.adapt_cursor_for_rank(cursor)
+
+        global_consumed = raw_offset * raw_dp_size
+        if global_consumed % self.dp_size != 0:
+            raise ValueError(
+                f"global_consumed={global_consumed} (offset={raw_offset} * old_dp_size={raw_dp_size}) "
+                f"is not evenly divisible by new dp_size={self.dp_size}"
+            )
+        new_offset = global_consumed // self.dp_size
+        adapted = copy.deepcopy(cursor)
+        adapted["dp_size"] = int(self.dp_size)
+        adapted["dp_rank"] = int(self.dp_rank)
+        adapted["sample_offset"] = int(new_offset)
+
+        rng_state = adapted.get("rng_state")
+        if isinstance(rng_state, dict) and "bit_generator" in rng_state:
+            probe_rng = np.random.default_rng()
+            probe_rng.bit_generator.state = _deserialize_rng_state(rng_state)
+            full_schedule = self._build_rank_schedule(probe_rng)
+            yielded = min(new_offset, len(full_schedule))
+            if yielded < len(full_schedule):
+                adapted["shard_idx"] = int(full_schedule[yielded][0])
+            elif full_schedule:
+                adapted["shard_idx"] = int(full_schedule[-1][0])
+            else:
+                adapted["shard_idx"] = 0
+        return adapted
+
     def seek_cursor(self, cursor: dict[str, Any]) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Restore exact `(shard_idx, sample_offset, rng_state)` cursor and yield remaining batches."""
         self.validate_cursor(cursor)

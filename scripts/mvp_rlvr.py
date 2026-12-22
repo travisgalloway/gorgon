@@ -93,7 +93,14 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         use_sapo=args.use_sapo,
         use_r3=args.use_r3,
         dapo_filter=args.dapo_filter,
-        normalize_std=args.normalize_std,
+        normalize_std=(False if args.dr_grpo else args.normalize_std),
+        use_greso=args.use_greso,
+        greso_probe_rate=args.greso_probe_rate,
+        use_ar3po=args.use_ar3po,
+        ar3po_k_min=args.ar3po_k_min,
+        ar3po_k_max=args.ar3po_k_max,
+        dr_grpo=args.dr_grpo,
+        length_curriculum=args.length_curriculum,
         group_size=args.group_size,
         steps=args.steps,
         lr=args.lr,
@@ -101,6 +108,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         top_k=args.top_k,
         max_new_tokens=args.max_new_tokens,
         ckpt_every=args.ckpt_every,
+        ckpt_every_minutes=args.ckpt_every_minutes,
+        r2_ckpt_uri=args.r2_ckpt_uri,
         log_every=args.log_every,
         verifier_workers=args.verifier_workers,
         seed=args.seed,
@@ -315,6 +324,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--top-k", type=int, default=50)
     p_plan.add_argument("--max-new-tokens", type=int, default=512)
     p_plan.add_argument("--ckpt-every", type=int, default=50)
+    p_plan.add_argument("--ckpt-every-minutes", type=float, default=15.0)
+    p_plan.add_argument("--r2-ckpt-uri", type=str, default=None)
+    p_plan.add_argument("--use-greso", action=argparse.BooleanOptionalAction, default=False)
+    p_plan.add_argument("--greso-probe-rate", type=float, default=0.1)
+    p_plan.add_argument("--use-ar3po", action=argparse.BooleanOptionalAction, default=False)
+    p_plan.add_argument("--ar3po-k-min", type=int, default=4)
+    p_plan.add_argument("--ar3po-k-max", type=int, default=16)
+    p_plan.add_argument("--dr-grpo", action=argparse.BooleanOptionalAction, default=False)
+    p_plan.add_argument("--length-curriculum", type=str, default=None, help="Progressive max_new_tokens schedule (e.g. 2048,4096,8192,16384)")
     p_plan.add_argument("--log-every", type=int, default=10)
     p_plan.add_argument("--verifier-workers", type=int, default=4)
     p_plan.add_argument("--seed", type=int, default=0)

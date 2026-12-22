@@ -583,3 +583,92 @@ def test_tis_hypothesis_invariants():
         assert 1.0 <= stats["tis_ess"] <= float(n)
 
     _check()
+
+
+def test_greso_prompt_filter_skips_zero_variance_and_probes() -> None:
+    """GRESO skips repeated zero-variance prompts pre-rollout and records probe/skip telemetry (#576)."""
+    from src.train.grpo import GresoPromptFilter
+
+    filt = GresoPromptFilter(zero_var_streak_threshold=2, probe_rate=0.0, seed=42)
+    assert filt.should_skip("p_easy") is False
+    filt.record("p_easy", [1.0, 1.0, 1.0, 1.0])
+    assert filt.should_skip("p_easy") is False
+    filt.record("p_easy", [1.0, 1.0, 1.0, 1.0])
+    assert filt.should_skip("p_easy") is True
+    assert filt.telemetry()["greso_skipped"] == 1
+
+    # Non-zero variance resets streak
+    filt.record("p_easy", [1.0, 0.0, 1.0, 0.0])
+    assert filt.should_skip("p_easy") is False
+
+    # probe_rate=1.0 always probes instead of skipping
+    probe_filt = GresoPromptFilter(zero_var_streak_threshold=1, probe_rate=1.0, seed=0)
+    probe_filt.record("p_hard", [0.0, 0.0, 0.0, 0.0])
+    assert probe_filt.should_skip("p_hard") is False
+    assert probe_filt.telemetry()["greso_probed"] == 1
+
+
+def test_ar3po_adaptive_group_sizing_and_verified_replay_buffer() -> None:
+    """AR3PO scales group size by prompt uncertainty and backfills all-fail groups from verified replay (#576)."""
+    from src.train.grpo import Ar3poController, VerifiedRolloutReplayBuffer, group_advantages
+
+    ctrl = Ar3poController(k_min=4, k_max=16, default_k=8)
+    assert ctrl.group_size_for("unseen") == 8
+    ctrl.record("p_certain", [1.0, 1.0, 1.0, 1.0])
+    assert ctrl.group_size_for("p_certain") == 4
+    ctrl.record("p_uncertain", [1.0, 0.0, 1.0, 0.0])
+    assert ctrl.group_size_for("p_uncertain") == 16
+
+    buf = VerifiedRolloutReplayBuffer(max_per_prompt=2)
+    assert buf.add("p1", ([1, 2], [3, 4]), reward=0.0) is False
+    assert buf.add("p1", ([1, 2], [9, 9]), reward=1.0, rollout_logp=-1.5) is True
+
+    fresh_rollouts = [([1, 2], [5]), ([1, 2], [6]), ([1, 2], [7]), ([1, 2], [8])]
+    fresh_rewards = np.array([0.0, 0.0, 0.0, 0.0])
+    fresh_logp = np.array([-2.0, -2.1, -2.2, -2.3], dtype=np.float32)
+
+    out_r, out_rew, out_lp, hit = buf.backfill_all_fail_group("p1", fresh_rollouts, fresh_rewards, fresh_logp)
+    assert hit is True
+    assert buf.telemetry()["ar3po_replay_hits"] == 1
+    assert out_r[-1] == ([1, 2], [9, 9])
+    assert out_rew[-1] == 1.0
+    assert out_lp is not None and np.isclose(out_lp[-1], -1.5)
+    # Non-zero advantage variance restored!
+    adv = group_advantages([out_rew], normalize_std=False)[0]
+    assert np.any(np.abs(adv) > 0.0)
+
+
+def test_dr_grpo_length_unbiased_loss_and_progressive_length_curriculum() -> None:
+    """Dr. GRPO normalizes by fixed max_new_tokens without std division; curriculum advances 2k->4k->8k->16k (#576)."""
+    from src.train.grpo import (
+        ProgressiveLengthCurriculum,
+        dr_grpo_length_unbiased_loss,
+        parse_progressive_length_spec,
+    )
+
+    # Two rollouts of different lengths (2 tokens vs 4 tokens) with identical per-token logp
+    token_logp = np.array(
+        [[-1.0, -1.0, 0.0, 0.0], [-1.0, -1.0, -1.0, -1.0]],
+        dtype=np.float64,
+    )
+    mask = np.array([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]], dtype=np.float64)
+    rewards = np.array([1.0, 0.0], dtype=np.float64)  # adv = [+0.5, -0.5] (no std div)
+
+    loss_2k, mean_abs_adv = dr_grpo_length_unbiased_loss(
+        token_logp, mask, rewards, max_new_tokens=2048
+    )
+    loss_4k, _ = dr_grpo_length_unbiased_loss(
+        token_logp, mask, rewards, max_new_tokens=4096
+    )
+    assert np.isclose(mean_abs_adv, 0.5)
+    # Doubling fixed denominator halves the magnitude exactly
+    assert np.isclose(loss_2k, 2.0 * loss_4k, rtol=1e-12)
+
+    stages = parse_progressive_length_spec("2048,4096,8192,16384")
+    cur = ProgressiveLengthCurriculum(stages, step_boundaries=(100, 200, 300))
+    assert cur.max_new_tokens_at(0) == 2048
+    assert cur.max_new_tokens_at(99) == 2048
+    assert cur.max_new_tokens_at(100) == 4096
+    assert cur.max_new_tokens_at(200) == 8192
+    assert cur.max_new_tokens_at(300) == 16384
+    assert cur.max_new_tokens_at(999) == 16384

@@ -996,3 +996,55 @@ def test_completion_verification_adversarial_edge_cases(
     rep_neg = evaluate_completion_log(neg_lr, thresholds=CompletionThresholds(min_lr_ratio=0.0))
     assert rep_neg.passed is False
     assert any("negative lr" in f for f in rep_neg.failures)
+
+
+def test_gorgon_010_30b_plan_validates_and_wires_wsd_curriculum(capsys) -> None:
+    """config/gorgon-0.1.0.yaml with 30B budget validates without --allow-non-mvp-budget and emits --curriculum."""
+    cfg_010 = str(REPO_ROOT / "config" / "gorgon-0.1.0.yaml")
+    plan = MVPPretrainPlan(
+        config_path=cfg_010,
+        hardware_template="8x-h100-sxm",
+        ep_size=4,
+        total_tokens=30_000_000_000,
+        batch_size=4,
+        grad_accum=8,
+        decay_shape="linear",
+    )
+    validated = validate_plan(plan)
+    assert validated.pre_decay_snapshot_tag == "0.1.0-stable-27B"
+    assert validated.pre_decay_snapshot_tokens == 27_000_000_000
+    assert validated.curriculum_spec is not None
+    assert ":2048," in validated.curriculum_spec
+    assert ":4096," in validated.curriculum_spec
+    assert ":8192," in validated.curriculum_spec
+    assert ":32768," in validated.curriculum_spec
+    assert validated.curriculum_spec.endswith(":65536")
+
+    cmd = build_torchrun_command(validated)
+    assert "--curriculum" in cmd
+    assert cmd[cmd.index("--curriculum") + 1] == validated.curriculum_spec
+    assert "--r2-cache-dir" in cmd
+    assert cmd[cmd.index("--r2-cache-dir") + 1] == "/tmp/gorgon-cache"
+    assert "--ckpt-every-minutes" in cmd
+    assert cmd[cmd.index("--ckpt-every-minutes") + 1] == "15"
+
+    # CLI plan --json exposes snapshot metadata and curriculum
+    rc = cli_main([
+        "plan",
+        "--config", cfg_010,
+        "--template", "8x-h100-sxm",
+        "--total-tokens", "30000000000",
+        "--decay-shape", "linear",
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pre_decay_snapshot_tag"] == "0.1.0-stable-27B"
+    assert payload["pre_decay_snapshot_tokens"] == 27_000_000_000
+    assert payload["curriculum_spec"] == validated.curriculum_spec
+
+    # Out-of-range non-0.1.0 budgets (e.g. 20B or 40B) are still rejected without override
+    with pytest.raises(ValueError, match="30B"):
+        validate_plan(MVPPretrainPlan(config_path=cfg_010, total_tokens=20_000_000_000))
+    with pytest.raises(ValueError, match="30B"):
+        validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=30_000_000_000))

@@ -244,7 +244,7 @@ _VALID_DECAY_SHAPES = ("linear", "sqrt", "cosine")
 
 @dataclass(frozen=True)
 class WSDStageSpec:
-    """One declarative stage of a multi-stage WSD pretraining curriculum (#490)."""
+    """One declarative stage of a multi-stage WSD pretraining curriculum (#490, #576)."""
 
     name: str
     fraction: float
@@ -258,6 +258,9 @@ class WSDStageSpec:
     ast_node_rate: float = 0.70
     repo_dag_sorted: bool = False
     batch_size: Optional[int] = None
+    seq_len_warmup: Optional[tuple[int, ...]] = None
+    seq_len_warmup_fractions: Optional[tuple[float, ...]] = None
+    snapshot_tag: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -301,17 +304,86 @@ class WSDStageSpec:
             isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size < 1
         ):
             raise ValueError(f"WSD stage {self.name!r}: batch_size must be an int >= 1, got {self.batch_size!r}")
+        if self.seq_len_warmup is not None:
+            if not isinstance(self.seq_len_warmup, tuple) or len(self.seq_len_warmup) == 0:
+                raise ValueError(
+                    f"WSD stage {self.name!r}: seq_len_warmup must be a non-empty tuple of ints"
+                )
+            prev_w = 0
+            for w in self.seq_len_warmup:
+                if isinstance(w, bool) or not isinstance(w, int) or w < 1:
+                    raise ValueError(
+                        f"WSD stage {self.name!r}: seq_len_warmup entries must be ints >= 1, got {w!r}"
+                    )
+                if w <= prev_w:
+                    raise ValueError(
+                        f"WSD stage {self.name!r}: seq_len_warmup must be strictly increasing, "
+                        f"got {self.seq_len_warmup!r}"
+                    )
+                prev_w = w
+            if self.seq_len_warmup[-1] != self.seq_len:
+                raise ValueError(
+                    f"WSD stage {self.name!r}: seq_len_warmup must end at stage seq_len={self.seq_len}, "
+                    f"got {self.seq_len_warmup[-1]}"
+                )
+        if self.seq_len_warmup_fractions is not None:
+            if self.seq_len_warmup is None:
+                raise ValueError(
+                    f"WSD stage {self.name!r}: seq_len_warmup_fractions requires seq_len_warmup"
+                )
+            if len(self.seq_len_warmup_fractions) != len(self.seq_len_warmup):
+                raise ValueError(
+                    f"WSD stage {self.name!r}: seq_len_warmup_fractions length "
+                    f"({len(self.seq_len_warmup_fractions)}) must match seq_len_warmup ({len(self.seq_len_warmup)})"
+                )
+            frac_sum = 0.0
+            for wf in self.seq_len_warmup_fractions:
+                if isinstance(wf, bool) or not isinstance(wf, (int, float)) or not math.isfinite(wf) or wf <= 0.0:
+                    raise ValueError(
+                        f"WSD stage {self.name!r}: seq_len_warmup_fractions must be finite > 0, got {wf!r}"
+                    )
+                frac_sum += float(wf)
+            if abs(frac_sum - 1.0) > 1e-6:
+                raise ValueError(
+                    f"WSD stage {self.name!r}: seq_len_warmup_fractions must sum to 1.0 (got {frac_sum:.6f})"
+                )
+
+    def expanded_sub_stages(self) -> tuple[tuple[float, int, Optional[int]], ...]:
+        """Return `(sub_fraction_of_stage, seq_len, batch_size)` pairs for this stage."""
+        if not self.seq_len_warmup or len(self.seq_len_warmup) == 1:
+            return ((1.0, self.seq_len, self.batch_size),)
+        if self.seq_len_warmup_fractions is not None:
+            fracs = tuple(float(f) for f in self.seq_len_warmup_fractions)
+        else:
+            k = len(self.seq_len_warmup)
+            if k == 3:
+                fracs = (0.05, 0.10, 0.85)
+            else:
+                warmup_share = 0.15 / (k - 1)
+                fracs = tuple([warmup_share] * (k - 1) + [1.0 - warmup_share * (k - 1)])
+        return tuple(
+            (frac, seq_len, self.batch_size)
+            for frac, seq_len in zip(fracs, self.seq_len_warmup)
+        )
 
 
 @dataclass(frozen=True)
 class WSDCurriculumConfig:
-    """Validated multi-stage WSD pretraining curriculum (#490)."""
+    """Validated multi-stage WSD pretraining curriculum (#490, #576)."""
 
     stages: tuple[WSDStageSpec, ...]
+    total_tokens: Optional[int] = None
+    pre_decay_snapshot_tag: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.stages:
             raise ValueError("wsd_curriculum requires at least one stage")
+        if self.total_tokens is not None and (
+            isinstance(self.total_tokens, bool)
+            or not isinstance(self.total_tokens, int)
+            or self.total_tokens < 1
+        ):
+            raise ValueError(f"wsd_curriculum total_tokens must be an int >= 1, got {self.total_tokens!r}")
         seen_names: set[str] = set()
         total_frac = 0.0
         prev_seq = 0
@@ -352,6 +424,41 @@ class WSDCurriculumConfig:
                 return stage
         raise KeyError(f"unknown WSD curriculum stage {name!r}")
 
+    def pre_decay_snapshot_tokens(self, total_tokens: Optional[int] = None) -> Optional[int]:
+        """Return token count at the pre-decay snapshot boundary, if defined."""
+        budget = total_tokens if total_tokens is not None else self.total_tokens
+        if budget is None:
+            return None
+        cum_frac = 0.0
+        snap_frac: Optional[float] = None
+        for stage in self.stages:
+            cum_frac += float(stage.fraction)
+            if self.pre_decay_snapshot_tag and stage.snapshot_tag == self.pre_decay_snapshot_tag:
+                snap_frac = cum_frac
+            elif stage.lr_phase == "stable":
+                snap_frac = cum_frac
+        if snap_frac is None:
+            return None
+        return int(round(snap_frac * budget))
+
+    def to_curriculum_spec(self) -> str:
+        """Render this WSD curriculum (including Stage 1 seq_len_warmup) as a `--curriculum` string."""
+        expanded: list[tuple[float, int, Optional[int]]] = []
+        for stage in self.stages:
+            for sub_frac, seq_len, batch_size in stage.expanded_sub_stages():
+                expanded.append((float(stage.fraction) * float(sub_frac), seq_len, batch_size))
+
+        parts: list[str] = []
+        cum_frac = 0.0
+        n_items = len(expanded)
+        for i, (share, seq_len, batch_size) in enumerate(expanded):
+            cum_frac = 1.0 if i == n_items - 1 else round(cum_frac + share, 12)
+            if batch_size is not None:
+                parts.append(f"{cum_frac}:{seq_len}:{batch_size}")
+            else:
+                parts.append(f"{cum_frac}:{seq_len}")
+        return ",".join(parts)
+
     def to_length_curriculum(
         self,
         *,
@@ -374,8 +481,17 @@ class WSDCurriculumConfig:
 
 def parse_wsd_curriculum(raw: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> WSDCurriculumConfig:
     """Parse and validate a declarative `wsd_curriculum` dict or list of stage dicts."""
+    total_tokens: Optional[int] = None
+    pre_decay_snapshot_tag: Optional[str] = None
     if isinstance(raw, Mapping):
         raw_stages = raw.get("stages")
+        if raw.get("total_tokens") is not None:
+            raw_tt = raw["total_tokens"]
+            if isinstance(raw_tt, bool) or not isinstance(raw_tt, int):
+                raise ValueError(f"wsd_curriculum total_tokens must be an int, got {raw_tt!r}")
+            total_tokens = raw_tt
+        if raw.get("pre_decay_snapshot_tag") is not None:
+            pre_decay_snapshot_tag = str(raw["pre_decay_snapshot_tag"])
     elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
         raw_stages = raw
     else:
@@ -402,6 +518,24 @@ def parse_wsd_curriculum(raw: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -
             raise ValueError(
                 f"wsd_curriculum stage {idx}: rope_base must be numeric, got {raw_rope_base!r}"
             )
+        raw_warmup = entry.get("seq_len_warmup")
+        warmup_tuple: Optional[tuple[int, ...]] = None
+        if raw_warmup is not None:
+            if not isinstance(raw_warmup, Sequence) or isinstance(raw_warmup, (str, bytes)):
+                raise ValueError(
+                    f"wsd_curriculum stage {idx}: seq_len_warmup must be a list of ints, got {raw_warmup!r}"
+                )
+            warmup_tuple = tuple(raw_warmup)
+        raw_warmup_fracs = entry.get("seq_len_warmup_fractions")
+        warmup_fracs_tuple: Optional[tuple[float, ...]] = None
+        if raw_warmup_fracs is not None:
+            if not isinstance(raw_warmup_fracs, Sequence) or isinstance(raw_warmup_fracs, (str, bytes)):
+                raise ValueError(
+                    f"wsd_curriculum stage {idx}: seq_len_warmup_fractions must be a list of floats, "
+                    f"got {raw_warmup_fracs!r}"
+                )
+            warmup_fracs_tuple = tuple(raw_warmup_fracs)
+        snapshot_tag = str(entry["snapshot_tag"]) if entry.get("snapshot_tag") is not None else None
         specs.append(
             WSDStageSpec(
                 name=str(entry["name"]),
@@ -416,10 +550,17 @@ def parse_wsd_curriculum(raw: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -
                 ast_node_rate=float(entry.get("ast_node_rate", 0.70)),
                 repo_dag_sorted=bool(entry.get("repo_dag_sorted", False)),
                 batch_size=entry.get("batch_size"),
+                seq_len_warmup=warmup_tuple,
+                seq_len_warmup_fractions=warmup_fracs_tuple,
+                snapshot_tag=snapshot_tag,
             )
         )
 
-    return WSDCurriculumConfig(stages=tuple(specs))
+    return WSDCurriculumConfig(
+        stages=tuple(specs),
+        total_tokens=total_tokens,
+        pre_decay_snapshot_tag=pre_decay_snapshot_tag,
+    )
 
 
 def to_length_curriculum(
@@ -434,17 +575,7 @@ def to_length_curriculum(
     """Bridge a `WSDCurriculumConfig` to `LengthCurriculum` via cumulative `until_frac`."""
     parsed = wsd_cfg if isinstance(wsd_cfg, WSDCurriculumConfig) else parse_wsd_curriculum(wsd_cfg)
     ref_seq_len = base_seq_len if base_seq_len is not None else parsed.stages[0].seq_len
-
-    parts: list[str] = []
-    cum_frac = 0.0
-    n_stages = len(parsed.stages)
-    for i, stage in enumerate(parsed.stages):
-        cum_frac = 1.0 if i == n_stages - 1 else round(cum_frac + float(stage.fraction), 12)
-        if stage.batch_size is not None:
-            parts.append(f"{cum_frac}:{stage.seq_len}:{stage.batch_size}")
-        else:
-            parts.append(f"{cum_frac}:{stage.seq_len}")
-    spec = ",".join(parts)
+    spec = parsed.to_curriculum_spec()
     return build_curriculum(
         spec,
         base_seq_len=ref_seq_len,

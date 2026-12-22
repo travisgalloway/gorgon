@@ -178,6 +178,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--ckpt-every", type=int, default=0,
                     help="save intermediate weights every N steps (0 = only at the end), "
                          "so a long run that crashes does not lose all progress")
+    ap.add_argument("--ckpt-every-minutes", type=float, default=None,
+                    help="wall-clock periodic atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
+    ap.add_argument("--r2-ckpt-uri", type=str, default=None,
+                    help="optional R2 URI for atomic checkpoint + cursor sync on cadence and SIGTERM")
+    ap.add_argument("--heartbeat-file", type=Path, default=None,
+                    help="optional lifecycle heartbeat JSON path (default: <out>/heartbeat.json)")
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--group-size", type=int, default=8, help="K completions per problem")
     ap.add_argument("--verifier-workers", type=int, default=4,
@@ -229,6 +235,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="DAPO dynamic sampling: skip zero-variance rollout groups (#460)")
     ap.add_argument("--normalize-std", action=argparse.BooleanOptionalAction, default=True,
                     help="standardize group advantages by std (use --no-normalize-std for Dr. GRPO)")
+    ap.add_argument("--dr-grpo", action=argparse.BooleanOptionalAction, default=False,
+                    help="Dr. GRPO length-unbiased loss defaults (forces normalize_std=False, #576)")
+    ap.add_argument("--use-greso", action=argparse.BooleanOptionalAction, default=False,
+                    help="enable GRESO pre-rollout zero-variance prompt filtering (#576)")
+    ap.add_argument("--greso-probe-rate", type=float, default=0.1,
+                    help="periodic re-probe probability for GRESO-filtered prompts (default: 0.1)")
+    ap.add_argument("--use-ar3po", action=argparse.BooleanOptionalAction, default=False,
+                    help="enable AR3PO adaptive group sizing + verified-rollout replay buffer (#576)")
+    ap.add_argument("--ar3po-k-min", type=int, default=4, help="AR3PO minimum group size (default: 4)")
+    ap.add_argument("--ar3po-k-max", type=int, default=16, help="AR3PO maximum group size (default: 16)")
+    ap.add_argument("--length-curriculum", type=str, default=None,
+                    help="progressive max_new_tokens schedule (e.g. '2048,4096,8192,16384', #576)")
     ap.add_argument("--async-verifier-queue", action=argparse.BooleanOptionalAction, default=False,
                     help="overlap CPU/IO verifier workers with GPU rollout + policy updates (#533)")
     ap.add_argument("--async-queue-size", type=int, default=8,
@@ -841,13 +859,53 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 grpo_t["router_agreement_per_layer"] = [
                     float(v) for v in latest_metrics["router_agreement_per_layer"]
                 ]
+            if greso_filter is not None:
+                grpo_t.update(greso_filter.telemetry())
+            if ar3po_replay is not None:
+                grpo_t.update(ar3po_replay.telemetry())
             t["grpo"] = grpo_t
             if async_queue is not None:
                 t["async_queue"] = async_queue.telemetry()
             telemetry_path.write_text(json.dumps(t, indent=2), encoding="utf-8")
 
+        from src.train.grpo import (
+            Ar3poController,
+            GresoPromptFilter,
+            ProgressiveLengthCurriculum,
+            VerifiedRolloutReplayBuffer,
+            parse_progressive_length_spec,
+        )
+
+        if args.dr_grpo:
+            args.normalize_std = False
+        len_curriculum = (
+            ProgressiveLengthCurriculum(
+                parse_progressive_length_spec(args.length_curriculum),
+                total_steps=args.steps,
+            )
+            if args.length_curriculum
+            else None
+        )
+        greso_filter = (
+            GresoPromptFilter(probe_rate=args.greso_probe_rate, seed=args.seed)
+            if args.use_greso
+            else None
+        )
+        ar3po_ctrl = (
+            Ar3poController(k_min=args.ar3po_k_min, k_max=args.ar3po_k_max, default_k=args.group_size)
+            if args.use_ar3po
+            else None
+        )
+        ar3po_replay = VerifiedRolloutReplayBuffer() if args.use_ar3po else None
+
         def _generate_rollout(step_idx: int) -> dict:
             prob = problems[step_idx % len(problems)]
+            prompt_id = str(prob.get("id", step_idx % len(problems)))
+            step_group_size = (
+                ar3po_ctrl.group_size_for(prompt_id)
+                if ar3po_ctrl is not None
+                else args.group_size
+            )
             prompt_text = prob.get("prompt") or prob.get("question") or ""
             prompt_ids = list(tok.encode(prompt_text)) or [eos or 0]
             extra_kwargs = {}
@@ -865,7 +923,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             recorded_routing = None
             p_np = np.repeat(
                 np.asarray([int(t) for t in prompt_ids], dtype=np.int64)[None, :],
-                args.group_size,
+                step_group_size,
                 axis=0,
             )
             p_batch = _make_token_batch(backend.name, p_np, model=model)
@@ -879,19 +937,24 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             try:
                 with rollout_ctx:
                     logits, state = model.prefill(p_batch, last_only=True)
-                    batched_gens = [[] for _ in range(args.group_size)]
-                    rollout_logp = np.zeros(args.group_size, dtype=np.float64)
-                    finished = [False] * args.group_size
+                    batched_gens = [[] for _ in range(step_group_size)]
+                    rollout_logp = np.zeros(step_group_size, dtype=np.float64)
+                    finished = [False] * step_group_size
                     rngs = [
                         np.random.default_rng(int(rng.integers(1 << 30)))
-                        for _ in range(args.group_size)
+                        for _ in range(step_group_size)
                     ]
 
                     logits_np = np_to(logits)
-                    for _ in range(args.max_new_tokens):
+                    step_max_new_tokens = (
+                        len_curriculum.max_new_tokens_at(step_idx)
+                        if len_curriculum is not None
+                        else args.max_new_tokens
+                    )
+                    for _ in range(step_max_new_tokens):
                         next_tokens = []
                         all_done = True
-                        for k in range(args.group_size):
+                        for k in range(step_group_size):
                             if finished[k]:
                                 next_tokens.append(eos or 0)
                                 continue
@@ -933,6 +996,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             decoded_completions = [tok.decode(g) for g in batched_gens]
             return {
                 "step_idx": step_idx,
+                "prompt_id": prompt_id,
                 "rollouts": rollouts,
                 "rollout_logp": rollout_logp,
                 "recorded_routing": recorded_routing,
@@ -948,10 +1012,36 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             rewards,
             rollout_logp: np.ndarray,
             recorded_routing,
+            *,
+            prompt_id: Optional[str] = None,
         ) -> None:
             nonlocal latest_step, policy_version, latest_stats, latest_adv_stat
             nonlocal latest_mean_kl, latest_metrics, n_skipped_zero_var
             latest_step = step_idx
+
+            if greso_filter is not None and prompt_id is not None:
+                greso_filter.record(prompt_id, rewards)
+            if ar3po_ctrl is not None and prompt_id is not None:
+                ar3po_ctrl.record(prompt_id, rewards)
+            if ar3po_replay is not None and prompt_id is not None:
+                for idx_r, (ro, rew) in enumerate(zip(rollouts, rewards)):
+                    lp_val = (
+                        float(rollout_logp[idx_r])
+                        if rollout_logp is not None and idx_r < len(rollout_logp)
+                        else None
+                    )
+                    ar3po_replay.add(prompt_id, ro, float(rew), rollout_logp=lp_val)
+                rollouts, rewards, updated_logp, replayed = ar3po_replay.backfill_all_fail_group(
+                    prompt_id,
+                    rollouts,
+                    rewards,
+                    rollout_logp,
+                    rng=rng,
+                )
+                if updated_logp is not None:
+                    rollout_logp = updated_logp
+                if replayed:
+                    recorded_routing = None
 
             if args.dapo_filter and is_zero_variance_group(rewards):
                 n_skipped_zero_var += 1
@@ -1099,6 +1189,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 if verifier is not None or async_queue is not None:
                     write_telemetry()   # a crashed long run still leaves cost evidence
 
+        from src.train.preemption import PreemptionGuard
+
+        rlvr_guard = PreemptionGuard(
+            heartbeat_path=args.heartbeat_file or (args.out / "heartbeat.json"),
+            ckpt_every_minutes=args.ckpt_every_minutes,
+        )
+        stack.enter_context(rlvr_guard)
+        preempted = False
+
+        def _save_rlvr_checkpoint(step_idx: int, *, reason: str = "periodic") -> None:
+            model.save(weights_path)
+            cursor_path = args.out / "rlvr_cursor.json"
+            cursor_payload = {
+                "step": int(step_idx),
+                "policy_version": int(policy_version),
+                "prompt_cursor": int(step_idx) % max(len(problems), 1),
+                "reason": reason,
+            }
+            cursor_path.write_text(json.dumps(cursor_payload, indent=2) + "\n", encoding="utf-8")
+            if verifier is not None or async_queue is not None or greso_filter is not None or ar3po_replay is not None:
+                write_telemetry()
+            if args.r2_ckpt_uri:
+                from src.data.r2_sync import sync_checkpoint_to_r2
+                sync_checkpoint_to_r2(args.out, args.r2_ckpt_uri)
+            if reason != "final" and not reason.startswith("preempt:"):
+                rlvr_guard.heartbeat(step=step_idx, tokens_seen=step_idx, status="running")
+            print(f"  [ckpt:{reason}] step {step_idx} -> {weights_path}")
+
         def _consume_verified_batch(batch) -> None:
             if batch.error is not None:
                 print(f"  [async-verifier] step {batch.step_idx} error: {batch.error}", file=sys.stderr)
@@ -1110,15 +1228,31 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 batch.rewards,
                 payload["rollout_logp"],
                 payload["recorded_routing"],
+                prompt_id=payload.get("prompt_id"),
             )
 
         if async_queue is not None:
             for step in range(args.steps):
+                if rlvr_guard.should_stop():
+                    preempted = True
+                    _save_rlvr_checkpoint(step, reason=f"preempt:{rlvr_guard.stop_reason}")
+                    rlvr_guard.heartbeat(step=step, tokens_seen=step, status="preempted")
+                    break
                 while True:
                     ready_batch = async_queue.get_ready(policy_version, block=False)
                     if ready_batch is None:
                         break
                     _consume_verified_batch(ready_batch)
+                prob = problems[step % len(problems)]
+                step_prompt_id = str(prob.get("id", step % len(problems)))
+                if greso_filter is not None and greso_filter.should_skip(step_prompt_id):
+                    latest_step = step
+                    if step % max(args.log_every, 1) == 0:
+                        rlvr_guard.heartbeat(step=step, tokens_seen=step, status="running")
+                    if rlvr_guard.should_checkpoint_now():
+                        _save_rlvr_checkpoint(step, reason="wall_clock")
+                        rlvr_guard.mark_checkpoint_committed()
+                    continue
                 rollout_data = _generate_rollout(step)
                 task = AsyncRolloutTask(
                     step_idx=step,
@@ -1127,6 +1261,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     reference=rollout_data["ans_str"],
                     reward_fn=rollout_data["step_reward_fn"],
                     payload={
+                        "prompt_id": rollout_data["prompt_id"],
                         "rollouts": rollout_data["rollouts"],
                         "rollout_logp": rollout_data["rollout_logp"],
                         "recorded_routing": rollout_data["recorded_routing"],
@@ -1141,13 +1276,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     ready_batch = async_queue.get_ready(policy_version, block=True, timeout=30.0)
                     if ready_batch is not None:
                         _consume_verified_batch(ready_batch)
+                if step % max(args.log_every, 1) == 0:
+                    rlvr_guard.heartbeat(step=step, tokens_seen=step, status="running")
+                if rlvr_guard.should_checkpoint_now():
+                    _save_rlvr_checkpoint(step, reason="wall_clock")
+                    rlvr_guard.mark_checkpoint_committed()
 
-            while async_queue.in_flight > 0:
-                ready_batch = async_queue.get_ready(policy_version, block=True, timeout=0.5)
-                if ready_batch is not None:
-                    _consume_verified_batch(ready_batch)
+            if not preempted:
+                while async_queue.in_flight > 0:
+                    ready_batch = async_queue.get_ready(policy_version, block=True, timeout=0.5)
+                    if ready_batch is not None:
+                        _consume_verified_batch(ready_batch)
         else:
             for step in range(args.steps):
+                if rlvr_guard.should_stop():
+                    preempted = True
+                    _save_rlvr_checkpoint(step, reason=f"preempt:{rlvr_guard.stop_reason}")
+                    rlvr_guard.heartbeat(step=step, tokens_seen=step, status="preempted")
+                    break
+                prob = problems[step % len(problems)]
+                step_prompt_id = str(prob.get("id", step % len(problems)))
+                if greso_filter is not None and greso_filter.should_skip(step_prompt_id):
+                    latest_step = step
+                    if step % max(args.log_every, 1) == 0:
+                        rlvr_guard.heartbeat(step=step, tokens_seen=step, status="running")
+                    if rlvr_guard.should_checkpoint_now():
+                        _save_rlvr_checkpoint(step, reason="wall_clock")
+                        rlvr_guard.mark_checkpoint_committed()
+                    continue
                 rollout_data = _generate_rollout(step)
                 rewards = score_rollouts(
                     rollout_data["step_reward_fn"],
@@ -1161,15 +1317,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     rewards,
                     rollout_data["rollout_logp"],
                     rollout_data["recorded_routing"],
+                    prompt_id=rollout_data["prompt_id"],
                 )
+                if step % max(args.log_every, 1) == 0:
+                    rlvr_guard.heartbeat(step=step, tokens_seen=step, status="running")
+                if rlvr_guard.should_checkpoint_now():
+                    _save_rlvr_checkpoint(step, reason="wall_clock")
+                    rlvr_guard.mark_checkpoint_committed()
 
-        model.save(weights_path)
+        if not preempted:
+            _save_rlvr_checkpoint(latest_step, reason="final")
+            rlvr_guard.heartbeat(step=latest_step, tokens_seen=latest_step, status="completed")
         if (
             verifier is not None
             or async_queue is not None
             or args.track_router_drift
             or args.use_tis
             or args.measure_r3_kl_delta
+            or greso_filter is not None
+            or ar3po_replay is not None
         ):
             write_telemetry()
         print(f"done — wrote {weights_path}")

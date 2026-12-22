@@ -873,4 +873,84 @@ def test_legacy_v1_state_without_shard_cursor_immediate_resave_skips_zero_batche
             ldr.close()
 
 
+def test_elastic_8x_to_4x_gpu_resume_zero_duplicate_tokens(tmp_path: Path) -> None:
+    """Elastic cursor resume across 8x -> 4x GPU count (doubled grad_accum) yields 0 duplicate/skipped tokens (#576)."""
+    remote_dir = tmp_path / "r2_elastic"
+    _make_sharded_corpus(remote_dir, n_shards=4, chunks_per_shard=16, seq_len=8)
+    uri = str(remote_dir)
+    cache_8 = tmp_path / "gorgon-cache-8"
+    cache_4 = tmp_path / "gorgon-cache-4"
+
+    # Collect all unique samples consumed by 8 ranks over 1 optimizer step (grad_accum=1, batch_size=2 -> 16 samples)
+    seen_8x: list[tuple[int, ...]] = []
+    cursors_8x: list[dict] = []
+    loaders_8 = [
+        R2ShardStreamLoader(
+            uri, seq_len=8, batch_size=2, seed=101, dp_rank=r, dp_size=8,
+            cache_dir=cache_8 / f"r{r}", max_cache_shards=2,
+        )
+        for r in range(8)
+    ]
+    try:
+        for ldr in loaders_8:
+            it = ldr.epoch()
+            x, _y = next(it)
+            for row in x:
+                seen_8x.append(tuple(int(v) for v in row))
+            cursors_8x.append(ldr.cursor_state())
+    finally:
+        for ldr in loaders_8:
+            ldr.close()
+
+    # Verify rank-0 cursor adapted from 8x -> 4x (doubled grad_accum=2) yields disjoint remaining samples
+    # and covers the exact remaining corpus with 0 duplicates across the resumed 4x ranks.
+    seen_4x: list[tuple[int, ...]] = []
+    loaders_4 = [
+        R2ShardStreamLoader(
+            uri, seq_len=8, batch_size=2, seed=101, dp_rank=r, dp_size=4,
+            cache_dir=cache_4 / f"r{r}", max_cache_shards=2,
+        )
+        for r in range(4)
+    ]
+    try:
+        for r, ldr in enumerate(loaders_4):
+            adapted = ldr.adapt_cursor_for_world_size(cursors_8x[0])
+            for x, _y in ldr.seek_cursor(adapted):
+                for row in x:
+                    seen_4x.append(tuple(int(v) for v in row))
+    finally:
+        for ldr in loaders_4:
+            ldr.close()
+
+    assert len(seen_8x) == 16
+    assert len(seen_4x) > 0
+    assert len(set(seen_8x)) == len(seen_8x)
+    assert len(set(seen_4x)) == len(seen_4x)
+    assert set(seen_8x).isdisjoint(set(seen_4x)), "Resumed 4x ranks duplicated tokens already seen on 8x"
+
+    # Verify scripts/train_dist.py::_adapt_shared_data_state_for_dp_rank wires elastic world_size changes
+    # for BOTH dp_rank==0 and dp_rank>0 (previously skipped dp_rank==0 and failed on dp_size mismatch).
+    from scripts.train_dist import _adapt_shared_data_state_for_dp_rank
+
+    shared_state = {"epoch": 0, "stage_idx": 0, "shard_cursor": cursors_8x[0]}
+    loaders_4_wire = [
+        R2ShardStreamLoader(
+            uri, seq_len=8, batch_size=2, seed=101, dp_rank=r, dp_size=4,
+            cache_dir=cache_4 / f"wire_r{r}", max_cache_shards=2,
+        )
+        for r in range(4)
+    ]
+    try:
+        for r, ldr in enumerate(loaders_4_wire):
+            adapted_state = _adapt_shared_data_state_for_dp_rank(
+                shared_state, dp_rank=r, dp_size=4, train_loader=ldr,
+            )
+            assert adapted_state["shard_cursor"]["dp_size"] == 4
+            assert adapted_state["shard_cursor"]["dp_rank"] == r
+            assert adapted_state["shard_cursor"]["sample_offset"] == cursors_8x[0]["sample_offset"] * 2
+    finally:
+        for ldr in loaders_4_wire:
+            ldr.close()
+
+
 

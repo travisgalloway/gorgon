@@ -26,6 +26,10 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRACKER_FILE = REPO_ROOT / "runs" / "cloud_pod_tracker.json"
+PREBAKED_SPOT_IMAGE = os.environ.get(
+    "GORGON_PREBAKED_IMAGE",
+    "ghcr.io/travisgalloway/gorgon-cuda:0.1.0",
+)
 
 POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "rtx4090": {
@@ -570,6 +574,7 @@ class RunPodClient:
         ports: str = "22/tcp",
         env: dict[str, str] | None = None,
         network_volume_id: str | None = None,
+        docker_args: str | None = None,
     ) -> dict[str, Any]:
         if isinstance(gpu_count, bool) or int(gpu_count) < 1:
             raise ValueError(f"gpu_count must be >= 1, got {gpu_count}")
@@ -612,6 +617,8 @@ class RunPodClient:
                     sdk_kwargs["volume_mount_path"] = "/workspace"
                 if clean_network_volume_id:
                     sdk_kwargs["network_volume_id"] = clean_network_volume_id
+                if docker_args:
+                    sdk_kwargs["docker_args"] = docker_args
                 return runpod.create_pod(**sdk_kwargs)
             except ImportError:
                 pass
@@ -632,6 +639,8 @@ class RunPodClient:
                 body["volumeMountPath"] = "/workspace"
             if clean_network_volume_id:
                 body["networkVolumeId"] = clean_network_volume_id
+            if docker_args:
+                body["dockerArgs"] = docker_args
             return self.execute_rest("v1/pods", method="POST", body=body)
 
         env_list: list[dict[str, str]] = [{"key": k, "value": v} for k, v in env_dict.items()]
@@ -662,12 +671,177 @@ class RunPodClient:
             input_vars["volumeMountPath"] = "/workspace"
         if clean_network_volume_id:
             input_vars["networkVolumeId"] = clean_network_volume_id
+        if docker_args:
+            input_vars["dockerArgs"] = docker_args
         variables = {"input": input_vars}
         res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
 
 
 _INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED", "STOPPED"})
+
+
+def verify_pod_terminated(
+    client: RunPodClient,
+    pod_id: str,
+    *,
+    retries: int = 3,
+    delay_seconds: float = 0.0,
+) -> bool:
+    """Confirm that `pod_id` has reached `TERMINATED` (or disappeared) on RunPod (#576)."""
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        try:
+            info = client.get_pod(pod_id)
+        except Exception:
+            info = {"desiredStatus": "ERROR"}
+        else:
+            if not info:
+                return True
+            status = str(info.get("desiredStatus", "")).upper()
+            if status == "TERMINATED":
+                return True
+        if attempt + 1 < attempts and delay_seconds > 0:
+            time.sleep(delay_seconds)
+    return False
+
+
+def build_self_terminating_command(
+    command: str,
+    *,
+    r2_ckpt_uri: str | None = None,
+    local_ckpt_dir: str = "/tmp/gorgon-spot-run",
+    heartbeat_file: str = "/tmp/gorgon-spot-run/heartbeat.json",
+    idle_timeout_seconds: int = 1800,
+    verify_terminated: bool = True,
+) -> str:
+    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle watchdog (#576).
+
+    Ensures the pod flushes pending atomic R2 checkpoint syncs and terminates itself via
+    `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL
+    `podTerminate` fallback even if the initiating workstation sleeps or disconnects.
+    """
+    import shlex
+
+    if not command or not command.strip():
+        raise ValueError("command must be a non-empty shell command")
+    if idle_timeout_seconds < 0:
+        raise ValueError(f"idle_timeout_seconds must be >= 0, got {idle_timeout_seconds}")
+
+    r2_uri = (r2_ckpt_uri or "").strip()
+    verify_flag = "1" if verify_terminated else "0"
+    poll_interval = min(30, max(1, int(idle_timeout_seconds) // 2)) if idle_timeout_seconds > 0 else 30
+    lines = [
+        "set -uo pipefail",
+        f"export GORGON_R2_CKPT_URI={shlex.quote(r2_uri)}",
+        f"export GORGON_LOCAL_CKPT_DIR={shlex.quote(local_ckpt_dir)}",
+        f"export GORGON_HEARTBEAT_FILE={shlex.quote(heartbeat_file)}",
+        f"export GORGON_IDLE_TIMEOUT_SECONDS={int(idle_timeout_seconds)}",
+        f"export GORGON_VERIFY_TERMINATED={verify_flag}",
+        "_GORGON_CLEANED_UP=0",
+        "_GORGON_WATCHDOG_PID=''",
+        "_GORGON_CHILD_PID=''",
+        "",
+        "_gorgon_flush_r2() {",
+        '  if [ -n "${GORGON_R2_CKPT_URI}" ] && [ -d "${GORGON_LOCAL_CKPT_DIR}" ]; then',
+        '    python3 -c "import os; from src.data.r2_sync import sync_checkpoint_to_r2; '
+        'sync_checkpoint_to_r2(os.environ[\'GORGON_LOCAL_CKPT_DIR\'], os.environ[\'GORGON_R2_CKPT_URI\'])" || true',
+        "  fi",
+        "}",
+        "",
+        "_gorgon_terminate_pod() {",
+        '  if [ -z "${RUNPOD_POD_ID:-}" ]; then',
+        "    return 0",
+        "  fi",
+        "  _gorgon_ctl_ok=0",
+        "  if command -v runpodctl >/dev/null 2>&1; then",
+        '    if runpodctl remove pod "$RUNPOD_POD_ID"; then _gorgon_ctl_ok=1; fi',
+        "  fi",
+        '  if [ -n "${RUNPOD_API_KEY:-}" ]; then',
+        '    GORGON_CTL_OK="${_gorgon_ctl_ok}" python3 - <<\'PYEOF\' || true',
+        "import json, os, sys, urllib.error, urllib.request",
+        'pod_id = os.environ.get("RUNPOD_POD_ID", "").strip()',
+        'api_key = os.environ.get("RUNPOD_API_KEY", "").strip()',
+        'verify = os.environ.get("GORGON_VERIFY_TERMINATED", "1") == "1"',
+        'ctl_ok = os.environ.get("GORGON_CTL_OK", "0") == "1"',
+        "if pod_id and api_key:",
+        '    url = "https://api.runpod.io/graphql"',
+        "    def _gql(query, variables):",
+        '        req = urllib.request.Request(url, data=json.dumps({"query": query, "variables": variables}).encode("utf-8"), headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}, method="POST")',
+        "        try:",
+        "            with urllib.request.urlopen(req, timeout=20) as resp:",
+        '                return json.loads(resp.read().decode("utf-8"))',
+        "        except urllib.error.HTTPError as exc:",
+        '            print(f"[gorgon-teardown] GraphQL HTTP error status={exc.code}", file=sys.stderr)',
+        "            raise",
+        "        except urllib.error.URLError as exc:",
+        '            print(f"[gorgon-teardown] GraphQL transport error: {type(exc.reason).__name__}", file=sys.stderr)',
+        "            raise",
+        "    if not ctl_ok:",
+        '        _gql("mutation TerminatePod($input: PodTerminateInput!) { podTerminate(input: $input) }", {"input": {"podId": pod_id}})',
+        "    if verify:",
+        '        res = _gql("query GetPod($input: PodFilter!) { pod(input: $input) { id desiredStatus } }", {"input": {"podId": pod_id}})',
+        '        pod = (res.get("data") or {}).get("pod")',
+        '        status = str((pod or {}).get("desiredStatus", "TERMINATED")).upper()',
+        '        print(f"[gorgon-teardown] pod={pod_id} status={status}")',
+        "PYEOF",
+        "  fi",
+        "}",
+        "",
+        "_gorgon_on_exit() {",
+        '  if [ "${_GORGON_CLEANED_UP}" = "1" ]; then',
+        "    return 0",
+        "  fi",
+        "  _GORGON_CLEANED_UP=1",
+        '  if [ -n "${_GORGON_WATCHDOG_PID}" ]; then',
+        '    kill -TERM "${_GORGON_WATCHDOG_PID}" 2>/dev/null || true',
+        '    wait "${_GORGON_WATCHDOG_PID}" 2>/dev/null || true',
+        "  fi",
+        '  if [ -n "${_GORGON_CHILD_PID}" ] && kill -0 "${_GORGON_CHILD_PID}" 2>/dev/null; then',
+        '    kill -TERM "${_GORGON_CHILD_PID}" 2>/dev/null || true',
+        '    wait "${_GORGON_CHILD_PID}" 2>/dev/null || true',
+        "  fi",
+        "  _gorgon_flush_r2",
+        "  _gorgon_terminate_pod",
+        "}",
+        "",
+        "trap '_gorgon_on_exit' EXIT TERM INT",
+        "",
+        f"({command.strip()}) &",
+        "_GORGON_CHILD_PID=$!",
+        "",
+        'if [ "${GORGON_IDLE_TIMEOUT_SECONDS}" -gt 0 ]; then',
+        "  (",
+        "    _GORGON_SLEEP_PID=''",
+        "    trap 'if [ -n \"${_GORGON_SLEEP_PID}\" ]; then kill \"${_GORGON_SLEEP_PID}\" 2>/dev/null || true; fi; exit 0' TERM INT EXIT",
+        "    _gorgon_wd_start=$(date +%s)",
+        "    while true; do",
+        f"      sleep {poll_interval} &",
+        "      _GORGON_SLEEP_PID=$!",
+        '      wait "${_GORGON_SLEEP_PID}" 2>/dev/null || true',
+        '      now=$(date +%s)',
+        '      if [ -f "${GORGON_HEARTBEAT_FILE}" ]; then',
+        '        mtime=$(python3 -c "import os, sys; print(int(os.path.getmtime(sys.argv[1])))" "${GORGON_HEARTBEAT_FILE}" 2>/dev/null || echo "${now}")',
+        "      else",
+        '        mtime="${_gorgon_wd_start}"',
+        "      fi",
+        '      idle=$((now - mtime))',
+        '      if [ "${idle}" -ge "${GORGON_IDLE_TIMEOUT_SECONDS}" ]; then',
+        '        echo "[gorgon-watchdog] idle=${idle}s >= ${GORGON_IDLE_TIMEOUT_SECONDS}s; triggering self-termination"',
+        '        if [ -n "${_GORGON_CHILD_PID}" ]; then kill -TERM "${_GORGON_CHILD_PID}" 2>/dev/null || true; fi',
+        '        kill -TERM $$ 2>/dev/null || true',
+        "        exit 0",
+        "      fi",
+        "    done",
+        "  ) &",
+        "  _GORGON_WATCHDOG_PID=$!",
+        "fi",
+        "",
+        'wait "${_GORGON_CHILD_PID}"',
+        "_GORGON_RC=$?",
+        'exit "${_GORGON_RC}"',
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] | None:
@@ -843,6 +1017,22 @@ def main() -> None:
     p_launch.add_argument("--gpu-count", type=int, help="Number of GPUs per pod (default from template or 1)")
     p_launch.add_argument("--network-volume-id", help="Optional RunPod network volume ID to attach")
     p_launch.add_argument("--image", help="Docker image (default from RUNPOD_IMAGE_NAME or template)")
+    p_launch.add_argument(
+        "--prebaked-image",
+        action="store_true",
+        default=False,
+        help="Use the pre-baked Gorgon CUDA spot image (< 90s cold start)",
+    )
+    p_launch.add_argument(
+        "--wrap-command",
+        default=None,
+        help="Optional in-pod command wrapped with EXIT trap + internal idle watchdog self-termination",
+    )
+    p_launch.add_argument(
+        "--r2-ckpt-uri",
+        default=None,
+        help="Optional R2 checkpoint URI flushed by the in-pod EXIT trap before self-termination",
+    )
     p_launch.add_argument("--volume-gb", type=int, help="Volume size in GB (0 = standalone, default 0)")
     p_launch.add_argument("--disk-gb", type=int, help="Container disk in GB (default from template or 50)")
     p_launch.add_argument("--cloud-type", choices=("ALL", "COMMUNITY", "SECURE"), help="Cloud type")
@@ -1082,6 +1272,7 @@ def main() -> None:
         )
         image = (
             args.image
+            or (PREBAKED_SPOT_IMAGE if getattr(args, "prebaked_image", False) else None)
             or env.get("RUNPOD_IMAGE_NAME")
             or tmpl.get("image")
             or "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
@@ -1160,23 +1351,36 @@ def main() -> None:
             }
             if gpu_count > 1:
                 pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            docker_args: str | None = None
+            if getattr(args, "wrap_command", None):
+                import shlex
+                pod_env["RUNPOD_API_KEY"] = api_key
+                wrapped = build_self_terminating_command(
+                    args.wrap_command,
+                    r2_ckpt_uri=getattr(args, "r2_ckpt_uri", None),
+                    idle_timeout_seconds=int(idle_timeout_min * 60.0) if idle_timeout_min > 0 else 1800,
+                )
+                docker_args = f"bash -c {shlex.quote(wrapped)}"
 
             print(
                 f"Launching pod '{name}' with {gpu_count}x GPU '{gpu}' "
                 f"(template: {tmpl_key or 'custom'})..."
             )
-            pod = client.create_pod(
-                name=name,
-                image_name=image,
-                gpu_type_id=gpu,
-                gpu_count=gpu_count,
-                cloud_type=cloud_type,
-                volume_in_gb=volume_gb,
-                container_disk_in_gb=disk_gb,
-                ports="22/tcp",
-                env=pod_env,
-                network_volume_id=network_volume_id,
-            )
+            create_kwargs: dict[str, Any] = {
+                "name": name,
+                "image_name": image,
+                "gpu_type_id": gpu,
+                "gpu_count": gpu_count,
+                "cloud_type": cloud_type,
+                "volume_in_gb": volume_gb,
+                "container_disk_in_gb": disk_gb,
+                "ports": "22/tcp",
+                "env": pod_env,
+                "network_volume_id": network_volume_id,
+            }
+            if docker_args is not None:
+                create_kwargs["docker_args"] = docker_args
+            pod = client.create_pod(**create_kwargs)
             pod_id = pod.get("id")
             if not pod_id:
                 sys.exit(f"Failed to create pod: {pod}")

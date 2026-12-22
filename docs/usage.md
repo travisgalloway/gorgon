@@ -166,6 +166,32 @@ For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus
   emits aligned uint8 `.domains` sidecars alongside `.bin`/`.bounds`, records per-shard `sha256`
   and `bytes` in `manifest.json`, and uploads shards to R2 atomically with `manifest.json` written
   strictly last.
+- **Incremental `--only-sources` & atomic R2 delta merges (`#576`):** Append new canonical
+  `corpus_registry` sources into an existing R2 or local stage shard directory without re-packing
+  existing shards:
+
+```bash
+# 1. Validate & pack only a subset of canonical corpus_registry sources:
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage base --only-sources stack-github-issues,finepdfs-edu,official-docs \
+    --official-docs-dir s3://gorgon-training/official-docs-snapshots \
+    --fim-mode ast --ast-node-rate 0.70 --out data/delta-stage1
+
+# 2. Atomically merge packed delta shards into an existing R2 stage manifest
+#    (--delta-stage-name: stage1-8k [default] | stage2-32k | stage3-64k):
+.venv/bin/python scripts/build_corpus.py \
+    --shards-out data/delta-stage1 \
+    --delta-merge-uri s3://gorgon-training/data/shards/stage1-8k \
+    --delta-stage-name stage1-8k \
+    --stage-token-cap 23400000000 \
+    --source-priority '{"stack-edu": 100, "official-docs": 90, "stack-github-issues": 85}'
+```
+
+  `--only-sources` validates every name against `corpus_registry` (and the active `--stage`, when
+  set) before execution. `--delta-merge-uri` preserves all existing shards untouched, checks
+  SHA-256 digests and name collisions, writes `manifest.json` atomically last, and optionally
+  records a priority-ordered `stage_selection` view capped at `--stage-token-cap` using
+  `DEFAULT_010_SOURCE_PRIORITY` (overridden via `--source-priority` JSON).
 
 ---
 
@@ -560,6 +586,41 @@ router-drift / R3 KL-delta telemetry on `scripts/rlvr.py`:
     `router_exact_match_pct`, `router_agreement_per_layer`, `train_rollout_kl_with_r3`,
     `train_rollout_kl_no_r3`, `r3_kl_delta`.
 
+#### RLVR cost-optimization flags & decoupled CPU verifiers (`#576`)
+
+Both `scripts/mvp_rlvr.py plan` and `scripts/rlvr.py` expose Wave 0 RLVR rollout/compute
+optimizations alongside periodic R2 checkpointing:
+
+```bash
+# Plan or launch with GRESO, AR3PO, Dr. GRPO, progressive length curriculum, and 15-min R2 sync:
+.venv/bin/python scripts/mvp_rlvr.py plan \
+    --config config/gorgon-0.1.0.yaml \
+    --use-greso --greso-probe-rate 0.1 \
+    --use-ar3po --ar3po-k-min 4 --ar3po-k-max 16 \
+    --dr-grpo --length-curriculum 2048,4096,8192,16384 \
+    --ckpt-every-minutes 15 --r2-ckpt-uri s3://gorgon-training/ckpt/0.1.0-rlvr/
+```
+
+- **GRPO/rollout efficiency flags (`scripts/mvp_rlvr.py plan` & `scripts/rlvr.py`):**
+  - `--use-greso` / `--no-use-greso` (default off) + `--greso-probe-rate <float>` (default `0.1`):
+    pre-rollout zero-variance prompt filtering with periodic re-probing.
+  - `--use-ar3po` / `--no-use-ar3po` (default off) + `--ar3po-k-min <int>` (default `4`) +
+    `--ar3po-k-max <int>` (default `16`): adaptive group sizing with a verified-rollout replay
+    buffer.
+  - `--dr-grpo` / `--no-dr-grpo` (default off): Dr. GRPO length-unbiased loss defaults (forces
+    `--no-normalize-std`).
+  - `--length-curriculum <csv>` (default `None`, e.g. `2048,4096,8192,16384`): progressive
+    `max_new_tokens` rollout schedule.
+  - `--ckpt-every-minutes <float>` (default `15.0` in `mvp_rlvr.py plan`, `None` in `rlvr.py`) +
+    `--r2-ckpt-uri <uri>`: wall-clock atomic R2 checkpoint sync and `SIGTERM` flush.
+- **Decoupled CPU verifier primitives (`src/runtime/sandbox.py`):**
+  - `fast_syntax_prefilter()` / `FastPrefilterGate`: local Python `ast.parse` and TypeScript
+    `tsc --noEmit` (with balanced-delimiter fallback when `tsc` is absent) to short-circuit
+    syntax-broken rollouts before container dispatch.
+  - `OverlayFSContainerPool`: warm container workspace pool over a read-only `base_workspace`
+    and `:ro` `/tests` mount (`docker_mount_args`), resetting ephemeral upper/work layers in
+    `< 10 ms` per rollout (falling back to ephemeral directory swap on non-Linux hosts).
+
 #### MVP post-train DPO & rejection fine-tuning (#435)
 
 Following Phase 4 MVP composite RLVR (`#434`), align the MVP backbone (`config/code-large-v2.yaml`,
@@ -727,9 +788,41 @@ or on-policy token-level SDPO/GKD self-distillation (`docs/design/27-capacity-an
     inference or the Rust harness); real-backend execution runs in isolated sandboxes
     (`src/runtime/sandbox.py`) with disjoint read-only `/tests:ro` mounts.
 
-### 3d. Multi-GPU MVP pretraining (50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
+### 3d. Multi-GPU pretraining (`0.1.0` 30B WSD & MVP 50B–70B) — `scripts/mvp_pretrain.py` & `scripts/train_dist.py`
 
-For production multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert
+#### Frozen `0.1.0` `30B` WSD pretraining (`config/gorgon-0.1.0.yaml`, `#576`)
+
+`config/gorgon-0.1.0.yaml` freezes the `0.1.0` backbone (`~4.84B` total / `~1.14B` active, `~5.11B`
+with Engram, `use_block_attn_res: true`, `fused_cross_entropy: true`, `torch_compile_regional: true`)
+and its 3-stage `30B`-token WSD curriculum (`23.4B` at `8k` with `2k->4k->8k` warmup + `3.6B` at
+`32k` -> `0.1.0-stable-27B` pre-decay snapshot + `3.0B` at `64k` linear anneal to `0.0`):
+
+```bash
+# 1. Validate the frozen 0.1.0 30B plan and emit cloud_pod.py + torchrun commands
+#    (auto-derives --curriculum from wsd_curriculum, defaults --r2-cache-dir /tmp/gorgon-cache
+#    and --ckpt-every-minutes 15.0):
+.venv/bin/python scripts/mvp_pretrain.py plan \
+    --config config/gorgon-0.1.0.yaml --template 4x-h100-sxm --ep-size 4 \
+    --total-tokens 30000000000 --decay-frac 0.10 --decay-shape linear \
+    --data-uri s3://gorgon-training/data/shards/ \
+    --r2-ckpt-uri s3://gorgon-training/ckpt/0.1.0/
+
+# 2. Generated torchrun command (override --curriculum explicitly if needed):
+torchrun --standalone --nproc_per_node=4 scripts/train_dist.py \
+    --config config/gorgon-0.1.0.yaml \
+    --data-uri s3://gorgon-training/data/shards/ --stream-r2-shards \
+    --r2-cache-dir /tmp/gorgon-cache --r2-cache-max-shards 2 --verify-manifest \
+    --ep-size 4 --out /tmp/gorgon-spot-run \
+    --total-tokens 30000000000 --batch-size 4 --grad-accum 8 --base-lr 3e-4 \
+    --lr-schedule wsd --decay-frac 0.1 --decay-shape linear --freeze-router-bias-at-decay \
+    --curriculum 0.039:2048,0.117:4096,0.78:8192,0.9:32768,1.0:65536 \
+    --ckpt-every 1000 --ckpt-every-minutes 15 --eval-every 0 --log-every 10 --seed 42 \
+    --r2-ckpt-uri s3://gorgon-training/ckpt/0.1.0/
+```
+
+#### Legacy MVP 50B–70B orchestration (`config/code-large-v2.yaml`, `#430`–`#432`)
+
+For 50B–70B multi-GPU CUDA pretraining (`config/code-large-v2.yaml`, FSDP2 + Expert
 Parallelism, hybrid Muon+AdamW, bounded-cache R2 shard streaming), use the #430 orchestration
 CLIs:
 
@@ -1295,6 +1388,12 @@ Cross-language Python → Rust fp32 parity verification (`<= 1e-4` rel across de
 
 # Direct CLI run against an exported fixture directory:
 (cd harness && cargo run -p gorgon-serve -- --parity-fixture /path/to/fixture-dir)
+
+# Zero-cloud-cost synthetic 0.1.0 E2E seam test (#576):
+# Drives mvp_pretrain -> mvp_sft -> mvp_dpo -> mvp_rlvr -> quantize_checkpoint.py (W4A16 + INT8 Engram)
+# -> Rust/Candle gorgon-serve (--parity-fixture + live HTTP) -> native gorgon CLI with 0 missing keys
+# and <= 1e-4 rel fp32 logit parity:
+.venv/bin/python -m pytest tests/test_e2e_synthetic_010_seam.py -q
 ```
 
 ---

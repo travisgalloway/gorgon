@@ -50,7 +50,7 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="cosine")
     ap.add_argument("--decay-frac", type=float, default=0.2,
                     help="WSD: fraction of total_steps spent decaying")
-    ap.add_argument("--decay-shape", choices=("sqrt", "cosine"), default="sqrt",
+    ap.add_argument("--decay-shape", choices=("sqrt", "cosine", "linear"), default="sqrt",
                     help="WSD decay curve shape ('sqrt' default or 'cosine' per #432)")
     ap.add_argument("--decay-replay-ratio", type=float, default=0.0,
                     help="WSD decay-phase general-knowledge replay ratio (0.0 = off)")
@@ -67,6 +67,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--eval-every", type=int, default=0,
                     help="0 disables periodic val eval")
     ap.add_argument("--ckpt-every", type=int, default=10)
+    ap.add_argument("--ckpt-every-minutes", type=float, default=None,
+                    help="optional wall-clock atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
     ap.add_argument("--reshard-after-forward", action="store_true",
                     help="ZeRO-3-equivalent (default: ZeRO-2, keep params materialized "
                          "after forward — see cuda_distributed.wrap_backbone)")
@@ -195,7 +197,7 @@ def _build_train_loader_factory(
     if args.stream_r2_shards:
         from src.data.r2_shard_stream import R2ShardStreamLoader
 
-        cache_base = args.r2_cache_dir if args.r2_cache_dir is not None else (out / "shard_cache")
+        cache_base = args.r2_cache_dir if args.r2_cache_dir is not None else Path("/tmp/gorgon-cache")
         rank_cache = cache_base / f"rank_{rank}"
 
         def _stream_factory(seq_len: int, batch_size: int) -> R2ShardStreamLoader:
@@ -251,14 +253,24 @@ def _adapt_shared_data_state_for_dp_rank(
     all other cursor fields (`sample_offset`, `rng_state`, `dp_size`, `n_shards`,
     `n_chunks`, `seq_len`, `corpus_fingerprint`).
     """
-    if not isinstance(data_state, dict) or dp_size <= 1 or dp_rank <= 0:
+    if not isinstance(data_state, dict):
         return data_state
 
     cursor = data_state.get("shard_cursor")
     if not isinstance(cursor, dict):
         return data_state
 
+    saved_dp_size = cursor.get("dp_size")
+    world_size_changed = (
+        isinstance(saved_dp_size, int)
+        and not isinstance(saved_dp_size, bool)
+        and saved_dp_size != dp_size
+    )
+    if not world_size_changed and (dp_size <= 1 or dp_rank <= 0):
+        return data_state
+
     target_loader = train_loader
+    created_temp_loader = False
     if curriculum is not None and loader_factory is not None:
         raw_stage = data_state.get("stage_idx")
         if isinstance(raw_stage, int) and not isinstance(raw_stage, bool):
@@ -269,14 +281,22 @@ def _adapt_shared_data_state_for_dp_rank(
                     or getattr(train_loader, "batch_size", None) != st.batch_size
                 ):
                     target_loader = loader_factory(st.seq_len, st.batch_size)
+                    created_temp_loader = True
 
-    adapt_fn = getattr(target_loader, "adapt_cursor_for_rank", None)
-    if not callable(adapt_fn):
-        return data_state
+    try:
+        if world_size_changed:
+            adapt_fn = getattr(target_loader, "adapt_cursor_for_world_size", None)
+        else:
+            adapt_fn = getattr(target_loader, "adapt_cursor_for_rank", None)
+        if not callable(adapt_fn):
+            return data_state
 
-    adapted_state = dict(data_state)
-    adapted_state["shard_cursor"] = adapt_fn(cursor)
-    return adapted_state
+        adapted_state = dict(data_state)
+        adapted_state["shard_cursor"] = adapt_fn(cursor)
+        return adapted_state
+    finally:
+        if created_temp_loader and hasattr(target_loader, "close"):
+            target_loader.close()
 
 
 def main() -> None:
@@ -584,7 +604,8 @@ def main() -> None:
             total_steps=total_steps, base_lr=base_lr, warmup_steps=warmup,
             grad_accum=args.grad_accum, grad_clip=args.grad_clip,
             log_every=args.log_every, eval_every=(args.eval_every or total_steps + 1),
-            ckpt_every=args.ckpt_every, out_dir=str(out), seed=args.seed,
+            ckpt_every=args.ckpt_every, ckpt_every_minutes=args.ckpt_every_minutes,
+            out_dir=str(out), seed=args.seed,
             dp_size=pcfg.dp_size,
             lr_schedule=args.lr_schedule, decay_frac=args.decay_frac,
             decay_shape=args.decay_shape,
@@ -605,6 +626,7 @@ def main() -> None:
             max_budget_usd=args.max_budget_usd,
             hourly_rate_usd=args.hourly_rate_usd,
             max_runtime_seconds=args.max_runtime_seconds,
+            ckpt_every_minutes=args.ckpt_every_minutes,
             distributed_reduce=_dist_flag_any,
         ) as guard:
             stop_guard = guard

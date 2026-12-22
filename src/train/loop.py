@@ -40,6 +40,7 @@ class TrainConfig:
     log_every: int = 1
     eval_every: int = 50
     ckpt_every: int = 100
+    ckpt_every_minutes: Optional[float] = None
     out_dir: str = "runs/toy"
     seed: int = 0
     dp_size: int = 1  # #430: data-parallel replica count for global cluster token/sec accounting
@@ -334,17 +335,26 @@ def train(
 
         step += 1
         saved_this_step = False
-        if on_checkpoint and step % cfg.ckpt_every == 0:
+        time_ckpt_due = (
+            stop_guard is not None
+            and hasattr(stop_guard, "should_checkpoint_now")
+            and stop_guard.should_checkpoint_now()
+        )
+        if on_checkpoint and (step % cfg.ckpt_every == 0 or time_ckpt_due):
             # Fired after the increment, when the stream has consumed exactly
             # step*grad_accum micro-batches — i.e. it is positioned at the START of
             # step `step`, matching the `step` written into the same bundle.
             on_checkpoint(step, _current_data_state())
             saved_this_step = True
+            if stop_guard is not None and hasattr(stop_guard, "mark_checkpoint_committed"):
+                stop_guard.mark_checkpoint_committed()
         if stop_guard is not None and stop_guard.should_stop():
             stopped_early = True
             stop_reason = stop_guard.stop_reason
             if on_checkpoint and not saved_this_step:
                 on_checkpoint(step, _current_data_state())
+                if hasattr(stop_guard, "mark_checkpoint_committed"):
+                    stop_guard.mark_checkpoint_committed()
             stop_guard.heartbeat(step=step, tokens_seen=tokens_seen, status="preempted")
             break
         if step >= cfg.total_steps:

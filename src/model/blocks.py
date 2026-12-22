@@ -121,6 +121,14 @@ class MambaConfig:
     # A no-op on MLX (the MLX backend never reads it). The optional mamba-ssm/causal-conv1d
     # kernels (#40) graph-break inductor around them (safe).
     torch_compile: Optional[bool] = None
+    # CUDA-only (#576): compile repeated layer blocks individually instead of the full
+    # unrolled forward graph so spot-instance JIT restarts reuse compiled layer kernels
+    # (~10x faster cold start). Default False preserves existing configs byte-identically.
+    torch_compile_regional: bool = False
+    # CUDA-only (#576): optional Fused Linear Cross-Entropy (Liger-Kernel or Cut Cross-Entropy)
+    # computing loss/gradients directly from post-norm hidden states without materializing full
+    # (B, L, V) logits; falls back gracefully to PyTorch reference CE when absent.
+    fused_cross_entropy: bool = False
 
     # --- hybrid attention (#67, #489) ---
     # Make the model a Mamba-2 HYBRID: every Nth block is a causal multi-head
@@ -982,6 +990,14 @@ class MambaConfig:
                     raise ValueError(
                         f"critic head {name!r} hidden_dim={head.hidden_dim} must divide d_model={self.d_model} cleanly"
                     )
+        if not isinstance(self.torch_compile_regional, bool):
+            raise ValueError(
+                f"torch_compile_regional must be a bool, got {type(self.torch_compile_regional).__name__}"
+            )
+        if not isinstance(self.fused_cross_entropy, bool):
+            raise ValueError(
+                f"fused_cross_entropy must be a bool, got {type(self.fused_cross_entropy).__name__}"
+            )
         if not isinstance(self.use_engram, bool):
             raise ValueError(f"use_engram must be a bool, got {type(self.use_engram).__name__}")
         if self.use_engram:

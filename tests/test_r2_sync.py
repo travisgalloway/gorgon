@@ -783,6 +783,60 @@ def test_remote_checkpoint_adversarial_traversal_corruption_and_cli_exits(tmp_pa
     assert bad_fetch.returncode != 0
 
 
+def test_sync_checkpoint_to_r2_atomic_order_and_retries(tmp_path, monkeypatch):
+    """sync_checkpoint_to_r2 uploads payload before LATEST, retries transient errors, and validates args."""
+    import src.data.r2_sync as r2_sync
+
+    ckpt_dir = tmp_path / "ckpt"
+    (ckpt_dir / "slot-a").mkdir(parents=True)
+    (ckpt_dir / "slot-a" / "weights.safetensors").write_bytes(b"weights")
+    (ckpt_dir / "LATEST").write_text("slot-a\n")
+
+    dst_uri = f"file://{tmp_path / 'remote_ckpt'}"
+    written = r2_sync.sync_checkpoint_to_r2(ckpt_dir, dst_uri, max_retries=1, retry_backoff_seconds=0.0)
+    assert written[-1].endswith("/LATEST")
+    assert (tmp_path / "remote_ckpt" / "LATEST").read_text() == "slot-a\n"
+    assert (tmp_path / "remote_ckpt" / "slot-a" / "weights.safetensors").read_bytes() == b"weights"
+
+    # Retry transient failure then succeed
+    real_upload = r2_sync.upload_dir
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _flaky_upload(local, dst):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("transient R2 503")
+        return real_upload(local, dst)
+
+    monkeypatch.setattr(r2_sync, "upload_dir", _flaky_upload)
+    written_retry = r2_sync.sync_checkpoint_to_r2(
+        ckpt_dir,
+        f"file://{tmp_path / 'remote_ckpt_retry'}",
+        max_retries=2,
+        retry_backoff_seconds=0.25,
+        sleep_fn=sleeps.append,
+    )
+    assert calls["n"] == 2
+    assert sleeps == [0.25]
+    assert written_retry[-1].endswith("/LATEST")
+
+    # Exhausted retries propagate the error
+    def _always_fail(local, dst):
+        raise RuntimeError("persistent R2 outage")
+
+    monkeypatch.setattr(r2_sync, "upload_dir", _always_fail)
+    with pytest.raises(RuntimeError, match="persistent R2 outage"):
+        r2_sync.sync_checkpoint_to_r2(ckpt_dir, dst_uri, max_retries=1, retry_backoff_seconds=0.0)
+
+    # Input validation
+    with pytest.raises(ValueError, match="dst_uri"):
+        r2_sync.sync_checkpoint_to_r2(ckpt_dir, "   ")
+    with pytest.raises(NotADirectoryError):
+        r2_sync.sync_checkpoint_to_r2(tmp_path / "missing_dir", dst_uri)
+
+
+
 
 
 

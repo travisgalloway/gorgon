@@ -113,10 +113,12 @@ class ModelInterface(ABC):
         )
 
     def forward_hidden(self, token_batch: Array, seg_ids: Array = None) -> Array:
-        """Full-sequence forward pass returning post-norm hidden states (batch, seq_len, d_model) (#387).
+        """Full-sequence forward pass returning post-norm hidden states (batch, seq_len, d_model) (#387, #576).
 
         Computes the representation stream h through all layers, applied with final RMSNorm,
-        before the vocabulary LM head or auxiliary critic heads.
+        before the vocabulary LM head or auxiliary critic heads. Also serves as the seam hook
+        for backend-local Fused Linear Cross-Entropy (`fused_cross_entropy: true`), avoiding
+        full `(B, L, V)` logit materialization during pretraining.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not implement forward_hidden"

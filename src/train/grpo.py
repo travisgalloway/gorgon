@@ -658,3 +658,306 @@ def reward_stats(rewards: np.ndarray) -> dict:
     if r.size == 0:
         return {"mean_reward": 0.0, "frac_solved": 0.0}
     return {"mean_reward": float(r.mean()), "frac_solved": float(np.mean(r >= 1.0))}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Wave 0 RLVR Compute-Cost Optimizations (#576):
+#   - GRESO pre-rollout zero-variance prompt filtering
+#   - AR3PO adaptive group sizing + bounded verified-rollout replay buffer
+#   - Dr. GRPO length-unbiased loss (fixed max_new_tokens denominator, no std div)
+#   - Progressive max-length curriculum (2k -> 4k -> 8k -> 16k)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class GresoPromptFilter:
+    """GRESO pre-rollout zero-variance prompt filter (#576).
+
+    Tracks per-prompt consecutive zero-variance (all-pass or all-fail) outcomes and skips
+    rollout generation with probability `1 - probe_rate` once the streak reaches
+    `zero_var_streak_threshold`, while retaining periodic exploration probes.
+    """
+
+    def __init__(
+        self,
+        *,
+        zero_var_streak_threshold: int = 2,
+        probe_rate: float = 0.1,
+        seed: int = 0,
+    ) -> None:
+        if zero_var_streak_threshold < 1:
+            raise ValueError(f"zero_var_streak_threshold must be >= 1, got {zero_var_streak_threshold}")
+        if not (0.0 <= probe_rate <= 1.0):
+            raise ValueError(f"probe_rate must be in [0, 1], got {probe_rate}")
+        self.zero_var_streak_threshold = int(zero_var_streak_threshold)
+        self.probe_rate = float(probe_rate)
+        self._rng = np.random.default_rng(seed)
+        self._stats: dict[str, dict[str, int]] = {}
+        self.n_skipped: int = 0
+        self.n_probed: int = 0
+
+    def record(self, prompt_id: str, rewards: Sequence[float]) -> None:
+        key = str(prompt_id)
+        entry = self._stats.setdefault(key, {"epochs": 0, "zero_var_streak": 0})
+        entry["epochs"] += 1
+        if is_zero_variance_group(rewards):
+            entry["zero_var_streak"] += 1
+        else:
+            entry["zero_var_streak"] = 0
+
+    def should_skip(self, prompt_id: str) -> bool:
+        entry = self._stats.get(str(prompt_id))
+        if entry is None or entry["zero_var_streak"] < self.zero_var_streak_threshold:
+            return False
+        if self.probe_rate > 0.0 and float(self._rng.random()) < self.probe_rate:
+            self.n_probed += 1
+            return False
+        self.n_skipped += 1
+        return True
+
+    def telemetry(self) -> dict[str, int]:
+        return {
+            "greso_skipped": int(self.n_skipped),
+            "greso_probed": int(self.n_probed),
+            "greso_tracked_prompts": len(self._stats),
+        }
+
+
+class VerifiedRolloutReplayBuffer:
+    """Bounded per-prompt verified-rollout replay buffer for AR3PO (#576)."""
+
+    def __init__(
+        self,
+        *,
+        max_per_prompt: int = 4,
+        max_total_prompts: int = 10_000,
+        pass_threshold: float = 1.0,
+    ) -> None:
+        if max_per_prompt < 1:
+            raise ValueError(f"max_per_prompt must be >= 1, got {max_per_prompt}")
+        if max_total_prompts < 1:
+            raise ValueError(f"max_total_prompts must be >= 1, got {max_total_prompts}")
+        self.max_per_prompt = int(max_per_prompt)
+        self.max_total_prompts = int(max_total_prompts)
+        self.pass_threshold = float(pass_threshold)
+        self._buf: dict[str, list[dict]] = {}
+        self.n_replay_hits: int = 0
+
+    def add(
+        self,
+        prompt_id: str,
+        rollout: object,
+        reward: float,
+        *,
+        rollout_logp: Optional[float] = None,
+    ) -> bool:
+        if float(reward) < self.pass_threshold:
+            return False
+        key = str(prompt_id)
+        if key not in self._buf and len(self._buf) >= self.max_total_prompts:
+            oldest_key = next(iter(self._buf))
+            self._buf.pop(oldest_key, None)
+        entries = self._buf.setdefault(key, [])
+        entries.append(
+            {
+                "rollout": rollout,
+                "reward": float(reward),
+                "rollout_logp": None if rollout_logp is None else float(rollout_logp),
+            }
+        )
+        if len(entries) > self.max_per_prompt:
+            del entries[0]
+        return True
+
+    def sample(
+        self,
+        prompt_id: str,
+        rng: Optional[np.random.Generator] = None,
+    ) -> Optional[dict]:
+        entries = self._buf.get(str(prompt_id))
+        if not entries:
+            return None
+        idx = int(rng.integers(0, len(entries))) if rng is not None else (len(entries) - 1)
+        return dict(entries[idx])
+
+    def backfill_all_fail_group(
+        self,
+        prompt_id: str,
+        rollouts: list,
+        rewards: np.ndarray,
+        rollout_logp: Optional[np.ndarray] = None,
+        *,
+        rng: Optional[np.random.Generator] = None,
+    ) -> Tuple[list, np.ndarray, Optional[np.ndarray], bool]:
+        """Inject a buffered verified rollout when all fresh rollouts failed."""
+        r_arr = np.asarray(rewards, dtype=np.float64).copy()
+        if r_arr.size == 0 or np.any(r_arr >= self.pass_threshold):
+            return list(rollouts), r_arr, rollout_logp, False
+        cached = self.sample(prompt_id, rng=rng)
+        if cached is None:
+            return list(rollouts), r_arr, rollout_logp, False
+        out_rollouts = list(rollouts)
+        out_rollouts[-1] = cached["rollout"]
+        r_arr[-1] = float(cached["reward"])
+        out_logp = None
+        if rollout_logp is not None:
+            out_logp = np.asarray(rollout_logp, dtype=np.float32).copy()
+            if cached["rollout_logp"] is not None:
+                out_logp[-1] = float(cached["rollout_logp"])
+        self.n_replay_hits += 1
+        return out_rollouts, r_arr, out_logp, True
+
+    def telemetry(self) -> dict[str, int]:
+        return {
+            "ar3po_replay_hits": int(self.n_replay_hits),
+            "ar3po_buffered_prompts": len(self._buf),
+            "ar3po_buffered_rollouts": sum(len(v) for v in self._buf.values()),
+        }
+
+
+class Ar3poController:
+    """AR3PO adaptive rollout group sizing controller (#576).
+
+    Allocates smaller groups (`k_min`) to high-confidence prompts (`p ~ 0` or `p ~ 1`)
+    and larger groups (up to `k_max`) to uncertain prompts (`p ~ 0.5`) via Bernoulli
+    variance `4 * p * (1 - p)`.
+    """
+
+    def __init__(
+        self,
+        *,
+        k_min: int = 4,
+        k_max: int = 16,
+        default_k: int = 8,
+        pass_threshold: float = 1.0,
+    ) -> None:
+        if k_min < 2:
+            raise ValueError(f"k_min must be >= 2, got {k_min}")
+        if k_max < k_min:
+            raise ValueError(f"k_max ({k_max}) must be >= k_min ({k_min})")
+        if not (k_min <= default_k <= k_max):
+            raise ValueError(f"default_k ({default_k}) must lie in [{k_min}, {k_max}]")
+        self.k_min = int(k_min)
+        self.k_max = int(k_max)
+        self.default_k = int(default_k)
+        self.pass_threshold = float(pass_threshold)
+        self._counts: dict[str, list[int]] = {}
+
+    def record(self, prompt_id: str, rewards: Sequence[float]) -> None:
+        arr = np.asarray(rewards, dtype=np.float64)
+        if arr.size == 0:
+            return
+        n_pass = int(np.sum(arr >= self.pass_threshold))
+        n_total = int(arr.size)
+        rec = self._counts.setdefault(str(prompt_id), [0, 0])
+        rec[0] += n_pass
+        rec[1] += n_total
+
+    def group_size_for(self, prompt_id: str) -> int:
+        rec = self._counts.get(str(prompt_id))
+        if rec is None or rec[1] == 0:
+            return self.default_k
+        p = rec[0] / rec[1]
+        uncertainty = 4.0 * p * (1.0 - p)  # in [0, 1], peaks at p=0.5
+        k = int(round(self.k_min + uncertainty * (self.k_max - self.k_min)))
+        return max(self.k_min, min(self.k_max, k))
+
+    select_group_size = group_size_for
+
+
+def dr_grpo_length_unbiased_loss(
+    token_logp: np.ndarray,
+    mask: np.ndarray,
+    rewards: np.ndarray,
+    *,
+    max_new_tokens: int,
+    ref_token_logp: Optional[np.ndarray] = None,
+    beta: float = 0.0,
+    kl_estimator: str = "schulman",
+) -> Tuple[float, float]:
+    """Dr. GRPO length-unbiased policy loss (#576).
+
+    Uses mean-centered advantages WITHOUT std division (`normalize_std=False`) and
+    normalizes summed completion token log-probs by the fixed stage constant
+    `max_new_tokens` instead of per-sequence length `|y_i|`, eliminating length bias.
+    """
+    if max_new_tokens < 1:
+        raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
+    tlp = np.asarray(token_logp, dtype=np.float64)
+    m = np.asarray(mask, dtype=np.float64)
+    if tlp.shape != m.shape or tlp.ndim != 2:
+        raise ValueError(f"token_logp and mask must be 2D with matching shapes, got {tlp.shape} vs {m.shape}")
+    adv = group_advantages([rewards], normalize_std=False)[0].astype(np.float64)
+    if adv.shape[0] != tlp.shape[0]:
+        raise ValueError(f"rewards length {adv.shape[0]} != batch size {tlp.shape[0]}")
+
+    seq_logp_norm = np.sum(tlp * m, axis=-1) / float(max_new_tokens)
+    pg_loss = float(-np.mean(adv * seq_logp_norm))
+    if ref_token_logp is not None and beta > 0.0:
+        ref_arr = np.asarray(ref_token_logp, dtype=np.float64)
+        ref_seq_norm = np.sum(ref_arr * m, axis=-1) / float(max_new_tokens)
+        kl = compute_kl_penalty(seq_logp_norm, ref_seq_norm, estimator=kl_estimator)
+        loss = pg_loss + float(beta * np.mean(kl))
+    else:
+        loss = pg_loss
+    return loss, float(np.mean(np.abs(adv)))
+
+
+def parse_progressive_length_spec(spec: str) -> Tuple[int, ...]:
+    """Parse a comma-separated progressive max-length schedule (e.g. '2048,4096,8192,16384')."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"progressive length spec must be non-empty, got {spec!r}")
+    values = tuple(int(p.strip()) for p in spec.split(",") if p.strip())
+    if not values or any(v < 1 for v in values):
+        raise ValueError(f"progressive length spec must contain positive ints, got {spec!r}")
+    for i in range(1, len(values)):
+        if values[i] <= values[i - 1]:
+            raise ValueError(f"progressive length stages must strictly increase, got {values!r}")
+    return values
+
+
+class ProgressiveLengthCurriculum:
+    """Progressive RLVR max-length generation curriculum (`2k -> 4k -> 8k -> 16k`) (#576)."""
+
+    def __init__(
+        self,
+        stages: Sequence[int] = (2048, 4096, 8192, 16384),
+        *,
+        step_boundaries: Optional[Sequence[int]] = None,
+        total_steps: Optional[int] = None,
+    ) -> None:
+        stage_tuple = tuple(int(s) for s in stages)
+        if not stage_tuple or any(s < 1 for s in stage_tuple):
+            raise ValueError(f"stages must be non-empty positive ints, got {stages!r}")
+        for i in range(1, len(stage_tuple)):
+            if stage_tuple[i] <= stage_tuple[i - 1]:
+                raise ValueError(f"stages must be strictly increasing, got {stage_tuple!r}")
+        self.stages = stage_tuple
+
+        if step_boundaries is not None:
+            bounds = tuple(int(b) for b in step_boundaries)
+            if len(bounds) != len(stage_tuple) - 1:
+                raise ValueError(
+                    f"step_boundaries length ({len(bounds)}) must equal len(stages)-1 ({len(stage_tuple) - 1})"
+                )
+            for i in range(1, len(bounds)):
+                if bounds[i] <= bounds[i - 1]:
+                    raise ValueError(f"step_boundaries must strictly increase, got {bounds!r}")
+            self.step_boundaries = bounds
+        elif total_steps is not None and total_steps > 0:
+            n = len(stage_tuple)
+            self.step_boundaries = tuple(
+                max(1, int(round((i * total_steps) / n))) for i in range(1, n)
+            )
+        else:
+            self.step_boundaries = tuple(i * 100 for i in range(1, len(stage_tuple)))
+
+    def max_new_tokens_at(self, step: int) -> int:
+        if step < 0:
+            raise ValueError(f"step must be >= 0, got {step}")
+        idx = 0
+        for b in self.step_boundaries:
+            if step >= b:
+                idx += 1
+            else:
+                break
+        return self.stages[min(idx, len(self.stages) - 1)]
