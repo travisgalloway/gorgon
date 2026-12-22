@@ -5,7 +5,7 @@ This roadmap tracks the full lifecycle from **local development** through **loca
 ```mermaid
 flowchart LR
     S1["Stage 1: Local Dev<br/>P0/P1 (Shipped) + 0.1.0+ Flags"] --> S2["Stage 2: Local Testing<br/>Parity + Small-Rung Gates"]
-    S2 --> S3["Stage 3: Cloud Corpus & Train<br/>50B-70B R2 + Multi-GPU FSDP2"]
+    S2 --> S3["Stage 3: Cloud Corpus & Train<br/>30B 0.1.0 (65B+ 0.2.0) Spot FSDP2"]
     S3 --> S4["Stage 4: Post-Training<br/>SFT + GSPO/AZR RLVR + DPO"]
     S4 --> S6["Stage 6: Full Model Test<br/>Quant + Benchmarks + gorgon-serve"]
     S1 --> S5["Stage 5 (Parallel, Shipped):<br/>Rust Harness + Stateful Server"]
@@ -67,14 +67,14 @@ flowchart LR
    - Spot-training resilience: in-pod `EXIT`/idle self-termination (`scripts/cloud_pod.py`), `SIGTERM` emergency R2 checkpoint flush + 15–20 min atomic cadence (`mvp_pretrain.py`, `mvp_rlvr.py`), ephemeral local NVMe R2 streaming (`/tmp/gorgon-cache`, no region-locked volumes), elastic shard cursor across GPU counts (`8×` ↔ `4×`), and a pre-baked `< 90s` spot Docker image.
    - Pretraining & RLVR compute optimizations: Fused Linear Cross-Entropy (`Liger-Kernel` / `Cut Cross-Entropy`, 40–60% VRAM drop + 15–22% MFU boost) behind `src/model/cuda_backend.py`, regional `torch.compile` per layer block (~10× faster spot JIT restarts), `2k → 4k → 8k` sequence-length warmup, `GRESO`/`AR3PO` adaptive RLVR rollouts + replay, `Dr. GRPO` length-unbiased loss + `2k → 4k → 8k → 16k` max-length cap, and local AST/`tsc` pre-filter + `OverlayFS` warm container pools (`< 10 ms` reset).
    - Add `--only-sources` + atomic R2 delta manifest merge + `30B` WSD stage capping/priority sampling (`src/data/datatrove_pipeline.py`, `scripts/build_corpus.py`).
-   - Freeze the exact `0.1.0` lean `30B` training config flags (proven baseline + at most 1–2 empirically verified low-risk flags such as `Block AttnRes` + baseline `Engram`; defer remaining flags + `65B+` continuation + `8-bit Muon`/`AReaL`/`FP8` rollouts to `0.2.0` `#577`).
+   - Freeze the exact `0.1.0` lean `30B` training config flags (proven baseline + at most 1–2 empirically verified low-risk flags such as `Block AttnRes` + baseline `Engram`; defer remaining flags + `65B+` continuation + `8-bit Muon`/`AReaL`/`FP8` rollouts to `0.2.0` `#577`), wire YAML `wsd_curriculum` (`--curriculum`) into `scripts/mvp_pretrain.py`, and allow the `30B` `0.1.0` budget in `src/train/mvp_pretrain.py::validate_plan` (or pass `--allow-non-mvp-budget`).
    - Pass a local synthetic `train → quantize → gorgon-serve → gorgon` E2E checkpoint seam smoke test before launching cloud GPUs.
 1. **Full Corpus Packing & Incremental Delta to R2 (`DATA-7`, `#543`–`#546`, `#569`, `#570`):**
    - `#545`/`#546` *(shipped)*: Frozen `49,152`-vocab HF tokenizer (`s3://gorgon-training/tokenizer/`) and `62.93B` packed AST-FIM `uint16` WSD tokens (`54.56B` Stage A + `8.37B` Stage B across `stage1-8k`/`stage2-32k`/`stage3-64k` + `data/val/`).
    - `#570`: Incremental `--only-sources` delta extraction, hygiene filtering (`is_permissive_spdx()`), and AST-FIM packing for `#569` additions using the existing frozen tokenizer, mixing `stack-github-issues` + `finepdfs-edu` into Stage 1 (`8k`) and `commitpackft` into both Stage 2 (`32k` mid-train) and Stage 3 (`64k` anneal) to avoid late-decay forgetting.
 2. **POC Sanity & Lean `30B` `0.1.0` Spot Pretraining (`#532`, `#573`):**
    - Benchmark `SonicMoE` vs. `torch._grouped_mm` + `torchao` Hopper FP8 (`#532`).
-   - Run POC dense → small MoE sanity check locally on MLX (`$0`) or `1× RTX 4090`, then execute **lean `30B` WSD** (`22.5B` `8k` stable + `3.5B` `32k` mid-train → snapshot `0.1.0-stable-26B` for zero-waste `0.2.0` continuation to `65B+` in `#577` → `4.0B` `64k` anneal) on **Spot `8× H100` (SM90 FP8 + SkyPilot)**, publishing consolidated `0.1.0-base` `safetensors` to R2 (`#573`) followed by intermediate `#426`/`#446` checks before Stage 4.
+   - Run POC dense → small MoE sanity check locally on MLX (`$0`) or `1× RTX 4090`, then execute **lean `30B` WSD** matching the canonical `0.78 / 0.12 / 0.10` fractions (`23.4B` `8k` stable + `3.6B` `32k` mid-train → snapshot `0.1.0-stable-27B` for zero-waste `0.2.0` continuation to `65B+` in `#577` → `3.0B` `64k` anneal; via `mvp_pretrain.py` with `--curriculum` and `30B` budget support from `#576`) on **Spot `8× H100` (SM90 FP8 + SkyPilot)**, publishing consolidated `0.1.0-base` `safetensors` to R2 (`#573`) followed by intermediate `#426`/`#446` checks before Stage 4.
 
 ---
 
@@ -132,7 +132,7 @@ Every wave must pass its numeric validation gate before advancing to the next sp
 |---|---|---|
 | **Wave 0 (`#576`)** | Fused CE (`Liger`/`CCE`) fp32 parity; elastic `8× ↔ 4×` resume cursor; synthetic `train → quantize → gorgon-serve → gorgon` logits; `SIGTERM` + `EXIT` pod teardown | `<= 1e-4` rel fp32; `0` dup tokens; `0` missing keys; pod state `TERMINATED` |
 | **Wave 1 (`#570–#572`)** | `.bin`/`.bounds`/`.domains` alignment + SHA-256 + `zero_overlap_verified`; `30B` domain mix balance; `OverlayFS` sandbox reset latency | `100%` aligned & `0` canary hits; `±2%` mix; `< 50 ms` reset, flaky tasks quarantined |
-| **Wave 2 (`#532`)** | BF16/FP8 MFU & tok/s/GPU; peak HBM at `8k`/`64k`; 50-step stability; regional `torch.compile` cold start | `>= 38–45%` BF16 MFU (`>= 1.35×` FP8); `< 72 GB` / 80GB H100; `0` NaNs; `< 90s` to step 1 |
+| **Wave 2 (`#532`)** | BF16/FP8 MFU & tok/s/GPU; peak HBM at `8k`/`64k`; 50-step stability; regional `torch.compile` cold start | `>= 38–45%` BF16 MFU; FP8 tok/s `>= 1.35×` BF16; `< 72 GB` / 80GB H100; `0` NaNs; `< 90s` to step 1 |
 | **Wave 3a (`#573`)** | First-500-step BPB slope & grad norm; MoE load `max/mean` & dead experts; Mamba-2 state norm across `8k → 32k → 64k`; base `#426`/`#446` gate | Monotonic BPB drop; `max/mean <= 1.25` & `0` dead experts; bounded state norm; `>= 40%` MTP accept |
 | **Wave 3b (`#574`)** | Post-SFT/pre-RLVR DPO tool JSON validity & `pass@1`; `GRESO`/`AR3PO` informative-group `%`, `Dr. GRPO` CoT length, `R3` KL; GPU verifier wait `%`; per-tier `pass@1` delta | `>= 98%` valid tool JSON & `0` DPO `pass@1` drop; `> 80%` informative groups, bounded CoT, KL `< 0.05`; `< 10%` GPU wait; positive `pass@1` per tier |
 | **Wave 5 (`#438`, `#437`, `#575`)** | W4A16 vs FP16 BPB & `32k–128k` `code_needle.py` (fallback to `W8A16` trunk / `W4A16` experts if `> 2%`); Candle `gorgon-serve` fp32 parity, M1 Pro `tok/s`, peak RAM; live `gorgon` E2E | `<= 2%` BPB loss; `<= 1e-4` fp32 rel, `>= 80–120 tok/s`, `<= 4.5 GB` RAM; `100%` E2E smoke pass across GenAI/Anthropic/OpenAI |
