@@ -860,6 +860,7 @@ def test_rlvr_sources_loaders_enforce_spdx_and_trajectories_on_raw_and_streamed_
             skip_preflight=True,
         )
     assert manifest["n_records"] == 1
+    assert manifest["n_license_dropped"] == 1
     assert manifest["sources"] == {"commit0": 1}
 
     fake_datasets.load_dataset = lambda dataset, split="train", streaming=True: iter(  # type: ignore[attr-defined]
@@ -887,3 +888,95 @@ def test_materialize_rlvr_569_rejects_invalid_max_per_source_upfront(tmp_path: P
             skip_preflight=True,
         )
     assert not out_dir.exists()
+
+
+def test_builtin_eval_repo_seeds_blocklist_coverage_and_stale_source_pruning(tmp_path: Path) -> None:
+    # 1. Built-in canonical SWE-bench repo seeds block `django/django` even without `--eval-blocklist`,
+    #    and manifest records explicit `blocklist_coverage` provenance.
+    out_local = tmp_path / "republish_local"
+    rows_two = {
+        "swe_rebench_v2": [
+            {
+                "instance_id": "held-out-django-1",
+                "problem_statement": "Fix Django ORM queryset.",
+                "repo": "https://github.com/django/django.git",
+                "language": "python",
+                "license": "BSD-3-Clause",
+                "docker_image": "img:1",
+                "test_cmd": "pytest",
+            },
+            {
+                "instance_id": "clean-rebench-1",
+                "problem_statement": "Fix TypeScript parser edge case.",
+                "repo": "acme/ts-parser",
+                "language": "typescript",
+                "license": "MIT",
+                "docker_image": "img:1",
+                "test_cmd": "npm test",
+            },
+        ],
+        "commit0": [
+            {
+                "instance_id": "clean-commit0-1",
+                "spec": "Build tiny router library.",
+                "repo": "acme/router",
+                "docker_image": "img:2",
+                "test_cmd": "pytest",
+            }
+        ],
+    }
+    m1 = materialize_rlvr_569(
+        out_local,
+        sources=("swe_rebench_v2", "commit0"),
+        source_rows=rows_two,
+        skip_preflight=True,
+    )
+    assert m1["n_records"] == 2
+    assert m1["decontamination"]["benchmarks"]["swe_bench_verified_lite"]["dropped"] == 1
+    assert m1["decontamination"]["blocklist_coverage"] == "builtin_seeds_and_canaries"
+    assert m1["decontamination"]["external_blocklist_loaded"] is False
+    assert (out_local / "sources" / "swe_rebench_v2.jsonl").is_file()
+    assert (out_local / "sources" / "commit0.jsonl").is_file()
+
+    # require_external_blocklist=True fails fast when no external blocklist is supplied.
+    with pytest.raises(ValueError, match="external Stage 6 eval blocklist is required"):
+        verify_rlvr_569_uri(out_local, require_external_blocklist=True)
+
+    # 2. Re-publishing a subset of sources to the same local directory prunes stale `sources/*.jsonl`.
+    ext_blocklist = {"multi_swe_bench": {"instance_ids": ["msb-ext-1"]}}
+    m2 = materialize_rlvr_569(
+        out_local,
+        sources=("swe_rebench_v2",),
+        source_rows={"swe_rebench_v2": rows_two["swe_rebench_v2"]},
+        eval_blocklist=ext_blocklist,
+        require_external_blocklist=True,
+        skip_preflight=True,
+    )
+    assert m2["decontamination"]["blocklist_coverage"] == "full_blocklist"
+    assert m2["decontamination"]["external_blocklist_loaded"] is True
+    assert (out_local / "sources" / "swe_rebench_v2.jsonl").is_file()
+    assert not (out_local / "sources" / "commit0.jsonl").exists()
+    v2 = verify_rlvr_569_uri(out_local, eval_blocklist=ext_blocklist, require_external_blocklist=True)
+    assert v2["blocklist_coverage"] == "full_blocklist"
+    assert v2["external_blocklist_loaded"] is True
+
+    # 3. Re-publishing a subset to a `memory://` URI also prunes stale `sources/*.jsonl`.
+    mem_uri = f"memory://gorgon-test-prune-{uuid.uuid4().hex}/0.1.0-569"
+    materialize_rlvr_569(
+        mem_uri,
+        sources=("swe_rebench_v2", "commit0"),
+        source_rows=rows_two,
+        skip_preflight=True,
+    )
+    materialize_rlvr_569(
+        mem_uri,
+        sources=("swe_rebench_v2",),
+        source_rows={"swe_rebench_v2": rows_two["swe_rebench_v2"]},
+        skip_preflight=True,
+    )
+    fs, root = r2_sync._fs_for(mem_uri)
+    remaining_sources = sorted(
+        r2_sync._relpath(p, f"{root.rstrip('/')}/sources")
+        for p in fs.find(f"{root.rstrip('/')}/sources")
+    )
+    assert remaining_sources == ["swe_rebench_v2.jsonl"]

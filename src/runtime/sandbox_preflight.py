@@ -254,6 +254,19 @@ class PreflightConfig:
             or float(self.timeout_s) <= 0.0
         ):
             raise ValueError(f"timeout_s must be finite and > 0, got {self.timeout_s!r}")
+        if not isinstance(self.network, str) or self.network.strip().lower() != "none":
+            raise ValueError(
+                f"PreflightConfig requires network='none' for isolated execution, got {self.network!r}"
+            )
+        normalized_caps = {
+            str(cap).strip().upper()
+            for cap in self.cap_drop
+            if isinstance(cap, str) and cap.strip()
+        }
+        if "ALL" not in normalized_caps:
+            raise ValueError(
+                f"PreflightConfig requires 'ALL' in cap_drop for isolated execution, got {self.cap_drop!r}"
+            )
 
 
 @dataclass
@@ -485,60 +498,60 @@ class SandboxPreflightRunner:
         last_diag = ""
 
         for run_idx in range(self.config.repeat_runs):
-            with (
-                tempfile.TemporaryDirectory(prefix="gorgon-pf-run-ws-") as ws_dir,
-                tempfile.TemporaryDirectory(prefix="gorgon-pf-run-tests-") as tests_dir,
-            ):
-                cfg = SandboxConfig(
-                    image=image,
-                    engine=self.engine,
-                    workspace_dir=ws_dir,
-                    container_workdir="/workspace",
-                    test_harness_dir=tests_dir,
-                    container_test_dir="/tests",
-                    timeout_s=self.config.timeout_s,
-                    cpu_limit=self.config.cpu_limit,
-                    memory_limit=self.config.memory_limit,
-                    pids_limit=self.config.pids_limit,
-                    network=self.config.network,
-                    cap_drop=list(self.config.cap_drop),
+            # Do not bind-mount empty host dirs over `/workspace` or `/tests` during
+            # baseline health checks: doing so would shadow image-baked repositories
+            # and verifier harnesses (the `#488` `:ro` mount contract is enforced
+            # separately by `_probe_ro_mount`).
+            cfg = SandboxConfig(
+                image=image,
+                engine=self.engine,
+                workspace_dir=None,
+                container_workdir="/workspace",
+                test_harness_dir=None,
+                container_test_dir="/tests",
+                timeout_s=self.config.timeout_s,
+                cpu_limit=self.config.cpu_limit,
+                memory_limit=self.config.memory_limit,
+                pids_limit=self.config.pids_limit,
+                network="none",
+                cap_drop=list(self.config.cap_drop),
+            )
+            try:
+                sandbox = self._sandbox_factory(cfg)
+                with sandbox:
+                    res: ExecutionResult = sandbox.run_command(
+                        ["/bin/sh", "-c", test_cmd],
+                        timeout=self.config.timeout_s,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    "harness_crash",
+                    exit_codes,
+                    durations,
+                    f"run {run_idx + 1}/{self.config.repeat_runs} raised {type(exc).__name__}: {exc}",
                 )
-                try:
-                    sandbox = self._sandbox_factory(cfg)
-                    with sandbox:
-                        res: ExecutionResult = sandbox.run_command(
-                            ["/bin/sh", "-c", test_cmd],
-                            timeout=self.config.timeout_s,
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    return (
-                        "harness_crash",
-                        exit_codes,
-                        durations,
-                        f"run {run_idx + 1}/{self.config.repeat_runs} raised {type(exc).__name__}: {exc}",
-                    )
 
-                exit_codes.append(int(res.exit_code))
-                durations.append(float(res.duration_s))
-                snippet = (res.error or res.stderr or res.stdout or "").strip()
-                if len(snippet) > 240:
-                    snippet = snippet[:237] + "..."
-                last_diag = snippet
+            exit_codes.append(int(res.exit_code))
+            durations.append(float(res.duration_s))
+            snippet = (res.error or res.stderr or res.stdout or "").strip()
+            if len(snippet) > 240:
+                snippet = snippet[:237] + "..."
+            last_diag = snippet
 
-                if res.timed_out:
-                    return (
-                        "harness_timeout",
-                        exit_codes,
-                        durations,
-                        f"run {run_idx + 1}/{self.config.repeat_runs} timed out after {self.config.timeout_s}s",
-                    )
-                if res.exit_code < 0 or res.error:
-                    return (
-                        "harness_crash",
-                        exit_codes,
-                        durations,
-                        f"run {run_idx + 1}/{self.config.repeat_runs} crashed (exit={res.exit_code}): {last_diag}",
-                    )
+            if res.timed_out:
+                return (
+                    "harness_timeout",
+                    exit_codes,
+                    durations,
+                    f"run {run_idx + 1}/{self.config.repeat_runs} timed out after {self.config.timeout_s}s",
+                )
+            if res.exit_code < 0 or res.error:
+                return (
+                    "harness_crash",
+                    exit_codes,
+                    durations,
+                    f"run {run_idx + 1}/{self.config.repeat_runs} crashed (exit={res.exit_code}): {last_diag}",
+                )
 
         if len(set(exit_codes)) > 1:
             return (

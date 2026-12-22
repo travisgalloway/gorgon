@@ -18,7 +18,7 @@ ABOVE THE SEAM — pure Python stdlib only; `datasets` imported lazily inside lo
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, Iterator, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional
 
 from .corpus_registry import assert_dataset_allowed, is_permissive_spdx, normalize_spdx_label
 
@@ -274,6 +274,7 @@ def load_swe_smith_tasks(
     procedural_only: bool = True,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = False,
+    on_license_drop: Optional[Callable[[], None]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream Docker-only task environments from `SWE-bench/SWE-smith` (or `SWE-smith-{lang}`, NO trajectories)."""
     if lang is not None and lang.strip():
@@ -296,6 +297,8 @@ def load_swe_smith_tasks(
             _check_forbidden_trajectory_keys(row, "swe_smith_env")
         explicit_lic = _extract_row_license(row)
         if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
+            if on_license_drop is not None:
+                on_license_drop()
             continue
         if procedural_only and _is_llm_synthesized_bug(row):
             continue
@@ -348,6 +351,7 @@ def load_swe_rebench_v2_tasks(
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = False,
+    on_license_drop: Optional[Callable[[], None]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream SPDX-filtered multilingual Docker-only task environments from `nebius/SWE-rebench-V2`."""
     dataset = "nebius/SWE-rebench-V2"
@@ -363,6 +367,8 @@ def load_swe_rebench_v2_tasks(
             _check_forbidden_trajectory_keys(row, "swe_rebench_v2")
         raw_lic = _extract_row_license(row)
         if not is_permissive_spdx(raw_lic):
+            if on_license_drop is not None:
+                on_license_drop()
             continue
         rec = _extract_docker_task_env(
             row, source="swe_rebench_v2", idx=i,
@@ -383,6 +389,7 @@ def load_multi_swe_rl_tasks(
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = False,
+    on_license_drop: Optional[Callable[[], None]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream SPDX-filtered multilingual Docker-only tasks from `ByteDance-Seed/Multi-SWE-RL` (eval-decontaminated)."""
     dataset = "ByteDance-Seed/Multi-SWE-RL"
@@ -406,6 +413,8 @@ def load_multi_swe_rl_tasks(
             continue
         raw_lic = _extract_row_license(row)
         if not is_permissive_spdx(raw_lic):
+            if on_license_drop is not None:
+                on_license_drop()
             continue
         rec = _extract_docker_task_env(
             row, source="multi_swe_rl", idx=i,
@@ -426,6 +435,7 @@ def load_swe_gym_tasks(
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = True,
+    on_license_drop: Optional[Callable[[], None]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream Docker-only task environments from `SWE-Gym/SWE-Gym` (strictly rejecting trajectories)."""
     dataset = "SWE-Gym/SWE-Gym"
@@ -441,6 +451,8 @@ def load_swe_gym_tasks(
             _check_forbidden_trajectory_keys(row, "swe_gym_env")
         explicit_lic = _extract_row_license(row)
         if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
+            if on_license_drop is not None:
+                on_license_drop()
             continue
         rec = _extract_docker_task_env(
             row, source="swe_gym_env", idx=i,
@@ -462,6 +474,7 @@ def load_commit0_tasks(
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = False,
+    on_license_drop: Optional[Callable[[], None]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream MIT greenfield library build environments from `commit0/commit0`."""
     dataset = "commit0/commit0"
@@ -477,6 +490,8 @@ def load_commit0_tasks(
             _check_forbidden_trajectory_keys(row, "commit0")
         explicit_lic = _extract_row_license(row)
         if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
+            if on_license_drop is not None:
+                on_license_drop()
             continue
         prompt = str(
             row.get("spec")
@@ -515,6 +530,7 @@ def load_ultraterminal_tasks(
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = False,
+    on_license_drop: Optional[Callable[[], None]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream permissive, non-synthetic Harbor terminal tasks from `harness-hub/UltraTerminal`."""
     dataset = "harness-hub/UltraTerminal"
@@ -535,6 +551,8 @@ def load_ultraterminal_tasks(
             continue
         raw_lic = _extract_row_license(row)
         if not is_permissive_spdx(raw_lic):
+            if on_license_drop is not None:
+                on_license_drop()
             continue
         prompt = str(row.get("instruction") or row.get("prompt") or row.get("task") or "").strip()
         if not prompt:

@@ -59,6 +59,9 @@ STAGE6_EVAL_BENCHMARKS: dict[str, dict[str, Any]] = {
             "multi-swe-bench",
             "bytedance-seed/multi-swe-bench",
         ),
+        "repos": (
+            "bytedance-seed/multi-swe-bench",
+        ),
     },
     "swe_bench_verified_lite": {
         "display_name": "SWE-bench Verified/Lite",
@@ -66,6 +69,20 @@ STAGE6_EVAL_BENCHMARKS: dict[str, dict[str, Any]] = {
             "swe-bench-verified",
             "swe-bench-lite",
             "princeton-nlp/swe-bench",
+        ),
+        "repos": (
+            "astropy/astropy",
+            "django/django",
+            "matplotlib/matplotlib",
+            "mwaskom/seaborn",
+            "pallets/flask",
+            "psf/requests",
+            "pydata/xarray",
+            "pylint-dev/pylint",
+            "pytest-dev/pytest",
+            "scikit-learn/scikit-learn",
+            "sphinx-doc/sphinx",
+            "sympy/sympy",
         ),
     },
     "skillsbench": {
@@ -75,6 +92,9 @@ STAGE6_EVAL_BENCHMARKS: dict[str, dict[str, Any]] = {
             "benchflow/skillsbench",
             "firecrawl/scrape-content-dataset-v1",
         ),
+        "repos": (
+            "benchflow/skillsbench",
+        ),
     },
     "mcp_atlas": {
         "display_name": "MCP-Atlas",
@@ -82,11 +102,17 @@ STAGE6_EVAL_BENCHMARKS: dict[str, dict[str, Any]] = {
             "scaleai/mcp-atlas",
             "mcp-atlas",
         ),
+        "repos": (
+            "scaleai/mcp-atlas",
+        ),
     },
     "mcp_universe": {
         "display_name": "MCP-Universe",
         "canaries": (
             "mcp-universe",
+            "salesforce/mcp-universe",
+        ),
+        "repos": (
             "salesforce/mcp-universe",
         ),
     },
@@ -160,22 +186,32 @@ class EvalDecontaminationIndex:
     instance_ids: dict[str, set[str]] = field(default_factory=dict)
     repos: dict[str, set[str]] = field(default_factory=dict)
     decontaminators: dict[str, Decontaminator] = field(default_factory=dict)
+    external_blocklist_loaded: bool = False
     _global_canary_decon: Decontaminator = field(
         default_factory=lambda: Decontaminator(set(), canaries=DEFAULT_CANARY_STRINGS)
     )
+
+    @property
+    def blocklist_coverage(self) -> str:
+        """Describe whether decontamination used an external held-out blocklist or built-in seeds/canaries only."""
+        return "full_blocklist" if self.external_blocklist_loaded else "builtin_seeds_and_canaries"
 
     @classmethod
     def from_blocklist(
         cls,
         blocklist: str | Path | Mapping[str, Any] | None = None,
     ) -> "EvalDecontaminationIndex":
-        """Build an `EvalDecontaminationIndex` from built-in canaries and an optional JSON/JSONL blocklist."""
+        """Build an `EvalDecontaminationIndex` from built-in repo/canary seeds and an optional JSON/JSONL blocklist."""
         instance_ids: dict[str, set[str]] = {k: set() for k in STAGE6_EVAL_BENCHMARKS}
-        repos: dict[str, set[str]] = {k: set() for k in STAGE6_EVAL_BENCHMARKS}
+        repos: dict[str, set[str]] = {
+            k: {normalize_repo(r) for r in meta.get("repos", ()) if normalize_repo(r)}
+            for k, meta in STAGE6_EVAL_BENCHMARKS.items()
+        }
         texts: dict[str, list[str]] = {k: [] for k in STAGE6_EVAL_BENCHMARKS}
         extra_canaries: dict[str, list[str]] = {
             k: list(meta["canaries"]) for k, meta in STAGE6_EVAL_BENCHMARKS.items()
         }
+        external_entries = 0
 
         if blocklist is not None:
             if isinstance(blocklist, (str, Path)):
@@ -202,16 +238,20 @@ class EvalDecontaminationIndex:
                         norm_id = normalize_instance_id(iid)
                         if norm_id:
                             instance_ids[bench].add(norm_id)
+                            external_entries += 1
                     for repo in entry.get("repos") or ():
                         norm_repo = normalize_repo(repo)
                         if norm_repo:
                             repos[bench].add(norm_repo)
+                            external_entries += 1
                     for txt in entry.get("texts") or ():
                         if isinstance(txt, str) and txt.strip():
                             texts[bench].append(txt)
+                            external_entries += 1
                     for canary in entry.get("canaries") or ():
                         if isinstance(canary, str) and canary.strip():
                             extra_canaries[bench].append(canary.strip().lower())
+                            external_entries += 1
             elif isinstance(payload, list):
                 for item in payload:
                     if not isinstance(item, Mapping):
@@ -222,15 +262,19 @@ class EvalDecontaminationIndex:
                     iid = normalize_instance_id(item.get("instance_id") or item.get("id"))
                     if iid:
                         instance_ids[bench].add(iid)
+                        external_entries += 1
                     repo = normalize_repo(item.get("repo"))
                     if repo:
                         repos[bench].add(repo)
+                        external_entries += 1
                     txt = item.get("text") or item.get("prompt") or item.get("problem_statement")
                     if isinstance(txt, str) and txt.strip():
                         texts[bench].append(txt)
+                        external_entries += 1
                     canary = item.get("canary")
                     if isinstance(canary, str) and canary.strip():
                         extra_canaries[bench].append(canary.strip().lower())
+                        external_entries += 1
             else:
                 raise ValueError("eval blocklist must be a JSON object or list of objects")
 
@@ -242,6 +286,7 @@ class EvalDecontaminationIndex:
             instance_ids=instance_ids,
             repos=repos,
             decontaminators=decontaminators,
+            external_blocklist_loaded=external_entries > 0,
         )
 
     def match_record(self, record: Mapping[str, Any]) -> tuple[str, str] | None:
@@ -287,6 +332,10 @@ def _iter_source_records(
     """Invoke the canonical clean-license loader for `source` with strict trajectory/procedural guards."""
     assert_dataset_allowed(source)
 
+    def _on_license_drop() -> None:
+        if license_drop_counter is not None:
+            license_drop_counter[0] += 1
+
     def _checked_rows(raw_rows: Iterable[Mapping[str, Any]] | None) -> Iterable[dict[str, Any]] | None:
         if raw_rows is None:
             return None
@@ -295,11 +344,6 @@ def _iter_source_records(
             for r in raw_rows:
                 row_dict = dict(r)
                 _assert_no_forbidden_trajectory_keys(row_dict, source)
-                explicit_lic = rlvr_sources._extract_row_license(row_dict)
-                if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
-                    if license_drop_counter is not None:
-                        license_drop_counter[0] += 1
-                    continue
                 yield row_dict
 
         return _gen()
@@ -311,6 +355,7 @@ def _iter_source_records(
             max_examples=max_per_source,
             rows=_checked_rows(injected),
             strict_reject_trajectories=True,
+            on_license_drop=_on_license_drop,
         )
         return
     if source == "multi_swe_rl":
@@ -318,6 +363,7 @@ def _iter_source_records(
             max_examples=max_per_source,
             rows=_checked_rows(injected),
             strict_reject_trajectories=True,
+            on_license_drop=_on_license_drop,
         )
         return
     if source == "swe_gym_env":
@@ -325,6 +371,7 @@ def _iter_source_records(
             max_examples=max_per_source,
             rows=_checked_rows(injected),
             strict_reject_trajectories=True,
+            on_license_drop=_on_license_drop,
         )
         return
     if source == "swe_smith_env":
@@ -361,6 +408,7 @@ def _iter_source_records(
                 max_examples=remaining,
                 rows=_checked_rows(lang_rows),
                 strict_reject_trajectories=True,
+                on_license_drop=_on_license_drop,
             ):
                 yield rec
                 emitted += 1
@@ -370,6 +418,7 @@ def _iter_source_records(
             max_examples=max_per_source,
             rows=_checked_rows(injected),
             strict_reject_trajectories=True,
+            on_license_drop=_on_license_drop,
         ):
             _assert_no_forbidden_trajectory_keys(rec, source)
             yield rec
@@ -379,6 +428,7 @@ def _iter_source_records(
             max_examples=max_per_source,
             rows=_checked_rows(injected),
             strict_reject_trajectories=True,
+            on_license_drop=_on_license_drop,
         ):
             _assert_no_forbidden_trajectory_keys(rec, source)
             yield rec
@@ -390,8 +440,22 @@ def _iter_source_records(
 
 
 def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> list[str]:
+    staged_source_names = {
+        p.name
+        for p in (stage_dir / "sources").glob("*.jsonl")
+        if p.is_file()
+    }
     if _is_remote_uri(out_uri):
-        return r2_sync.upload_dir(stage_dir, str(out_uri))
+        written = r2_sync.upload_dir(stage_dir, str(out_uri))
+        # Prune stale `sources/*.jsonl` omitted by the new staged tree after manifest.json is live.
+        fs, root = r2_sync._fs_for(str(out_uri))
+        sources_prefix = f"{root.rstrip('/')}/sources"
+        if fs.exists(sources_prefix):
+            for remote_path in sorted(fs.find(sources_prefix)):
+                rel = r2_sync._relpath(remote_path, sources_prefix)
+                if "/" not in rel and rel.endswith(".jsonl") and rel not in staged_source_names:
+                    fs.rm(remote_path)
+        return written
 
     dst_root = Path(out_uri)
     all_files = sorted(
@@ -420,6 +484,14 @@ def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> list[str]:
             tmp_path.unlink(missing_ok=True)
             raise
         written.append(str(dst_path))
+
+    # Remove stale `sources/*.jsonl` files not present in the newly published tree.
+    dst_sources_dir = dst_root / "sources"
+    if dst_sources_dir.is_dir():
+        for existing in sorted(dst_sources_dir.glob("*.jsonl")):
+            if existing.is_file() and existing.name not in staged_source_names:
+                existing.unlink()
+
     return written
 
 
@@ -436,6 +508,7 @@ def materialize_rlvr_569(
     max_per_source: int | None = None,
     eval_blocklist: str | Path | Mapping[str, Any] | None = None,
     decontamination_index: EvalDecontaminationIndex | None = None,
+    require_external_blocklist: bool = False,
     source_rows: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     preflight_config: PreflightConfig | None = None,
     skip_preflight: bool = False,
@@ -468,6 +541,10 @@ def materialize_rlvr_569(
             seen_src.add(src)
 
     decon_index = decontamination_index or EvalDecontaminationIndex.from_blocklist(eval_blocklist)
+    if require_external_blocklist and not decon_index.external_blocklist_loaded:
+        raise ValueError(
+            "external Stage 6 eval blocklist is required when require_external_blocklist=True"
+        )
 
     # 1. Ingest, enforce permissive SPDX & zero-trajectory hygiene, deduplicate, and decontaminate.
     candidates: list[dict[str, Any]] = []
@@ -636,6 +713,12 @@ def materialize_rlvr_569(
             "licenses": dict(sorted(license_counts.items())),
             "decontamination": {
                 "zero_overlap_verified": True,
+                "blocklist_coverage": decon_index.blocklist_coverage,
+                "external_blocklist_loaded": decon_index.external_blocklist_loaded,
+                "indexed_counts": {
+                    "instance_ids": sum(len(v) for v in decon_index.instance_ids.values()),
+                    "repos": sum(len(v) for v in decon_index.repos.values()),
+                },
                 "benchmarks": {
                     bench: {
                         "display_name": STAGE6_EVAL_BENCHMARKS[bench]["display_name"],
@@ -663,6 +746,7 @@ def verify_rlvr_569_uri(
     *,
     eval_blocklist: str | Path | Mapping[str, Any] | None = None,
     decontamination_index: EvalDecontaminationIndex | None = None,
+    require_external_blocklist: bool = False,
     expected_release_id: str = RELEASE_ID,
 ) -> dict[str, Any]:
     """Verify a published RLVR 0.1.0-569 URI (manifest schema, SHA-256, SPDX, zero-overlap, zero-quarantine)."""
@@ -839,6 +923,10 @@ def verify_rlvr_569_uri(
             )
 
         decon_index = decontamination_index or EvalDecontaminationIndex.from_blocklist(eval_blocklist)
+        if require_external_blocklist and not decon_index.external_blocklist_loaded:
+            raise ValueError(
+                "external Stage 6 eval blocklist is required when require_external_blocklist=True"
+            )
 
         actual_source_counts: dict[str, int] = {}
         actual_lang_counts: dict[str, int] = {}
@@ -933,6 +1021,8 @@ def verify_rlvr_569_uri(
             "licenses": dict(sorted(actual_lic_counts.items())),
             "verified_files": sorted(files_meta.keys()),
             "zero_overlap_verified": True,
+            "blocklist_coverage": decon_index.blocklist_coverage,
+            "external_blocklist_loaded": decon_index.external_blocklist_loaded,
         }
     finally:
         if tmp_ctx is not None:

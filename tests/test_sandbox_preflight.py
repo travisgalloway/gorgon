@@ -149,6 +149,12 @@ def test_config_validation_and_language_normalization() -> None:
         PreflightConfig(sample_per_stratum=0)
     with pytest.raises(ValueError, match="timeout_s"):
         PreflightConfig(timeout_s=0.0)
+    for bad_net in ("bridge", "host", ""):
+        with pytest.raises(ValueError, match="network='none'"):
+            PreflightConfig(network=bad_net)
+    for bad_caps in ((), ("NET_RAW",)):
+        with pytest.raises(ValueError, match="'ALL' in cap_drop"):
+            PreflightConfig(cap_drop=bad_caps)
 
 
 def test_preflight_healthy_across_all_six_sources_and_caches_image_and_ro_probes(tmp_path: Path) -> None:
@@ -166,15 +172,17 @@ def test_preflight_healthy_across_all_six_sources_and_caches_image_and_ro_probes
         assert cfg.cap_drop == ["ALL"]
         assert cfg.container_workdir == "/workspace"
         assert cfg.container_test_dir == "/tests"
-        assert cfg.workspace_dir is not None and cfg.test_harness_dir is not None
-        assert Path(cfg.workspace_dir).resolve() != Path(cfg.test_harness_dir).resolve()
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
         if "ro_mount_ok" in cmd_str:
+            assert cfg.workspace_dir is not None and cfg.test_harness_dir is not None
+            assert Path(cfg.workspace_dir).resolve() != Path(cfg.test_harness_dir).resolve()
             ro_probe_images.append(cfg.image)
             sentinel = Path(cfg.test_harness_dir) / ".gorgon_ro_sentinel"
             assert sentinel.is_file()
             assert sentinel.read_text(encoding="utf-8") == "gorgon-ro-probe-ok"
             return ExecutionResult(exit_code=0, stdout="ro_mount_ok\n", duration_s=0.05)
+        # Baseline runs must not shadow image-baked `/workspace` or `/tests` with empty host mounts.
+        assert cfg.workspace_dir is None and cfg.test_harness_dir is None
         # Unpatched SWE tasks deterministically fail baseline fail-to-pass tests (exit_code=1).
         exit_code = 1 if "pytest" in cmd_str else 0
         return ExecutionResult(exit_code=exit_code, stdout="ran", duration_s=0.1)
