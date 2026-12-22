@@ -1151,5 +1151,29 @@ def test_verify_merged_stage_shards_failure_modes() -> None:
     with pytest.raises(ValueError, match=r"dtype='uint16'"):
         verify_merged_stage_shards(u9, seq_len=16, max_batches=1)
 
+    # 10. Legacy baseline shard missing bounds_sha256/domains_sha256 is reported explicitly in default mode
+    #     and rejected under strict_sidecar_checksums=True; delta shard missing them is always rejected.
+    u10 = f"memory://{ns}/legacy_baseline_no_sidecar_sha"
+    m10 = _write_memory_merged_stage(mem, u10, seq_len=16)
+    m10["shards"][0].pop("bounds_sha256", None)
+    m10["shards"][0].pop("domains_sha256", None)
+    with mem.open(f"{ns}/legacy_baseline_no_sidecar_sha/manifest.json", "wb") as f:
+        f.write(json.dumps(m10).encode("utf-8"))
+    s10 = verify_merged_stage_shards(u10, seq_len=16, max_batches=1)
+    assert s10["skipped_baseline_sidecar_checksums"] == ["part-00000"]
+    assert s10["missing_sidecar_checksums"] == 1
+    assert "part-00000" not in s10["sidecar_checksums_verified"]
+    assert "delta-569-stage1-part-00000" in s10["sidecar_checksums_verified"]
+    with pytest.raises(ValueError, match=r"part-00000.*bounds_sha256"):
+        verify_merged_stage_shards(u10, seq_len=16, max_batches=1, strict_sidecar_checksums=True)
+
+    u11 = f"memory://{ns}/delta_no_sidecar_sha"
+    m11 = _write_memory_merged_stage(mem, u11, seq_len=16)
+    m11["shards"][-1].pop("domains_sha256", None)
+    with mem.open(f"{ns}/delta_no_sidecar_sha/manifest.json", "wb") as f:
+        f.write(json.dumps(m11).encode("utf-8"))
+    with pytest.raises(ValueError, match=r"Delta shard 'delta-569-stage1-part-00000'.*domains_sha256"):
+        verify_merged_stage_shards(u11, seq_len=16, max_batches=1)
+
 
 

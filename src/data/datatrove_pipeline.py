@@ -2621,6 +2621,20 @@ def merge_delta_manifest(
             raise ValueError(
                 f"Delta shard dtype {delta_dtype!r} does not match target stage manifest dtype {base_dtype!r}"
             )
+    if "seq_len" in delta_meta and delta_meta["seq_len"] is not None:
+        if (
+            isinstance(delta_meta["seq_len"], bool)
+            or not isinstance(delta_meta["seq_len"], int)
+            or delta_meta["seq_len"] < 1
+        ):
+            raise ValueError(f"Delta manifest seq_len must be an int >= 1, got {delta_meta['seq_len']!r}")
+    if has_base and base_manifest.get("seq_len") is not None and delta_meta.get("seq_len") is not None:
+        base_seq_len = int(base_manifest["seq_len"])
+        delta_seq_len = int(delta_meta["seq_len"])
+        if base_seq_len != delta_seq_len:
+            raise ValueError(
+                f"Delta shard seq_len {delta_seq_len} does not match target stage manifest seq_len {base_seq_len}"
+            )
     merged = (
         copy.deepcopy(base_manifest)
         if has_base
@@ -2657,16 +2671,12 @@ def merge_delta_manifest(
                 str(prev.get("sha256", "")) == str(entry.get("sha256", ""))
                 and int(prev.get("n_tokens", -1)) == int(entry["n_tokens"])
             )
-            same_bounds = (
-                not prev.get("bounds_sha256")
-                or not entry.get("bounds_sha256")
-                or str(prev.get("bounds_sha256")) == str(entry.get("bounds_sha256"))
-            )
-            same_domains = (
-                not prev.get("domains_sha256")
-                or not entry.get("domains_sha256")
-                or str(prev.get("domains_sha256")) == str(entry.get("domains_sha256"))
-            )
+            prev_bounds = str(prev.get("bounds_sha256") or "").strip()
+            entry_bounds = str(entry.get("bounds_sha256") or "").strip()
+            prev_domains = str(prev.get("domains_sha256") or "").strip()
+            entry_domains = str(entry.get("domains_sha256") or "").strip()
+            same_bounds = bool(prev_bounds and entry_bounds and prev_bounds == entry_bounds)
+            same_domains = bool(prev_domains and entry_domains and prev_domains == entry_domains)
             if same_bin and same_bounds and same_domains:
                 continue
             raise ValueError(f"delta shard name collision with existing manifest shard: {name!r}")
@@ -2678,6 +2688,16 @@ def merge_delta_manifest(
     merged["shards"] = all_shards
     merged["n_tokens"] = int(sum(int(s.get("n_tokens", 0)) for s in all_shards))
     merged["stage_name"] = stage_name
+    if "n_sequences" in merged or any("n_sequences" in s for s in all_shards):
+        seq_len_val = int(merged["seq_len"]) if merged.get("seq_len") else 0
+        merged["n_sequences"] = int(
+            sum(
+                int(s["n_sequences"])
+                if "n_sequences" in s
+                else (int(s.get("n_tokens", 0)) // seq_len_val if seq_len_val > 0 else 0)
+                for s in all_shards
+            )
+        )
     if "actual_packed_tokens" in merged:
         merged["actual_packed_tokens"] = merged["n_tokens"]
     if "total_tokens" in merged:

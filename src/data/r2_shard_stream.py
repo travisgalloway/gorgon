@@ -750,14 +750,19 @@ def verify_merged_stage_shards(
     sample_shards: int = 4,
     require_zero_overlap: bool = True,
     expected_dtype: str = "uint16",
+    strict_sidecar_checksums: bool = False,
 ) -> dict[str, Any]:
     """Bounded-cache streaming smoke verifier for merged R2/fsspec stage manifests (#570).
 
     Streams up to `max_batches` via `R2ShardStreamLoader(..., verify_checksums=True,
     max_cache_shards=max_cache_shards)` and verifies `.bin`, `.bounds`, and `.domains`
     existence, `expected_dtype` (default `"uint16"`), exact token-to-sidecar byte alignment,
-    SHA-256 digests (`sha256`, `bounds_sha256`, `domains_sha256`), `has_domains: True`,
-    and `decontamination.zero_overlap_verified: True`.
+    `.bin` SHA-256 digests (`sha256`), `has_domains: True`, and
+    `decontamination.zero_overlap_verified: True`. Sidecar digests (`bounds_sha256`,
+    `domains_sha256`) are always required for delta shards (`delta_merges.added_shards`)
+    and are also required for baseline shards when `strict_sidecar_checksums=True`; legacy
+    baseline shards lacking sidecar digests are reported explicitly in
+    `skipped_baseline_sidecar_checksums` and `missing_sidecar_checksums`.
     """
     if max_batches < 1:
         raise ValueError(f"max_batches must be >= 1, got {max_batches}")
@@ -853,6 +858,8 @@ def verify_merged_stage_shards(
         # 3. Verify .bin, .bounds, .domains presence, exact token-length alignment, and SHA-256 digests.
         itemsize = int(loader.dtype.itemsize)
         verified_names: list[str] = []
+        sidecar_checksums_verified: list[str] = []
+        skipped_baseline_sidecar_checksums: list[str] = []
         for entry in target_entries:
             name = str(entry["name"])
             bin_path = f"{loader._remote_root}/{name}.bin"
@@ -897,21 +904,29 @@ def verify_merged_stage_shards(
                     f"Shard {name!r} .bin sha256 mismatch: expected {expected_bin_sha}, got {bin_sha}"
                 )
 
+            require_sidecar_sha = (name in delta_names) or strict_sidecar_checksums
             expected_bounds_sha = entry.get("bounds_sha256")
-            if name in delta_names and not expected_bounds_sha:
-                raise ValueError(f"Delta shard {name!r} missing required 'bounds_sha256' in manifest {data_uri}")
+            if require_sidecar_sha and not expected_bounds_sha:
+                kind = "Delta shard" if name in delta_names else "Shard"
+                raise ValueError(f"{kind} {name!r} missing required 'bounds_sha256' in manifest {data_uri}")
             if expected_bounds_sha and str(expected_bounds_sha) != bounds_sha:
                 raise ValueError(
                     f"Shard {name!r} .bounds bounds_sha256 mismatch: expected {expected_bounds_sha}, got {bounds_sha}"
                 )
 
             expected_domains_sha = entry.get("domains_sha256")
-            if name in delta_names and not expected_domains_sha:
-                raise ValueError(f"Delta shard {name!r} missing required 'domains_sha256' in manifest {data_uri}")
+            if require_sidecar_sha and not expected_domains_sha:
+                kind = "Delta shard" if name in delta_names else "Shard"
+                raise ValueError(f"{kind} {name!r} missing required 'domains_sha256' in manifest {data_uri}")
             if expected_domains_sha and str(expected_domains_sha) != domains_sha:
                 raise ValueError(
                     f"Shard {name!r} .domains domains_sha256 mismatch: expected {expected_domains_sha}, got {domains_sha}"
                 )
+
+            if expected_bounds_sha and expected_domains_sha:
+                sidecar_checksums_verified.append(name)
+            else:
+                skipped_baseline_sidecar_checksums.append(name)
 
             verified_names.append(name)
 
@@ -924,6 +939,9 @@ def verify_merged_stage_shards(
             "max_cache_shards": int(max_cache_shards),
             "verified_shards": verified_names,
             "delta_shards_verified": sorted(n for n in verified_names if n in delta_names),
+            "sidecar_checksums_verified": sidecar_checksums_verified,
+            "skipped_baseline_sidecar_checksums": skipped_baseline_sidecar_checksums,
+            "missing_sidecar_checksums": len(skipped_baseline_sidecar_checksums),
             "has_domains": True,
             "zero_overlap_verified": zero_overlap,
         }
@@ -940,6 +958,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--max-cache-shards", type=int, default=2, help="Bounded shard cache limit (default: 2)")
     ap.add_argument("--sample-shards", type=int, default=4, help="Baseline shards to sidecar-verify in addition to all delta shards")
     ap.add_argument("--verify-all-sidecars", action="store_true", help="Verify .bin/.bounds/.domains sidecars for every shard")
+    ap.add_argument("--strict-sidecar-checksums", action="store_true", help="Require bounds_sha256 and domains_sha256 on baseline shards as well as delta shards")
     ap.add_argument("--no-require-zero-overlap", action="store_true", help="Skip decontamination.zero_overlap_verified check")
     args = ap.parse_args(argv)
 
@@ -952,6 +971,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         verify_all_sidecars=args.verify_all_sidecars,
         sample_shards=args.sample_shards,
         require_zero_overlap=not args.no_require_zero_overlap,
+        strict_sidecar_checksums=args.strict_sidecar_checksums,
     )
     print(json.dumps(summary, indent=2))
 

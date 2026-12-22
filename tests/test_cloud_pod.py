@@ -1753,3 +1753,61 @@ def test_build_delta_569_offload_command_flags_and_syntax() -> None:
     assert subprocess.run(["bash", "-n"], input=tricky_script, text=True, capture_output=True).returncode == 0
     assert "'/tmp/ws '\"'\"'quoted'\"'\"' $HOME'" in tricky_script
 
+
+def test_launch_cli_process_heartbeat_enforces_max_runtime_seconds(tmp_path: Path) -> None:
+    """cloud_pod.py launch enforces a finite max_runtime_seconds in --heartbeat-mode process (#570)."""
+    import scripts.cloud_pod as cloud_pod
+
+    captured_docker_args: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get_pods(self) -> list[dict]:
+            return []
+
+        def create_pod(self, **kwargs: object) -> dict:
+            captured_docker_args.append(str(kwargs.get("docker_args", "")))
+            return {"id": "pod-test-rt", "costPerHr": 0.44}
+
+    fake_env = {"RUNPOD_API_KEY": "rk_test"}
+
+    def _run_launch(extra_args: list[str]) -> str:
+        captured_docker_args.clear()
+        argv = [
+            "cloud_pod.py",
+            "launch",
+            "--name",
+            "delta-test",
+            "--no-wait",
+            "--force-new",
+            "--wrap-command",
+            "echo run",
+            "--heartbeat-mode",
+            "process",
+            *extra_args,
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(cloud_pod, "load_env", return_value=fake_env),
+            mock.patch.object(cloud_pod, "get_ssh_key", return_value="ssh-ed25519 AAAA"),
+            mock.patch.object(cloud_pod, "RunPodClient", _FakeClient),
+            mock.patch.object(cloud_pod, "LifecycleTracker", return_value=LifecycleTracker(tmp_path / "t.json")),
+        ):
+            cloud_pod.main()
+        assert len(captured_docker_args) == 1
+        return captured_docker_args[0]
+
+    # 1. Default finite cap (21600s) when neither --max-runtime-seconds nor --max-runtime-hours is set
+    assert "GORGON_MAX_RUNTIME_SECONDS=21600" in _run_launch([])
+    # 2. Propagates --max-runtime-hours into in-pod watchdog
+    assert "GORGON_MAX_RUNTIME_SECONDS=7200" in _run_launch(["--max-runtime-hours", "2"])
+    # 3. Explicit --max-runtime-seconds overrides --max-runtime-hours
+    assert "GORGON_MAX_RUNTIME_SECONDS=1800" in _run_launch(
+        ["--max-runtime-hours", "2", "--max-runtime-seconds", "1800"]
+    )
+    # 4. Explicit --max-runtime-seconds 0 is rejected in process mode
+    with pytest.raises(SystemExit):
+        _run_launch(["--max-runtime-seconds", "0"])
+

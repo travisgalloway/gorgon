@@ -380,18 +380,43 @@ def test_delta_merge_fsspec_memory_sidecars_metadata_and_multistage(tmp_path: Pa
     with pytest.raises(ValueError, match=r"out-of-range flag value"):
         dt.publish_delta_shards_atomic(bad_bounds, s2_uri, stage_name="stage2-32k")
 
-    # Sidecar digest collision (same bin sha256 + n_tokens, different bounds_sha256) and path-traversal shard name rejected
+    # Sidecar digest collision (same bin sha256 + n_tokens, different bounds_sha256) and missing sidecar checksum rejected
     base_m = json.loads(mem.cat(f"{s2_uri.replace('memory://', '')}/manifest.json").decode("utf-8"))
     conflicting = dict(base_m["shards"][1])
     conflicting["bounds_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="collision"):
         dt.merge_delta_manifest(base_m, [conflicting], stage_name="stage2-32k")
+    # Existing shard lacking sidecar checksums cannot silently match an incoming shard with the same name
+    import copy
+    legacy_base_m = copy.deepcopy(base_m)
+    legacy_base_m["shards"][1].pop("bounds_sha256", None)
+    with pytest.raises(ValueError, match="collision"):
+        dt.merge_delta_manifest(legacy_base_m, [dict(base_m["shards"][1])], stage_name="stage2-32k")
     with pytest.raises(ValueError, match="shard_prefix"):
         dt.merge_delta_manifest(
             base_m,
             [{"name": "../evil-00000", "n_tokens": 16, "sha256": "a" * 64}],
             stage_name="stage2-32k",
         )
+    # seq_len mismatch between target stage and delta manifest rejected before uploading payloads
+    seq_base_m = copy.deepcopy(base_m)
+    seq_base_m["seq_len"] = 32768
+    seq_base_m["n_sequences"] = 1
+    with pytest.raises(ValueError, match="seq_len"):
+        dt.merge_delta_manifest(
+            seq_base_m,
+            [{"name": "delta-569-seq-part-00000", "n_tokens": 32768, "n_sequences": 1, "sha256": "c" * 64}],
+            stage_name="stage2-32k",
+            delta_manifest_meta={"dtype": "uint16", "seq_len": 8192},
+        )
+    merged_seq = dt.merge_delta_manifest(
+        seq_base_m,
+        [{"name": "delta-569-seq-part-00000", "n_tokens": 32768, "n_sequences": 1, "sha256": "c" * 64}],
+        stage_name="stage2-32k",
+        delta_manifest_meta={"dtype": "uint16", "seq_len": 32768},
+    )
+    assert merged_seq["seq_len"] == 32768
+    assert merged_seq["n_sequences"] == 1
     # Dtype mismatch (uint32 delta into uint16 target) rejected before uploading payloads
     with pytest.raises(ValueError, match="dtype"):
         dt.merge_delta_manifest(

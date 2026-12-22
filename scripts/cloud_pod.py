@@ -1192,6 +1192,12 @@ def main() -> None:
     p_launch.add_argument("--disk-gb", type=int, help="Container disk in GB (default from template or 50)")
     p_launch.add_argument("--cloud-type", choices=("ALL", "COMMUNITY", "SECURE"), help="Cloud type")
     p_launch.add_argument("--max-runtime-hours", type=float, help="Max runtime in hours before auto stop/terminate")
+    p_launch.add_argument(
+        "--max-runtime-seconds",
+        type=int,
+        default=None,
+        help="In-pod watchdog hard runtime cap in seconds (overrides --max-runtime-hours for --wrap-command; defaults to 21600 in --heartbeat-mode process)",
+    )
     p_launch.add_argument("--max-budget", type=float, help="Max budget in USD before auto stop/terminate")
     p_launch.add_argument("--idle-timeout", type=float, help="Idle timeout in minutes before auto stop/terminate")
     p_launch.add_argument(
@@ -1510,11 +1516,28 @@ def main() -> None:
             if getattr(args, "wrap_command", None):
                 import shlex
                 pod_env["RUNPOD_API_KEY"] = api_key
+                hb_mode = getattr(args, "heartbeat_mode", "file")
+                raw_max_rt_s = getattr(args, "max_runtime_seconds", None)
+                if raw_max_rt_s is not None:
+                    if raw_max_rt_s < 0:
+                        ap.error(f"--max-runtime-seconds must be >= 0, got {raw_max_rt_s}")
+                    wrap_max_runtime_seconds = int(raw_max_rt_s)
+                elif max_runtime_hours > 0:
+                    wrap_max_runtime_seconds = int(max_runtime_hours * 3600.0)
+                elif hb_mode == "process":
+                    wrap_max_runtime_seconds = 21600
+                else:
+                    wrap_max_runtime_seconds = 0
+                if hb_mode == "process" and wrap_max_runtime_seconds <= 0:
+                    ap.error(
+                        "--heartbeat-mode process requires a positive --max-runtime-seconds or --max-runtime-hours"
+                    )
                 wrapped = build_self_terminating_command(
                     args.wrap_command,
                     r2_ckpt_uri=getattr(args, "r2_ckpt_uri", None),
-                    heartbeat_mode=getattr(args, "heartbeat_mode", "file"),
+                    heartbeat_mode=hb_mode,
                     idle_timeout_seconds=int(idle_timeout_min * 60.0) if idle_timeout_min > 0 else 1800,
+                    max_runtime_seconds=wrap_max_runtime_seconds,
                 )
                 docker_args = f"bash -c {shlex.quote(wrapped)}"
 
