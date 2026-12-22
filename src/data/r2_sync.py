@@ -162,7 +162,11 @@ def upload_dir(local_dir, dst_uri) -> List[str]:
     payload_files = [p for p in all_files if p.name not in pointer_rank]
     pointer_files = sorted(
         (p for p in all_files if p.name in pointer_rank),
-        key=lambda p: (pointer_rank[p.name], p.relative_to(local_dir).as_posix()),
+        key=lambda p: (
+            pointer_rank[p.name],
+            -len(p.relative_to(local_dir).parts),
+            p.relative_to(local_dir).as_posix(),
+        ),
     )
 
     written: List[str] = []

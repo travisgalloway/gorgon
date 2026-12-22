@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import tempfile
 from pathlib import Path
 from typing import Iterable, Iterator, List
 
@@ -299,9 +300,11 @@ class M12Tokenizer:
                     self._vocab = {str(k): int(v) for k, v in vocab_map.items() if isinstance(v, int)}
                     self._id_to_token = {v: k for k, v in self._vocab.items()}
                     if isinstance(hf_vocab, dict) and hf_vocab:
-                        self.vocab_size = len(self._vocab)
+                        all_ids = set(self._vocab.values()) | set(self._id_to_special.keys())
+                        self.vocab_size = max(len(all_ids), max(all_ids) + 1) if all_ids else 0
                     else:
-                        max_id = max(self._vocab.values())
+                        all_ids = set(self._vocab.values()) | set(self._id_to_special.keys())
+                        max_id = max(all_ids)
                         self.vocab_size = max(self.vocab_size, max_id + 1)
                     for tok_str in M12_SPECIAL_TOKENS:
                         if tok_str in self._vocab and tok_str not in self._special_tokens:
@@ -353,7 +356,8 @@ class M12Tokenizer:
                         pass
 
         if self._hf_tok is not None:
-            self.vocab_size = int(self._hf_tok.get_vocab_size())
+            hf_size = int(self._hf_tok.get_vocab_size())
+            self.vocab_size = max(self.vocab_size, hf_size) if self._vocab else hf_size
             for tok_str in M12_SPECIAL_TOKENS:
                 tid = self._hf_tok.token_to_id(tok_str)
                 if tid is not None:
@@ -482,9 +486,85 @@ class M12Tokenizer:
         return "".join(chunks)
 
 
+def _load_local_m12_tokenizer(chosen: Path, *, source_label: str | None = None) -> M12Tokenizer:
+    """Load an `M12Tokenizer` from an already-materialized local `tokenizer.json` path."""
+    import json
+
+    label = source_label or str(chosen)
+    try:
+        raw_meta = json.loads(chosen.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"invalid HF tokenizer {label}: {exc}") from exc
+    if not isinstance(raw_meta, dict):
+        raise ValueError(f"invalid HF tokenizer {label}: expected JSON object")
+    is_hf_schema = "model" in raw_meta or "version" in raw_meta
+
+    hf_tok = None
+    if is_hf_schema:
+        try:
+            from tokenizers import Tokenizer as _HFTokenizer  # optional fast backend
+        except ImportError:
+            _HFTokenizer = None
+        if _HFTokenizer is not None:
+            try:
+                loaded = _HFTokenizer.from_file(str(chosen))
+            except Exception as exc:
+                raise ValueError(f"invalid HF tokenizer {label}: {exc}") from exc
+            if loaded.get_vocab_size() > M12_VOCAB_SIZE:
+                raise ValueError(
+                    f"M12 tokenizer {label} vocab_size {loaded.get_vocab_size()} exceeds uint16 M12 ceiling {M12_VOCAB_SIZE}"
+                )
+            hf_tok = loaded
+    tok = M12Tokenizer(
+        vocab_path=chosen,
+        vocab_size=hf_tok.get_vocab_size() if hf_tok is not None else M12_VOCAB_SIZE,
+        _hf_tok=hf_tok,
+    )
+    if tok._hf_tok is None and tok._is_bytelevel_bpe:
+        _get_gpt2_tables()
+    return tok
+
+
 def load_m12_tokenizer(model_id: str | Path | None = None) -> M12Tokenizer:
-    """Load the M12 49,152-vocab HuggingFace `tokenizer.json` from a file, directory,
-    or default search location (#469/#543)."""
+    """Load the M12 49,152-vocab HuggingFace `tokenizer.json` from a local file/directory,
+    remote fsspec/R2 URI (`s3://`, `memory://`, `file://`), or default search location (#469/#543/#571)."""
+    if isinstance(model_id, str) and "://" in model_id:
+        from .r2_sync import _fs_for
+
+        fs, remote = _fs_for(model_id)
+        remote_clean = remote.rstrip("/")
+        is_dir = False
+        try:
+            is_dir = bool(fs.isdir(remote_clean))
+        except Exception:
+            is_dir = False
+        if is_dir or (not remote_clean.endswith(".json") and fs.exists(f"{remote_clean}/tokenizer.json")):
+            remote_tok = f"{remote_clean}/tokenizer.json"
+            remote_dir = remote_clean
+        else:
+            remote_tok = remote_clean
+            remote_dir = remote_clean.rsplit("/", 1)[0] if "/" in remote_clean else ""
+        remote_tok_is_dir = False
+        try:
+            remote_tok_is_dir = bool(fs.isdir(remote_tok))
+        except Exception:
+            remote_tok_is_dir = False
+        if not fs.exists(remote_tok) or remote_tok_is_dir:
+            raise FileNotFoundError(f"M12 tokenizer file not found: {model_id}")
+
+        with tempfile.TemporaryDirectory(prefix="gorgon-m12-tok-") as tmp_dir:
+            local_dir = Path(tmp_dir)
+            local_tok = local_dir / "tokenizer.json"
+            fs.get_file(remote_tok, str(local_tok))
+            if remote_dir:
+                remote_cfg = f"{remote_dir}/tokenizer_config.json"
+                if fs.exists(remote_cfg):
+                    fs.get_file(remote_cfg, str(local_dir / "tokenizer_config.json"))
+            tok = _load_local_m12_tokenizer(local_tok, source_label=model_id)
+            tok.vocab_path = None
+            tok.name_or_path = model_id
+            return tok
+
     candidates = (_resolve_tokenizer_json_path(model_id),) if model_id else M12_TOKENIZER_CANDIDATES
     chosen: Path | None = None
     for cand in candidates:
@@ -499,36 +579,7 @@ def load_m12_tokenizer(model_id: str | Path | None = None) -> M12Tokenizer:
             f"No M12 49,152-vocab tokenizer found in {[str(c) for c in candidates]}; "
             "pass --model-id / path to tokenizer.json"
         )
-    import json
-    try:
-        raw_meta = json.loads(chosen.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise ValueError(f"invalid HF tokenizer {chosen}: {exc}") from exc
-    if not isinstance(raw_meta, dict):
-        raise ValueError(f"invalid HF tokenizer {chosen}: expected JSON object")
-    is_hf_schema = "model" in raw_meta or "version" in raw_meta
-
-    hf_tok = None
-    if is_hf_schema:
-        try:
-            from tokenizers import Tokenizer as _HFTokenizer  # optional fast backend
-        except ImportError:
-            _HFTokenizer = None
-        if _HFTokenizer is not None:
-            try:
-                loaded = _HFTokenizer.from_file(str(chosen))
-            except Exception as exc:
-                raise ValueError(f"invalid HF tokenizer {chosen}: {exc}") from exc
-            if loaded.get_vocab_size() > M12_VOCAB_SIZE:
-                raise ValueError(
-                    f"M12 tokenizer {chosen} vocab_size {loaded.get_vocab_size()} exceeds uint16 M12 ceiling {M12_VOCAB_SIZE}"
-                )
-            hf_tok = loaded
-    return M12Tokenizer(
-        vocab_path=chosen,
-        vocab_size=hf_tok.get_vocab_size() if hf_tok is not None else M12_VOCAB_SIZE,
-        _hf_tok=hf_tok,
-    )
+    return _load_local_m12_tokenizer(chosen)
 
 
 class ByteTokenizer:

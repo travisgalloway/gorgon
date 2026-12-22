@@ -1046,3 +1046,46 @@ below are the generic shape.
   `--delta-stage-name`) also accepts optional `--stage-token-cap` and `--source-priority` JSON
   overrides.
 
+- **Incremental `#571` post-training SFT & DPO delta-569 R2 materialization & RunPod offload:**
+  Materialize, `#498` canary-decontaminate, `uint16`-tokenize with the frozen `49,152`-vocab M12
+  tokenizer on R2, publish atomically (payload `.jsonl` files before `tokenized/manifest.json` and
+  root `manifest.json` strictly last), and smoke-verify clean-license SFT (`oasst2`, `aya_dataset`,
+  `taco_sft`) and DPO (`oasst2`, `helpsteer2`; `Anthropic/hh-rlhf` hard-excluded) corpora at
+  `s3://gorgon-training/data/{sft,dpo}/delta-569/`:
+
+  ```bash
+  set -a; . ./.env; set +a
+
+  # Option A — Launch a self-terminating RunPod offload job with process-liveness heartbeat:
+  python scripts/cloud_pod.py launch \
+      --template a40 --prebaked-image --heartbeat-mode process \
+      --idle-timeout 30 --max-budget 25 \
+      --wrap-command "python3 -m src.data.posttrain_delta --sft-sources oasst2 aya_dataset taco_sft --dpo-sources oasst2 helpsteer2 --tokenizer m12 --tokenizer-uri s3://gorgon-training/tokenizer/tokenizer.json --seq-len 8192 --max-seq-len 8192 --sft-out s3://gorgon-training/data/sft/delta-569 --dpo-out s3://gorgon-training/data/dpo/delta-569 --verify"
+
+  # Or render the pre-wrapped self-terminating bash script directly:
+  python -c 'from scripts.cloud_pod import build_sft_dpo_delta_569_offload_command; print(build_sft_dpo_delta_569_offload_command())' > /tmp/sft_dpo_delta_569_offload.sh
+
+  # Option B — Run directly on a pod or smoke-verify already-published R2 URIs:
+  python -m src.data.posttrain_delta \
+      --sft-sources oasst2 aya_dataset taco_sft \
+      --dpo-sources oasst2 helpsteer2 \
+      --tokenizer m12 \
+      --tokenizer-uri s3://gorgon-training/tokenizer/tokenizer.json \
+      --seq-len 8192 --max-seq-len 8192 \
+      --sft-out s3://gorgon-training/data/sft/delta-569 \
+      --dpo-out s3://gorgon-training/data/dpo/delta-569 \
+      --verify
+
+  python -m src.data.posttrain_delta \
+      --sft-out s3://gorgon-training/data/sft/delta-569 \
+      --dpo-out s3://gorgon-training/data/dpo/delta-569 \
+      --expected-vocab-size 49152 \
+      --verify-only
+  ```
+
+  `build_sft_dpo_delta_569_offload_command()` in [`scripts/cloud_pod.py`](../scripts/cloud_pod.py)
+  already wraps the materialization + `--verify` command in `build_self_terminating_command(...,
+  heartbeat_mode="process", idle_timeout_seconds=1800, max_runtime_seconds=21600,
+  verify_terminated=True)`. Use `--skip-sft` or `--skip-dpo` on `src.data.posttrain_delta` when
+  materializing or verifying only one split.
+

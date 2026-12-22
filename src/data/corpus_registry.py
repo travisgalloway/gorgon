@@ -387,6 +387,7 @@ _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("ultrachat_200k", "commercial_distilled", "distilled from commercial models (GPT-3.5-Turbo)"),
     ("glaive-function-calling-v2", "commercial_distilled", "distilled from commercial models"),
     ("hh-rlhf", "commercial_distilled", "contains Anthropic commercial-model responses despite MIT license"),
+    ("hh_rlhf", "commercial_distilled", "contains Anthropic commercial-model responses despite MIT license"),
 )
 
 

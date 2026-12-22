@@ -993,6 +993,81 @@ def build_delta_569_offload_command(
     )
 
 
+def build_sft_dpo_delta_569_offload_command(
+    *,
+    r2_bucket_uri: str = "s3://gorgon-training",
+    tokenizer_uri: str | None = None,
+    sft_out_uri: str | None = None,
+    dpo_out_uri: str | None = None,
+    sft_sources: tuple[str, ...] = ("oasst2", "aya_dataset", "taco_sft"),
+    dpo_sources: tuple[str, ...] = ("oasst2", "helpsteer2"),
+    seq_len: int = 8192,
+    max_seq_len: int = 8192,
+    workspace_dir: str = "/workspace/sft-dpo-delta-569",
+    idle_timeout_seconds: int = 1800,
+    max_runtime_seconds: int = 21600,
+    verify_terminated: bool = True,
+    python_bin: str = "python3",
+) -> str:
+    """Build a self-terminating RunPod offload script for #571 SFT & DPO delta-569 materialization.
+
+    Composes `python3 -m src.data.posttrain_delta` over the clean-license #569 SFT (`oasst2`,
+    `aya_dataset`, `taco_sft`) and DPO (`oasst2`, `helpsteer2`) sources using the frozen M12
+    49,152-vocab tokenizer on R2, atomic payload-before-manifest publication, and `--verify`
+    smoke validation through `SFTLoader`/`DPOLoader`, wrapped in `heartbeat_mode="process"` with
+    verified `TERMINATED` teardown on completion or failure.
+    """
+    import shlex
+
+    if not sft_sources:
+        raise ValueError("sft_sources must contain at least one source")
+    if not dpo_sources:
+        raise ValueError("dpo_sources must contain at least one source")
+    if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len <= 0:
+        raise ValueError(f"seq_len must be a positive int, got {seq_len!r}")
+    if isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int) or max_seq_len <= 0:
+        raise ValueError(f"max_seq_len must be a positive int, got {max_seq_len!r}")
+    if isinstance(max_runtime_seconds, bool) or not isinstance(max_runtime_seconds, int) or max_runtime_seconds <= 0:
+        raise ValueError(f"max_runtime_seconds must be a positive int in process mode, got {max_runtime_seconds!r}")
+
+    root_uri = r2_bucket_uri.rstrip("/")
+    tok_uri = tokenizer_uri or f"{root_uri}/tokenizer/tokenizer.json"
+    sft_uri = sft_out_uri or f"{root_uri}/data/sft/delta-569"
+    dpo_uri = dpo_out_uri or f"{root_uri}/data/dpo/delta-569"
+
+    q = shlex.quote
+    py = q(python_bin)
+    ws = workspace_dir.rstrip("/")
+    sft_src_args = " ".join(q(s) for s in sft_sources)
+    dpo_src_args = " ".join(q(s) for s in dpo_sources)
+
+    inner_steps = [
+        "set -euo pipefail",
+        f"mkdir -p {q(ws)}",
+        (
+            f"{py} -m src.data.posttrain_delta "
+            f"--sft-sources {sft_src_args} "
+            f"--dpo-sources {dpo_src_args} "
+            f"--tokenizer m12 "
+            f"--tokenizer-uri {q(tok_uri)} "
+            f"--seq-len {int(seq_len)} "
+            f"--max-seq-len {int(max_seq_len)} "
+            f"--sft-out {q(sft_uri)} "
+            f"--dpo-out {q(dpo_uri)} "
+            f"--verify"
+        ),
+    ]
+    return build_self_terminating_command(
+        "\n".join(inner_steps),
+        local_ckpt_dir=ws,
+        heartbeat_file=f"{ws}/heartbeat.json",
+        heartbeat_mode="process",
+        idle_timeout_seconds=idle_timeout_seconds,
+        max_runtime_seconds=max_runtime_seconds,
+        verify_terminated=verify_terminated,
+    )
+
+
 def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] | None:
     """Return the first active (non-terminated/non-stopped) pod matching `name`, or None (#441)."""
     for pod in client.get_pods():

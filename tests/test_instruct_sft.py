@@ -124,9 +124,13 @@ def test_m12_49152_tokenizer_wired_across_sft_drivers(tmp_path):
         "source": "handauthored",
         "license": "mit",
     }]
-    m_inst = build_instruct_sft(instruct_rows, tmp_path / "inst", tokenizer="m12",
+    m_inst = build_instruct_sft(instruct_rows, tmp_path / "inst",
                                 model_id=str(vocab_file), seq_len=128)
     assert m_inst["tokenizer"] == "m12"
+    assert m_inst["vocab_size"] == 49152
+    assert m_inst["token_dtype"] == "uint16"
+    assert m_inst["licenses"] == {"handauthored": "mit"}
+    assert m_inst["zero_canary_overlap"] is True
     assert m_inst["n_records"] == 1
 
     reasoning_rows = [{
@@ -157,3 +161,22 @@ def test_m12_49152_tokenizer_wired_across_sft_drivers(tmp_path):
                             model_id=str(vocab_file), seq_len=256)
     assert m_tool["tokenizer"] == "m12"
     assert m_tool["n_records"] == 1
+
+
+def test_build_chat_sft_records_rejects_out_of_range_and_negative_ids():
+    import pytest
+
+    class _BadTok:
+        vocab_size = 100
+
+        def __init__(self, bad_id: int):
+            self.bad_id = bad_id
+
+        def encode(self, text: str) -> list[int]:
+            return [1, self.bad_id]
+
+    rows = [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]}]
+    with pytest.raises(ValueError, match=">= tokenizer vocab_size"):
+        list(build_chat_sft_records(rows, _BadTok(100)))
+    with pytest.raises(ValueError, match="negative token id"):
+        list(build_chat_sft_records(rows, _BadTok(-1)))

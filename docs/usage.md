@@ -235,6 +235,37 @@ For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus
   `R2ShardStreamLoader` within `--max-cache-shards` (default `2`) and verifies all delta shards
   plus `--sample-shards` (default `4`, or `--verify-all-sidecars`) baseline shards.
 
+- **Post-training SFT & DPO delta-569 materialization & R2 verification (`#571`):**
+  Materialize, `#498` canary-decontaminate, `uint16`-tokenize with the frozen `49,152`-vocab M12
+  tokenizer on R2, publish atomically (payload `.jsonl` files before `manifest.json` strictly
+  last), and smoke-verify through `SFTLoader` / `DPOLoader`:
+
+```bash
+# Materialize + atomically publish + verify SFT (oasst2, aya_dataset, taco_sft) and DPO (oasst2, helpsteer2):
+.venv/bin/python -m src.data.posttrain_delta \
+    --sft-sources oasst2 aya_dataset taco_sft \
+    --dpo-sources oasst2 helpsteer2 \
+    --tokenizer m12 \
+    --tokenizer-uri s3://gorgon-training/tokenizer/tokenizer.json \
+    --sft-out s3://gorgon-training/data/sft/delta-569 \
+    --dpo-out s3://gorgon-training/data/dpo/delta-569 \
+    --verify
+
+# Smoke-verify already-published R2 SFT & DPO delta-569 URIs (SHA-256, chat_eos, canaries, SFTLoader/DPOLoader):
+.venv/bin/python -m src.data.posttrain_delta \
+    --sft-out s3://gorgon-training/data/sft/delta-569 \
+    --dpo-out s3://gorgon-training/data/dpo/delta-569 \
+    --expected-vocab-size 49152 \
+    --verify-only
+```
+
+  RunPod offload helper: `scripts/cloud_pod.py::build_sft_dpo_delta_569_offload_command()` wraps the
+  materialization + `--verify` command in `build_self_terminating_command(...,
+  heartbeat_mode="process", verify_terminated=True)` (or launch directly with
+  `scripts/cloud_pod.py launch --heartbeat-mode process --wrap-command ...`; see
+  [docs/infrastructure.md](infrastructure.md)). Use `--skip-sft` or `--skip-dpo` to materialize or
+  verify a single split.
+
 ---
 
 ## 3. Train
