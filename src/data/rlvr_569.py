@@ -289,6 +289,59 @@ class EvalDecontaminationIndex:
             external_blocklist_loaded=external_entries > 0,
         )
 
+    def validate(self) -> None:
+        """Validate that this index covers all 5 Stage 6 eval benchmarks and built-in seeds/canaries."""
+        missing_benches: list[str] = []
+        for bench, meta in STAGE6_EVAL_BENCHMARKS.items():
+            if bench not in self.decontaminators or not isinstance(
+                self.decontaminators[bench], Decontaminator
+            ):
+                missing_benches.append(bench)
+                continue
+            if bench not in self.repos or bench not in self.instance_ids:
+                missing_benches.append(bench)
+                continue
+            required_repos = {
+                normalize_repo(r) for r in meta.get("repos", ()) if normalize_repo(r)
+            }
+            actual_repos = {
+                normalize_repo(r) for r in self.repos[bench] if normalize_repo(r)
+            }
+            missing_repos = sorted(required_repos - actual_repos)
+            if missing_repos:
+                raise ValueError(
+                    f"EvalDecontaminationIndex missing required built-in repo seed(s) for "
+                    f"{bench!r}: {missing_repos}"
+                )
+            required_canaries = {
+                c.strip().lower() for c in meta.get("canaries", ()) if c.strip()
+            }
+            actual_canaries = set(self.decontaminators[bench].canaries)
+            missing_canaries = sorted(required_canaries - actual_canaries)
+            if missing_canaries:
+                raise ValueError(
+                    f"EvalDecontaminationIndex missing required built-in canary marker(s) for "
+                    f"{bench!r}: {missing_canaries}"
+                )
+        if missing_benches:
+            raise ValueError(
+                f"EvalDecontaminationIndex missing required Stage 6 benchmark(s): "
+                f"{sorted(missing_benches)}"
+            )
+        if not isinstance(self._global_canary_decon, Decontaminator):
+            raise ValueError(
+                "EvalDecontaminationIndex missing required global canary decontaminator"
+            )
+        required_global = {
+            c.strip().lower() for c in DEFAULT_CANARY_STRINGS if c.strip()
+        }
+        missing_global = sorted(required_global - set(self._global_canary_decon.canaries))
+        if missing_global:
+            raise ValueError(
+                f"EvalDecontaminationIndex missing required global canary marker(s): "
+                f"{missing_global}"
+            )
+
     def match_record(self, record: Mapping[str, Any]) -> tuple[str, str] | None:
         """Return `(benchmark_key, layer)` if `record` overlaps any Stage 6 eval benchmark, else `None`."""
         rec_id = normalize_instance_id(record.get("id") or record.get("instance_id"))
@@ -439,6 +492,30 @@ def _iter_source_records(
     )
 
 
+def _resolve_decontamination_index(
+    decontamination_index: EvalDecontaminationIndex | None,
+    eval_blocklist: str | Path | Mapping[str, Any] | None,
+    *,
+    require_external_blocklist: bool,
+) -> EvalDecontaminationIndex:
+    """Resolve and validate a Stage 6 `EvalDecontaminationIndex` covering all 5 benchmark families."""
+    if decontamination_index is not None:
+        if not isinstance(decontamination_index, EvalDecontaminationIndex):
+            raise TypeError(
+                f"decontamination_index must be an EvalDecontaminationIndex, "
+                f"got {type(decontamination_index)!r}"
+            )
+        decon_index = decontamination_index
+    else:
+        decon_index = EvalDecontaminationIndex.from_blocklist(eval_blocklist)
+    decon_index.validate()
+    if require_external_blocklist and not decon_index.external_blocklist_loaded:
+        raise ValueError(
+            "external Stage 6 eval blocklist is required when require_external_blocklist=True"
+        )
+    return decon_index
+
+
 def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> list[str]:
     staged_source_names = {
         p.name
@@ -446,16 +523,21 @@ def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> list[str]:
         if p.is_file()
     }
     if _is_remote_uri(out_uri):
-        written = r2_sync.upload_dir(stage_dir, str(out_uri))
-        # Prune stale `sources/*.jsonl` omitted by the new staged tree after manifest.json is live.
+        # Prune stale `sources/*.jsonl` omitted by the new staged tree BEFORE `upload_dir()`
+        # publishes the new `manifest.json` commit marker. Enumerate directly via `fs.glob()`
+        # rather than gating on `fs.exists(sources_prefix)`, because virtual prefixes on S3/R2
+        # may return False for `exists()` even when child objects are present.
         fs, root = r2_sync._fs_for(str(out_uri))
         sources_prefix = f"{root.rstrip('/')}/sources"
-        if fs.exists(sources_prefix):
-            for remote_path in sorted(fs.find(sources_prefix)):
-                rel = r2_sync._relpath(remote_path, sources_prefix)
-                if "/" not in rel and rel.endswith(".jsonl") and rel not in staged_source_names:
-                    fs.rm(remote_path)
-        return written
+        try:
+            existing_remote = list(fs.glob(f"{sources_prefix}/*.jsonl"))
+        except FileNotFoundError:
+            existing_remote = []
+        for remote_path in sorted(existing_remote):
+            rel = r2_sync._relpath(remote_path, sources_prefix)
+            if "/" not in rel and rel.endswith(".jsonl") and rel not in staged_source_names:
+                fs.rm(remote_path)
+        return r2_sync.upload_dir(stage_dir, str(out_uri))
 
     dst_root = Path(out_uri)
     all_files = sorted(
@@ -465,8 +547,7 @@ def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> list[str]:
     payloads = [p for p in all_files if p.relative_to(stage_dir).as_posix() != "manifest.json"]
     manifests = [p for p in all_files if p.relative_to(stage_dir).as_posix() == "manifest.json"]
 
-    written: list[str] = []
-    for src_path in [*payloads, *manifests]:
+    def _atomic_write_file(src_path: Path) -> str:
         rel = src_path.relative_to(stage_dir)
         dst_path = dst_root / rel
         dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -483,14 +564,20 @@ def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> list[str]:
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
-        written.append(str(dst_path))
+        return str(dst_path)
 
-    # Remove stale `sources/*.jsonl` files not present in the newly published tree.
+    written: list[str] = [_atomic_write_file(src_path) for src_path in payloads]
+
+    # Remove stale `sources/*.jsonl` files BEFORE publishing `manifest.json` so readers
+    # observing the new manifest never see omitted source files.
     dst_sources_dir = dst_root / "sources"
     if dst_sources_dir.is_dir():
         for existing in sorted(dst_sources_dir.glob("*.jsonl")):
             if existing.is_file() and existing.name not in staged_source_names:
                 existing.unlink()
+
+    for src_path in manifests:
+        written.append(_atomic_write_file(src_path))
 
     return written
 
@@ -540,11 +627,11 @@ def materialize_rlvr_569(
             ordered_sources.append(src)
             seen_src.add(src)
 
-    decon_index = decontamination_index or EvalDecontaminationIndex.from_blocklist(eval_blocklist)
-    if require_external_blocklist and not decon_index.external_blocklist_loaded:
-        raise ValueError(
-            "external Stage 6 eval blocklist is required when require_external_blocklist=True"
-        )
+    decon_index = _resolve_decontamination_index(
+        decontamination_index,
+        eval_blocklist,
+        require_external_blocklist=require_external_blocklist,
+    )
 
     # 1. Ingest, enforce permissive SPDX & zero-trajectory hygiene, deduplicate, and decontaminate.
     candidates: list[dict[str, Any]] = []
@@ -922,11 +1009,11 @@ def verify_rlvr_569_uri(
                 f"quarantine.jsonl={len(quarantined_keys)}"
             )
 
-        decon_index = decontamination_index or EvalDecontaminationIndex.from_blocklist(eval_blocklist)
-        if require_external_blocklist and not decon_index.external_blocklist_loaded:
-            raise ValueError(
-                "external Stage 6 eval blocklist is required when require_external_blocklist=True"
-            )
+        decon_index = _resolve_decontamination_index(
+            decontamination_index,
+            eval_blocklist,
+            require_external_blocklist=require_external_blocklist,
+        )
 
         actual_source_counts: dict[str, int] = {}
         actual_lang_counts: dict[str, int] = {}
@@ -952,11 +1039,12 @@ def verify_rlvr_569_uri(
                     if not rid:
                         raise ValueError(f"{rel}:{lineno}: missing task 'id'")
                     norm_rid = normalize_instance_id(rid)
-                    row_src = str(row.get("source") or src_name).strip()
-                    if (
-                        (str(src_name), norm_rid) in quarantined_keys
-                        or (row_src, norm_rid) in quarantined_keys
-                    ):
+                    raw_row_src = str(row.get("source") or "").strip()
+                    if raw_row_src != str(src_name):
+                        raise ValueError(
+                            f"{rel}:{lineno}: row source {raw_row_src!r} does not match expected source {src_name!r}"
+                        )
+                    if (str(src_name), norm_rid) in quarantined_keys:
                         raise ValueError(
                             f"{rel}:{lineno}: quarantined task id {rid!r} found in active prompt set"
                         )

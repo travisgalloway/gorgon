@@ -980,3 +980,181 @@ def test_builtin_eval_repo_seeds_blocklist_coverage_and_stale_source_pruning(tmp
         for p in fs.find(f"{root.rstrip('/')}/sources")
     )
     assert remaining_sources == ["swe_rebench_v2.jsonl"]
+
+
+def test_remote_stale_prune_uses_glob_without_exists_and_runs_before_manifest_publish() -> None:
+    """Virtual S3/R2 prefixes may return False for fs.exists(); stale cleanup must use glob and precede manifest."""
+    mem_uri = f"memory://gorgon-test-vprefix-{uuid.uuid4().hex}/0.1.0-569"
+    rows = _clean_six_source_rows()
+    materialize_rlvr_569(
+        mem_uri,
+        sources=("swe_rebench_v2", "commit0"),
+        source_rows={"swe_rebench_v2": rows["swe_rebench_v2"], "commit0": rows["commit0"]},
+        skip_preflight=True,
+    )
+
+    real_fs, root = r2_sync._fs_for(mem_uri)
+    events: list[str] = []
+
+    class _VirtualPrefixFS:
+        def exists(self, path: str) -> bool:
+            if path.rstrip("/").endswith("/sources"):
+                return False  # Simulate virtual S3/R2 prefix returning False for exists()
+            return real_fs.exists(path)
+
+        def glob(self, pattern: str) -> list[str]:
+            return list(real_fs.glob(pattern))
+
+        def rm(self, path: str) -> None:
+            events.append(f"rm:{path}")
+            real_fs.rm(path)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_fs, name)
+
+    real_upload_dir = r2_sync.upload_dir
+
+    def spy_upload_dir(local_dir: Path, dst_uri: str) -> list[str]:
+        written = real_upload_dir(local_dir, dst_uri)
+        events.extend(f"put:{p}" for p in written)
+        return written
+
+    with (
+        mock.patch("src.data.r2_sync._fs_for", return_value=(_VirtualPrefixFS(), root)),
+        mock.patch("src.data.r2_sync.upload_dir", side_effect=spy_upload_dir),
+    ):
+        materialize_rlvr_569(
+            mem_uri,
+            sources=("swe_rebench_v2",),
+            source_rows={"swe_rebench_v2": rows["swe_rebench_v2"]},
+            skip_preflight=True,
+        )
+
+    rm_indices = [i for i, ev in enumerate(events) if ev.startswith("rm:") and ev.endswith("/commit0.jsonl")]
+    manifest_indices = [i for i, ev in enumerate(events) if ev.startswith("put:") and ev.endswith("/manifest.json")]
+    assert len(rm_indices) == 1, f"expected stale commit0.jsonl removed via glob, got events={events}"
+    assert len(manifest_indices) == 1
+    assert rm_indices[0] < manifest_indices[0], (
+        f"stale source removal must complete before manifest.json publish: {events}"
+    )
+
+
+def test_custom_decontamination_index_validated_in_materialize_and_verify(tmp_path: Path) -> None:
+    out_dir = tmp_path / "valid_out"
+    rows = {"swe_rebench_v2": _clean_six_source_rows()["swe_rebench_v2"][:1]}
+    materialize_rlvr_569(out_dir, sources=("swe_rebench_v2",), source_rows=rows, skip_preflight=True)
+
+    # 1. Empty index rejected by both materialize and verify.
+    empty_idx = EvalDecontaminationIndex()
+    with pytest.raises(ValueError, match="missing required Stage 6 benchmark"):
+        materialize_rlvr_569(
+            tmp_path / "empty_idx_out",
+            sources=("swe_rebench_v2",),
+            source_rows=rows,
+            decontamination_index=empty_idx,
+            skip_preflight=True,
+        )
+    with pytest.raises(ValueError, match="missing required Stage 6 benchmark"):
+        verify_rlvr_569_uri(out_dir, decontamination_index=empty_idx)
+
+    # 2. Partial index missing built-in repo seed rejected.
+    missing_repo_idx = EvalDecontaminationIndex.from_blocklist()
+    missing_repo_idx.repos["swe_bench_verified_lite"].discard("django/django")
+    with pytest.raises(ValueError, match="missing required built-in repo seed"):
+        materialize_rlvr_569(
+            tmp_path / "missing_repo_out",
+            sources=("swe_rebench_v2",),
+            source_rows=rows,
+            decontamination_index=missing_repo_idx,
+            skip_preflight=True,
+        )
+    with pytest.raises(ValueError, match="missing required built-in repo seed"):
+        verify_rlvr_569_uri(out_dir, decontamination_index=missing_repo_idx)
+
+    # 3. Partial index missing built-in canary marker rejected.
+    from src.data.dedup import Decontaminator
+
+    missing_canary_idx = EvalDecontaminationIndex.from_blocklist()
+    missing_canary_idx.decontaminators["mcp_atlas"] = Decontaminator(set(), canaries=())
+    with pytest.raises(ValueError, match="missing required built-in canary marker"):
+        verify_rlvr_569_uri(out_dir, decontamination_index=missing_canary_idx)
+
+
+def test_ultraterminal_preserves_repo_metadata_for_decontamination(tmp_path: Path) -> None:
+    from src.data import rlvr_sources
+
+    loaded = list(
+        rlvr_sources.load_ultraterminal_tasks(
+            rows=[
+                {
+                    "task_id": "ut-repo-1",
+                    "instruction": "Run CLI task on held-out repo.",
+                    "license": "MIT",
+                    "repo": "https://github.com/django/django.git",
+                },
+                {
+                    "task_id": "ut-repository-2",
+                    "instruction": "Run CLI task on clean repo.",
+                    "license": "MIT",
+                    "repository": "acme/cli-helper",
+                },
+            ]
+        )
+    )
+    assert loaded[0]["repo"] == "https://github.com/django/django.git"
+    assert loaded[1]["repo"] == "acme/cli-helper"
+
+    out_dir = tmp_path / "ut_decon_out"
+    manifest = materialize_rlvr_569(
+        out_dir,
+        sources=("ultraterminal",),
+        source_rows={
+            "ultraterminal": [
+                {
+                    "task_id": "ut-repo-1",
+                    "instruction": "Run CLI task on held-out repo.",
+                    "license": "MIT",
+                    "repo": "https://github.com/django/django.git",
+                },
+                {
+                    "task_id": "ut-repository-2",
+                    "instruction": "Run CLI task on clean repo.",
+                    "license": "MIT",
+                    "repository": "acme/cli-helper",
+                },
+            ]
+        },
+        skip_preflight=True,
+    )
+    assert manifest["n_records"] == 1
+    assert manifest["decontamination"]["benchmarks"]["swe_bench_verified_lite"]["dropped"] == 1
+    assert manifest["decontamination"]["dropped_by_layer"]["repo"] == 1
+
+
+def test_verify_rlvr_569_uri_rejects_mismatched_or_missing_row_source(tmp_path: Path) -> None:
+    def _rehash(root: Path, rel: str) -> None:
+        mf_path = root / "manifest.json"
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        fpath = root / rel
+        mf["files"][rel]["bytes"] = fpath.stat().st_size
+        mf["files"][rel]["sha256"] = r2_sync.sha256_file(fpath)
+        mf_path.write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+
+    for bad_source in ("commit0", "", None):
+        out_dir = tmp_path / f"bad_row_src_{bad_source!r}"
+        materialize_rlvr_569(
+            out_dir,
+            sources=("swe_rebench_v2",),
+            source_rows={"swe_rebench_v2": _clean_six_source_rows()["swe_rebench_v2"][:1]},
+            skip_preflight=True,
+        )
+        src_path = out_dir / "sources" / "swe_rebench_v2.jsonl"
+        rec = json.loads(src_path.read_text(encoding="utf-8").strip())
+        if bad_source is None:
+            rec.pop("source", None)
+        else:
+            rec["source"] = bad_source
+        src_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        _rehash(out_dir, "sources/swe_rebench_v2.jsonl")
+        with pytest.raises(ValueError, match="does not match expected source"):
+            verify_rlvr_569_uri(out_dir)

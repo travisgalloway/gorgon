@@ -35,6 +35,45 @@ from .sandbox import ContainerSandbox, ExecutionResult, SandboxConfig, SandboxPr
 
 HEALTHY_STATUS = "healthy"
 
+#: Standard Docker/Podman/POSIX container startup & invocation failure exit codes:
+#: 125 = container engine/daemon/run failure, 126 = command cannot be invoked / OCI exec error,
+#: 127 = command/entrypoint not found.
+_ENGINE_FAILURE_EXIT_CODES: frozenset[int] = frozenset({125, 126, 127})
+
+#: Deterministic container daemon / OCI runtime / image / workdir error markers in stderr.
+_ENGINE_FAILURE_STDERR_MARKERS: tuple[str, ...] = (
+    "docker: error response from daemon",
+    "error response from daemon:",
+    "cannot connect to the docker daemon",
+    "oci runtime",
+    "runc create failed",
+    "crun:",
+    "unable to find image",
+    "manifest unknown",
+    "pull access denied",
+    "failed to create task for container",
+    "failed to create shim task",
+    "executable file not found in $path",
+    "podman: error",
+    "error: creating container",
+    "error: starting container",
+    "the working directory '",
+    "invalid working directory",
+)
+
+
+def _is_container_engine_failure(res: ExecutionResult) -> bool:
+    """Return True if a non-zero `ExecutionResult` reflects a Docker/Podman startup or runtime failure."""
+    code = int(res.exit_code)
+    if code == 0:
+        return False
+    if code in _ENGINE_FAILURE_EXIT_CODES:
+        return True
+    stderr_lower = (res.stderr or "").lower()
+    if stderr_lower and any(marker in stderr_lower for marker in _ENGINE_FAILURE_STDERR_MARKERS):
+        return True
+    return False
+
 QUARANTINE_REASONS: frozenset[str] = frozenset({
     "missing_spec",
     "image_missing",
@@ -545,7 +584,7 @@ class SandboxPreflightRunner:
                     durations,
                     f"run {run_idx + 1}/{self.config.repeat_runs} timed out after {self.config.timeout_s}s",
                 )
-            if res.exit_code < 0 or res.error:
+            if res.exit_code < 0 or res.error or _is_container_engine_failure(res):
                 return (
                     "harness_crash",
                     exit_codes,

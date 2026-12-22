@@ -421,3 +421,75 @@ def test_unsafe_image_names_rejected_and_nan_timeout_and_reverse_flaky() -> None
     assert "invalid container image" in by_id["bad-img-flag"].diagnostic
     assert by_id["rev-flaky-1"].reason == "flaky_nondeterministic"
     assert by_id["rev-flaky-1"].exit_codes == [1, 0]
+
+
+def test_preflight_quarantines_positive_exit_container_engine_failures_without_error_field() -> None:
+    """Docker/Podman startup errors (exit 125/126/127 or daemon/OCI stderr) with error=None must be harness_crash."""
+    tasks = [
+        {
+            "id": "engine-125",
+            "source": "swe_gym_env",
+            "language": "python",
+            "docker_image": "ghcr.io/swegym/py:v1",
+            "test_cmd": "case_125",
+        },
+        {
+            "id": "engine-126",
+            "source": "swe_gym_env",
+            "language": "python",
+            "docker_image": "ghcr.io/swegym/py:v1",
+            "test_cmd": "case_126",
+        },
+        {
+            "id": "engine-127",
+            "source": "swe_gym_env",
+            "language": "python",
+            "docker_image": "ghcr.io/swegym/py:v1",
+            "test_cmd": "case_127",
+        },
+        {
+            "id": "engine-stderr",
+            "source": "swe_gym_env",
+            "language": "python",
+            "docker_image": "ghcr.io/swegym/py:v1",
+            "test_cmd": "case_daemon_stderr",
+        },
+        {
+            "id": "normal-fail-to-pass",
+            "source": "swe_gym_env",
+            "language": "python",
+            "docker_image": "ghcr.io/swegym/py:v1",
+            "test_cmd": "pytest -q",
+        },
+    ]
+
+    def inspector(_eng: str, _img: str, _pull: bool) -> ImageInspectResult:
+        return ImageInspectResult(available=True)
+
+    def handler(_cfg: SandboxConfig, cmd: list[str] | str, _timeout: float | None) -> ExecutionResult:
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        if "ro_mount_ok" in cmd_str:
+            return ExecutionResult(exit_code=0, stdout="ro_mount_ok\n")
+        if "case_125" in cmd_str:
+            return ExecutionResult(exit_code=125, stderr="docker: Error response from daemon: invalid workdir", error=None)
+        if "case_126" in cmd_str:
+            return ExecutionResult(exit_code=126, stderr="permission denied", error=None)
+        if "case_127" in cmd_str:
+            return ExecutionResult(exit_code=127, stderr="/bin/sh: pytest: not found", error=None)
+        if "case_daemon_stderr" in cmd_str:
+            return ExecutionResult(exit_code=1, stderr="Error: OCI runtime create failed: stat /workspace: no such file", error=None)
+        # Standard unpatched fail-to-pass test failure must still be classified as healthy.
+        return ExecutionResult(exit_code=1, stdout="1 failed in 0.12s", stderr="", error=None)
+
+    runner = SandboxPreflightRunner(
+        PreflightConfig(engine="docker", sample_per_stratum=10, repeat_runs=2, require_zero_exit=False),
+        image_inspector=inspector,
+        sandbox_factory=lambda cfg: _FakeSandbox(cfg, handler, []),
+    )
+    report = runner.run(tasks)
+    by_id = {r.task_id: r for r in report.results}
+    for crash_id in ("engine-125", "engine-126", "engine-127", "engine-stderr"):
+        assert by_id[crash_id].quarantined is True
+        assert by_id[crash_id].reason == "harness_crash"
+    assert by_id["normal-fail-to-pass"].status == HEALTHY_STATUS
+    assert by_id["normal-fail-to-pass"].quarantined is False

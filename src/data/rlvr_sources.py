@@ -558,7 +558,8 @@ def load_ultraterminal_tasks(
         if not prompt:
             continue
         rid = str(row.get("task_id") or row.get("id") or f"ultraterminal-{i}")
-        yield {
+        repo = str(row.get("repo") or row.get("repository") or "").strip()
+        rec: Dict[str, Any] = {
             "id": rid,
             "prompt": prompt,
             "docker_image": str(row.get("docker_image") or row.get("image") or "cr.hf.co/harness-hub/uth-base"),
@@ -568,6 +569,9 @@ def load_ultraterminal_tasks(
             "license": _normalize_spdx_label(raw_lic),
             "docker_only": True,
         }
+        if repo:
+            rec["repo"] = repo
+        yield rec
         n += 1
         if max_examples is not None and n >= max_examples:
             return
