@@ -1089,3 +1089,48 @@ below are the generic shape.
   verify_terminated=True)`. Use `--skip-sft` or `--skip-dpo` on `src.data.posttrain_delta` when
   materializing or verifying only one split.
 
+- **Expanded `#569`/`#572` RLVR `0.1.0-569` prompt-set materialization, sandbox pre-flight & RunPod offload:**
+  Materialize clean-license RLVR prompt sets (`swe_rebench_v2`, `multi_swe_rl`, `swe_gym_env`,
+  multilingual procedural `swe_smith_env`, `commit0`, `ultraterminal`), decontaminate against all
+  five held-out Stage 6 eval benchmark families (`Multi-SWE-bench`, `SWE-bench Verified/Lite`,
+  `SkillsBench`, `MCP-Atlas`, `MCP-Universe`), execute stratified Docker/Podman sandbox pre-flight
+  (image inspect, `#488` `:ro` `/tests` tamper probe, repeated-run flake quarantine via
+  `src/runtime/sandbox_preflight.py`), publish atomically (payloads before `manifest.json` strictly
+  last) to `s3://gorgon-training/data/rlvr/0.1.0-569/`, and verify:
+
+  ```bash
+  set -a; . ./.env; set +a
+
+  # Option A — Launch a self-terminating RunPod offload job with process-liveness heartbeat:
+  python scripts/cloud_pod.py launch \
+      --template a40 --prebaked-image --heartbeat-mode process \
+      --idle-timeout 30 --max-budget 25 \
+      --wrap-command "python3 -m src.data.rlvr_569 --sources swe_rebench_v2 multi_swe_rl swe_gym_env swe_smith_env commit0 ultraterminal --swe-smith-langs python typescript rust --out s3://gorgon-training/data/rlvr/0.1.0-569 --preflight-engine docker --preflight-sample-per-stratum 5 --preflight-repeats 2 --preflight-timeout-s 60 --verify"
+
+  # Or render the pre-wrapped self-terminating bash script directly:
+  python -c 'from scripts.cloud_pod import build_rlvr_569_offload_command; print(build_rlvr_569_offload_command())' > /tmp/rlvr_569_offload.sh
+
+  # Option B — Run directly on a Docker/Podman-enabled pod or verify an already-published R2 URI:
+  python -m src.data.rlvr_569 \
+      --sources swe_rebench_v2 multi_swe_rl swe_gym_env swe_smith_env commit0 ultraterminal \
+      --swe-smith-langs python typescript rust \
+      --out s3://gorgon-training/data/rlvr/0.1.0-569 \
+      --preflight-engine docker \
+      --preflight-sample-per-stratum 5 \
+      --preflight-repeats 2 \
+      --preflight-timeout-s 60 \
+      --verify
+
+  python -m src.data.rlvr_569 \
+      --out s3://gorgon-training/data/rlvr/0.1.0-569 \
+      --verify-only
+  ```
+
+  `build_rlvr_569_offload_command()` in [`scripts/cloud_pod.py`](../scripts/cloud_pod.py) already
+  wraps the materialization + stratified pre-flight + `--verify` command in
+  `build_self_terminating_command(..., heartbeat_mode="process", idle_timeout_seconds=1800,
+  max_runtime_seconds=21600, verify_terminated=True)`. Pass `--eval-blocklist <path.json|jsonl>`
+  for an external Stage 6 eval blocklist, `--pull-missing-images` to pull absent container images
+  once during pre-flight, or `--skip-preflight` on non-Docker hosts (recorded explicitly in
+  `manifest.json`).
+
