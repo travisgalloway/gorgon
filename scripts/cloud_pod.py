@@ -56,6 +56,18 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "approx_hourly_cost": 0.40,
         "description": "Single-GPU datacenter tier for Tier 1 POC training with 48GB VRAM headroom",
     },
+    "l40s": {
+        "name": "l40s",
+        "gpu": "NVIDIA L40S",
+        "gpu_count": 1,
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "cuda_version": "12.4.1",
+        "disk_gb": 100,
+        "volume_gb": 0,
+        "cloud_type": "ALL",
+        "approx_hourly_cost": 0.75,
+        "description": "Single-GPU Ada datacenter tier (48GB VRAM, ~$0.71-$0.79/hr) for SFT/DPO/evals (#532)",
+    },
     "a100-pcie": {
         "name": "a100-pcie",
         "gpu": "NVIDIA A100-PCIE-80GB",

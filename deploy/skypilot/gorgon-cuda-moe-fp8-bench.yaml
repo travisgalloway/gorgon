@@ -1,0 +1,59 @@
+# SkyPilot Managed Jobs Wave 2 CUDA MoE / SM90 FP8 / Fused-CE benchmark recipe (#532).
+#
+# Targets Spot H100 SXM (`~$0.00248/TFLOP-hr`, default `H100:4`, overridable to
+# `--gpus H100:8` or `--gpus A100-80GB:4`) to evaluate all Wave 2 Go/No-Go gates
+# before committing Stage 3 pretraining cloud budget.
+#
+# Dry-run validation:
+#   sky jobs launch --dryrun deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml
+#
+# Launch on Spot 4x H100 SXM:
+#   sky jobs launch -n gorgon-wave2-bench deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml
+#
+# Override to 8x H100 SXM or 4x A100-80GB:
+#   sky jobs launch -n gorgon-wave2-bench-8x deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml \
+#     --gpus H100:8 --env GORGON_EP_SIZE=8
+#   sky jobs launch -n gorgon-wave2-bench-a100 deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml \
+#     --gpus A100-80GB:4 --env GORGON_EP_SIZE=4
+
+name: gorgon-cuda-moe-fp8-bench
+
+num_nodes: 1
+
+resources:
+  # Primary Wave 2 target: Spot H100 SXM (~$0.00248/TFLOP-hr)
+  accelerators: H100:4
+  use_spot: true
+  image_id: docker:ghcr.io/travisgalloway/gorgon-cuda:0.1.0
+  # Remove `cloud: runpod` (or pass `--cloud any`) to allow multi-cloud spot failover.
+  cloud: runpod
+  job_recovery:
+    strategy: FAILOVER
+    max_restarts_on_errors: 2
+
+workdir: .
+
+envs:
+  GORGON_CONFIG: config/gorgon-0.1.0.yaml
+  GORGON_EP_SIZE: "4"
+  GORGON_BENCH_OUT: /tmp/gorgon-wave2-bench.json
+  GORGON_BENCH_SEQ_LENS: "8192 65536"
+  TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
+
+setup: |
+  set -euo pipefail
+  python3 -c "import src.train.cuda_bench_gates" 2>/dev/null || python3 -m pip install --no-deps -e .
+
+run: |
+  set -euo pipefail
+  mkdir -p "$(dirname "${GORGON_BENCH_OUT}")"
+  # shellcheck disable=SC2086
+  torchrun --standalone --nproc_per_node="${GORGON_EP_SIZE}" \
+    scripts/bench_cuda_moe_fp8.py \
+    --config "${GORGON_CONFIG}" \
+    --mode all \
+    --device cuda \
+    --ep-size "${GORGON_EP_SIZE}" \
+    --seq-lens ${GORGON_BENCH_SEQ_LENS} \
+    --json "${GORGON_BENCH_OUT}" \
+    --strict-gates

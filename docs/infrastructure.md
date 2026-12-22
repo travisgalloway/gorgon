@@ -526,8 +526,8 @@ before spending cloud GPU hours:
 
 2. **Provision a multi-GPU RunPod node (`scripts/cloud_pod.py`)**:
 
-   Inspect available single- and multi-GPU templates (`4x-a40`, `4x-a100-sxm4`, `8x-a100-sxm4`,
-   `4x-h100-sxm`, `8x-h100-sxm`):
+   Inspect available single- and multi-GPU templates (`l40s` for SFT/DPO/evals, `4x-a40`,
+   `4x-a100-sxm4`, `8x-a100-sxm4`, `4x-h100-sxm`, `8x-h100-sxm`):
 
    ```bash
    python scripts/cloud_pod.py templates
@@ -855,6 +855,8 @@ sky jobs cancel -n gorgon-010-spot
 ```
 
 When a spot instance is preempted, `PreemptionGuard` traps `SIGTERM`, commits a final checkpoint slot + frozen `metrics_snapshot/`, and flushes `BackgroundCheckpointSync` to `--r2-ckpt-uri`. SkyPilot's `FAILOVER` controller provisions a fresh spot host and re-runs `scripts/train_dist.py` against the same `--r2-ckpt-uri` and `--data-uri`, restoring weights, optimizer state, and exact elastic shard cursor position (preserving `_pending_cursor` so consecutive/double checkpoints without intermediate batch consumption remain exact) with zero duplicated or skipped batches. The checked-in YAML's `torchrun` flags are also validated directly against `scripts/train_dist.py`'s CLI parser in `tests/test_logging.py`.
+
+For the pre-Stage-3 Wave 2 CUDA MoE / SM90 FP8 / Fused-CE Go/No-Go gate (`#532`), use the companion Spot H100 SXM SkyPilot benchmark recipe `deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml` (dry-run: `sky jobs launch --dryrun deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml`; runs `scripts/bench_cuda_moe_fp8.py --strict-gates`); see [`docs/benchmarks.md`](benchmarks.md#cuda-moe-sm90-fp8-fused-ce--wave-2-gono-go-gate-532) for gate thresholds and the `l40s` SFT/DPO profile.
 
 ---
 

@@ -50,6 +50,7 @@ def test_pod_templates_registry() -> None:
     expected_templates = {
         "rtx4090",
         "a40",
+        "l40s",
         "a100-pcie",
         "a100-sxm4",
         "h100-sxm",

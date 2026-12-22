@@ -41,6 +41,7 @@ pip install -e ".[dev,data,mlx]"     # the mlx extra installs only on Apple Sili
 pip install -e ".[dev,data,cuda]"                 # base CUDA backend (pure-PyTorch)
 pip install -e ".[dev,data,cuda-fast]"            # + mamba-ssm Triton scan + causal-conv1d fast paths
 pip install -e ".[dev,data,cuda-fast,cuda-fla]"   # + flash-linear-attention (FLA) Triton kernels (GDN-2 & Mamba-2)
+pip install -e ".[dev,data,cuda-torchao]"         # + torchao Hopper SM90 FP8 training (#532, separate from cuda-fp8)
 
 # Verify active CUDA kernel dispatch (FLA auto-enables on GPU; disable with GORGON_DISABLE_FLA=1|true|yes):
 .venv/bin/python -c "from src.model.cuda_backend import fast_path_status, fla_status; print('fast=', fast_path_status(), 'fla=', fla_status())"

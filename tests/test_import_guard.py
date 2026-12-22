@@ -103,6 +103,7 @@ PORTABLE_MODULES = [
     "src.train.schedule",
     "src.train.checkpoint",
     "src.train.checkpoint_soup",
+    "src.train.cuda_bench_gates",
     "src.train.consolidate",
     "src.train.preemption",
     "src.train.loss_scale",
