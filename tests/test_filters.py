@@ -164,6 +164,7 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         FINEWEB_DEFAULT_SNAPSHOT,
         FORBIDDEN_DATASETS,
         HARD_EXCLUDED_DATASETS,
+        PERMISSIVE_SPDX_LICENSES,
         UPSTREAM_OFFICIAL_DOCS,
         UPSTREAM_OFFICIAL_DOCS_LICENSES,
         WSD_ANNEAL_BLEND,
@@ -171,6 +172,7 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         assert_dataset_allowed,
         check_dataset_exclusion,
         domain_id_for,
+        is_permissive_spdx,
         validate_blend_specs,
     )
 
@@ -191,11 +193,27 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         "glaive",
         "org/custom-ultrachat_200k-mirror",
         "org/glaive-function-calling-v2-subset",
+        "Anthropic/hh-rlhf",
+        "hh-rlhf",
     ):
         hit = check_dataset_exclusion(commercial)
         assert hit is not None and hit[0] == "commercial_distilled"
         with pytest.raises(ValueError, match="commercial_distilled"):
             assert_dataset_allowed(commercial)
+
+    # Claude-contaminated PR/trajectory sets are hard-excluded, while Docker-only SWE-Gym passes.
+    for claude_bad in (
+        "SWE-bench/SWE-smith-trajectories",
+        "SWE-Gym/SWE-Gym-trajectories",
+        "R2E-Gym/R2E-Gym-V1",
+        "nuprl/AgentPack",
+        "SALT-NLP/SWE-chat",
+    ):
+        hit = check_dataset_exclusion(claude_bad)
+        assert hit is not None and hit[0] == "claude_contaminated"
+        with pytest.raises(ValueError, match="claude_contaminated"):
+            assert_dataset_allowed(claude_bad)
+    assert_dataset_allowed("SWE-Gym/SWE-Gym")
 
     # 2026 license-restricted / NC / gated datasets are hard-excluded.
     for restricted in (
@@ -219,11 +237,20 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         "ScaleAI/MCP-Atlas",
         "org/skillsbench-fork",
         "org/mcp-atlas-mirror",
+        "ByteDance-Seed/Multi-SWE-bench",
+        "multi-swe-bench",
     ):
         hit = check_dataset_exclusion(eval_only)
         assert hit is not None and hit[0] == "eval_only"
         with pytest.raises(ValueError, match="eval_only"):
             assert_dataset_allowed(eval_only)
+
+    # Permissive SPDX allowlist accepts standard permissive licenses and rejects copyleft/NC/unknown.
+    assert "mit" in PERMISSIVE_SPDX_LICENSES
+    for ok_lic in ("MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "CC0-1.0", "CC-BY-4.0", "ODC-By", ["MIT", "Apache-2.0"]):
+        assert is_permissive_spdx(ok_lic) is True
+    for bad_lic in ("GPL-3.0", "AGPL-3.0", "CC-BY-NC-4.0", "NOASSERTION", "", None, ["MIT", "GPL-3.0"]):
+        assert is_permissive_spdx(bad_lic) is False
 
     for approved in (
         "HuggingFaceCode/stack-v3-train",
@@ -241,6 +268,13 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         "nvidia/Nemotron-Post-Training-Dataset-v2",
         "open-thoughts/OpenThoughts3-1.2M",
         "agentica-org/DeepCoder-Preview-Dataset",
+        "bigcode/commitpackft",
+        "bigcode/the-stack-github-issues",
+        "HuggingFaceFW/finepdfs-edu",
+        "nebius/SWE-rebench-V2",
+        "ByteDance-Seed/Multi-SWE-RL",
+        "commit0/commit0",
+        "harness-hub/UltraTerminal",
     ):
         assert_dataset_allowed(approved)
 
@@ -275,9 +309,14 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
     assert base_by_name["musr"].splits == ("murder_mysteries", "object_placements", "team_allocation")
     assert base_by_name["stack-edu"].subsets is not None and len(base_by_name["stack-edu"].subsets) == 15
     assert base_by_name["official-docs"].license == "per-source"
+    assert base_by_name["stack-github-issues"].dataset == "bigcode/the-stack-github-issues"
+    assert base_by_name["finepdfs-edu"].dataset == "HuggingFaceFW/finepdfs-edu"
+    assert base_by_name["finepdfs-edu"].subset == "finepdfs_edu_100BT"
 
-    # WSD Annealing: SkillMD-138K + per-source official-docs + SmolTalk2 Qwen3 + live HF configs.
+    # WSD Annealing: SkillMD-138K + CommitPackFT + per-source official-docs + SmolTalk2 Qwen3 + live HF configs.
     anneal_by_name = {s.name: s for s in WSD_ANNEAL_BLEND}
+    assert anneal_by_name["commitpackft"].dataset == "bigcode/commitpackft"
+    assert anneal_by_name["commitpackft"].is_code is True
     assert anneal_by_name["skillmd-138k"].dataset == "FayeZC/SkillMD-138K"
     assert anneal_by_name["skillmd-138k"].license == "cc-by-4.0"
     assert anneal_by_name["skillmd-138k"].slice_name == "anneal_code"
@@ -306,6 +345,10 @@ def test_hard_exclusion_registry_blocks_contaminated_and_restricted():
         "mcp-spec": "mit",
         "agent-skills-spec": "apache-2.0",
         "firecrawl-docs": "mit",
+        "nodejs-docs": "mit",
+        "nextjs-docs": "mit",
+        "docker-docs": "apache-2.0",
+        "llvm-docs": "apache-2.0-with-llvm-exception",
     }
     assert len(UPSTREAM_OFFICIAL_DOCS) == len(UPSTREAM_OFFICIAL_DOCS_LICENSES)
 
@@ -348,3 +391,70 @@ def test_scrub_secrets_redacts_ips_jwts_and_sk_keys():
     # Compressed IPv6 forms must also be scrubbed.
     out_v6, n_v6 = scrub_secrets("link=fe80::1 host=2001:db8::8a2e:370:7334")
     assert n_v6 == 2 and out_v6.count("[IP_ADDRESS]") == 2
+
+
+def test_is_permissive_spdx_adversarial_edge_cases():
+    from src.data.corpus_registry import is_permissive_spdx
+
+    # Compound / dual SPDX expressions & whitespace/casing
+    assert is_permissive_spdx("  MiT  ")
+    assert is_permissive_spdx("MIT AND Apache-2.0")
+    assert is_permissive_spdx("MIT OR Apache-2.0")
+    assert is_permissive_spdx("(MIT OR Apache-2.0)")
+    assert is_permissive_spdx("Apache-2.0 WITH LLVM-exception")
+    assert not is_permissive_spdx("MIT OR GPL-3.0")
+    assert not is_permissive_spdx("MIT AND GPL-3.0")
+    assert not is_permissive_spdx("(MIT OR Apache-2.0")
+    assert not is_permissive_spdx("MIT OR ")
+
+    # List / set mixed permissive + copyleft, empty, or non-string items
+    assert is_permissive_spdx(["MIT", "Apache-2.0"])
+    assert is_permissive_spdx(["MIT AND Apache-2.0", "BSD-3-Clause"])
+    assert not is_permissive_spdx(["MIT", "GPL-3.0"])
+    assert not is_permissive_spdx(["MIT", ""])
+    assert not is_permissive_spdx([])
+    assert not is_permissive_spdx([None])
+    assert not is_permissive_spdx(["MIT", 123])
+
+    # Non-string / int / bool / dict values must return False without raising
+    assert not is_permissive_spdx(123)
+    assert not is_permissive_spdx(True)
+    assert not is_permissive_spdx({"mit": "gpl-3.0"})
+    assert not is_permissive_spdx(b"mit")
+
+    # Alignment between is_permissive_spdx and filters.license_ok / is_code_record
+    assert license_ok(Record("def f(): return 1", "commitpackft", lang="python", license="MIT AND Apache-2.0", meta={"is_code": True}))
+    assert license_ok(Record("def f(): return 1", "commitpackft", lang="python", license="PSFL", meta={"is_code": True}))
+    assert not is_code_record(Record("issue text", "stack-github-issues", lang="en", license="mit", meta={"is_code": False}))
+
+
+def test_hard_exclusions_enforced_across_all_aggregators():
+    from src.data.corpus_registry import SourceSpec, assert_dataset_allowed
+    from src.data.datatrove_pipeline import iter_source_records
+    from src.data.dpo_sources import iter_clean_dpo
+    from src.data.rlvr_sources import iter_rlvr_sources
+    from src.data.sft_sources import iter_clean_sft
+
+    # Docker-only SWE-Gym task environment is permitted
+    assert_dataset_allowed("SWE-Gym/SWE-Gym")
+
+    blocked = (
+        "SWE-Gym/SWE-Gym-trajectories",
+        "swe-gym-trajectories",
+        "R2E-Gym/R2E-Gym-V1",
+        "Anthropic/hh-rlhf",
+        "nuprl/AgentPack",
+        "SALT-NLP/SWE-chat",
+        "ByteDance-Seed/Multi-SWE-bench",
+        "ByteDance-Seed/Multi_SWE_bench",
+    )
+    for ds in blocked:
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(iter_clean_sft([ds]))
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(iter_clean_dpo([ds]))
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(iter_rlvr_sources([ds]))
+        spec = SourceSpec("bad", ds, "mit", "code", "filtered_repo_code", 1.0, is_code=True)
+        with pytest.raises(ValueError, match="hard-excluded"):
+            list(iter_source_records(spec, rows=[{"text": "x"}]))

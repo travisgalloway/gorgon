@@ -861,14 +861,84 @@ def test_official_docs_snapshot_ingestion_licenses_and_skip_renormalization(tmp_
     assert "official-docs" in prov["official_docs"]["dropped_sources"]
     assert sum(prov["official_docs"]["renormalized_weights"].values()) == pytest.approx(1.0, abs=1e-6)
 
-    # Stage B (anneal) drops the 10% official-docs-anneal weight and renormalizes remaining 90% to 1.0
+    # Stage B (anneal) drops the official-docs-anneal weight and renormalizes remaining weight to 1.0
     anneal_specs, anneal_prov = dt.resolve_stage_blend("anneal", skip_official_docs=True)
     assert all(s.dataset != "upstream/official-docs" for s in anneal_specs)
     assert sum(s.weight for s in anneal_specs) == pytest.approx(1.0, abs=1e-6)
     assert "official-docs-anneal" in anneal_prov["official_docs"]["dropped_sources"]
     orig_stack_w = anneal_prov["official_docs"]["original_weights"]["stack-edu-anneal"]
+    dropped_w = anneal_prov["official_docs"]["original_weights"]["official-docs-anneal"]
     renorm_stack_w = anneal_prov["official_docs"]["renormalized_weights"]["stack-edu-anneal"]
-    assert renorm_stack_w == pytest.approx(orig_stack_w / 0.90, rel=1e-6)
+    assert renorm_stack_w == pytest.approx(orig_stack_w / (1.0 - dropped_w), rel=1e-6)
+
+
+def test_iter_source_records_commitpackft_and_github_issues_permissive_filter():
+    """Verify CommitPackFT diff formatting and permissive SPDX filtering on commitpackft & stack-github-issues."""
+    from src.data.corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND
+
+    cp_spec = next(s for s in WSD_ANNEAL_BLEND if s.name == "commitpackft")
+    cp_rows = [
+        {
+            "subject": "Fix off-by-one in clamp",
+            "old_file": "src/math.ts",
+            "new_file": "src/math.ts",
+            "old_contents": "export const clamp = (x: number) => x < 0 ? 0 : x;",
+            "new_contents": "export const clamp = (x: number) => x <= 0 ? 0 : x;",
+            "lang": "TypeScript",
+            "license": "MIT",
+        },
+        {
+            "subject": "GPL commit must drop",
+            "old_file": "a.py",
+            "new_file": "a.py",
+            "old_contents": "x = 1",
+            "new_contents": "x = 2",
+            "lang": "Python",
+            "license": "GPL-3.0",
+        },
+        {
+            "subject": "Missing license must drop",
+            "old_file": "b.rs",
+            "new_file": "b.rs",
+            "old_contents": "fn f() {}",
+            "new_contents": "fn f() -> i32 { 1 }",
+            "lang": "Rust",
+        },
+    ]
+    cp_recs = list(dt.iter_source_records(cp_spec, rows=cp_rows))
+    assert len(cp_recs) == 1
+    assert cp_recs[0].lang == "typescript"
+    assert cp_recs[0].license == "mit"
+    assert cp_recs[0].meta["is_code"] is True
+    assert "# Commit: Fix off-by-one in clamp" in cp_recs[0].text
+    assert "---" in cp_recs[0].text
+    assert "x <= 0" in cp_recs[0].text
+
+    gh_spec = next(s for s in BASE_PRETRAIN_BLEND if s.name == "stack-github-issues")
+    gh_rows = [
+        {
+            "events": [
+                {"action": "opened", "author": "alice", "text": "Crash when parsing empty config"},
+                {"action": "comment", "author": "bob", "text": "Fixed by checking length before indexing."},
+            ],
+            "license": "Apache-2.0",
+            "repo": "org/tool",
+        },
+        {
+            "content": "Copyleft issue must drop",
+            "license": "AGPL-3.0",
+        },
+        {
+            "content": "Unknown license must drop",
+            "license": "NOASSERTION",
+        },
+    ]
+    gh_recs = list(dt.iter_source_records(gh_spec, rows=gh_rows))
+    assert len(gh_recs) == 1
+    assert gh_recs[0].license == "apache-2.0"
+    assert gh_recs[0].meta["domain"] == "code_docs"
+    assert "Crash when parsing empty config" in gh_recs[0].text
+    assert "Fixed by checking length" in gh_recs[0].text
 
 
 def test_stage_extract_raw_and_pretokenization_with_canaries_and_provenance(tmp_path):

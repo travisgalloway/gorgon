@@ -365,7 +365,7 @@ def test_compose_dual_mode_sources_offline_and_cli(tmp_path):
     "forbidden_source",
     [
         "swe-smith-trajectories",
-        "SWE-Gym/SWE-Gym",
+        "SWE-Gym/SWE-Gym-trajectories",
         "R2E-Gym/R2E-Gym",
         "benchflow/skillsbench",
         "HuggingFaceH4/ultrachat_200k",

@@ -121,7 +121,20 @@ def _custom_blocks(thresholds: QualityThresholds = DEFAULT_THRESHOLDS):
 
         def run(self, data, rank: int = 0, world_size: int = 1):
             for doc in data:
-                scrubbed, n = scrub_secrets(doc.text)
+                cp_offset = (doc.metadata or {}).get("commitpack_new_offset")
+                if (
+                    isinstance(cp_offset, int)
+                    and not isinstance(cp_offset, bool)
+                    and 0 <= cp_offset <= len(doc.text)
+                ):
+                    scrubbed_prefix, n_pre = scrub_secrets(doc.text[:cp_offset])
+                    scrubbed_suffix, n_suf = scrub_secrets(doc.text[cp_offset:])
+                    scrubbed = scrubbed_prefix + scrubbed_suffix
+                    n = n_pre + n_suf
+                    if n:
+                        doc.metadata["commitpack_new_offset"] = len(scrubbed_prefix)
+                else:
+                    scrubbed, n = scrub_secrets(doc.text)
                 if n:
                     doc.text = scrubbed
                     if doc.metadata is None:                # datatrove docs may carry metadata=None
@@ -167,7 +180,7 @@ def _custom_blocks(thresholds: QualityThresholds = DEFAULT_THRESHOLDS):
             from .ts_clean import code_syntax_quality_ok
             if not is_code_record(rec):
                 return True
-            return code_syntax_quality_ok(doc.text, lang=rec.lang or "typescript")
+            return code_syntax_quality_ok(_syntax_check_text_for_record(rec), lang=rec.lang or "typescript")
 
     return {
         "LicenseFilter": LicenseFilter,
@@ -2865,6 +2878,61 @@ def _iter_hf_jsonl_gz_fallback(
                 raise
 
 
+def _format_commitpack_row_with_offset(row: Dict[str, Any]) -> Tuple[Optional[str], Optional[int]]:
+    """Format a `bigcode/commitpackft` row and return `(formatted_text, new_contents_offset)`."""
+    new_contents = row.get("new_contents")
+    if not isinstance(new_contents, str) or not new_contents.strip():
+        return None, None
+    old_contents = row.get("old_contents")
+    old_text = old_contents if isinstance(old_contents, str) else ""
+    subject = str(row.get("subject") or row.get("message") or "").strip()
+    old_file = str(row.get("old_file") or "").strip()
+    new_file = str(row.get("new_file") or old_file).strip()
+    prefix_parts: List[str] = []
+    if subject:
+        prefix_parts.append(f"# Commit: {subject}")
+    if old_file or new_file:
+        if old_file and new_file and old_file != new_file:
+            prefix_parts.append(f"# File: {old_file} -> {new_file}")
+        else:
+            prefix_parts.append(f"# File: {new_file or old_file}")
+    if old_text.strip():
+        prefix_parts.append(old_text.rstrip())
+        prefix_parts.append("---")
+    prefix = ("\n".join(prefix_parts) + "\n") if prefix_parts else ""
+    formatted = prefix + new_contents.rstrip() + "\n"
+    return formatted, len(prefix)
+
+
+def _format_commitpack_row(row: Dict[str, Any]) -> Optional[str]:
+    """Format a `bigcode/commitpackft` row into a unified commit-diff text record."""
+    formatted, _offset = _format_commitpack_row_with_offset(row)
+    return formatted
+
+
+def _extract_github_issue_text(row: Dict[str, Any]) -> str:
+    """Extract text from a `bigcode/the-stack-github-issues` row (content/text or events list)."""
+    text = _extract_text_from_row(row)
+    if text and text.strip():
+        return text
+    events = row.get("events")
+    if isinstance(events, list):
+        chunks: List[str] = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            body = str(ev.get("text") or ev.get("body") or "").strip()
+            if not body:
+                continue
+            action = str(ev.get("action") or ev.get("type") or "").strip()
+            author = str(ev.get("author") or "").strip()
+            prefix = f"[{action}{f' by {author}' if author else ''}] " if action else ""
+            chunks.append(f"{prefix}{body}")
+        if chunks:
+            return "\n\n".join(chunks)
+    return ""
+
+
 def iter_source_records(
     spec,
     *,
@@ -2901,7 +2969,12 @@ def iter_source_records(
     """
     import logging
 
-    from .corpus_registry import STACK_EDU_LANGUAGES, assert_dataset_allowed
+    from .corpus_registry import (
+        STACK_EDU_LANGUAGES,
+        assert_dataset_allowed,
+        is_permissive_spdx,
+        normalize_spdx_label,
+    )
     from .stack_v2 import _extract_permissive_license
 
     logger = logging.getLogger(__name__)
@@ -3074,6 +3147,8 @@ def iter_source_records(
 
     require_permissive_skillmd = spec.dataset == "FayeZC/SkillMD-138K"
     require_permissive_stack_v3 = spec.dataset == "HuggingFaceCode/stack-v3-train"
+    require_permissive_commitpack = spec.dataset == "bigcode/commitpackft"
+    require_permissive_github_issues = spec.dataset == "bigcode/the-stack-github-issues"
     all_lang_code_dataset = spec.dataset in (
         "HuggingFaceCode/stack-v3-train",
         "HuggingFaceTB/stack-edu",
@@ -3137,7 +3212,14 @@ def iter_source_records(
                 count += 1
             continue
 
-        text = _extract_text_from_row(row)
+        commitpack_new_offset: Optional[int] = None
+        if require_permissive_commitpack:
+            formatted_cp, commitpack_new_offset = _format_commitpack_row_with_offset(row)
+            text = formatted_cp or _extract_text_from_row(row)
+        elif require_permissive_github_issues:
+            text = _extract_github_issue_text(row)
+        else:
+            text = _extract_text_from_row(row)
         # SWH blob resolution (live `HuggingFaceTB/stack-edu` schema: `blob_id` + `src_encoding`)
         if (not text or not text.strip()) and row.get("blob_id"):
             try:
@@ -3153,7 +3235,17 @@ def iter_source_records(
         has_row_license_meta = any(
             k in row for k in ("detected_licenses", "repo_license", "repository_license")
         )
-        if require_permissive_skillmd:
+        if require_permissive_commitpack or require_permissive_github_issues:
+            raw_row_lic = (
+                row.get("license")
+                or row.get("repo_license")
+                or row.get("repository_license")
+                or row.get("detected_licenses")
+            )
+            if not is_permissive_spdx(raw_row_lic):
+                continue
+            lic = normalize_spdx_label(raw_row_lic)
+        elif require_permissive_skillmd:
             lic = _extract_permissive_license(
                 row,
                 keys=("repo_license", "repository_license", "license", "detected_licenses"),
@@ -3204,6 +3296,8 @@ def iter_source_records(
             meta["path"] = row["file_path"]
         if "blob_id" in row and row["blob_id"]:
             meta["blob_id"] = row["blob_id"]
+        if commitpack_new_offset is not None:
+            meta["commitpack_new_offset"] = commitpack_new_offset
         yield Record(text=text, source=spec.name, lang=lang, license=lic, meta=meta)
         count += 1
 
@@ -3406,6 +3500,24 @@ def stage_blend_reader(
     return StageBlendReader(limit=limit)
 
 
+def _syntax_check_text_for_record(rec: Record) -> str:
+    """Return the code body to syntax-check (unwrapping CommitPackFT diff headers/separator)."""
+    text = rec.text
+    meta = rec.meta or {}
+    if rec.source == "commitpackft" or meta.get("dataset") == "bigcode/commitpackft":
+        offset = meta.get("commitpack_new_offset")
+        if isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset <= len(text):
+            return text[offset:]
+        if "\n---\n" in text:
+            return text.rsplit("\n---\n", 1)[1]
+        lines = text.splitlines()
+        idx = 0
+        while idx < len(lines) and (lines[idx].startswith("# Commit: ") or lines[idx].startswith("# File: ")):
+            idx += 1
+        return "\n".join(lines[idx:])
+    return text
+
+
 def build_stage_shards(
     stage: str,
     out_dir: str | Path,
@@ -3483,7 +3595,10 @@ def build_stage_shards(
             if filtered is None:
                 continue
             if code_syntax_filter and is_code_record(filtered):
-                if not code_syntax_quality_ok(filtered.text, lang=filtered.lang or "typescript"):
+                if not code_syntax_quality_ok(
+                    _syntax_check_text_for_record(filtered),
+                    lang=filtered.lang or "typescript",
+                ):
                     counters["dropped_syntax"] += 1
                     continue
             if active_decon is not None and active_decon.contaminated(filtered.text):

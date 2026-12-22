@@ -84,9 +84,63 @@ def test_iter_clean_dpo_rejects_hard_excluded_datasets():
         "allenai/llama-3.1-tulu-3-8b-preference-mixture",
         "HuggingFaceH4/ultrachat_200k",
         "SWE-bench/SWE-smith-trajectories",
+        "Anthropic/hh-rlhf",
     ):
         with pytest.raises(ValueError, match="hard-excluded"):
             list(iter_clean_dpo([blocked]))
+
+
+def test_oasst2_and_helpsteer2_dpo_loaders():
+    from src.data.dpo_sources import load_helpsteer2_prefs, load_oasst2_prefs
+
+    o2_rows = [
+        {"message_id": "p", "parent_id": None, "role": "prompter", "text": "Why Rust?", "lang": "en"},
+        {"message_id": "a", "parent_id": "p", "role": "assistant", "text": "Memory safety without GC.", "rank": 0, "lang": "en"},
+        {"message_id": "b", "parent_id": "p", "role": "assistant", "text": "It is fast.", "rank": 1, "lang": "en"},
+    ]
+    o2 = list(load_oasst2_prefs(rows=o2_rows))
+    assert len(o2) == 1
+    assert o2[0]["source"] == "oasst2" and o2[0]["license"] == "apache-2.0"
+    assert o2[0]["chosen"][0]["content"] == "Memory safety without GC."
+
+    hs_rows = [
+        {"prompt": "Write binary search", "response": "Good binary search", "helpfulness": 4, "correctness": 4},
+        {"prompt": "Write binary search", "response": "Buggy binary search", "helpfulness": 1, "correctness": 0},
+        {"prompt": "Tied prompt", "response": "Ans A", "helpfulness": 3, "correctness": 3},
+        {"prompt": "Tied prompt", "response": "Ans B", "helpfulness": 3, "correctness": 3},
+    ]
+    hs = list(load_helpsteer2_prefs(rows=hs_rows))
+    assert len(hs) == 1
+    assert hs[0]["source"] == "helpsteer2" and hs[0]["license"] == "cc-by-4.0"
+    assert hs[0]["chosen"][0]["content"] == "Good binary search"
+    assert hs[0]["rejected"][0]["content"] == "Buggy binary search"
+
+    # Adversarial HelpSteer2 rows: NaN, inf, non-numeric, bool, single-response, identical-response ties
+    adv_rows = [
+        {"prompt": "NaN prompt", "response": "Resp A", "helpfulness": float("nan"), "correctness": 4},
+        {"prompt": "NaN prompt", "response": "Resp B", "helpfulness": 3, "correctness": 3},
+        {"prompt": "Inf prompt", "response": "Resp A", "helpfulness": float("inf"), "correctness": 1},
+        {"prompt": "Inf prompt", "response": "Resp B", "helpfulness": 2, "correctness": 2},
+        {"prompt": "Bad str", "response": "Resp A", "helpfulness": "not-a-number", "correctness": 2},
+        {"prompt": "Bad str", "response": "Resp B", "helpfulness": True, "correctness": 1},
+        {"prompt": "Single only", "response": "Only one", "helpfulness": 4, "correctness": 4},
+        {"prompt": "Identical text", "response": "Same text", "helpfulness": 4, "correctness": 4},
+        {"prompt": "Identical text", "response": "Same text", "helpfulness": 1, "correctness": 1},
+        {"prompt": "Valid with bad sibling", "response": "Best", "helpfulness": 4, "correctness": 4},
+        {"prompt": "Valid with bad sibling", "response": "Worst", "helpfulness": 1, "correctness": 0},
+        {"prompt": "Valid with bad sibling", "response": "Corrupt", "helpfulness": float("nan"), "correctness": 0},
+    ]
+    adv = list(load_helpsteer2_prefs(rows=adv_rows))
+    assert len(adv) == 1
+    assert adv[0]["prompt"] == "Valid with bad sibling"
+    assert adv[0]["chosen"][0]["content"] == "Best"
+    assert adv[0]["rejected"][0]["content"] == "Worst"
+
+    # End-to-end flow: oasst2 + helpsteer2 -> build_dpo_records
+    tok = ByteTokenizer()
+    built = list(build_dpo_records(o2 + hs + adv, tok))
+    assert len(built) == 3
+    assert all(sum(r["chosen_mask"]) > 0 and sum(r["rejected_mask"]) > 0 for r in built)
 
 
 def test_dpo_sources_main_defaults_tokenizer_to_m12(monkeypatch, tmp_path):
