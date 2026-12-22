@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator, List, Optional, Tuple
 
 from .corpus import Record
+from .corpus_registry import is_permissive_spdx
 
 # --------------------------------------------------------------------------- #
 # License gating (code only — text licenses are tracked, not excluded)
@@ -65,7 +66,8 @@ def normalize_license(license: str) -> str:
 
 
 def is_permissive(license: str) -> bool:
-    return normalize_license(license) in PERMISSIVE_LICENSES
+    norm = normalize_license(license)
+    return norm in PERMISSIVE_LICENSES or is_permissive_spdx(norm)
 
 
 def is_flagged(license: str) -> bool:
@@ -85,6 +87,8 @@ def is_code_record(record: Record) -> bool:
     meta = record.meta or {}
     if meta.get("is_code") is True or meta.get("content_type") == "code":
         return True
+    if meta.get("is_code") is False:
+        return False
     if (record.lang or "").strip().lower() in CODE_LANGS:
         return True
     src = (record.source or "").lower()
@@ -98,7 +102,7 @@ def license_ok(record: Record) -> bool:
     if not is_code_record(record):
         return True
     lic = normalize_license(record.license)
-    return lic in PERMISSIVE_LICENSES or lic in FLAGGED_LICENSES or lic in NONCOMMERCIAL_LICENSES
+    return is_permissive(lic) or lic in FLAGGED_LICENSES or lic in NONCOMMERCIAL_LICENSES
 
 
 # --------------------------------------------------------------------------- #
@@ -311,7 +315,20 @@ def filter_record(record: Record, *, min_chars: int = 1, quality: bool = False,
         meta_updates["license_obligation"] = "share-alike-attribution"
 
     if scrub:
-        scrubbed, n = scrub_secrets(text)
+        cp_offset = (record.meta or {}).get("commitpack_new_offset")
+        if (
+            isinstance(cp_offset, int)
+            and not isinstance(cp_offset, bool)
+            and 0 <= cp_offset <= len(text)
+        ):
+            scrubbed_prefix, n_pre = scrub_secrets(text[:cp_offset])
+            scrubbed_suffix, n_suf = scrub_secrets(text[cp_offset:])
+            scrubbed = scrubbed_prefix + scrubbed_suffix
+            n = n_pre + n_suf
+            if n:
+                meta_updates["commitpack_new_offset"] = len(scrubbed_prefix)
+        else:
+            scrubbed, n = scrub_secrets(text)
         if n:
             text = scrubbed
             meta_updates["secrets_scrubbed"] = int((record.meta or {}).get(

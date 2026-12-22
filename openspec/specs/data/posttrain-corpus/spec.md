@@ -18,7 +18,7 @@ The instruct, reasoning, tool SFT, clean SFT source, and clean DPO source prepar
 - **THEN** each CLI MUST select the M12 49,152-vocab tokenizer loader rather than the legacy OLMo tokenizer
 
 ### Requirement: Clean-License 2026 SFT Dataset Loaders
-The SFT, tool-use, and reasoning trace loaders SHALL resolve versioned, valid Hugging Face repo IDs, configs, and splits for approved non-Claude, non-commercial-distilled datasets (`OpenCodeInstruct`, `OpenThoughts3-1.2M`, `Mixture-of-Thoughts`, `smoltalk2` config `"SFT"` Qwen3 splits, `Nemotron-Post-Training-Dataset-v2`, `Dolci-Instruct-SFT`, and `nvidia/When2Call`), SHALL exclude `ultrachat_200k` and `glaive-function-calling-v2` from active loaders, and SHALL filter out non-approved sub-splits.
+The SFT, tool-use, and reasoning trace loaders SHALL resolve versioned, valid Hugging Face repo IDs, configs, and splits for approved non-Claude, non-commercial-distilled datasets (`OpenCodeInstruct`, `OpenThoughts3-1.2M`, `Mixture-of-Thoughts`, `smoltalk2` config `"SFT"` Qwen3 splits, `Nemotron-Post-Training-Dataset-v2`, `Dolci-Instruct-SFT`, `nvidia/When2Call`, `OpenAssistant/oasst2`, `CohereLabs/aya_dataset`, and `BAAI/TACO`), SHALL exclude `ultrachat_200k` and `glaive-function-calling-v2` from active loaders, and SHALL filter out non-approved sub-splits.
 
 #### Scenario: SmolTalk2 loader restricts ingestion to Qwen splits
 - **WHEN** the SmolTalk2 loader ingests rows from Hugging Face Hub or fixture data
@@ -37,19 +37,27 @@ The SFT, tool-use, and reasoning trace loaders SHALL resolve versioned, valid Hu
 - **THEN** neither `ultrachat` nor `glaive` MUST appear in active loader or license tables, and requesting them MUST fail with a hard-exclusion validation error
 
 #### Scenario: Clean-license 2026 SFT sources normalize to chat message schema
-- **WHEN** fixture rows from `OpenCodeInstruct`, `OpenThoughts3-1.2M`, `Mixture-of-Thoughts`, or `Dolci-Instruct-SFT` are loaded
+- **WHEN** fixture rows from `OpenCodeInstruct`, `OpenThoughts3-1.2M`, `Mixture-of-Thoughts`, `Dolci-Instruct-SFT`, `OpenAssistant/oasst2`, `CohereLabs/aya_dataset`, or `BAAI/TACO` are loaded
 - **THEN** each loader MUST emit normalized `{messages, source, license}` records compatible with the SFT drivers
 
 ### Requirement: Verifiable 2026 RLVR and Docker-Only Task Environment Loaders
-The RLVR prompt preparation pipeline SHALL support clean-license verifiable coding and math problem sets (`DeepCoder-Preview-Dataset`, `verifiable-coding-problems`, `DAPO-Math-17k`, `DeepScaleR-Preview-Dataset`) and Docker-only task environment definitions from `SWE-smith` and `SWE-rebench` without loading trajectory solutions.
+The RLVR prompt preparation pipeline SHALL support clean-license verifiable coding and math problem sets (`DeepCoder-Preview-Dataset`, `verifiable-coding-problems`, `DAPO-Math-17k`, `DeepScaleR-Preview-Dataset`) and Docker-only or sandboxed task environments from `SWE-smith` (including multilingual procedural splits), `SWE-rebench`, `nebius/SWE-rebench-V2`, `ByteDance-Seed/Multi-SWE-RL`, `SWE-Gym/SWE-Gym`, `commit0/commit0`, and `harness-hub/UltraTerminal` without loading trajectory solutions.
 
 #### Scenario: Verifiable coding and math RLVR loaders emit normalized prompts
 - **WHEN** fixture rows from `DeepCoder-Preview-Dataset`, `verifiable-coding-problems`, `DAPO-Math-17k`, or `DeepScaleR-Preview-Dataset` are loaded
 - **THEN** the loader MUST emit normalized verifiable prompt records with unique IDs, prompt text, verification metadata or ground-truth answers, and clean-license provenance
 
-#### Scenario: SWE-smith and SWE-rebench loaders extract task environments only
-- **WHEN** task records are loaded from `SWE-smith` or `SWE-rebench`
-- **THEN** the loader MUST extract only problem statements, repository/Docker image specifications, and test/evaluation harnesses, and MUST strip or reject any trajectory or assistant rollout fields
+#### Scenario: Docker-only SWE task loaders strip or reject trajectories and enforce permissive SPDX filtering
+- **WHEN** task records are loaded from `SWE-smith`, `SWE-rebench`, `nebius/SWE-rebench-V2`, `ByteDance-Seed/Multi-SWE-RL`, or `SWE-Gym/SWE-Gym`
+- **THEN** each loader MUST extract only problem statements, repository/Docker image specifications, and test/evaluation harnesses, MUST enforce `strict_reject_trajectories=True` on `SWE-Gym/SWE-Gym`, MUST filter `SWE-rebench-V2` and `Multi-SWE-RL` rows to permissive SPDX repo licenses, and MUST exclude any `Multi-SWE-bench` eval-only instance markers
+
+#### Scenario: Multilingual SWE-smith loader filters to procedural bug-injection splits
+- **WHEN** `load_swe_smith_tasks` is called with `procedural_only=True` (default) over fixture rows containing procedural/AST/PR-mirror tasks alongside LLM-synthesized bug tasks
+- **THEN** only procedural/AST/PR-mirror tasks MUST be yielded, and LLM-synthesized bug rows MUST be dropped
+
+#### Scenario: Greenfield Commit0 and permissive-filtered UltraTerminal loaders emit sandbox tasks
+- **WHEN** fixture rows from `commit0/commit0` or `harness-hub/UltraTerminal` (with mixed per-task licenses and synthetic flags) are loaded
+- **THEN** `commit0` MUST emit normalized MIT greenfield library tasks, and `UltraTerminal` MUST yield only tasks whose per-task license is permissive SPDX and not marked synthetic
 
 ### Requirement: 2026 Coding Agent, MCP, and SWE SFT Loaders
 The tool-use SFT loader registry SHALL support `Agent-Ark/Toucan-1.5M`, `nvidia/Nemotron-Agentic-v1`, `nvidia/Nemotron-SWE-v1`, and `nvidia/Open-SWE-Traces`, converting trajectories into Gorgon's `<tools>` / `<tool_call>` / `<tool_response>` ChatML format, enforcing `assert_dataset_allowed()`, namespacing MCP tools as `mcp__<server>__<tool>`, and rejecting any Claude or proprietary-model rows.
@@ -109,3 +117,14 @@ The post-training data pipeline SHALL provide a portable, clean-license dual-mod
 #### Scenario: Dual-mode manifest missing required mode balance fails fast
 - **WHEN** `resolve_sft_corpus(tok_dir, forms=["dual_mode"])` is called on a `dual_mode-manifest.json` whose `mode_counts` has zero `direct_fim` or zero `reasoning` records
 - **THEN** it raises a descriptive `ValueError` refusing to train an unbalanced dual-mode corpus
+
+### Requirement: Clean-License Human-Authored SFT and DPO Expansion
+The SFT and DPO source registries SHALL support `OpenAssistant/oasst2` (multi-turn threads and ranked sibling preferences), `CohereLabs/aya_dataset` (human-authored multilingual SFT), `BAAI/TACO` (human Python solutions for SFT), and `nvidia/HelpSteer2` (`cc-by-4.0` preference pairs ranked by multi-attribute helpfulness/correctness scores).
+
+#### Scenario: OASST2, Aya, and TACO SFT loaders emit clean chat records
+- **WHEN** fixture rows from `OpenAssistant/oasst2`, `CohereLabs/aya_dataset`, or `BAAI/TACO` are passed to their respective loaders in `sft_sources.py`
+- **THEN** each loader MUST enforce `assert_dataset_allowed()`, reconstruct valid user/assistant `{messages}` turns (skipping empty or solution-less rows), and tag every record with `apache-2.0` license provenance
+
+#### Scenario: OASST2 and HelpSteer2 DPO loaders emit ranked chosen/rejected pairs
+- **WHEN** fixture rows from `OpenAssistant/oasst2` or `nvidia/HelpSteer2` (grouped by prompt with distinct quality scores) are passed to their respective loaders in `dpo_sources.py`
+- **THEN** each loader MUST enforce `assert_dataset_allowed()`, pair higher-scored responses as `chosen` against lower-scored responses as `rejected` (skipping ties or degenerate pairs), and tag provenance as `apache-2.0` (`oasst2`) or `cc-by-4.0` (`helpsteer2`)

@@ -24,7 +24,9 @@ from typing import Dict, Iterable, Iterator, List, Optional
 from .corpus_registry import assert_dataset_allowed
 
 # Source -> license, for the clean-license accounting (CC-BY-SA flagged share-alike).
-SOURCE_LICENSES = {"oasst1": "apache-2.0", "flan": "apache-2.0",
+SOURCE_LICENSES = {"oasst1": "apache-2.0", "oasst2": "apache-2.0",
+                   "aya_dataset": "apache-2.0", "taco_sft": "apache-2.0",
+                   "flan": "apache-2.0",
                    "dolly": "cc-by-sa-3.0", "handauthored": "cc0",
                    "architecture": "cc0", "code": "cc0",
                    "opencodeinstruct": "cc-by-4.0",
@@ -42,8 +44,9 @@ def _tag(messages: List[dict], source: str) -> dict:
 # OASST1 — reconstruct multi-turn conversation threads from the message tree
 # --------------------------------------------------------------------------- #
 def build_oasst1_threads(rows: Iterable[dict], lang: Optional[str] = "en",
+                         *, source: str = "oasst1",
                          ) -> Iterator[dict]:
-    """Walk the OASST1 message tree: for each assistant node, emit the root->node path as a
+    """Walk the OASST1/OASST2 message tree: for each assistant node, emit the root->node path as a
     multi-turn `{messages}` example (so every conversational prefix ending in an assistant
     turn becomes a training example). `prompter`->user, `assistant`->assistant. If `lang`
     is set, every node on the path must match it OR have no language tag (missing tags are
@@ -75,7 +78,7 @@ def build_oasst1_threads(rows: Iterable[dict], lang: Optional[str] = "en",
             messages.append({"role": role, "content": content})
         if ok and messages and messages[0]["role"] == "user" \
                 and messages[-1]["role"] == "assistant":
-            yield _tag(messages, "oasst1")
+            yield _tag(messages, source)
 
 
 def load_oasst1(split: str = "train", lang: Optional[str] = "en",
@@ -88,11 +91,116 @@ def load_oasst1(split: str = "train", lang: Optional[str] = "en",
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
     rows = load_dataset(dataset, split=split)
-    out = build_oasst1_threads(rows, lang=lang)
+    out = build_oasst1_threads(rows, lang=lang, source="oasst1")
     for i, rec in enumerate(out):
         if max_examples is not None and i >= max_examples:
             break
         yield rec
+
+
+def load_oasst2(
+    split: str = "train",
+    lang: Optional[str] = "en",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Load `OpenAssistant/oasst2` (Apache-2.0) and reconstruct multi-turn human threads."""
+    dataset = "OpenAssistant/oasst2"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split)
+    out = build_oasst1_threads(rows, lang=lang, source="oasst2")
+    for i, rec in enumerate(out):
+        if max_examples is not None and i >= max_examples:
+            break
+        yield rec
+
+
+def load_aya_dataset(
+    split: str = "train",
+    lang: Optional[str] = "English",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `CohereLabs/aya_dataset` (Apache-2.0) human-authored instruction pairs."""
+    dataset = "CohereLabs/aya_dataset"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split, streaming=True)
+    target_lang = lang.strip().lower() if isinstance(lang, str) and lang.strip() else None
+    n = 0
+    for row in rows:
+        if target_lang is not None:
+            row_lang = str(row.get("language") or row.get("lang") or "").strip().lower()
+            if row_lang and row_lang != target_lang:
+                continue
+        user = str(row.get("inputs") or row.get("prompt") or "").strip()
+        resp = str(row.get("targets") or row.get("response") or "").strip()
+        if not user or not resp:
+            continue
+        yield _tag(
+            [{"role": "user", "content": user}, {"role": "assistant", "content": resp}],
+            "aya_dataset",
+        )
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_taco_sft(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Stream `BAAI/TACO` (Apache-2.0) human Python algorithmic solutions for non-distilled SFT."""
+    dataset = "BAAI/TACO"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for row in rows:
+        question = str(row.get("question") or row.get("prompt") or "").strip()
+        if not question:
+            continue
+        raw_sols = row.get("solutions")
+        sols: List[str] = []
+        if isinstance(raw_sols, str) and raw_sols.strip():
+            try:
+                parsed = json.loads(raw_sols)
+                if isinstance(parsed, list):
+                    sols = [str(s).strip() for s in parsed if isinstance(s, str) and s.strip()]
+                elif isinstance(parsed, str) and parsed.strip():
+                    sols = [parsed.strip()]
+            except json.JSONDecodeError:
+                stripped = raw_sols.strip()
+                if not stripped.startswith(("[", "{")):
+                    sols = [stripped]
+        elif isinstance(raw_sols, list):
+            sols = [str(s).strip() for s in raw_sols if isinstance(s, str) and s.strip()]
+        if not sols:
+            continue
+        yield _tag(
+            [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": f"```python\n{sols[0]}\n```"},
+            ],
+            "taco_sft",
+        )
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
 
 
 # --------------------------------------------------------------------------- #
@@ -480,6 +588,9 @@ def load_dolci_instruct_sft(
 # --------------------------------------------------------------------------- #
 _LOADERS = {
     "oasst1": lambda n: load_oasst1(max_examples=n),
+    "oasst2": lambda n: load_oasst2(max_examples=n),
+    "aya_dataset": lambda n: load_aya_dataset(max_examples=n),
+    "taco_sft": lambda n: load_taco_sft(max_examples=n),
     "flan": lambda n: load_flan_slice(max_examples=n),
     "dolly": lambda n: load_dolly(max_examples=n),
     "handauthored": lambda n: handauthored_records(),

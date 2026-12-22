@@ -245,9 +245,141 @@ def test_2026_rlvr_sources_and_docker_only_swe_task_extraction():
     with pytest.raises(ValueError, match="hard-excluded"):
         list(iter_rlvr_sources(["SWE-bench/SWE-smith-trajectories"]))
     with pytest.raises(ValueError, match="hard-excluded"):
-        list(iter_rlvr_sources(["SWE-Gym"]))
+        list(iter_rlvr_sources(["SWE-Gym/SWE-Gym-trajectories"]))
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(iter_rlvr_sources(["R2E-Gym/R2E-Gym-V1"]))
+    with pytest.raises(ValueError, match="eval_only"):
+        list(iter_rlvr_sources(["ByteDance-Seed/Multi-SWE-bench"]))
     with pytest.raises(ValueError, match="commercial_distilled"):
         list(iter_rlvr_sources(["HuggingFaceH4/ultrachat_200k"]))
+
+
+def test_expanded_multilingual_swe_commit0_and_ultraterminal_rlvr_loaders():
+    import pytest
+    from src.data.rlvr_sources import (
+        load_commit0_tasks,
+        load_multi_swe_rl_tasks,
+        load_swe_gym_tasks,
+        load_swe_rebench_v2_tasks,
+        load_swe_smith_tasks,
+        load_ultraterminal_tasks,
+    )
+
+    # SWE-rebench-V2: SPDX filter + multilingual TS/Rust tags.
+    rb2 = list(load_swe_rebench_v2_tasks(rows=[
+        {"instance_id": "ts-1", "problem_statement": "Fix generic inference", "language": "TypeScript", "license": "MIT"},
+        {"instance_id": "rs-1", "problem_statement": "Fix lifetime bound", "language": "Rust", "repo_license": "Apache-2.0"},
+        {"instance_id": "gpl-1", "problem_statement": "Copyleft drop", "language": "Python", "license": "GPL-3.0"},
+        {"instance_id": "nol-1", "problem_statement": "Unlicensed drop", "language": "Go"},
+    ]))
+    assert [(r["id"], r["language"], r["repo_license"]) for r in rb2] == [
+        ("ts-1", "typescript", "mit"),
+        ("rs-1", "rust", "apache-2.0"),
+    ]
+
+    # Multi-SWE-RL: SPDX filter + Multi-SWE-bench eval decontamination.
+    msrl = list(load_multi_swe_rl_tasks(rows=[
+        {"instance_id": "ms-1", "problem_statement": "Fix router", "language": "TypeScript", "license": "MIT", "split": "rl"},
+        {"instance_id": "ms-eval", "problem_statement": "Leaked eval", "language": "Rust", "license": "MIT", "benchmark": "multi-swe-bench"},
+        {"instance_id": "ms-gpl", "problem_statement": "GPL drop", "language": "Go", "license": "GPL-3.0"},
+    ]))
+    assert len(msrl) == 1 and msrl[0]["id"] == "ms-1" and msrl[0]["license"] == "cc0-1.0"
+
+    # SWE-Gym: Docker-only allowed, strictly rejects embedded trajectories by default.
+    gym_ok = list(load_swe_gym_tasks(rows=[
+        {"instance_id": "g1", "problem_statement": "Fix edge case", "repo": "org/py", "FAIL_TO_PASS": ["test_a"]},
+    ]))
+    assert len(gym_ok) == 1 and gym_ok[0]["source"] == "swe_gym_env" and gym_ok[0]["docker_only"] is True
+    with pytest.raises(ValueError, match="forbidden trajectory fields"):
+        list(load_swe_gym_tasks(rows=[
+            {"instance_id": "g2", "problem_statement": "Bad", "trajectory": [{"role": "assistant", "content": "x"}]},
+        ]))
+
+    # SWE-smith multilingual + procedural_only filter drops LLM-synthesized bug rows (including lm_modify/lm_rewrite).
+    smith_ts = list(load_swe_smith_tasks(lang="typescript", rows=[
+        {"instance_id": "s1", "problem_statement": "AST bug", "bug_type": "ast_mutation"},
+        {"instance_id": "s2", "problem_statement": "LLM bug", "bug_type": "llm_rewrite"},
+        {"instance_id": "s3", "problem_statement": "LM modify", "strategy": "lm_modify"},
+        {"instance_id": "org__repo.lm_rewrite.0", "problem_statement": "LM rewrite in id"},
+    ]))
+    assert len(smith_ts) == 1 and smith_ts[0]["id"] == "s1" and smith_ts[0]["language"] == "typescript"
+    assert list(load_swe_smith_tasks(max_examples=0, rows=[{"instance_id": "s1", "problem_statement": "x"}])) == []
+
+    # Commit0 greenfield MIT environments.
+    c0 = list(load_commit0_tasks(rows=[{"repo": "minitorch", "spec": "Implement autograd engine"}]))
+    assert len(c0) == 1 and c0[0]["source"] == "commit0" and c0[0]["license"] == "mit"
+
+    # UltraTerminal permissive + non-synthetic filter (including string/int truthy encodings and max_examples=0).
+    ut = list(load_ultraterminal_tasks(rows=[
+        {"task_id": "u1", "instruction": "Repair nginx config", "license": "MIT", "is_synthetic": False},
+        {"task_id": "u2", "instruction": "Synthetic bool", "license": "MIT", "is_synthetic": True},
+        {"task_id": "u2b", "instruction": "Synthetic str", "license": "MIT", "is_synthetic": "true"},
+        {"task_id": "u2c", "instruction": "Synthetic int", "license": "MIT", "is_synthetic": 1},
+        {"task_id": "u3", "instruction": "Copyleft task", "license": "GPL-3.0", "is_synthetic": False},
+    ]))
+    assert len(ut) == 1 and ut[0]["id"] == "u1" and ut[0]["domain"] == "terminal" and ut[0]["license"] == "mit"
+    assert list(load_ultraterminal_tasks(max_examples=0, rows=[{"task_id": "u1", "instruction": "x", "license": "MIT"}])) == []
+
+
+def test_iter_source_records_commitpackft_and_github_issues_without_datatrove():
+    """Verify CommitPackFT diff formatting and permissive SPDX filtering run without datatrove."""
+    from src.data.corpus_registry import BASE_PRETRAIN_BLEND, WSD_ANNEAL_BLEND
+    from src.data.datatrove_pipeline import iter_source_records
+
+    cp_spec = next(s for s in WSD_ANNEAL_BLEND if s.name == "commitpackft")
+    cp_recs = list(iter_source_records(cp_spec, rows=[
+        {
+            "subject": "Fix clamp boundary",
+            "old_file": "a.ts",
+            "new_file": "a.ts",
+            "old_contents": "export const f = (x: number) => x < 0 ? 0 : x;",
+            "new_contents": "export const f = (x: number) => x <= 0 ? 0 : x;",
+            "lang": "TypeScript",
+            "license": "MIT",
+        },
+        {
+            "subject": "Add docstring with divider",
+            "old_file": "",
+            "new_file": "doc.py",
+            "old_contents": "",
+            "new_contents": 'def greet():\n    """\n    Section\n---\n    Details\n    """\n    return "hi"\n',
+            "lang": "Python",
+            "license": "MIT",
+        },
+        {"subject": "GPL", "old_contents": "a", "new_contents": "b", "lang": "Python", "license": "GPL-3.0"},
+    ]))
+    assert len(cp_recs) == 2 and cp_recs[0].lang == "typescript" and "# Commit: Fix clamp boundary" in cp_recs[0].text
+    import ast
+    from src.data.datatrove_pipeline import _syntax_check_text_for_record
+    from src.data.filters import filter_record
+    unwrapped = _syntax_check_text_for_record(cp_recs[1])
+    assert unwrapped.startswith("def greet():") and "\n---\n" in unwrapped
+    ast.parse(unwrapped)
+
+    # Scrubbing an email in a CommitPackFT subject must update commitpack_new_offset cleanly.
+    cp_email_recs = list(iter_source_records(cp_spec, rows=[
+        {
+            "subject": "Fix parser\nSigned-off-by: dev@example.com",
+            "old_file": "p.py",
+            "new_file": "p.py",
+            "old_contents": "def parse(s):\n    return s\n",
+            "new_contents": 'def parse(s: str) -> str:\n    """\n    ---\n    """\n    return s.strip()\n',
+            "lang": "Python",
+            "license": "MIT",
+        },
+    ]))
+    scrubbed_rec = filter_record(cp_email_recs[0], scrub=True)
+    assert scrubbed_rec is not None
+    scrubbed_unwrapped = _syntax_check_text_for_record(scrubbed_rec)
+    assert scrubbed_unwrapped.startswith("def parse(s: str) -> str:")
+    ast.parse(scrubbed_unwrapped)
+
+    gh_spec = next(s for s in BASE_PRETRAIN_BLEND if s.name == "stack-github-issues")
+    gh_recs = list(iter_source_records(gh_spec, rows=[
+        {"events": [{"action": "opened", "text": "Bug report body"}], "license": "Apache-2.0"},
+        {"content": "Copyleft issue", "license": "AGPL-3.0"},
+    ]))
+    assert len(gh_recs) == 1 and gh_recs[0].license == "apache-2.0" and "Bug report body" in gh_recs[0].text
 
 
 def test_e2e_sample_base_and_anneal_with_real_decontam_blocklist(tmp_path):
@@ -771,4 +903,127 @@ def test_iter_source_records_gzip_hf_chain_fallback(monkeypatch):
     recs = list(dt.iter_source_records(spec, retry_base_delay=0.0))
     assert [r.text for r in recs] == ["First comma document", "Second comma document"]
     assert all(r.source == "common-pile-comma" for r in recs)
+
+
+def test_rlvr_adversarial_swe_smith_injection_and_multi_swe_decontam():
+    import pytest
+    from src.data.rlvr_sources import (
+        load_multi_swe_rl_tasks,
+        load_swe_rebench_v2_tasks,
+        load_swe_smith_tasks,
+        load_ultraterminal_tasks,
+    )
+
+    # Trajectory suffix MUST be caught by assert_dataset_allowed
+    with pytest.raises(ValueError, match="hard-excluded"):
+        list(load_swe_smith_tasks(lang="trajectories", rows=[]))
+
+    # Path / dataset injection & trajectory-like suffixes must be rejected
+    for bad_lang in ("../R2E-Gym", "py/trajectories", "trajectory", "py bad"):
+        with pytest.raises(ValueError):
+            list(load_swe_smith_tasks(lang=bad_lang, rows=[]))
+
+    # Multi-SWE-RL must decontaminate underscore and space variants of Multi-SWE-bench
+    msrl = list(load_multi_swe_rl_tasks(rows=[
+        {"instance_id": "ok-1", "problem_statement": "Fix bug", "license": "MIT AND Apache-2.0", "split": "rl"},
+        {"instance_id": "leak-1", "problem_statement": "Leaked", "license": "MIT", "benchmark": "multi_swe_bench"},
+        {"instance_id": "leak-2", "problem_statement": "Leaked", "license": "MIT", "source": "Multi SWE Bench"},
+        {"instance_id": "bad-lic", "problem_statement": "Dual GPL", "license": "MIT OR GPL-3.0"},
+        {"instance_id": "dict-lic", "problem_statement": "Dict lic", "license": {"mit": "bad"}},
+    ]))
+    assert [r["id"] for r in msrl] == ["ok-1"]
+    assert msrl[0]["repo_license"] == "mit and apache-2.0"
+
+    # SWE-rebench-V2 and UltraTerminal reject compound copyleft / non-string licenses
+    rb2 = list(load_swe_rebench_v2_tasks(rows=[
+        {"instance_id": "ok", "problem_statement": "Fix", "license": ["MIT", "Apache-2.0"]},
+        {"instance_id": "mix", "problem_statement": "Drop", "license": ["MIT", "GPL-3.0"]},
+        {"instance_id": "num", "problem_statement": "Drop", "license": 42},
+    ]))
+    assert [r["id"] for r in rb2] == ["ok"]
+
+    ut = list(load_ultraterminal_tasks(rows=[
+        {"task_id": "ok", "instruction": "Fix", "license": "MIT OR Apache-2.0", "is_synthetic": False},
+        {"task_id": "bad", "instruction": "Drop", "license": "MIT OR GPL-3.0", "is_synthetic": False},
+    ]))
+    assert [r["id"] for r in ut] == ["ok"]
+
+
+def test_e2e_build_stage_shards_with_commitpackft_and_stack_github_issues(tmp_path):
+    """Verify commitpackft (Python diff + compound SPDX) and stack-github-issues survive build_stage_shards."""
+    from src.data.datatrove_pipeline import build_stage_shards
+    from src.data.tokenize import ByteTokenizer
+
+    tok = ByteTokenizer()
+    base_manifest = build_stage_shards(
+        "base",
+        tmp_path / "base_shards",
+        rows_by_source={
+            "stack-github-issues": [
+                {
+                    "events": [
+                        {
+                            "action": "opened",
+                            "author": "alice",
+                            "text": (
+                                "Investigating a subtle parser regression when handling nested generic "
+                                "type parameters across multiple TypeScript modules in strict mode. " * 4
+                            ),
+                        }
+                    ],
+                    "license": "MIT AND Apache-2.0",
+                },
+                {"content": "Copyleft issue that must be dropped " * 10, "license": "MIT OR GPL-3.0"},
+            ]
+        },
+        skip_official_docs=True,
+        seq_len=32,
+        tokenizer=tok,
+        r2_upload=False,
+    )
+    assert base_manifest["n_tokens"] > 0
+    assert base_manifest["has_domains"] is True
+    assert base_manifest["filter_stats"]["kept"] == 1
+
+    anneal_manifest = build_stage_shards(
+        "anneal",
+        tmp_path / "anneal_shards",
+        rows_by_source={
+            "commitpackft": [
+                {
+                    "subject": "Fix addition helper (edge case",
+                    "old_file": "calc.py",
+                    "new_file": "calc.py",
+                    "old_contents": "def add(a: int, b: int) -> int:\n    return a - b\n",
+                    "new_contents": "def add(a: int, b: int) -> int:\n    return a + b\n",
+                    "lang": "Python",
+                    "license": "MIT AND Apache-2.0",
+                },
+                {
+                    "subject": "Broken syntax drop",
+                    "old_file": "bad.py",
+                    "new_file": "bad.py",
+                    "old_contents": "def ok():\n    return 1\n",
+                    "new_contents": "def broken(:\n    return 1\n",
+                    "lang": "Python",
+                    "license": "MIT",
+                },
+                {
+                    "subject": "GPL drop",
+                    "old_contents": "def a(): return 1\n",
+                    "new_contents": "def a(): return 2\n",
+                    "lang": "Python",
+                    "license": "GPL-3.0",
+                },
+            ]
+        },
+        skip_official_docs=True,
+        seq_len=32,
+        tokenizer=tok,
+        r2_upload=False,
+    )
+    assert anneal_manifest["n_tokens"] > 0
+    assert anneal_manifest["has_domains"] is True
+    assert anneal_manifest["filter_stats"]["kept"] == 2  # valid + broken syntax passed filter_record; GPL dropped earlier
+    assert anneal_manifest["dropped_syntax"] == 1        # broken new_contents dropped, valid Python diff kept!
 

@@ -17,9 +17,10 @@ ABOVE THE SEAM — pure Python stdlib only; `datasets` imported lazily inside lo
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Iterable, Iterator, Optional
 
-from .corpus_registry import assert_dataset_allowed
+from .corpus_registry import assert_dataset_allowed, is_permissive_spdx, normalize_spdx_label
 
 SOURCE_LICENSES = {
     "deepcoder": "mit",
@@ -28,6 +29,11 @@ SOURCE_LICENSES = {
     "deepscaler": "mit",
     "swe_smith_env": "mit",
     "swe_rebench_env": "apache-2.0",
+    "swe_rebench_v2": "cc-by-4.0",
+    "multi_swe_rl": "cc0-1.0",
+    "swe_gym_env": "mit",
+    "commit0": "mit",
+    "ultraterminal": "per-task",
     "asearcher": "apache-2.0",
     "search_r1": "apache-2.0",
     "webwalker_qa": "apache-2.0",
@@ -177,6 +183,46 @@ def load_deepscaler_preview(
             return
 
 
+def _extract_row_license(row: Dict[str, Any]) -> Any:
+    """Return the first non-empty license field from a multi-repo task row."""
+    for key in ("license", "repo_license", "repository_license", "spdx_license", "license_spdx", "detected_licenses"):
+        val = row.get(key)
+        if val is not None and val != "" and val != []:
+            return val
+    return None
+
+
+def _normalize_spdx_label(raw_lic: Any) -> str:
+    return normalize_spdx_label(raw_lic)
+
+
+_LM_STRATEGY_RE = re.compile(r"(?:^|[._-])lm[_-]")
+
+
+def _is_llm_synthesized_bug(row: Dict[str, Any]) -> bool:
+    """Return True if a SWE-smith task row indicates LLM-synthesized bug injection."""
+    for key in ("bug_type", "generation_method", "strategy", "bug_source"):
+        val = str(row.get(key) or "").strip().lower()
+        if any(marker in val for marker in ("llm", "synth", "gpt", "claude", "lm_modify", "lm_rewrite")):
+            return True
+        if val and _LM_STRATEGY_RE.search(val):
+            return True
+    rid = str(row.get("instance_id") or row.get("id") or "").strip().lower()
+    if rid and any(marker in rid for marker in (".lm_modify.", ".lm_rewrite.", "_lm_modify", "_lm_rewrite")):
+        return True
+    return False
+
+
+def _is_truthy_synthetic_flag(raw_synth: Any) -> bool:
+    if raw_synth is True:
+        return True
+    if isinstance(raw_synth, (int, float)) and not isinstance(raw_synth, bool):
+        return raw_synth == 1
+    if isinstance(raw_synth, str):
+        return raw_synth.strip().lower() in ("true", "1", "yes")
+    return False
+
+
 def _extract_docker_task_env(
     row: Dict[str, Any],
     *,
@@ -195,7 +241,7 @@ def _extract_docker_task_env(
     if not prompt:
         return None
     rid = str(row.get("instance_id") or row.get("id") or f"{source}-{idx}")
-    return {
+    rec: Dict[str, Any] = {
         "id": rid,
         "prompt": prompt,
         "repo": str(row.get("repo") or ""),
@@ -210,29 +256,48 @@ def _extract_docker_task_env(
         "license": SOURCE_LICENSES[source],
         "docker_only": True,
     }
+    raw_lang = row.get("language") or row.get("lang")
+    if raw_lang:
+        rec["language"] = str(raw_lang).strip().lower()
+    return rec
 
 
 def load_swe_smith_tasks(
     split: str = "train",
     max_examples: Optional[int] = None,
     *,
+    lang: Optional[str] = None,
+    procedural_only: bool = True,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     strict_reject_trajectories: bool = False,
 ) -> Iterator[Dict[str, Any]]:
-    """Stream Docker-only task environments from `SWE-bench/SWE-smith` (NO trajectories)."""
-    dataset = "SWE-bench/SWE-smith"
-    assert_dataset_allowed(dataset)
+    """Stream Docker-only task environments from `SWE-bench/SWE-smith` (or `SWE-smith-{lang}`, NO trajectories)."""
+    if lang is not None and lang.strip():
+        norm_lang = lang.strip().lower()
+        dataset = f"SWE-bench/SWE-smith-{norm_lang}"
+        assert_dataset_allowed(dataset)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_+-]*", norm_lang) or "trajector" in norm_lang:
+            raise ValueError(f"Invalid SWE-smith language suffix: {lang!r}")
+    else:
+        dataset = "SWE-bench/SWE-smith"
+        assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
     if rows is None:
         from datasets import load_dataset
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if procedural_only and _is_llm_synthesized_bug(row):
+            continue
         rec = _extract_docker_task_env(
             row, source="swe_smith_env", idx=i,
             strict_reject_trajectories=strict_reject_trajectories,
         )
         if rec is None:
             continue
+        if lang and "language" not in rec:
+            rec["language"] = lang.strip().lower()
         yield rec
         n += 1
         if max_examples is not None and n >= max_examples:
@@ -261,6 +326,196 @@ def load_swe_rebench_tasks(
         if rec is None:
             continue
         yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_swe_rebench_v2_tasks(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    strict_reject_trajectories: bool = False,
+) -> Iterator[Dict[str, Any]]:
+    """Stream SPDX-filtered multilingual Docker-only task environments from `nebius/SWE-rebench-V2`."""
+    dataset = "nebius/SWE-rebench-V2"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        raw_lic = _extract_row_license(row)
+        if not is_permissive_spdx(raw_lic):
+            continue
+        rec = _extract_docker_task_env(
+            row, source="swe_rebench_v2", idx=i,
+            strict_reject_trajectories=strict_reject_trajectories,
+        )
+        if rec is None:
+            continue
+        rec["repo_license"] = _normalize_spdx_label(raw_lic)
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_multi_swe_rl_tasks(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    strict_reject_trajectories: bool = False,
+) -> Iterator[Dict[str, Any]]:
+    """Stream SPDX-filtered multilingual Docker-only tasks from `ByteDance-Seed/Multi-SWE-RL` (eval-decontaminated)."""
+    dataset = "ByteDance-Seed/Multi-SWE-RL"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        # Drop any row tagged as belonging to the held-out Multi-SWE-bench evaluation benchmark.
+        origin_blob = " ".join(
+            str(row.get(k) or "").lower()
+            for k in ("split", "source", "benchmark", "origin", "dataset", "instance_id", "id")
+        )
+        normalized_origin = re.sub(r"[\s_]+", "-", origin_blob)
+        if "multi-swe-bench" in normalized_origin:
+            continue
+        raw_lic = _extract_row_license(row)
+        if not is_permissive_spdx(raw_lic):
+            continue
+        rec = _extract_docker_task_env(
+            row, source="multi_swe_rl", idx=i,
+            strict_reject_trajectories=strict_reject_trajectories,
+        )
+        if rec is None:
+            continue
+        rec["repo_license"] = _normalize_spdx_label(raw_lic)
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_swe_gym_tasks(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    strict_reject_trajectories: bool = True,
+) -> Iterator[Dict[str, Any]]:
+    """Stream Docker-only task environments from `SWE-Gym/SWE-Gym` (strictly rejecting trajectories)."""
+    dataset = "SWE-Gym/SWE-Gym"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        rec = _extract_docker_task_env(
+            row, source="swe_gym_env", idx=i,
+            strict_reject_trajectories=strict_reject_trajectories,
+        )
+        if rec is None:
+            continue
+        yield rec
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_commit0_tasks(
+    split: str = "test",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Stream MIT greenfield library build environments from `commit0/commit0`."""
+    dataset = "commit0/commit0"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        prompt = str(
+            row.get("spec")
+            or row.get("prompt")
+            or row.get("problem_statement")
+            or row.get("instructions")
+            or ""
+        ).strip()
+        repo = str(row.get("repo") or "").strip()
+        if not prompt and not repo:
+            continue
+        rid = str(row.get("instance_id") or row.get("id") or repo or f"commit0-{i}")
+        yield {
+            "id": rid,
+            "prompt": prompt or f"Implement the `{repo}` Python library from scratch to pass its test suite.",
+            "repo": repo,
+            "base_commit": str(row.get("base_commit") or ""),
+            "docker_image": str(row.get("docker_image") or row.get("image_name") or ""),
+            "test_cmd": str(row.get("test_cmd") or "pytest"),
+            "domain": "code",
+            "source": "commit0",
+            "license": SOURCE_LICENSES["commit0"],
+            "docker_only": True,
+        }
+        n += 1
+        if max_examples is not None and n >= max_examples:
+            return
+
+
+def load_ultraterminal_tasks(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Stream permissive, non-synthetic Harbor terminal tasks from `harness-hub/UltraTerminal`."""
+    dataset = "harness-hub/UltraTerminal"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(dataset, split=split, streaming=True)
+    n = 0
+    for i, row in enumerate(rows):
+        if _is_truthy_synthetic_flag(row.get("is_synthetic")):
+            continue
+        origin = str(row.get("origin") or row.get("source_type") or "").strip().lower()
+        if any(marker in origin for marker in ("synthetic", "llm", "distill")):
+            continue
+        raw_lic = _extract_row_license(row)
+        if not is_permissive_spdx(raw_lic):
+            continue
+        prompt = str(row.get("instruction") or row.get("prompt") or row.get("task") or "").strip()
+        if not prompt:
+            continue
+        rid = str(row.get("task_id") or row.get("id") or f"ultraterminal-{i}")
+        yield {
+            "id": rid,
+            "prompt": prompt,
+            "docker_image": str(row.get("docker_image") or row.get("image") or "cr.hf.co/harness-hub/uth-base"),
+            "test_cmd": str(row.get("test_cmd") or row.get("verifier_cmd") or ""),
+            "domain": "terminal",
+            "source": "ultraterminal",
+            "license": _normalize_spdx_label(raw_lic),
+            "docker_only": True,
+        }
         n += 1
         if max_examples is not None and n >= max_examples:
             return
@@ -431,6 +686,11 @@ _LOADERS = {
     "deepscaler": lambda n: load_deepscaler_preview(max_examples=n),
     "swe_smith_env": lambda n: load_swe_smith_tasks(max_examples=n),
     "swe_rebench_env": lambda n: load_swe_rebench_tasks(max_examples=n),
+    "swe_rebench_v2": lambda n: load_swe_rebench_v2_tasks(max_examples=n),
+    "multi_swe_rl": lambda n: load_multi_swe_rl_tasks(max_examples=n),
+    "swe_gym_env": lambda n: load_swe_gym_tasks(max_examples=n),
+    "commit0": lambda n: load_commit0_tasks(max_examples=n),
+    "ultraterminal": lambda n: load_ultraterminal_tasks(max_examples=n),
     "asearcher": lambda n: load_asearcher(max_examples=n),
     "search_r1": lambda n: load_search_r1(max_examples=n),
     "webwalker_qa": lambda n: load_webwalker_qa(max_examples=n),

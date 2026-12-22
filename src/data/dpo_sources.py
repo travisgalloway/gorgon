@@ -17,6 +17,7 @@ ABOVE THE SEAM — stdlib only; `datasets` imported lazily inside the loaders.
 from __future__ import annotations
 
 import argparse
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -24,7 +25,13 @@ from typing import Iterable, Iterator, List, Optional, Sequence, Tuple
 from .corpus_registry import assert_dataset_allowed
 
 # SHP: human Reddit preferences (not model-distilled) — clean for our purpose.
-SOURCE_LICENSES = {"oasst1": "apache-2.0", "shp": "open", "onpolicy": "cc0"}
+SOURCE_LICENSES = {
+    "oasst1": "apache-2.0",
+    "oasst2": "apache-2.0",
+    "shp": "open",
+    "helpsteer2": "cc-by-4.0",
+    "onpolicy": "cc0",
+}
 
 
 def _pref(prompt: str, chosen: str, rejected: str, source: str) -> dict:
@@ -37,7 +44,8 @@ def _pref(prompt: str, chosen: str, rejected: str, source: str) -> dict:
 # --------------------------------------------------------------------------- #
 # OASST1 — rank sibling assistant replies into chosen/rejected pairs
 # --------------------------------------------------------------------------- #
-def build_oasst1_prefs(rows: Iterable[dict], lang: Optional[str] = "en") -> Iterator[dict]:
+def build_oasst1_prefs(rows: Iterable[dict], lang: Optional[str] = "en",
+                       *, source: str = "oasst1") -> Iterator[dict]:
     """For each prompter node with >=2 ranked assistant children, pair the best-ranked
     (chosen) against the worst-ranked (rejected). `rank` 0 is best. Rows: {message_id,
     parent_id, text, role, rank, lang}."""
@@ -62,7 +70,7 @@ def build_oasst1_prefs(rows: Iterable[dict], lang: Optional[str] = "en") -> Iter
         prompt = (r.get("text") or "").strip()
         bc, wc = (best.get("text") or "").strip(), (worst.get("text") or "").strip()
         if prompt and bc and wc:
-            yield _pref(prompt, bc, wc, "oasst1")
+            yield _pref(prompt, bc, wc, source)
 
 
 def load_oasst1_prefs(split: str = "train", lang: Optional[str] = "en",
@@ -73,7 +81,85 @@ def load_oasst1_prefs(split: str = "train", lang: Optional[str] = "en",
     from datasets import load_dataset  # pragma: no cover - network/optional extra
 
     rows = load_dataset(dataset, split=split)
-    for i, rec in enumerate(build_oasst1_prefs(rows, lang=lang)):
+    for i, rec in enumerate(build_oasst1_prefs(rows, lang=lang, source="oasst1")):
+        if max_examples is not None and i >= max_examples:
+            break
+        yield rec
+
+
+def load_oasst2_prefs(
+    split: str = "train",
+    lang: Optional[str] = "en",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Load `OpenAssistant/oasst2` (Apache-2.0) and pair ranked sibling human replies."""
+    dataset = "OpenAssistant/oasst2"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split)
+    for i, rec in enumerate(build_oasst1_prefs(rows, lang=lang, source="oasst2")):
+        if max_examples is not None and i >= max_examples:
+            break
+        yield rec
+
+
+def _parse_finite_score(value: object) -> Optional[float]:
+    """Convert a numeric score to a finite float, or return None for bool/NaN/inf/non-numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def build_helpsteer2_prefs(rows: Iterable[dict]) -> Iterator[dict]:
+    """Group `nvidia/HelpSteer2` rows by prompt and pair highest vs lowest scored responses."""
+    grouped: dict = defaultdict(list)
+    for row in rows:
+        prompt = str(row.get("prompt") or "").strip()
+        resp = str(row.get("response") or "").strip()
+        if not prompt or not resp:
+            continue
+        raw_h = row.get("helpfulness")
+        raw_c = row.get("correctness")
+        if raw_h is None and raw_c is None:
+            continue
+        h = 0.0 if raw_h is None else _parse_finite_score(raw_h)
+        c = 0.0 if raw_c is None else _parse_finite_score(raw_c)
+        if h is None or c is None:
+            continue
+        score = h + c
+        grouped[prompt].append((resp, score))
+    for prompt, scored in grouped.items():
+        pref = pairs_from_scored(prompt, scored, source="helpsteer2")
+        if pref is not None:
+            yield pref
+
+
+def load_helpsteer2_prefs(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+) -> Iterator[dict]:
+    """Load `nvidia/HelpSteer2` (CC-BY-4.0) multi-attribute human preference pairs."""
+    dataset = "nvidia/HelpSteer2"
+    assert_dataset_allowed(dataset)
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(dataset, split=split)
+    for i, rec in enumerate(build_helpsteer2_prefs(rows)):
         if max_examples is not None and i >= max_examples:
             break
         yield rec
@@ -122,7 +208,12 @@ def pairs_from_scored(prompt: str, scored: Sequence[Tuple[str, float]],
     verifier/reward/heuristic) lives in the caller (gen_onpolicy_prefs.py)."""
     if not prompt or not prompt.strip():
         return None
-    cands = [(str(resp).strip(), float(s)) for resp, s in scored if str(resp).strip()]
+    cands: List[Tuple[str, float]] = []
+    for resp, s in scored:
+        text = str(resp).strip()
+        score = _parse_finite_score(s)
+        if text and score is not None:
+            cands.append((text, score))
     if len(cands) < 2:
         return None
     best, worst = max(cands, key=lambda c: c[1]), min(cands, key=lambda c: c[1])
@@ -136,7 +227,9 @@ def pairs_from_scored(prompt: str, scored: Sequence[Tuple[str, float]],
 # --------------------------------------------------------------------------- #
 _LOADERS = {
     "oasst1": lambda n: load_oasst1_prefs(max_examples=n),
+    "oasst2": lambda n: load_oasst2_prefs(max_examples=n),
     "shp": lambda n: load_shp_slice(max_examples=n),
+    "helpsteer2": lambda n: load_helpsteer2_prefs(max_examples=n),
 }
 
 

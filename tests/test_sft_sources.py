@@ -184,3 +184,42 @@ def test_2026_clean_sft_loaders_enforce_qwen_and_cc_by_4_filters():
     ]))
     assert len(dolci) == 1 and dolci[0]["source"] == "dolci_instruct_sft" and dolci[0]["license"] == "odc-by"
 
+
+def test_oasst2_aya_and_taco_sft_loaders():
+    from src.data.sft_sources import load_aya_dataset, load_oasst2, load_taco_sft
+
+    o2 = list(load_oasst2(rows=_oasst_rows(), lang="en"))
+    assert len(o2) == 3
+    assert all(r["source"] == "oasst2" and r["license"] == "apache-2.0" for r in o2)
+
+    aya = list(load_aya_dataset(rows=[
+        {"inputs": "Explain immutability.", "targets": "Data cannot be mutated after creation.", "language": "English"},
+        {"inputs": "Explique l'immutabilité.", "targets": "Les données ne changent pas.", "language": "French"},
+        {"inputs": "", "targets": "ignored", "language": "English"},
+    ], lang="English"))
+    assert len(aya) == 1
+    assert aya[0]["source"] == "aya_dataset" and aya[0]["license"] == "apache-2.0"
+    assert aya[0]["messages"][0]["content"] == "Explain immutability."
+
+    taco = list(load_taco_sft(rows=[
+        {"question": "Sum two integers", "solutions": '["print(sum(map(int, input().split())))"]'},
+        {"question": "No solution row", "solutions": "[]"},
+        {"question": "Malformed JSON array", "solutions": '["def solve(): return 1'},
+        {"question": "Malformed JSON object", "solutions": '{"code": "x"'},
+        {"question": "Non-list JSON dict", "solutions": '{"code": "x"}'},
+        {"question": "Non-list JSON int", "solutions": "123"},
+        {"question": "Non-list JSON null", "solutions": "null"},
+        {"question": "Non-str solutions", "solutions": 42},
+        {"question": "Plain python code", "solutions": "def f(x):\n    return x + 1"},
+    ]))
+    assert len(taco) == 2
+    assert all(r["source"] == "taco_sft" and r["license"] == "apache-2.0" for r in taco)
+    assert "```python" in taco[0]["messages"][1]["content"]
+    assert "def f(x):" in taco[1]["messages"][1]["content"]
+
+    # End-to-end flow: oasst2, aya_dataset, taco_sft -> build_sft_records
+    tok = ByteTokenizer()
+    built = list(build_sft_records(o2 + aya + taco, tok))
+    assert len(built) == len(o2) + len(aya) + len(taco)
+    assert all(sum(r["loss_mask"]) > 0 for r in built)
+

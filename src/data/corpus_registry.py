@@ -13,8 +13,121 @@ ABOVE THE SEAM — pure Python stdlib only, zero `mlx`/`torch` or heavy data dep
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Dict, Mapping, Sequence, Tuple, Union
+from typing import Collection, Dict, FrozenSet, Mapping, Sequence, Tuple, Union
+
+
+#: Canonical permissive SPDX license allowlist for row-level multi-repo filtering.
+PERMISSIVE_SPDX_LICENSES: FrozenSet[str] = frozenset({
+    "mit",
+    "apache-2.0",
+    "apache2.0",
+    "apache 2.0",
+    "apache",
+    "apache-2.0-with-llvm-exception",
+    "bsd",
+    "bsd-2-clause",
+    "bsd-3-clause",
+    "isc",
+    "unlicense",
+    "0bsd",
+    "cc0-1.0",
+    "cc0",
+    "cc-by-4.0",
+    "cc-by-3.0",
+    "cc-by",
+    "odc-by",
+    "odc-by-1.0",
+    "zlib",
+    "mpl-2.0",
+    "wtfpl",
+    "psfl",
+    "artistic-2.0",
+    "bsl-1.0",
+    "mit-or-apache-2.0",
+})
+
+
+_SPDX_OP_SPLIT_RE = re.compile(r"\s+(?:and|or)\s+")
+
+
+def _has_balanced_parens(text: str) -> bool:
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _is_permissive_spdx_atom(raw: str) -> bool:
+    atom = raw.strip().lower()
+    if not atom or atom in ("noassertion", "unknown", "other", "none"):
+        return False
+    if atom in PERMISSIVE_SPDX_LICENSES:
+        return True
+    hyphenated = re.sub(r"\s+", "-", atom)
+    return hyphenated in PERMISSIVE_SPDX_LICENSES
+
+
+def _is_permissive_spdx_str(raw: str) -> bool:
+    norm = raw.strip().lower()
+    if not norm or norm in ("noassertion", "unknown", "other", "none"):
+        return False
+    if _is_permissive_spdx_atom(norm):
+        return True
+    if not _has_balanced_parens(norm):
+        return False
+    if "(" in norm or ")" in norm or _SPDX_OP_SPLIT_RE.search(norm):
+        parts = _SPDX_OP_SPLIT_RE.split(norm)
+        cleaned: list[str] = []
+        for part in parts:
+            atom = part.strip().strip("()").strip()
+            if not atom or "(" in atom or ")" in atom:
+                return False
+            cleaned.append(atom)
+        return bool(cleaned) and all(_is_permissive_spdx_atom(a) for a in cleaned)
+    return False
+
+
+def is_permissive_spdx(license_value: Union[str, Collection[str], None]) -> bool:
+    """Return True iff `license_value` is a permissive SPDX license (or contains only permissive entries)."""
+    if license_value is None:
+        return False
+    if isinstance(license_value, str):
+        return _is_permissive_spdx_str(license_value)
+    if not isinstance(license_value, (list, tuple, set, frozenset)):
+        return False
+    if not license_value:
+        return False
+    items: list[str] = []
+    for v in license_value:
+        if not isinstance(v, str):
+            return False
+        s = v.strip()
+        if not s:
+            return False
+        items.append(s)
+    return bool(items) and all(_is_permissive_spdx_str(item) for item in items)
+
+
+def normalize_spdx_label(raw_lic: object) -> str:
+    """Return a deterministic normalized SPDX label string from a validated license field."""
+    if isinstance(raw_lic, (list, tuple)):
+        for v in raw_lic:
+            if isinstance(v, str) and v.strip():
+                return v.strip().lower()
+        return ""
+    if isinstance(raw_lic, (set, frozenset)):
+        cleaned = sorted(v.strip().lower() for v in raw_lic if isinstance(v, str) and v.strip())
+        return cleaned[0] if cleaned else ""
+    if isinstance(raw_lic, str):
+        return raw_lic.strip().lower()
+    return ""
 
 
 #: Hard-excluded dataset identifiers (lowercased) mapped to exclusion category + reason.
@@ -38,9 +151,21 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
         "claude_contaminated",
         "contains Claude-generated agent trajectories",
     ),
-    "swe-gym": (
+    "nuprl/agentpack": (
         "claude_contaminated",
-        "SWE-Gym trajectories are Claude-contaminated",
+        "contains PRs and edits co-authored by Claude Code, Cursor Agent, and OpenAI Codex",
+    ),
+    "agentpack": (
+        "claude_contaminated",
+        "contains PRs and edits co-authored by Claude Code, Cursor Agent, and OpenAI Codex",
+    ),
+    "salt-nlp/swe-chat": (
+        "claude_contaminated",
+        "contains Claude Code / Codex / Gemini CLI trajectories",
+    ),
+    "swe-chat": (
+        "claude_contaminated",
+        "contains Claude Code / Codex / Gemini CLI trajectories",
     ),
     "r2e-gym/r2e-gym-trajectories": (
         "claude_contaminated",
@@ -52,7 +177,7 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
     ),
     "r2e-gym": (
         "claude_contaminated",
-        "R2E-Gym trajectories are Claude-contaminated",
+        "R2E-Gym trajectories and SWE-GEN problem statements are Claude/LLM-contaminated",
     ),
     # License-restricted / non-commercial splits
     "allenai/llama-3.1-tulu-3-8b-preference-mixture": (
@@ -180,7 +305,23 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
         "eval_only",
         "held-out Firecrawl scrape-content-v1 evaluation benchmark",
     ),
+    "bytedance-seed/multi-swe-bench": (
+        "eval_only",
+        "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)",
+    ),
+    "multi-swe-bench": (
+        "eval_only",
+        "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)",
+    ),
     # Commercial-model-distilled corpora
+    "anthropic/hh-rlhf": (
+        "commercial_distilled",
+        "contains Anthropic commercial-model responses despite MIT license",
+    ),
+    "hh-rlhf": (
+        "commercial_distilled",
+        "contains Anthropic commercial-model responses despite MIT license",
+    ),
     "huggingfaceh4/ultrachat_200k": (
         "commercial_distilled",
         "distilled from commercial models (GPT-3.5-Turbo)",
@@ -222,8 +363,10 @@ AGENTIC_EVAL_ONLY_DATASETS: Tuple[str, ...] = (
 #: Substring markers that always indicate a forbidden dataset.
 _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("swe-smith-trajectories", "claude_contaminated", "contains Claude-generated agent trajectories"),
-    ("swe-gym", "claude_contaminated", "SWE-Gym trajectories are Claude-contaminated"),
-    ("r2e-gym", "claude_contaminated", "R2E-Gym trajectories are Claude-contaminated"),
+    ("swe-gym-trajectories", "claude_contaminated", "SWE-Gym trajectories are Claude-contaminated"),
+    ("r2e-gym", "claude_contaminated", "R2E-Gym trajectories and SWE-GEN problem statements are Claude/LLM-contaminated"),
+    ("nuprl/agentpack", "claude_contaminated", "contains PRs and edits co-authored by Claude Code, Cursor Agent, and OpenAI Codex"),
+    ("salt-nlp/swe-chat", "claude_contaminated", "contains Claude Code / Codex / Gemini CLI trajectories"),
     ("llama-3.1-tulu-3", "license_restricted", "Llama 3.1 Community License restricted"),
     ("tulu-3-sft-mixture", "license_restricted", "contains non-commercial / unverified sub-splits"),
     ("natural_reasoning", "license_restricted", "CC-BY-NC-4.0 non-commercial license"),
@@ -239,8 +382,11 @@ _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("mcp-atlas", "eval_only", "held-out ScaleAI MCP-Atlas evaluation benchmark"),
     ("mcp-universe", "eval_only", "held-out MCP-Universe evaluation benchmark"),
     ("scrape-content-dataset-v1", "eval_only", "held-out Firecrawl scrape-content-v1 evaluation benchmark"),
+    ("multi-swe-bench", "eval_only", "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)"),
+    ("multi_swe_bench", "eval_only", "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)"),
     ("ultrachat_200k", "commercial_distilled", "distilled from commercial models (GPT-3.5-Turbo)"),
     ("glaive-function-calling-v2", "commercial_distilled", "distilled from commercial models"),
+    ("hh-rlhf", "commercial_distilled", "contains Anthropic commercial-model responses despite MIT license"),
 )
 
 
@@ -347,13 +493,15 @@ def domain_id_for(domain: str | int | None, *, is_code: bool = False) -> int:
         "stack-v3",
         "stack-v3-train",
         "stack-edu",
+        "commitpack",
+        "commitpackft",
     ):
         return DOMAIN_IDS["code"]
-    if key in ("fineweb", "fineweb-edu", "finewiki", "essential-web", "dolma3", "en", "prose"):
+    if key in ("fineweb", "fineweb-edu", "finepdfs", "finepdfs-edu", "finewiki", "essential-web", "dolma3", "en", "prose"):
         return DOMAIN_IDS["web_prose"]
     if key in ("finemath", "megamath", "math", "logic", "folio", "proofwriter", "musr", "reasoning"):
         return DOMAIN_IDS["math_reasoning"]
-    if key in ("docs", "architecture", "stackexchange", "peps", "irc", "skillmd", "skillmd-138k"):
+    if key in ("docs", "architecture", "stackexchange", "peps", "irc", "skillmd", "skillmd-138k", "stack-github-issues"):
         return DOMAIN_IDS["code_docs"]
     if key in ("sft", "qa", "instruct", "opencodeinstruct", "smoltalk2", "dolci"):
         return DOMAIN_IDS["sft_qa"]
@@ -408,14 +556,16 @@ BASE_PRETRAIN_BLEND: Tuple[SourceSpec, ...] = (
     SourceSpec("stack-v3-train", "HuggingFaceCode/stack-v3-train", "odc-by", "code", "filtered_repo_code", 0.18, is_code=True),
     SourceSpec("common-pile-stackv2-edu", "common-pile/stackv2_edu_filtered", "odc-by", "code", "filtered_repo_code", 0.05, is_code=True),
     # Code Web, Docs & Architecture (10%)
-    SourceSpec("opc-fineweb-code", "OpenCoder-LLM/opc-fineweb-code-corpus", "odc-by", "code_docs", "code_web_docs", 0.04, is_code=False),
-    SourceSpec("common-pile-stackexchange", "common-pile/stackexchange_filtered", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.02, is_code=False),
+    SourceSpec("opc-fineweb-code", "OpenCoder-LLM/opc-fineweb-code-corpus", "odc-by", "code_docs", "code_web_docs", 0.03, is_code=False),
+    SourceSpec("common-pile-stackexchange", "common-pile/stackexchange_filtered", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.01, is_code=False),
     SourceSpec("common-pile-peps", "common-pile/python_enhancement_proposals_filtered", "cc0-1.0", "code_docs", "code_web_docs", 0.01, is_code=False),
     SourceSpec("common-pile-ubuntu-irc", "common-pile/ubuntu_irc", "cc-by-sa-4.0", "code_docs", "code_web_docs", 0.01, is_code=False),
     SourceSpec("official-docs", "upstream/official-docs", "per-source", "official_docs", "code_web_docs", 0.02, is_code=False),
+    SourceSpec("stack-github-issues", "bigcode/the-stack-github-issues", "per-source", "code_docs", "code_web_docs", 0.02, is_code=False),
     # Recent Web & English Prose (28%)
-    SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.08, subset=FINEWEB_DEFAULT_SNAPSHOT),
-    SourceSpec("fineweb-edu", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "recent_web_prose", 0.07),
+    SourceSpec("fineweb-v1.4", "HuggingFaceFW/fineweb", "odc-by", "web_prose", "recent_web_prose", 0.06, subset=FINEWEB_DEFAULT_SNAPSHOT),
+    SourceSpec("fineweb-edu", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "recent_web_prose", 0.05),
+    SourceSpec("finepdfs-edu", "HuggingFaceFW/finepdfs-edu", "odc-by", "web_prose", "recent_web_prose", 0.04, subset="finepdfs_edu_100BT"),
     SourceSpec(
         "essential-web",
         "EssentialAI/essential-web-v1.0",
@@ -473,18 +623,18 @@ WSD_ANNEAL_SLICE_WEIGHTS: Dict[str, float] = {
 }
 
 WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
-    # Top-tier repo-DAG packed code + permissive SkillMD docs (45%)
+    # Top-tier repo-DAG packed code + permissive CommitPackFT diffs & SkillMD docs (45%)
     SourceSpec(
         "stack-edu-anneal",
         "HuggingFaceTB/stack-edu",
         "odc-by",
         "code",
         "anneal_code",
-        0.22,
+        0.20,
         is_code=True,
         subsets=STACK_EDU_LANGUAGES,
     ),
-    SourceSpec("official-docs-anneal", "upstream/official-docs", "per-source", "official_docs", "anneal_code", 0.10, is_code=False),
+    SourceSpec("official-docs-anneal", "upstream/official-docs", "per-source", "official_docs", "anneal_code", 0.08, is_code=False),
     SourceSpec(
         "opc-annealing",
         "OpenCoder-LLM/opc-annealing-corpus",
@@ -497,6 +647,7 @@ WSD_ANNEAL_BLEND: Tuple[SourceSpec, ...] = (
         subsets=("synthetic_code_snippet", "synthetic_qa", "algorithmic_corpus"),
     ),
     SourceSpec("skillmd-138k", "FayeZC/SkillMD-138K", "cc-by-4.0", "code_docs", "anneal_code", 0.03, is_code=False),
+    SourceSpec("commitpackft", "bigcode/commitpackft", "mit", "code", "anneal_code", 0.04, is_code=True),
     # High-purity web & docs forgetting anchor (20%)
     SourceSpec("fineweb-edu-anneal", "HuggingFaceFW/fineweb-edu", "odc-by", "web_prose", "anneal_web_anchor", 0.08),
     SourceSpec("finewiki-anneal", "HuggingFaceFW/finewiki", "odc-by", "web_prose", "anneal_web_anchor", 0.06),
@@ -540,6 +691,10 @@ UPSTREAM_OFFICIAL_DOCS: Tuple[Tuple[str, str, str], ...] = (
     ("mcp-spec", "https://github.com/modelcontextprotocol/modelcontextprotocol", "mit"),
     ("agent-skills-spec", "https://github.com/agentskills/agentskills", "apache-2.0"),
     ("firecrawl-docs", "https://github.com/mendableai/firecrawl-docs", "mit"),
+    ("nodejs-docs", "https://github.com/nodejs/node", "mit"),
+    ("nextjs-docs", "https://github.com/vercel/next.js", "mit"),
+    ("docker-docs", "https://github.com/docker/docs", "apache-2.0"),
+    ("llvm-docs", "https://github.com/llvm/llvm-project", "apache-2.0-with-llvm-exception"),
 )
 
 #: Programmatic per-source license lookup for `UPSTREAM_OFFICIAL_DOCS`.
