@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence
@@ -140,10 +142,47 @@ def _check_uint16_bounds(ids: Sequence[int], vocab_size: Optional[int], label: s
         raise ValueError(f"{label}: token id {hi} exceeds uint16 ceiling {_UINT16_CEILING - 1}")
 
 
-def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> Optional[List[str]]:
+def _publish_staged_tree(stage_dir: Path, out_uri: str | Path) -> List[str]:
     if _is_remote_uri(out_uri):
         return r2_sync.upload_dir(stage_dir, str(out_uri))
-    return None
+
+    dst_root = Path(out_uri)
+    all_files = sorted(
+        (p for p in stage_dir.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(stage_dir).as_posix(),
+    )
+    payloads: list[Path] = []
+    nested_manifests: list[Path] = []
+    root_manifests: list[Path] = []
+    for p in all_files:
+        rel = p.relative_to(stage_dir).as_posix()
+        if rel == "manifest.json":
+            root_manifests.append(p)
+        elif p.name == "manifest.json":
+            nested_manifests.append(p)
+        else:
+            payloads.append(p)
+
+    written: list[str] = []
+    for src_path in [*payloads, *nested_manifests, *root_manifests]:
+        rel = src_path.relative_to(stage_dir)
+        dst_path = dst_root / rel
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{dst_path.name}.",
+            suffix=".tmp",
+            dir=dst_path.parent,
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.close(fd)
+            shutil.copyfile(src_path, tmp_path)
+            os.replace(tmp_path, dst_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        written.append(str(dst_path))
+    return written
 
 
 def materialize_sft_delta(
@@ -191,10 +230,8 @@ def materialize_sft_delta(
         else sft_sources.iter_clean_sft(sources, max_per_source=max_per_source)
     )
 
-    remote = _is_remote_uri(out_uri)
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="gorgon-sft-delta-") if remote else None
-    try:
-        stage_dir = Path(tmp_ctx.name) if tmp_ctx is not None else Path(out_uri)
+    with tempfile.TemporaryDirectory(prefix="gorgon-sft-delta-") as tmp_dir:
+        stage_dir = Path(tmp_dir)
         cleaned_path = stage_dir / "cleaned" / "records.jsonl"
         tok_dir = stage_dir / "tokenized"
         tokenized_path = tok_dir / "instruct.jsonl"
@@ -291,9 +328,6 @@ def materialize_sft_delta(
 
         _publish_staged_tree(stage_dir, out_uri)
         return manifest
-    finally:
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
 
 
 def materialize_dpo_delta(
@@ -341,10 +375,8 @@ def materialize_dpo_delta(
         else dpo_sources.iter_clean_dpo(sources, max_per_source=max_per_source)
     )
 
-    remote = _is_remote_uri(out_uri)
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="gorgon-dpo-delta-") if remote else None
-    try:
-        stage_dir = Path(tmp_ctx.name) if tmp_ctx is not None else Path(out_uri)
+    with tempfile.TemporaryDirectory(prefix="gorgon-dpo-delta-") as tmp_dir:
+        stage_dir = Path(tmp_dir)
         cleaned_path = stage_dir / "cleaned" / "records.jsonl"
         tok_dir = stage_dir / "tokenized"
         tokenized_path = tok_dir / "dpo.jsonl"
@@ -461,9 +493,6 @@ def materialize_dpo_delta(
 
         _publish_staged_tree(stage_dir, out_uri)
         return manifest
-    finally:
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
 
 
 def _validate_delta_manifest_and_files(
@@ -518,16 +547,34 @@ def _validate_delta_manifest_and_files(
             assert_dataset_allowed(str(src_name))
 
     tok_manifest_path = local_root / "tokenized" / "manifest.json"
-    if tok_manifest_path.is_file():
-        try:
-            tok_manifest = json.loads(tok_manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"malformed tokenized/manifest.json at {tok_manifest_path}: {exc}"
-            ) from exc
-        if not isinstance(tok_manifest, dict):
-            raise ValueError(f"tokenized/manifest.json at {tok_manifest_path} must be a JSON object")
-        sft_corpus.validate_manifest(tok_manifest_path, tok_manifest)
+    if not tok_manifest_path.is_file():
+        raise ValueError(f"missing tokenized/manifest.json under {local_root}")
+    try:
+        tok_manifest = json.loads(tok_manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"malformed tokenized/manifest.json at {tok_manifest_path}: {exc}"
+        ) from exc
+    if not isinstance(tok_manifest, dict):
+        raise ValueError(f"tokenized/manifest.json at {tok_manifest_path} must be a JSON object")
+    sft_corpus.validate_manifest(tok_manifest_path, tok_manifest)
+    invariant_keys = (
+        "kind",
+        "delta_id",
+        "tokenizer",
+        "vocab_size",
+        "token_dtype",
+        "template",
+        "chat_eos",
+        "n_records",
+        "enforce_canaries",
+        "zero_canary_overlap",
+    )
+    mismatched = [k for k in invariant_keys if tok_manifest.get(k) != manifest.get(k)]
+    if mismatched:
+        raise ValueError(
+            f"{tok_manifest_path}: does not match root manifest.json on field(s) {mismatched}"
+        )
 
     files = manifest.get("files")
     if not isinstance(files, dict):

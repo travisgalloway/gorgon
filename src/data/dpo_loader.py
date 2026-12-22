@@ -33,9 +33,9 @@ def load_dpo_records(jsonl_path: Path) -> List[dict]:
     """Read and structurally validate a DPO JSONL record file with `path:line` context (#571).
 
     Rejects malformed JSON, missing `chosen_*`/`rejected_*` keys, non-list values, non-int
-    token IDs, non-finite mask values, empty sequences, and length mismatches across
-    `(input_ids, target_ids, mask)` on either side so a short response mask can never silently
-    shift off its tokens during batch padding.
+    token IDs, non-binary mask values (outside `{0, 1}`), empty sequences, and length
+    mismatches across `(input_ids, target_ids, mask)` on either side so a short response
+    mask can never silently shift off its tokens during batch padding.
     """
     path = Path(jsonl_path)
     records: List[dict] = []
@@ -69,17 +69,20 @@ def load_dpo_records(jsonl_path: Path) -> List[dict]:
                     f"{path}:{lineno}: DPO record id field(s) {non_int_ids} contain a "
                     "non-numeric / non-int element — token ids must be integers."
                 )
-            non_numeric_mask = [
+            invalid_mask = [
                 k for k in _MASK_KEYS
                 if any(
-                    isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x)
+                    isinstance(x, bool)
+                    or not isinstance(x, (int, float))
+                    or not math.isfinite(x)
+                    or x not in (0, 1)
                     for x in rec[k]
                 )
             ]
-            if non_numeric_mask:
+            if invalid_mask:
                 raise ValueError(
-                    f"{path}:{lineno}: DPO record mask field(s) {non_numeric_mask} contain a "
-                    "non-numeric or non-finite element — masks must be finite numbers."
+                    f"{path}:{lineno}: DPO record mask field(s) {invalid_mask} contain an "
+                    "invalid element — response masks must be binary (0 or 1)."
                 )
             for side, keys in (("chosen", _CHOSEN_KEYS), ("rejected", _REJECTED_KEYS)):
                 lengths = {k: len(rec[k]) for k in keys}

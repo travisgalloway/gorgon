@@ -129,10 +129,52 @@ def test_shuffle_seed_deterministic(tmp_path):
             }),
             "rejected sequence is empty",
         ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [True],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [-1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [0.5],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [2],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [float("nan")],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }, allow_nan=True),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [float("inf")],
+            }, allow_nan=True),
+            "response masks must be binary",
+        ),
     ],
 )
 def test_load_dpo_records_rejects_malformed_with_path_and_line(tmp_path, bad_line, match):
-    good = json.dumps(_rec([1, 2, 3], [1, 1], [1, 2, 3], [1, 1]))
+    good = json.dumps(_rec([1, 2, 3], [0.0, 1.0], [1, 2, 3], [0, 1]))
     p = tmp_path / "bad_dpo.jsonl"
     p.write_text(f"{good}\n{bad_line}\n", encoding="utf-8")
     with pytest.raises(ValueError, match=match) as exc_info:

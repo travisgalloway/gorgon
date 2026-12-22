@@ -520,6 +520,126 @@ def test_verify_catches_per_record_zero_mask_corrupt_tok_manifest_and_count_drif
         posttrain_delta.verify_dpo_delta_uri(dpo_dir, expected_vocab_size=256, batch_size=2)
 
 
+def test_verify_requires_tokenized_manifest_and_invariant_match(tmp_path: Path):
+    sft_dir = tmp_path / "sft_tok_mf"
+    posttrain_delta.materialize_sft_delta(
+        sft_dir,
+        sources=("oasst2", "aya_dataset", "taco_sft"),
+        rows=_sft_fixture_rows(),
+        byte_fallback=True,
+        seq_len=512,
+        max_seq_len=512,
+    )
+    tok_mf = sft_dir / "tokenized" / "manifest.json"
+    orig = tok_mf.read_text(encoding="utf-8")
+
+    # Drifting invariant between tokenized/manifest.json and root manifest.json must fail.
+    drifted = json.loads(orig)
+    drifted["n_records"] = drifted["n_records"] + 1
+    tok_mf.write_text(json.dumps(drifted), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match root manifest.json"):
+        posttrain_delta.verify_sft_delta_uri(sft_dir, expected_vocab_size=256, batch_size=2)
+
+    # Deleting tokenized/manifest.json must fail fast for SFT.
+    tok_mf.unlink()
+    with pytest.raises(ValueError, match="missing tokenized/manifest.json"):
+        posttrain_delta.verify_sft_delta_uri(sft_dir, expected_vocab_size=256, batch_size=2)
+
+    # Deleting tokenized/manifest.json must also fail fast for DPO.
+    dpo_dir = tmp_path / "dpo_tok_mf"
+    posttrain_delta.materialize_dpo_delta(
+        dpo_dir,
+        sources=("oasst2", "helpsteer2"),
+        rows=_dpo_fixture_rows(),
+        byte_fallback=True,
+        seq_len=512,
+        max_seq_len=512,
+    )
+    (dpo_dir / "tokenized" / "manifest.json").unlink()
+    with pytest.raises(ValueError, match="missing tokenized/manifest.json"):
+        posttrain_delta.verify_dpo_delta_uri(dpo_dir, expected_vocab_size=256, batch_size=2)
+
+
+def test_local_staging_is_atomic_on_mid_run_failure_and_publishes_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. Mid-run failure on a fresh local destination leaves no partial tree behind.
+    fresh_sft = tmp_path / "fresh_sft"
+
+    def _failing_rows():
+        yield _sft_fixture_rows()[0]
+        raise RuntimeError("boom mid-stream")
+
+    with pytest.raises(RuntimeError, match="boom mid-stream"):
+        posttrain_delta.materialize_sft_delta(
+            fresh_sft,
+            sources=("oasst2",),
+            rows=_failing_rows(),
+            byte_fallback=True,
+            seq_len=512,
+            max_seq_len=512,
+        )
+    assert not fresh_sft.exists()
+
+    # 2. Mid-run failure on an existing local destination preserves the prior valid tree intact.
+    existing_dpo = tmp_path / "existing_dpo"
+    posttrain_delta.materialize_dpo_delta(
+        existing_dpo,
+        sources=("oasst2", "helpsteer2"),
+        rows=_dpo_fixture_rows(),
+        byte_fallback=True,
+        seq_len=512,
+        max_seq_len=512,
+    )
+    prior_manifest = (existing_dpo / "manifest.json").read_text(encoding="utf-8")
+    prior_payload = (existing_dpo / "tokenized" / "dpo.jsonl").read_text(encoding="utf-8")
+
+    def _failing_dpo_rows():
+        yield _dpo_fixture_rows()[0]
+        raise RuntimeError("dpo boom mid-stream")
+
+    with pytest.raises(RuntimeError, match="dpo boom mid-stream"):
+        posttrain_delta.materialize_dpo_delta(
+            existing_dpo,
+            sources=("oasst2", "helpsteer2"),
+            rows=_failing_dpo_rows(),
+            byte_fallback=True,
+            seq_len=512,
+            max_seq_len=512,
+        )
+    assert (existing_dpo / "manifest.json").read_text(encoding="utf-8") == prior_manifest
+    assert (existing_dpo / "tokenized" / "dpo.jsonl").read_text(encoding="utf-8") == prior_payload
+    assert posttrain_delta.verify_dpo_delta_uri(existing_dpo, expected_vocab_size=256)["n_records"] == 2
+
+    # 3. Local publication promotes payloads first, tokenized/manifest.json next, root manifest.json last.
+    promoted: list[str] = []
+    real_replace = posttrain_delta.os.replace
+
+    def _spy_replace(src, dst):
+        promoted.append(str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(posttrain_delta.os, "replace", _spy_replace)
+    ordered_sft = tmp_path / "ordered_sft"
+    posttrain_delta.materialize_sft_delta(
+        ordered_sft,
+        sources=("oasst2", "aya_dataset", "taco_sft"),
+        rows=_sft_fixture_rows(),
+        byte_fallback=True,
+        seq_len=512,
+        max_seq_len=512,
+    )
+    jsonl_idx = [i for i, p in enumerate(promoted) if p.endswith(".jsonl")]
+    tok_mf_idx = [i for i, p in enumerate(promoted) if p.endswith("tokenized/manifest.json")]
+    root_mf_idx = [
+        i for i, p in enumerate(promoted)
+        if p == str(ordered_sft / "manifest.json")
+    ]
+    assert jsonl_idx and tok_mf_idx and root_mf_idx
+    assert max(jsonl_idx) < tok_mf_idx[0] < root_mf_idx[0]
+    assert promoted[-1] == str(ordered_sft / "manifest.json")
+
+
 def test_refuses_to_publish_empty_sft_and_dpo_corpus_to_memory():
     fsspec = pytest.importorskip("fsspec")
     canary = DEFAULT_CANARY_STRINGS[0]
