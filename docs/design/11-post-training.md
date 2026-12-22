@@ -2,6 +2,15 @@
 
 [← Index](README.md)
 
+> **0.1.0 Literature Alignment (2026-12-21, `#574`).** For Gorgon `0.1.0`, Stage 4 runs strictly as
+> **`SFT → optional lightweight DPO (tone/abstention) → 3-tier staged GSPO + R3 + AZR/SDPO RLVR`**.
+> Offline DPO MUST NOT run *after* RLVR (2025–2026 reasoning/coding studies show Bradley-Terry
+> preference loss after verifiable-reward RL degrades coding `pass@1` and self-correction chains).
+> At `1.14B` active parameters, RLVR follows a 3-tier difficulty curriculum: (1) fast unit-test
+> code/math + `AZR` warm-up → (2) procedural single-file/CLI tasks (`SWE-smith` procedural,
+> `UltraTerminal`) → (3) multi-file Docker repositories (`SWE-rebench-V2`, `Multi-SWE-RL`,
+> `SWE-Gym`, `Commit0`).
+
 > **Status note (2026-07-19).** This is a design record; the base model it post-trains does not
 > exist yet under either plan. It was written against the M10 distillation program (issue #65,
 > **dropped 2026-07-19** — reserve under

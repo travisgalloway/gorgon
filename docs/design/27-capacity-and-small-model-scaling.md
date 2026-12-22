@@ -1,23 +1,25 @@
-# Capacity & Low-Parameter Scaling Plan (`v2+`)
+# Capacity & Low-Parameter Scaling Plan (`0.1.0+`)
 
 [← Index](README.md)
 
-**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`; gates `config/code-large-v2.yaml` upgrades ahead of 50B–70B cloud pretraining, plus Stage 4 post-training and Stage 6 serving multipliers).
+**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`; gates `0.1.0` training config upgrades ahead of `63B+`-token cloud pretraining, plus Stage 4 post-training and Stage 6 serving multipliers).
 
-This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon v2 (`~1.14B` active / `~5.11B` total, 50B–70B pretraining tokens, M1 Pro `>= 250 tok/s` local decode target).
+> **`0.1.0` Flag-Freeze & Quantization Discipline (2026-12-21):** Do not stack all four unablated `0.1.0+` capacity flags (`Block AttnRes`, `20% Engram`, `LatentMoE`, `Rho-1`) simultaneously on the initial `65B`-token `0.1.0` cloud run. Freeze `0.1.0` to the proven paired Mamba-2/MoE baseline plus at most 1–2 empirically verified low-risk flags (e.g., `Block AttnRes` + baseline `Engram`), deferring `LatentMoE` / `Rho-1` unless their combined small-rung gate passes with Muon + ID Balancing. For Stage 6 quantization (`#438`), if uniform `W4A16` exceeds `2%` BPB loss on `1.14B`-active `0.1.0`, fall back to `W8A16` on the Mamba-2/GQA trunk + `W4A16` on routed MoE experts.
+
+This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon `0.1.0` (`~1.14B` active / `~5.11B` total, `63B+` pretraining tokens, Candle `gorgon-serve` M1 Pro `>= 80–120 tok/s` baseline / `>= 250 tok/s` stretch target).
 
 ```mermaid
 flowchart LR
-    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 50B-70B Pretrain<br/>Frozen v2+ Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
+    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 50B-70B Pretrain<br/>Frozen 0.1.0+ Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
     S3 --> S4["Stage 4: Clean Post-Train<br/>SFT -> GSPO/R3 RLVR<br/>+ AZR Self-Play + SDPO"]
     S4 --> S6["Stage 6: Serving & Agent<br/>gorgon-serve (W4 + INT8 Engram)<br/>+ S* Selection + Critic BoN<br/>+ Optional 2b Cold / REAP"]
 ```
 
 ---
 
-## 1. Projected Profile: Gorgon v2 Baseline vs. `v2+` Target
+## 1. Projected Profile: Gorgon 0.1.0 Baseline vs. `0.1.0+` Target
 
-| Dimension | Current Gorgon v2 ([`code-large-v2.yaml`](../../config/code-large-v2.yaml)) | Target `v2+` (Pending Stage 2 Gates) | Net Effect |
+| Dimension | Current Gorgon 0.1.0 ([`code-large-v2.yaml`](../../config/code-large-v2.yaml)) | Target `0.1.0+` (Pending Stage 2 Gates) | Net Effect |
 | :--- | :--- | :--- | :--- |
 | **Active Backbone Params** | `~1.14B` | `~1.14B` (`~1.21B` if LatentMoE `d↔l` adopted) | `+0%` to `+5.8%` active |
 | **Active Expressivity** | Standard PreNorm residuals | **+ Block AttnRes** (`N = 7` layer blocks / 8 bank entries incl. $h_0$; `~43K` paired-layer or `~86K` sublayer params) | `~1.25×` training compute efficiency; `< 2%` decode overhead |

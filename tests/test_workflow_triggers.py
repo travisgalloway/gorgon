@@ -68,18 +68,12 @@ PR_PUSH_JOBS = {
     "formal-verification",
 }
 
-# The 8 dispatch/schedule-only jobs (heavy parity/oracle/probe jobs plus Apple-only
-# macOS & swift-engine jobs; swift-macos/swift-linux/swift-parity retired in #468
-# in favor of 3-OS `rust-harness` in ci.yml).
+# The 3 dispatch/schedule-only Python macOS/MLX parity & probe jobs
+# (all legacy Swift engine/tokenizer jobs retired in favor of Rust/Candle harness).
 HEAVY_JOBS = {
-    "train-fixture-oracle",
-    "train-fixture-oracle-verify",
-    "poc-fixture-oracle",
-    "poc-parity",
     "mlx-buffer-reuse-probe",
     "full-macos",
     "parity-macos",
-    "swift-engine",
 }
 
 ALL_JOBS = PR_PUSH_JOBS | HEAVY_JOBS
@@ -268,7 +262,7 @@ def test_every_job_is_accounted_for() -> None:
     added a fifth heavy job, when #466 added the 3-OS rust-harness PR gate, when
     #468 retired swift-macos/swift-linux/swift-parity, or when #485 added the
     ubuntu-latest formal-verification (Quint + Kani) PR gate."""
-    assert len(ALL_JOBS) == 13
+    assert len(ALL_JOBS) == 8
     ci_jobs = set(_load(CI)["jobs"])
     scheduled_jobs = set(_load(SCHEDULED)["jobs"])
     assert ci_jobs and scheduled_jobs, "one of the workflows parsed with no jobs"

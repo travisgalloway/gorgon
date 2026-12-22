@@ -1,4 +1,0 @@
-.build/
-*.xcodeproj
-.xcheck/
-.swiftpm/
