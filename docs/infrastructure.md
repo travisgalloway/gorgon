@@ -829,9 +829,13 @@ shard-cursor persistence in `MicroBatchStream`, automatic startup checkpoint res
 (`--r2-ckpt-uri`), and rank-0 Trackio snapshotting:
 
 ```bash
-# 0. Check live RunPod Community Cloud vs. Secure Cloud GPU pricing (RunPod retired Spot pods;
+# 0. Check live RunPod Community Cloud vs. Secure Cloud GPU pricing & stock (RunPod retired Spot pods;
 #    Community Cloud via `scripts/cloud_pod.py launch --cloud-type COMMUNITY` is ~30-60% cheaper than Secure):
-.venv/bin/python scripts/cloud_pod.py prices --filter H100
+.venv/bin/python scripts/cloud_pod.py prices --filter H100 --gpu-count 8
+.venv/bin/python scripts/cloud_pod.py prices --gpu-count 4 --cloud-type COMMUNITY --in-stock
+# Or launch with automatic stock down-selection across ordered fallback templates:
+#   .venv/bin/python scripts/cloud_pod.py launch --template 8x-h100-sxm \
+#       --fallback-templates 8x-a100-sxm4,4x-a100-sxm4 --cloud-type COMMUNITY --name gorgon-010-stage1
 
 # 1. Validate the SkyPilot YAML locally without provisioning GPUs (SkyPilot 0.15+: `sky launch --dryrun`):
 sky launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml

@@ -717,14 +717,27 @@ class RunPodClient:
         res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
 
-    def get_gpu_prices(self, gpu_filter: str | None = None) -> list[dict[str, Any]]:
-        """Query live RunPod GPU pricing (Community Cloud vs. Secure Cloud).
+    def get_gpu_prices(
+        self,
+        gpu_filter: str | None = None,
+        *,
+        gpu_count: int = 1,
+        cloud_type: str = "ALL",
+        in_stock_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query live RunPod GPU pricing and stock status (Community Cloud vs. Secure Cloud).
 
         RunPod's `gpuTypes` pricing catalog is served over GraphQL; `rest` and `sdk`
         modes fall back to `execute_graphql` automatically.
         """
+        if isinstance(gpu_count, bool) or int(gpu_count) < 1:
+            raise ValueError(f"gpu_count must be >= 1, got {gpu_count}")
+        gpu_count = int(gpu_count)
+        if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
+            raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
+
         query = """
-        query GpuTypes {
+        query GpuTypes($gpuCount: Int!) {
             gpuTypes {
                 id
                 displayName
@@ -733,10 +746,18 @@ class RunPodClient:
                 securePrice
                 communitySpotPrice
                 secureSpotPrice
+                communityLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: false}) {
+                    stockStatus
+                    uninterruptablePrice
+                }
+                secureLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: true}) {
+                    stockStatus
+                    uninterruptablePrice
+                }
             }
         }
         """
-        res = self.execute_graphql(query)
+        res = self.execute_graphql(query, variables={"gpuCount": gpu_count})
         raw_gpus = (res.get("data") or {}).get("gpuTypes") or []
         gpus = [g for g in raw_gpus if isinstance(g, dict)]
         if gpu_filter is not None:
@@ -748,14 +769,123 @@ class RunPodClient:
                     if needle in str(g.get("displayName") or "").lower()
                     or needle in str(g.get("id") or "").lower()
                 ]
+        if in_stock_only:
+            gpus = [g for g in gpus if is_gpu_in_stock(g, cloud_type=cloud_type)]
 
         def _sort_key(g: dict[str, Any]) -> tuple[float, str]:
             comm = _parse_positive_float(g.get("communityPrice"))
             sec = _parse_positive_float(g.get("securePrice"))
-            price = comm if comm is not None else (sec if sec is not None else float("inf"))
+            if cloud_type == "SECURE":
+                price = sec if sec is not None else (comm if comm is not None else float("inf"))
+            else:
+                price = comm if comm is not None else (sec if sec is not None else float("inf"))
             return (price, str(g.get("displayName") or ""))
 
         return sorted(gpus, key=_sort_key)
+
+
+_UNAVAILABLE_STOCK_LABELS = frozenset({"", "none", "null", "out of stock", "out_of_stock", "unavailable"})
+
+
+def _stock_status_label(lowest: Any) -> str | None:
+    """Extract normalized RunPod stockStatus label ('Low', 'Medium', 'High') or None if unavailable."""
+    if not isinstance(lowest, dict):
+        return None
+    raw = lowest.get("stockStatus")
+    if raw is None:
+        return None
+    label = str(raw).strip()
+    if label.lower() in _UNAVAILABLE_STOCK_LABELS:
+        return None
+    return label
+
+
+def is_gpu_in_stock(gpu_row: dict[str, Any], *, cloud_type: str = "ALL") -> bool:
+    """Return True if a RunPod `gpuTypes` row has live stock for `cloud_type`."""
+    comm_stock = _stock_status_label(gpu_row.get("communityLowest"))
+    sec_stock = _stock_status_label(gpu_row.get("secureLowest"))
+    if cloud_type == "COMMUNITY":
+        return comm_stock is not None
+    if cloud_type == "SECURE":
+        return sec_stock is not None
+    return (comm_stock is not None) or (sec_stock is not None)
+
+
+def select_in_stock_candidate(
+    client: RunPodClient,
+    candidates: list[dict[str, Any]],
+    *,
+    cloud_type: str = "ALL",
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Down-select the first in-stock `(gpu, gpu_count)` candidate from `candidates`.
+
+    Queries RunPod's live catalog once per unique `gpu_count` and evaluates candidates
+    in preference order. Returns `(selected_candidate, checked_log)` where `selected_candidate`
+    is augmented with `stock_status` and live `hourly_rate_usd` when available, or `None` if
+    no candidate is in stock.
+    """
+    if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
+        raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
+
+    catalog_by_count: dict[int, dict[str, dict[str, Any]]] = {}
+    checked: list[dict[str, Any]] = []
+
+    for cand in candidates:
+        cnt = int(cand["gpu_count"])
+        gpu_id = str(cand["gpu"])
+        cand_cloud = str(cand.get("cloud_type") or cloud_type)
+        if cnt not in catalog_by_count:
+            rows = client.get_gpu_prices(gpu_count=cnt, cloud_type=cand_cloud, in_stock_only=False)
+            by_id: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                rid = str(row.get("id") or "").strip()
+                if rid:
+                    by_id[rid.lower()] = row
+                dn = str(row.get("displayName") or "").strip()
+                if dn:
+                    by_id.setdefault(dn.lower(), row)
+            catalog_by_count[cnt] = by_id
+
+        row = catalog_by_count[cnt].get(gpu_id.lower())
+        comm_stock = _stock_status_label((row or {}).get("communityLowest")) if row else None
+        sec_stock = _stock_status_label((row or {}).get("secureLowest")) if row else None
+
+        if cand_cloud == "COMMUNITY":
+            matched_stock = comm_stock
+            lowest = (row or {}).get("communityLowest") if row else None
+        elif cand_cloud == "SECURE":
+            matched_stock = sec_stock
+            lowest = (row or {}).get("secureLowest") if row else None
+        else:
+            if comm_stock is not None:
+                matched_stock = comm_stock
+                lowest = (row or {}).get("communityLowest")
+            elif sec_stock is not None:
+                matched_stock = sec_stock
+                lowest = (row or {}).get("secureLowest")
+            else:
+                matched_stock = None
+                lowest = None
+
+        live_rate = _parse_positive_float((lowest or {}).get("uninterruptablePrice")) if isinstance(lowest, dict) else None
+        entry = {
+            "template": cand.get("template"),
+            "gpu": gpu_id,
+            "gpu_count": cnt,
+            "cloud_type": cand_cloud,
+            "in_stock": matched_stock is not None,
+            "stock_status": matched_stock,
+            "live_hourly_rate_usd": live_rate,
+        }
+        checked.append(entry)
+        if matched_stock is not None:
+            selected = dict(cand)
+            selected["stock_status"] = matched_stock
+            if live_rate is not None:
+                selected["approx_hourly_cost"] = live_rate
+            return selected, checked
+
+    return None, checked
 
 
 _INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED", "STOPPED"})
@@ -1473,6 +1603,17 @@ def main() -> None:
     p_launch.add_argument("--volume-gb", type=int, help="Volume size in GB (0 = standalone, default 0)")
     p_launch.add_argument("--disk-gb", type=int, help="Container disk in GB (default from template or 50)")
     p_launch.add_argument("--cloud-type", choices=("ALL", "COMMUNITY", "SECURE"), help="Cloud type")
+    p_launch.add_argument(
+        "--check-stock",
+        action="store_true",
+        default=False,
+        help="Verify live RunPod stock before calling create_pod() (fail fast if out of stock)",
+    )
+    p_launch.add_argument(
+        "--fallback-templates",
+        default=None,
+        help="Comma-separated hardware template keys to try in order if the primary template/GPU is out of stock (e.g. '8x-a100-sxm4,4x-a100-sxm4')",
+    )
     p_launch.add_argument("--max-runtime-hours", type=float, help="Max runtime in hours before auto stop/terminate")
     p_launch.add_argument(
         "--max-runtime-seconds",
@@ -1566,8 +1707,21 @@ def main() -> None:
     p_tmpl.add_argument("--json", action="store_true", help="Output JSON")
 
     # Prices
-    p_prices = sub.add_parser("prices", help="Query live RunPod Community vs. Secure GPU pricing")
+    p_prices = sub.add_parser("prices", help="Query live RunPod Community vs. Secure GPU pricing and stock")
     p_prices.add_argument("--filter", dest="gpu_filter", help="Case-insensitive substring filter on GPU name or ID")
+    p_prices.add_argument("--gpu-count", type=int, default=1, help="GPU count for stock and multi-GPU rate check (default: 1)")
+    p_prices.add_argument(
+        "--cloud-type",
+        choices=("ALL", "COMMUNITY", "SECURE"),
+        default="ALL",
+        help="Cloud tier for stock filtering and sorting (default: ALL)",
+    )
+    p_prices.add_argument(
+        "--in-stock",
+        action="store_true",
+        default=False,
+        help="Down-select to only GPUs currently in stock for --gpu-count and --cloud-type",
+    )
     p_prices.add_argument("--json", action="store_true", help="Output raw JSON")
 
     args = ap.parse_args()
@@ -1610,18 +1764,32 @@ def main() -> None:
     client = RunPodClient(api_key=api_key, api_url=api_url, api_mode=api_mode)
 
     if args.command == "prices":
-        gpus = client.get_gpu_prices(gpu_filter=args.gpu_filter)
+        if args.gpu_count < 1:
+            ap.error(f"--gpu-count must be >= 1, got {args.gpu_count}")
+        gpus = client.get_gpu_prices(
+            gpu_filter=args.gpu_filter,
+            gpu_count=args.gpu_count,
+            cloud_type=args.cloud_type,
+            in_stock_only=args.in_stock,
+        )
         if args.json:
             print(json.dumps(gpus, indent=2))
             return
         if not gpus:
+            stock_note = f" in stock ({args.gpu_count}x, {args.cloud_type})" if args.in_stock else ""
             if args.gpu_filter and args.gpu_filter.strip():
-                print(f"No GPUs matched filter {args.gpu_filter!r}.")
+                print(f"No GPUs{stock_note} matched filter {args.gpu_filter!r}.")
+            elif args.in_stock:
+                print(f"No GPUs currently in stock for {args.gpu_count}x ({args.cloud_type}).")
             else:
                 print("No GPU types returned by RunPod.")
             return
-        print(f"{'GPU':<18} {'RunPod ID':<32} {'VRAM':<7} {'Community/hr':<14} {'Secure/hr':<12} {'8x Comm/hr'}")
-        print("-" * 100)
+        cnt_label = f"{args.gpu_count}x Comm/hr"
+        print(
+            f"{'GPU':<18} {'RunPod ID':<32} {'VRAM':<7} {'Comm/hr':<9} {'CommStk':<9} "
+            f"{'Sec/hr':<9} {'SecStk':<9} {cnt_label}"
+        )
+        print("-" * 108)
         spot_count = 0
         for g in gpus:
             comm = _parse_positive_float(g.get("communityPrice"))
@@ -1633,12 +1801,15 @@ def main() -> None:
                 spot_count += 1
             comm_str = f"${comm:.2f}" if comm is not None else "-"
             sec_str = f"${sec:.2f}" if sec is not None else "-"
-            comm_8x = f"${comm * 8:.2f}" if comm is not None else "-"
+            comm_stock = _stock_status_label(g.get("communityLowest")) or "-"
+            sec_stock = _stock_status_label(g.get("secureLowest")) or "-"
+            comm_nx = f"${comm * args.gpu_count:.2f}" if comm is not None else "-"
             vram_str = _format_vram_gb(g.get("memoryInGb"))
             print(
                 f"{str(g.get('displayName') or ''):<18} "
                 f"{str(g.get('id') or ''):<32} "
-                f"{vram_str:<7} {comm_str:<14} {sec_str:<12} {comm_8x}"
+                f"{vram_str:<7} {comm_str:<9} {comm_stock:<9} "
+                f"{sec_str:<9} {sec_stock:<9} {comm_nx}"
             )
         if spot_count == 0:
             print("\nNote: RunPod currently exposes 0 GPUs with spot pricing; use --cloud-type COMMUNITY for lowest rates.")
@@ -1817,9 +1988,79 @@ def main() -> None:
                 "Pass --force-new to provision a duplicate pod."
             )
         else:
+            raw_fallbacks = getattr(args, "fallback_templates", None) or ""
+            fallback_keys = [k.strip() for k in raw_fallbacks.split(",") if k.strip()]
+            for fk in fallback_keys:
+                if fk not in POD_TEMPLATES:
+                    valid = ", ".join(sorted(POD_TEMPLATES))
+                    ap.error(f"Unknown template {fk!r} in --fallback-templates; expected one of: {valid}")
+
+            if getattr(args, "check_stock", False) or fallback_keys:
+                candidates: list[dict[str, Any]] = [
+                    {
+                        "template": tmpl_key,
+                        "gpu": gpu,
+                        "gpu_count": gpu_count,
+                        "cloud_type": cloud_type,
+                        "disk_gb": disk_gb,
+                        "volume_gb": volume_gb,
+                        "image": image,
+                        "approx_hourly_cost": estimated_hourly_rate,
+                    }
+                ]
+                for fk in fallback_keys:
+                    ft = POD_TEMPLATES[fk]
+                    candidates.append(
+                        {
+                            "template": fk,
+                            "gpu": ft["gpu"],
+                            "gpu_count": int(ft.get("gpu_count", 1)),
+                            "cloud_type": cloud_type,
+                            "disk_gb": args.disk_gb if args.disk_gb is not None else int(ft.get("disk_gb", 50)),
+                            "volume_gb": args.volume_gb if args.volume_gb is not None else int(ft.get("volume_gb", 0)),
+                            "image": (
+                                args.image
+                                or (PREBAKED_SPOT_IMAGE if getattr(args, "prebaked_image", False) else None)
+                                or env.get("RUNPOD_IMAGE_NAME")
+                                or ft.get("image")
+                                or image
+                            ),
+                            "approx_hourly_cost": float(ft.get("approx_hourly_cost", estimated_hourly_rate)),
+                        }
+                    )
+                selected, checked_log = select_in_stock_candidate(client, candidates, cloud_type=cloud_type)
+                for chk in checked_log:
+                    label = chk["template"] or chk["gpu"]
+                    if not chk["in_stock"]:
+                        print(
+                            f"Skipping out-of-stock candidate '{label}' "
+                            f"({chk['gpu_count']}x {chk['gpu']}, cloud={chk['cloud_type']})."
+                        )
+                if selected is None:
+                    summary = ", ".join(
+                        f"{c['template'] or c['gpu']} ({c['gpu_count']}x {c['cloud_type']})"
+                        for c in checked_log
+                    )
+                    sys.exit(
+                        f"No requested GPU candidates are currently in stock: {summary}. "
+                        f"Run `python scripts/cloud_pod.py prices --in-stock --cloud-type {cloud_type}` to see available GPUs."
+                    )
+                tmpl_key = selected.get("template")
+                gpu = str(selected["gpu"])
+                gpu_count = int(selected["gpu_count"])
+                disk_gb = int(selected["disk_gb"])
+                volume_gb = int(selected["volume_gb"])
+                image = str(selected["image"])
+                estimated_hourly_rate = float(selected["approx_hourly_cost"])
+                print(
+                    f"Selected in-stock candidate '{tmpl_key or gpu}': {gpu_count}x {gpu} "
+                    f"(cloud={cloud_type}, stock={selected.get('stock_status')}, est=${estimated_hourly_rate:.2f}/hr)."
+                )
+
             pub_key = get_ssh_key()
             pod_env = {
                 "PUBLIC_KEY": pub_key,
+                "GORGON_GPU_COUNT": str(gpu_count),
                 "R2_ACCESS_KEY_ID": env.get("R2_ACCESS_KEY_ID", ""),
                 "R2_SECRET_ACCESS_KEY": env.get("R2_SECRET_ACCESS_KEY", ""),
                 "R2_ENDPOINT_URL_S3": env.get("R2_ENDPOINT_URL_S3", ""),
