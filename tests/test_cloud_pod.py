@@ -1794,6 +1794,63 @@ def test_build_sft_dpo_delta_569_offload_command_flags_and_syntax() -> None:
         build_sft_dpo_delta_569_offload_command(max_runtime_seconds=0)
 
 
+def test_build_rlvr_569_offload_command_flags_and_syntax() -> None:
+    """build_rlvr_569_offload_command composes src.data.rlvr_569 + preflight + --verify in process heartbeat wrapper (#572)."""
+    import subprocess
+    from scripts.cloud_pod import build_rlvr_569_offload_command
+
+    script = build_rlvr_569_offload_command(
+        eval_blocklist="/workspace/eval_blocklist.json",
+        pull_missing_images=True,
+    )
+    assert subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode == 0
+    for required in (
+        "GORGON_HEARTBEAT_MODE=process",
+        "GORGON_MAX_RUNTIME_SECONDS=21600",
+        "trap '_gorgon_on_exit' EXIT TERM INT",
+        "src.data.rlvr_569",
+        "--sources swe_rebench_v2 multi_swe_rl swe_gym_env swe_smith_env commit0 ultraterminal",
+        "--swe-smith-langs python typescript rust",
+        "--out s3://gorgon-training/data/rlvr/0.1.0-569",
+        "--eval-blocklist /workspace/eval_blocklist.json",
+        "--preflight-engine docker",
+        "--preflight-sample-per-stratum 5",
+        "--preflight-repeats 2",
+        "--pull-missing-images",
+        "--verify",
+        'runpodctl remove pod "$RUNPOD_POD_ID"',
+    ):
+        assert required in script, f"Missing required fragment {required!r} in rlvr 0.1.0-569 offload command"
+
+    tricky_script = build_rlvr_569_offload_command(
+        r2_bucket_uri="s3://bucket with space/$(id)",
+        workspace_dir="/tmp/ws 'quoted' $HOME",
+    )
+    assert subprocess.run(["bash", "-n"], input=tricky_script, text=True, capture_output=True).returncode == 0
+    assert "'/tmp/ws '\"'\"'quoted'\"'\"' $HOME'" in tricky_script
+
+    with pytest.raises(ValueError, match="sources"):
+        build_rlvr_569_offload_command(sources=())
+    with pytest.raises(ValueError, match="swe_smith_langs"):
+        build_rlvr_569_offload_command(swe_smith_langs=())
+    with pytest.raises(ValueError, match="preflight_engine"):
+        build_rlvr_569_offload_command(preflight_engine="lxc")
+    with pytest.raises(ValueError, match="preflight_sample_per_stratum"):
+        build_rlvr_569_offload_command(preflight_sample_per_stratum=0)
+    with pytest.raises(ValueError, match="preflight_repeats"):
+        build_rlvr_569_offload_command(preflight_repeats=1)
+    with pytest.raises(ValueError, match="preflight_timeout_s"):
+        build_rlvr_569_offload_command(preflight_timeout_s=0.0)
+    with pytest.raises(ValueError, match="preflight_timeout_s"):
+        build_rlvr_569_offload_command(preflight_timeout_s=float("nan"))
+    with pytest.raises(ValueError, match="preflight_timeout_s"):
+        build_rlvr_569_offload_command(preflight_timeout_s=float("inf"))
+    with pytest.raises(ValueError, match="sources"):
+        build_rlvr_569_offload_command(sources=("  ",))
+    with pytest.raises(ValueError, match="max_runtime_seconds"):
+        build_rlvr_569_offload_command(max_runtime_seconds=0)
+
+
 def test_launch_cli_process_heartbeat_enforces_max_runtime_seconds(tmp_path: Path) -> None:
     """cloud_pod.py launch enforces a finite max_runtime_seconds in --heartbeat-mode process (#570)."""
     import scripts.cloud_pod as cloud_pod

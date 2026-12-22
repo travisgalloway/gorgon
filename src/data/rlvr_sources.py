@@ -223,6 +223,14 @@ def _is_truthy_synthetic_flag(raw_synth: Any) -> bool:
     return False
 
 
+def _check_forbidden_trajectory_keys(row: Dict[str, Any], source: str) -> None:
+    present = _FORBIDDEN_TRAJECTORY_KEYS.intersection(row.keys())
+    if present:
+        raise ValueError(
+            f"Docker-only SWE loader {source!r} encountered forbidden trajectory fields: {sorted(present)}"
+        )
+
+
 def _extract_docker_task_env(
     row: Dict[str, Any],
     *,
@@ -232,11 +240,7 @@ def _extract_docker_task_env(
 ) -> Optional[Dict[str, Any]]:
     """Extract Docker-only task environment fields, strictly excluding trajectory solutions."""
     if strict_reject_trajectories:
-        present = _FORBIDDEN_TRAJECTORY_KEYS.intersection(row.keys())
-        if present:
-            raise ValueError(
-                f"Docker-only SWE loader {source!r} encountered forbidden trajectory fields: {sorted(present)}"
-            )
+        _check_forbidden_trajectory_keys(row, source)
     prompt = str(row.get("problem_statement") or row.get("prompt") or row.get("issue_text") or "").strip()
     if not prompt:
         return None
@@ -288,6 +292,11 @@ def load_swe_smith_tasks(
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if strict_reject_trajectories:
+            _check_forbidden_trajectory_keys(row, "swe_smith_env")
+        explicit_lic = _extract_row_license(row)
+        if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
+            continue
         if procedural_only and _is_llm_synthesized_bug(row):
             continue
         rec = _extract_docker_task_env(
@@ -296,6 +305,8 @@ def load_swe_smith_tasks(
         )
         if rec is None:
             continue
+        if explicit_lic is not None:
+            rec["repo_license"] = _normalize_spdx_label(explicit_lic)
         if lang and "language" not in rec:
             rec["language"] = lang.strip().lower()
         yield rec
@@ -348,6 +359,8 @@ def load_swe_rebench_v2_tasks(
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if strict_reject_trajectories:
+            _check_forbidden_trajectory_keys(row, "swe_rebench_v2")
         raw_lic = _extract_row_license(row)
         if not is_permissive_spdx(raw_lic):
             continue
@@ -381,6 +394,8 @@ def load_multi_swe_rl_tasks(
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if strict_reject_trajectories:
+            _check_forbidden_trajectory_keys(row, "multi_swe_rl")
         # Drop any row tagged as belonging to the held-out Multi-SWE-bench evaluation benchmark.
         origin_blob = " ".join(
             str(row.get(k) or "").lower()
@@ -422,12 +437,19 @@ def load_swe_gym_tasks(
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if strict_reject_trajectories:
+            _check_forbidden_trajectory_keys(row, "swe_gym_env")
+        explicit_lic = _extract_row_license(row)
+        if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
+            continue
         rec = _extract_docker_task_env(
             row, source="swe_gym_env", idx=i,
             strict_reject_trajectories=strict_reject_trajectories,
         )
         if rec is None:
             continue
+        if explicit_lic is not None:
+            rec["repo_license"] = _normalize_spdx_label(explicit_lic)
         yield rec
         n += 1
         if max_examples is not None and n >= max_examples:
@@ -439,6 +461,7 @@ def load_commit0_tasks(
     max_examples: Optional[int] = None,
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
+    strict_reject_trajectories: bool = False,
 ) -> Iterator[Dict[str, Any]]:
     """Stream MIT greenfield library build environments from `commit0/commit0`."""
     dataset = "commit0/commit0"
@@ -450,6 +473,11 @@ def load_commit0_tasks(
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if strict_reject_trajectories:
+            _check_forbidden_trajectory_keys(row, "commit0")
+        explicit_lic = _extract_row_license(row)
+        if explicit_lic is not None and not is_permissive_spdx(explicit_lic):
+            continue
         prompt = str(
             row.get("spec")
             or row.get("prompt")
@@ -461,7 +489,7 @@ def load_commit0_tasks(
         if not prompt and not repo:
             continue
         rid = str(row.get("instance_id") or row.get("id") or repo or f"commit0-{i}")
-        yield {
+        rec: Dict[str, Any] = {
             "id": rid,
             "prompt": prompt or f"Implement the `{repo}` Python library from scratch to pass its test suite.",
             "repo": repo,
@@ -473,6 +501,9 @@ def load_commit0_tasks(
             "license": SOURCE_LICENSES["commit0"],
             "docker_only": True,
         }
+        if explicit_lic is not None:
+            rec["repo_license"] = _normalize_spdx_label(explicit_lic)
+        yield rec
         n += 1
         if max_examples is not None and n >= max_examples:
             return
@@ -483,6 +514,7 @@ def load_ultraterminal_tasks(
     max_examples: Optional[int] = None,
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
+    strict_reject_trajectories: bool = False,
 ) -> Iterator[Dict[str, Any]]:
     """Stream permissive, non-synthetic Harbor terminal tasks from `harness-hub/UltraTerminal`."""
     dataset = "harness-hub/UltraTerminal"
@@ -494,6 +526,8 @@ def load_ultraterminal_tasks(
         rows = load_dataset(dataset, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
+        if strict_reject_trajectories:
+            _check_forbidden_trajectory_keys(row, "ultraterminal")
         if _is_truthy_synthetic_flag(row.get("is_synthetic")):
             continue
         origin = str(row.get("origin") or row.get("source_type") or "").strip().lower()

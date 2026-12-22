@@ -266,6 +266,44 @@ For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus
   [docs/infrastructure.md](infrastructure.md)). Use `--skip-sft` or `--skip-dpo` to materialize or
   verify a single split.
 
+- **Expanded RLVR `0.1.0-569` prompt-set materialization, sandbox pre-flight & R2 verification (`#569`/`#572`):**
+  Materialize normalized clean-license RLVR prompt sets (`swe_rebench_v2`, `multi_swe_rl`,
+  `swe_gym_env`, multilingual procedural `swe_smith_env`, `commit0`, `ultraterminal`), decontaminate
+  against all five Stage 6 eval benchmark families (`Multi-SWE-bench`, `SWE-bench Verified/Lite`,
+  `SkillsBench`, `MCP-Atlas`, `MCP-Universe`), run stratified Docker/Podman sandbox pre-flight
+  (container image check, `#488` `:ro` `/tests` tamper probe, repeated-run flake quarantine via
+  `src/runtime/sandbox_preflight.py`), publish atomically (per-source `sources/*.jsonl`,
+  `quarantine.jsonl`, and `preflight_report.json` before `manifest.json` strictly last) to
+  `s3://gorgon-training/data/rlvr/0.1.0-569/`, and verify:
+
+```bash
+# Materialize + decontaminate + stratified Docker/Podman pre-flight + atomic R2 publish + verify:
+.venv/bin/python -m src.data.rlvr_569 \
+    --sources swe_rebench_v2 multi_swe_rl swe_gym_env swe_smith_env commit0 ultraterminal \
+    --swe-smith-langs python typescript rust \
+    --out s3://gorgon-training/data/rlvr/0.1.0-569 \
+    --preflight-engine auto \
+    --preflight-sample-per-stratum 5 \
+    --preflight-repeats 2 \
+    --preflight-timeout-s 60 \
+    --verify
+
+# Smoke-verify an already-published RLVR 0.1.0-569 URI (manifest schema, SHA-256, SPDX, zero-overlap, zero-quarantine):
+.venv/bin/python -m src.data.rlvr_569 \
+    --out s3://gorgon-training/data/rlvr/0.1.0-569 \
+    --verify-only
+```
+
+  Optional flags: `--eval-blocklist <path.json|jsonl>` to supply an external Stage 6 eval
+  instance/repo/text blocklist alongside built-in canaries, `--max-per-source <N>` to cap rows per
+  source, `--pull-missing-images` to pull absent container images once during pre-flight, and
+  `--skip-preflight` for offline/non-Docker dry runs (recorded explicitly in `manifest.json`).
+  RunPod offload helper: `scripts/cloud_pod.py::build_rlvr_569_offload_command()` wraps the
+  materialization + pre-flight + `--verify` command in `build_self_terminating_command(...,
+  heartbeat_mode="process", verify_terminated=True)` (or launch directly with
+  `scripts/cloud_pod.py launch --heartbeat-mode process --wrap-command ...`; see
+  [docs/infrastructure.md](infrastructure.md)).
+
 ---
 
 ## 3. Train

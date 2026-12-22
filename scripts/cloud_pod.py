@@ -1068,6 +1068,133 @@ def build_sft_dpo_delta_569_offload_command(
     )
 
 
+def build_rlvr_569_offload_command(
+    *,
+    r2_bucket_uri: str = "s3://gorgon-training",
+    rlvr_out_uri: str | None = None,
+    sources: tuple[str, ...] = (
+        "swe_rebench_v2",
+        "multi_swe_rl",
+        "swe_gym_env",
+        "swe_smith_env",
+        "commit0",
+        "ultraterminal",
+    ),
+    swe_smith_langs: tuple[str, ...] = ("python", "typescript", "rust"),
+    eval_blocklist: str | None = None,
+    max_per_source: int | None = None,
+    preflight_engine: str = "docker",
+    preflight_sample_per_stratum: int = 5,
+    preflight_repeats: int = 2,
+    preflight_timeout_s: float = 60.0,
+    pull_missing_images: bool = False,
+    workspace_dir: str = "/workspace/rlvr-569",
+    idle_timeout_seconds: int = 1800,
+    max_runtime_seconds: int = 21600,
+    verify_terminated: bool = True,
+    python_bin: str = "python3",
+) -> str:
+    """Build a self-terminating RunPod offload script for #572 RLVR 0.1.0-569 build & pre-flight.
+
+    Composes `python3 -m src.data.rlvr_569` with multi-source ingestion, 5-benchmark Stage 6
+    decontamination, stratified Docker/Podman sandbox pre-flight & quarantine, atomic
+    payload-before-manifest R2 publication, and `--verify`, wrapped in `heartbeat_mode="process"`
+    with verified `TERMINATED` teardown on completion or failure.
+    """
+    import math
+    import shlex
+
+    if not sources or any(not isinstance(s, str) or not s.strip() for s in sources):
+        raise ValueError("sources must contain at least one non-empty RLVR source")
+    if "swe_smith_env" in sources and (
+        not swe_smith_langs or any(not isinstance(l, str) or not l.strip() for l in swe_smith_langs)
+    ):
+        raise ValueError("swe_smith_langs must contain at least one language when swe_smith_env is enabled")
+    if preflight_engine not in ("docker", "podman", "auto"):
+        raise ValueError(
+            f"preflight_engine must be 'docker', 'podman', or 'auto', got {preflight_engine!r}"
+        )
+    if (
+        isinstance(preflight_sample_per_stratum, bool)
+        or not isinstance(preflight_sample_per_stratum, int)
+        or preflight_sample_per_stratum < 1
+    ):
+        raise ValueError(
+            f"preflight_sample_per_stratum must be an int >= 1, got {preflight_sample_per_stratum!r}"
+        )
+    if (
+        isinstance(preflight_repeats, bool)
+        or not isinstance(preflight_repeats, int)
+        or preflight_repeats < 2
+    ):
+        raise ValueError(
+            f"preflight_repeats must be an int >= 2, got {preflight_repeats!r}"
+        )
+    if (
+        isinstance(preflight_timeout_s, bool)
+        or not isinstance(preflight_timeout_s, (int, float))
+        or not math.isfinite(float(preflight_timeout_s))
+        or float(preflight_timeout_s) <= 0.0
+    ):
+        raise ValueError(
+            f"preflight_timeout_s must be finite and > 0, got {preflight_timeout_s!r}"
+        )
+    if max_per_source is not None and (
+        isinstance(max_per_source, bool)
+        or not isinstance(max_per_source, int)
+        or max_per_source < 1
+    ):
+        raise ValueError(f"max_per_source must be a positive int, got {max_per_source!r}")
+    if (
+        isinstance(max_runtime_seconds, bool)
+        or not isinstance(max_runtime_seconds, int)
+        or max_runtime_seconds <= 0
+    ):
+        raise ValueError(
+            f"max_runtime_seconds must be a positive int in process mode, got {max_runtime_seconds!r}"
+        )
+
+    root_uri = r2_bucket_uri.rstrip("/")
+    out_uri = rlvr_out_uri or f"{root_uri}/data/rlvr/0.1.0-569"
+
+    q = shlex.quote
+    py = q(python_bin)
+    ws = workspace_dir.rstrip("/")
+    src_args = " ".join(q(s) for s in sources)
+    lang_args = " ".join(q(lang) for lang in swe_smith_langs)
+
+    cmd_parts = [
+        f"{py} -m src.data.rlvr_569",
+        f"--sources {src_args}",
+        f"--swe-smith-langs {lang_args}" if swe_smith_langs else "",
+        f"--out {q(out_uri)}",
+        f"--max-per-source {int(max_per_source)}" if max_per_source is not None else "",
+        f"--eval-blocklist {q(eval_blocklist)}" if eval_blocklist else "",
+        f"--preflight-engine {q(preflight_engine)}",
+        f"--preflight-sample-per-stratum {int(preflight_sample_per_stratum)}",
+        f"--preflight-repeats {int(preflight_repeats)}",
+        f"--preflight-timeout-s {float(preflight_timeout_s):g}",
+        "--pull-missing-images" if pull_missing_images else "",
+        "--verify",
+    ]
+    rlvr_cmd = " ".join(part for part in cmd_parts if part)
+
+    inner_steps = [
+        "set -euo pipefail",
+        f"mkdir -p {q(ws)}",
+        rlvr_cmd,
+    ]
+    return build_self_terminating_command(
+        "\n".join(inner_steps),
+        local_ckpt_dir=ws,
+        heartbeat_file=f"{ws}/heartbeat.json",
+        heartbeat_mode="process",
+        idle_timeout_seconds=idle_timeout_seconds,
+        max_runtime_seconds=max_runtime_seconds,
+        verify_terminated=verify_terminated,
+    )
+
+
 def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] | None:
     """Return the first active (non-terminated/non-stopped) pod matching `name`, or None (#441)."""
     for pod in client.get_pods():
