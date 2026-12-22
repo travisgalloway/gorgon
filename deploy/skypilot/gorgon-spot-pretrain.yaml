@@ -86,7 +86,7 @@ run: |
     fi
     if [ -n "${RUNPOD_POD_ID:-}" ]; then
       if command -v runpodctl >/dev/null 2>&1; then
-        runpodctl remove pod "${RUNPOD_POD_ID}" || true
+        runpodctl pod delete "${RUNPOD_POD_ID}" || runpodctl remove pod "${RUNPOD_POD_ID}" || true
       fi
     fi
   }

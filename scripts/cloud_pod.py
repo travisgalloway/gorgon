@@ -33,13 +33,16 @@ PREBAKED_SPOT_IMAGE = os.environ.get(
     "ghcr.io/travisgalloway/gorgon-cuda:0.1.0",
 )
 
+DEFAULT_PYTORCH_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+DEFAULT_CUDA_VERSION = "12.8.1"
+
 POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "rtx4090": {
         "name": "rtx4090",
         "gpu": "NVIDIA GeForce RTX 4090",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 50,
         "volume_gb": 0,
         "cloud_type": "ALL",
@@ -50,8 +53,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "a40",
         "gpu": "NVIDIA A40",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 50,
         "volume_gb": 0,
         "cloud_type": "COMMUNITY",
@@ -62,8 +65,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "l40s",
         "gpu": "NVIDIA L40S",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "ALL",
@@ -74,8 +77,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "a100-pcie",
         "gpu": "NVIDIA A100-PCIE-80GB",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -86,8 +89,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -98,8 +101,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -110,8 +113,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "4x-a40",
         "gpu": "NVIDIA A40",
         "gpu_count": 4,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 150,
         "volume_gb": 0,
         "cloud_type": "COMMUNITY",
@@ -122,8 +125,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "4x-a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
         "gpu_count": 4,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 200,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -134,8 +137,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "8x-a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
         "gpu_count": 8,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 400,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -146,8 +149,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "4x-h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
         "gpu_count": 4,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 200,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -158,8 +161,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "8x-h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
         "gpu_count": 8,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 400,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -984,7 +987,7 @@ def build_self_terminating_command(
         "  fi",
         "  _gorgon_ctl_ok=0",
         "  if command -v runpodctl >/dev/null 2>&1; then",
-        '    if runpodctl remove pod "$RUNPOD_POD_ID"; then _gorgon_ctl_ok=1; fi',
+        '    if runpodctl pod delete "$RUNPOD_POD_ID" || runpodctl remove pod "$RUNPOD_POD_ID"; then _gorgon_ctl_ok=1; fi',
         "  fi",
         '  if [ -n "${RUNPOD_API_KEY:-}" ]; then',
         '    GORGON_CTL_OK="${_gorgon_ctl_ok}" python3 - <<\'PYEOF\' || true',
@@ -1929,7 +1932,7 @@ def main() -> None:
             or (PREBAKED_SPOT_IMAGE if getattr(args, "prebaked_image", False) else None)
             or env.get("RUNPOD_IMAGE_NAME")
             or tmpl.get("image")
-            or "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
+            or DEFAULT_PYTORCH_IMAGE
         )
         volume_gb = (
             args.volume_gb
@@ -2060,6 +2063,7 @@ def main() -> None:
             pub_key = get_ssh_key()
             pod_env = {
                 "PUBLIC_KEY": pub_key,
+                "SSH_PUBLIC_KEY": pub_key,
                 "GORGON_GPU_COUNT": str(gpu_count),
                 "R2_ACCESS_KEY_ID": env.get("R2_ACCESS_KEY_ID", ""),
                 "R2_SECRET_ACCESS_KEY": env.get("R2_SECRET_ACCESS_KEY", ""),

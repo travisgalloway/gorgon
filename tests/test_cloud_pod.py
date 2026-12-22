@@ -67,7 +67,7 @@ def test_pod_templates_registry() -> None:
         assert tmpl["gpu"]
         assert isinstance(tmpl["gpu_count"], int) and tmpl["gpu_count"] >= 1
         assert "runpod/pytorch:" in tmpl["image"]
-        assert tmpl["cuda_version"] == "12.4.1"
+        assert tmpl["cuda_version"] == "12.8.1"
         assert tmpl["disk_gb"] >= 50
         assert tmpl["volume_gb"] == 0  # Standalone pods default to volume 0
         assert tmpl["cloud_type"] in ("ALL", "COMMUNITY", "SECURE")
@@ -1497,6 +1497,7 @@ def test_build_self_terminating_command_and_verify_terminated() -> None:
         idle_timeout_seconds=900,
     )
     assert "trap '_gorgon_on_exit' EXIT TERM INT" in script
+    assert 'runpodctl pod delete "$RUNPOD_POD_ID"' in script
     assert 'runpodctl remove pod "$RUNPOD_POD_ID"' in script
     assert "podTerminate(input: $input)" in script
     assert "sync_checkpoint_to_r2" in script
@@ -1656,7 +1657,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     assert "DONE_OK" in res_ok.stdout
     assert "triggering self-termination" not in res_ok.stdout
     assert hb_file.is_file()
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
     # 2. Non-zero failure fires EXIT trap immediately and propagates failure exit code
     term_log.unlink()
@@ -1673,7 +1674,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     elapsed = time.monotonic() - t0
     assert res_fail.returncode == 17
     assert elapsed < 3.0, f"Failure teardown hung for {elapsed:.2f}s"
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
     # 3. heartbeat_mode='process' without GORGON_HEARTBEAT_FILE (empty string) must still keep
     #    live process alive past idle_timeout_seconds and self-terminate on completion.
@@ -1691,7 +1692,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     assert res_no_hb.returncode == 0, res_no_hb.stderr
     assert "NO_HB_OK" in res_no_hb.stdout
     assert "triggering self-termination" not in res_no_hb.stdout
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
     # 4. Hung child process in heartbeat_mode='process' is still bounded by max_runtime_seconds
     term_log.unlink()
@@ -1711,7 +1712,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     elapsed = time.monotonic() - t0
     assert elapsed < 6.0, f"max_runtime_seconds failed to bound hung child ({elapsed:.2f}s)"
     assert "runtime=" in res_hung.stdout and "triggering self-termination" in res_hung.stdout
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
 
 def test_build_delta_569_offload_command_flags_and_syntax() -> None:
