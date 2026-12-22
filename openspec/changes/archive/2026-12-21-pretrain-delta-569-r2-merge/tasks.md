@@ -1,0 +1,31 @@
+# Tasks
+
+## 1. Collision-Free Delta Shard Naming & Complete Atomic R2 Manifest Merge
+
+- [x] 1.1 Add validated `shard_prefix: str = "part-"` (rejecting `/`, `\`, `..`, or empty strings) and optional `source_tag: Optional[str] = None` to `run_tokenization_packing` in `src/data/datatrove_pipeline.py`, expose `--shard-prefix` on `scripts/build_corpus.py`, and add unit tests in `tests/test_datatrove_pipeline.py` verifying collision-free `delta-569-stage1-part-00000` naming, determinism across runs, and path-separator rejection (`pytest tests/test_datatrove_pipeline.py -k "shard_prefix"`).
+- [x] 1.2 Upgrade `merge_delta_manifest` and `publish_delta_shards_atomic` in `src/data/datatrove_pipeline.py` to support fsspec/R2 (`s3://`, `memory://`) and local paths for both `delta_dir` and `target_stage_uri`, verify `.bin`/`.bounds`/`.domains` existence + exact token-length alignment + `sha256`/`bounds_sha256`/`domains_sha256`/`bytes`/`size_bytes` before upload, merge/preserve top-level `has_domains`, `domain_map`, `fim_metadata`, `decontamination.zero_overlap_verified`, and rebalanced `blend_weights`, and add repeatable `--delta-merge-target <stage>=<uri>` in `scripts/build_corpus.py`; cover collision rejection, idempotent re-merge, manifest-last failure safety, and multi-stage Stage B merge (`stage2-32k` + `stage3-64k`) in `tests/test_datatrove_pipeline.py` and `tests/test_build_corpus.py` (`pytest tests/test_datatrove_pipeline.py tests/test_build_corpus.py -k "delta"`).
+
+## 2. Portable `UPSTREAM_OFFICIAL_DOCS` Snapshot Stager
+
+- [x] 2.1 Create portable `src/data/official_docs_stager.py` (strictly above the hardware seam — zero `torch`/`mlx` imports) defining `OFFICIAL_DOCS_SUBPATHS` for `UPSTREAM_OFFICIAL_DOCS` (including `nodejs-docs`, `nextjs-docs`, `docker-docs`, `llvm-docs`), supporting `--only-doc-sources`, sparse shallow git clones (`--depth 1 --filter=blob:none --sparse`), and `local_mirrors` overrides for offline tests, emitting `.jsonl.gz` + `manifest.json` with `UPSTREAM_OFFICIAL_DOCS_LICENSES` provenance consumable by `iter_official_docs_records`; register `src.data.official_docs_stager` in `tests/test_import_guard.py::PORTABLE_MODULES` and wire `--stage-official-docs` / `--only-doc-sources` in `scripts/build_corpus.py`.
+- [x] 2.2 Add hermetic unit tests in `tests/test_datatrove_pipeline.py` (testing local mirror staging for `nodejs-docs`, `nextjs-docs`, `docker-docs`, `llvm-docs`, unknown source rejection, and end-to-end ingestion via `--official-docs-dir`) and verify the hardware seam guard (`pytest tests/test_import_guard.py tests/test_datatrove_pipeline.py -k "official_docs"`).
+
+## 3. Bounded-Cache Streaming Smoke Verifier for Merged Stage Shards
+
+- [x] 3.1 Add `verify_merged_stage_shards(...)` and a `python -m src.data.r2_shard_stream --verify-uri <uri> --seq-len <N>` CLI entrypoint in `src/data/r2_shard_stream.py` that streams batches via `R2ShardStreamLoader(..., verify_checksums=True, max_cache_shards=2)` and verifies `.bin`, `.bounds`, and `.domains` presence, exact `uint16` token-to-sidecar byte alignment, `sha256`/`bounds_sha256`/`domains_sha256` digests (covering all delta shards plus baseline samples), `has_domains: True`, and `decontamination.zero_overlap_verified: True`.
+- [x] 3.2 Extend `tests/test_r2_shard_stream.py` with tests covering passing merged `memory://` stage manifests (`stage1-8k`, `stage2-32k`, `stage3-64k`), missing `.bounds`/`.domains` sidecar failure, length-mismatch failure, checksum mismatch failure, and `zero_overlap_verified: False` failure (`pytest tests/test_r2_shard_stream.py -k "verify_merged"`).
+
+## 4. RunPod Data-Pipeline Self-Termination & Delta-569 Offload Wrapper
+
+- [x] 4.1 Extend `build_self_terminating_command` in `scripts/cloud_pod.py` with `heartbeat_mode: str = "file"` (`"file"` default; `"process"` for non-training data-pipeline jobs) and expose `--heartbeat-mode {file,process}` on `cloud_pod.py launch`, plus add `build_delta_569_offload_command(...)` composing `official_docs_stager`, Stage A (`base-delta-569` -> `stage1-8k`), Stage B (`anneal-delta-569` -> `stage2-32k` + `stage3-64k`), and `r2_shard_stream --verify-uri` smoke reads with `volumeMountPath=/workspace`, split `R2_*`/`AWS_*` credentials, `strict=True`, and verified `TERMINATED` teardown on completion or failure.
+- [x] 4.2 Extend `tests/test_cloud_pod.py` to verify `"process"` liveness heartbeating prevents false idle kills on active commands, `EXIT` trap still fires immediately on completion or non-zero failure, and `build_delta_569_offload_command` includes all required flags (`--only-sources`, `--fim-mode ast`, `--shard-prefix`, `--delta-merge-target`, `--verify-uri`) (`pytest tests/test_cloud_pod.py -k "self_terminating or delta_569"`).
+
+## 5. End-to-End Offline Integration, Live Cloud Execution, and Living Documentation
+
+- [x] 5.1 Add an end-to-end offline integration test in `tests/test_datatrove_pipeline.py` simulating a baseline `memory://` corpus (`stage1-8k`, `stage2-32k`, `stage3-64k`) merged with Stage A delta (`stack-github-issues`, `finepdfs-edu`, staged `nodejs-docs`/`nextjs-docs`/`docker-docs`/`llvm-docs`) and Stage B delta (`commitpackft` with secrets verifying preserved `commitpack_new_offset`, expanded `official-docs-anneal`), verifying `zero_overlap_verified: true`, untouched baseline `part-00000` shards, and passing `verify_merged_stage_shards` across all three stages (`pytest tests/test_datatrove_pipeline.py -k "e2e_delta_569"`).
+- [x] 5.2 Update `docs/feature-matrix.md` (`DATA-7`) and `docs/test-plan.md` to document the incremental `#569`/`#570` delta merge pipeline, `official_docs_stager`, bounded-cache sidecar smoke verification, and (when live R2 credentials are available) final merged token counts and R2 URIs; run full targeted verification suite (`.venv/bin/python -m pytest tests/test_import_guard.py tests/test_datatrove_pipeline.py tests/test_build_corpus.py tests/test_r2_shard_stream.py tests/test_cloud_pod.py -q`).
+
+## Workflow follow-up
+
+- Execute live RunPod delta-569 offload and R2 merge when `RUNPOD_API_KEY`, `R2_*`, and `HF_TOKEN` credentials are active, then record final live merged token counts in `docs/feature-matrix.md` (`DATA-7`).
+- Archive the change (`openspec archive pretrain-delta-569-r2-merge`) after code review and PR merge.

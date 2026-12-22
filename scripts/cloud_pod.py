@@ -712,14 +712,21 @@ def build_self_terminating_command(
     r2_ckpt_uri: str | None = None,
     local_ckpt_dir: str = "/tmp/gorgon-spot-run",
     heartbeat_file: str = "/tmp/gorgon-spot-run/heartbeat.json",
+    heartbeat_mode: str = "file",
     idle_timeout_seconds: int = 1800,
     verify_terminated: bool = True,
 ) -> str:
-    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle watchdog (#576).
+    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle watchdog (#576, #570).
 
     Ensures the pod flushes pending atomic R2 checkpoint syncs and terminates itself via
     `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL
     `podTerminate` fallback even if the initiating workstation sleeps or disconnects.
+
+    `heartbeat_mode`:
+      - `"file"` (default): monitors `heartbeat_file` mtime (for training pods).
+      - `"process"`: keeps `heartbeat_file` fresh while the wrapped child process is alive
+        (for non-training data-pipeline pods that do not emit training `heartbeat.json`),
+        while still terminating immediately on child completion, non-zero exit, or SIGTERM.
     """
     import shlex
 
@@ -727,6 +734,8 @@ def build_self_terminating_command(
         raise ValueError("command must be a non-empty shell command")
     if idle_timeout_seconds < 0:
         raise ValueError(f"idle_timeout_seconds must be >= 0, got {idle_timeout_seconds}")
+    if heartbeat_mode not in ("file", "process"):
+        raise ValueError(f"heartbeat_mode must be 'file' or 'process', got {heartbeat_mode!r}")
 
     r2_uri = (r2_ckpt_uri or "").strip()
     verify_flag = "1" if verify_terminated else "0"
@@ -736,6 +745,7 @@ def build_self_terminating_command(
         f"export GORGON_R2_CKPT_URI={shlex.quote(r2_uri)}",
         f"export GORGON_LOCAL_CKPT_DIR={shlex.quote(local_ckpt_dir)}",
         f"export GORGON_HEARTBEAT_FILE={shlex.quote(heartbeat_file)}",
+        f"export GORGON_HEARTBEAT_MODE={shlex.quote(heartbeat_mode)}",
         f"export GORGON_IDLE_TIMEOUT_SECONDS={int(idle_timeout_seconds)}",
         f"export GORGON_VERIFY_TERMINATED={verify_flag}",
         "_GORGON_CLEANED_UP=0",
@@ -820,6 +830,17 @@ def build_self_terminating_command(
         "      _GORGON_SLEEP_PID=$!",
         '      wait "${_GORGON_SLEEP_PID}" 2>/dev/null || true',
         '      now=$(date +%s)',
+        '      if [ "${GORGON_HEARTBEAT_MODE}" = "process" ]; then',
+        '        if [ -n "${_GORGON_CHILD_PID}" ] && kill -0 "${_GORGON_CHILD_PID}" 2>/dev/null; then',
+        '          if [ -n "${GORGON_HEARTBEAT_FILE}" ]; then',
+        '            mkdir -p "$(dirname "${GORGON_HEARTBEAT_FILE}")" 2>/dev/null || true',
+        '            touch "${GORGON_HEARTBEAT_FILE}" 2>/dev/null || true',
+        "          fi",
+        "          continue",
+        "        else",
+        "          exit 0",
+        "        fi",
+        "      fi",
         '      if [ -f "${GORGON_HEARTBEAT_FILE}" ]; then',
         '        mtime=$(python3 -c "import os, sys; print(int(os.path.getmtime(sys.argv[1])))" "${GORGON_HEARTBEAT_FILE}" 2>/dev/null || echo "${now}")',
         "      else",
@@ -842,6 +863,114 @@ def build_self_terminating_command(
         'exit "${_GORGON_RC}"',
     ]
     return "\n".join(lines) + "\n"
+
+
+def build_delta_569_offload_command(
+    *,
+    r2_bucket_uri: str = "s3://gorgon-training",
+    workspace_dir: str = "/workspace/delta-569",
+    tokenizer_uri: str | None = None,
+    only_doc_sources: str = "nodejs-docs,nextjs-docs,docker-docs,llvm-docs",
+    stage_a_sources: str = "stack-github-issues,finepdfs-edu,official-docs",
+    stage_b_sources: str = "commitpackft,official-docs-anneal",
+    stage1_uri: str | None = None,
+    stage2_uri: str | None = None,
+    stage3_uri: str | None = None,
+    idle_timeout_seconds: int = 1800,
+    verify_terminated: bool = True,
+    python_bin: str = "python3",
+) -> str:
+    """Build a self-terminating RunPod offload script for the #569/#570 delta corpus build & R2 merge.
+
+    Composes:
+      1. `src.data.official_docs_stager` for the 4 new `UPSTREAM_OFFICIAL_DOCS` repos
+      2. Stage A (`base-delta-569` -> AST-FIM 8k -> atomic merge into `stage1-8k`)
+      3. Stage B (`anneal-delta-569` -> AST-FIM 32k -> atomic merge into `stage2-32k`)
+      4. Stage B (`anneal-delta-569` -> AST-FIM 64k -> atomic merge into `stage3-64k`)
+      5. Bounded-cache streaming smoke verification (`src.data.r2_shard_stream --verify-uri`)
+         across `stage1-8k`, `stage2-32k`, and `stage3-64k`
+    Wrapped with `heartbeat_mode="process"` and verified `TERMINATED` teardown on completion or failure.
+    """
+    import shlex
+
+    root_uri = r2_bucket_uri.rstrip("/")
+    tok_uri = tokenizer_uri or f"{root_uri}/tokenizer/tokenizer.json"
+    docs_uri = f"{root_uri}/data/official-docs-delta-569"
+    base_clean_uri = f"{root_uri}/data/cleaned/base-delta-569"
+    anneal_clean_uri = f"{root_uri}/data/cleaned/anneal-delta-569"
+    s1_uri = stage1_uri or f"{root_uri}/data/shards/stage1-8k"
+    s2_uri = stage2_uri or f"{root_uri}/data/shards/stage2-32k"
+    s3_uri = stage3_uri or f"{root_uri}/data/shards/stage3-64k"
+
+    q = shlex.quote
+    py = q(python_bin)
+    ws = workspace_dir.rstrip("/")
+
+    inner_steps = [
+        "set -euo pipefail",
+        f"mkdir -p {q(ws)}",
+        (
+            f"{py} -m src.data.official_docs_stager "
+            f"--out {q(docs_uri)} "
+            f"--only-doc-sources {q(only_doc_sources)}"
+        ),
+        (
+            f"{py} scripts/build_corpus.py "
+            f"--stage base --pretokenize --tokenize-pack "
+            f"--only-sources {q(stage_a_sources)} "
+            f"--official-docs-dir {q(docs_uri)} "
+            f"--fim-mode ast --seq-len 8192 "
+            f"--shard-prefix delta-569-stage1-part- "
+            f"--tokenizer {q(tok_uri)} "
+            f"--out {q(base_clean_uri)} "
+            f"--shards-out {q(f'{ws}/shards/stage1-8k')} "
+            f"--delta-merge-target {q(f'stage1-8k={s1_uri}')}"
+        ),
+        (
+            f"{py} scripts/build_corpus.py "
+            f"--stage anneal --pretokenize --tokenize-pack "
+            f"--only-sources {q(stage_b_sources)} "
+            f"--official-docs-dir {q(docs_uri)} "
+            f"--fim-mode ast --seq-len 32768 "
+            f"--shard-prefix delta-569-stage2-part- "
+            f"--tokenizer {q(tok_uri)} "
+            f"--out {q(anneal_clean_uri)} "
+            f"--shards-out {q(f'{ws}/shards/stage2-32k')} "
+            f"--delta-merge-target {q(f'stage2-32k={s2_uri}')}"
+        ),
+        (
+            f"{py} scripts/build_corpus.py "
+            f"--stage anneal --tokenize-pack "
+            f"--from-cleaned {q(anneal_clean_uri)} "
+            f"--only-sources {q(stage_b_sources)} "
+            f"--fim-mode ast --seq-len 65536 "
+            f"--shard-prefix delta-569-stage3-part- "
+            f"--tokenizer {q(tok_uri)} "
+            f"--out {q(f'{ws}/stage3-64k')} "
+            f"--shards-out {q(f'{ws}/shards/stage3-64k')} "
+            f"--delta-merge-target {q(f'stage3-64k={s3_uri}')}"
+        ),
+        (
+            f"{py} -m src.data.r2_shard_stream "
+            f"--verify-uri {q(s1_uri)} --seq-len 8192 --max-cache-shards 2"
+        ),
+        (
+            f"{py} -m src.data.r2_shard_stream "
+            f"--verify-uri {q(s2_uri)} --seq-len 32768 --max-cache-shards 2"
+        ),
+        (
+            f"{py} -m src.data.r2_shard_stream "
+            f"--verify-uri {q(s3_uri)} --seq-len 65536 --max-cache-shards 2"
+        ),
+    ]
+    return build_self_terminating_command(
+        "\n".join(inner_steps),
+        local_ckpt_dir=ws,
+        heartbeat_file=f"{ws}/heartbeat.json",
+        heartbeat_mode="process",
+        idle_timeout_seconds=idle_timeout_seconds,
+        verify_terminated=verify_terminated,
+    )
 
 
 def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] | None:
@@ -1027,6 +1156,12 @@ def main() -> None:
         "--wrap-command",
         default=None,
         help="Optional in-pod command wrapped with EXIT trap + internal idle watchdog self-termination",
+    )
+    p_launch.add_argument(
+        "--heartbeat-mode",
+        choices=("file", "process"),
+        default="file",
+        help="In-pod watchdog heartbeat mode: 'file' (training heartbeat.json) or 'process' (data-pipeline liveness; #570)",
     )
     p_launch.add_argument(
         "--r2-ckpt-uri",
@@ -1358,6 +1493,7 @@ def main() -> None:
                 wrapped = build_self_terminating_command(
                     args.wrap_command,
                     r2_ckpt_uri=getattr(args, "r2_ckpt_uri", None),
+                    heartbeat_mode=getattr(args, "heartbeat_mode", "file"),
                     idle_timeout_seconds=int(idle_timeout_min * 60.0) if idle_timeout_min > 0 else 1800,
                 )
                 docker_args = f"bash -c {shlex.quote(wrapped)}"

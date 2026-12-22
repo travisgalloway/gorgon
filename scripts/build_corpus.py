@@ -1066,6 +1066,10 @@ def main() -> None:
                     help="2026 clean-license curriculum stage: base (Stage A), anneal (Stage B WSD), or both (#469/#544)")
     ap.add_argument("--official-docs-dir", default=None,
                     help="local directory or R2/fsspec URI of staged upstream/official-docs snapshots (#544)")
+    ap.add_argument("--stage-official-docs", action="store_true",
+                    help="stage UPSTREAM_OFFICIAL_DOCS snapshots into --official-docs-dir (or --out) before ingestion (#570)")
+    ap.add_argument("--only-doc-sources", default=None,
+                    help="comma-separated subset of UPSTREAM_OFFICIAL_DOCS repos to stage (e.g. nodejs-docs,nextjs-docs,docker-docs,llvm-docs; #570)")
     ap.add_argument("--skip-official-docs", action="store_true",
                     help="explicitly omit upstream/official-docs and renormalize remaining stage blend weights to 1.0 (#544)")
     ap.add_argument("--output-format", choices=("jsonl.gz", "parquet"), default="jsonl.gz",
@@ -1110,6 +1114,8 @@ def main() -> None:
                     help="packed sequence length (default: 8192)")
     ap.add_argument("--shard-size-mb", type=int, default=512,
                     help="packed shard size budget in MB (default: 512)")
+    ap.add_argument("--shard-prefix", default="part-",
+                    help="collision-free shard filename prefix for append-only delta builds (default: part-; #570)")
     ap.add_argument("--val-tokens", type=int, default=None,
                     help="carve out a validation split with split_shards")
     ap.add_argument("--tokenize-bin", default=None,
@@ -1120,11 +1126,17 @@ def main() -> None:
                     help="existing R2/local stage shard directory URI to atomically merge delta shards into (#576)")
     ap.add_argument("--delta-stage-name", choices=("stage1-8k", "stage2-32k", "stage3-64k"), default="stage1-8k",
                     help="target WSD stage name for atomic R2 delta manifest merge (#576)")
+    ap.add_argument("--delta-merge-target", action="append", default=None,
+                    help="repeatable <stage_name>=<uri> target for atomic R2/local delta manifest merge (e.g. stage2-32k=s3://...; #570)")
     ap.add_argument("--stage-token-cap", type=int, default=None,
                     help="optional per-stage token cap enforcing source priority ordering in manifest.json (#576)")
     ap.add_argument("--source-priority", default=None,
                     help="optional JSON object overriding source priority weights (e.g. '{\"stack-edu\": 100}')")
     args = ap.parse_args()
+
+    if args.shard_prefix != "part-":
+        from src.data.datatrove_pipeline import _validate_shard_prefix
+        _validate_shard_prefix(args.shard_prefix)
 
     parsed_only: Optional[Tuple[str, ...]] = None
     if args.only_sources is not None:
@@ -1133,6 +1145,40 @@ def main() -> None:
         assert parsed_only is not None
         parsed_only = validate_only_sources(parsed_only, stage=args.stage if args.stage in ("base", "anneal") else None)
 
+    parsed_doc_sources: Optional[Tuple[str, ...]] = None
+    if args.only_doc_sources is not None:
+        from src.data.official_docs_stager import validate_only_doc_sources
+        parsed_doc_sources = validate_only_doc_sources(args.only_doc_sources)
+
+    def _join_uri(base: str | Path, child: str) -> str:
+        s = str(base)
+        if s.startswith(("s3://", "memory://", "file://")):
+            return f"{s.rstrip('/')}/{child.lstrip('/')}"
+        return str(Path(s) / child)
+
+    if args.stage_official_docs:
+        from src.data.official_docs_stager import stage_official_docs
+        has_pipeline_stage = bool(
+            args.stage or args.extract_raw or args.pretokenize or args.tokenize_pack or args.pack
+        )
+        if args.official_docs_dir:
+            docs_target = args.official_docs_dir
+        elif has_pipeline_stage:
+            docs_target = _join_uri(args.out, "official-docs")
+        else:
+            docs_target = args.out
+        staged_manifest = stage_official_docs(
+            docs_target,
+            only_doc_sources=parsed_doc_sources,
+        )
+        args.official_docs_dir = str(docs_target)
+        print(
+            f"Staged official docs -> {docs_target} "
+            f"({staged_manifest['document_count']} docs across {len(staged_manifest['sources'])} source(s))"
+        )
+        if not has_pipeline_stage and not args.delta_merge_uri and not args.delta_merge_target:
+            return
+
     priority_overrides = None
     if args.source_priority is not None:
         raw_prio = json.loads(args.source_priority)
@@ -1140,31 +1186,45 @@ def main() -> None:
             ap.error("--source-priority must be a JSON object mapping source name -> float weight")
         priority_overrides = {str(k): float(v) for k, v in raw_prio.items()}
 
+    merge_targets: List[Tuple[str, str]] = []
+    if args.delta_merge_uri:
+        merge_targets.append((args.delta_stage_name, str(args.delta_merge_uri)))
+    for raw_target in (args.delta_merge_target or []):
+        if "=" not in raw_target:
+            ap.error(f"--delta-merge-target must be <stage_name>=<uri>, got {raw_target!r}")
+        st_name, target_uri = raw_target.split("=", 1)
+        st_name = st_name.strip()
+        target_uri = target_uri.strip()
+        if not st_name or not target_uri:
+            ap.error(f"--delta-merge-target must be <stage_name>=<uri>, got {raw_target!r}")
+        if st_name not in ("stage1-8k", "stage2-32k", "stage3-64k"):
+            ap.error(
+                f"--delta-merge-target stage name must be one of stage1-8k, stage2-32k, stage3-64k, got {st_name!r}"
+            )
+        merge_targets.append((st_name, target_uri))
+
+    source_tag = ",".join(parsed_only) if parsed_only else None
+
     def _maybe_delta_merge(delta_shards_dir: str | Path) -> None:
-        if not args.delta_merge_uri:
+        if not merge_targets:
             return
         from src.data.datatrove_pipeline import publish_delta_shards_atomic
-        merged = publish_delta_shards_atomic(
-            delta_shards_dir,
-            args.delta_merge_uri,
-            stage_name=args.delta_stage_name,
-            token_cap=args.stage_token_cap,
-            priority_weights=priority_overrides,
-        )
-        print(
-            f"Merged delta shards into {args.delta_merge_uri} "
-            f"(stage={args.delta_stage_name}, total_tokens={merged['n_tokens']:,})"
-        )
+        for target_stage_name, target_uri in merge_targets:
+            merged = publish_delta_shards_atomic(
+                delta_shards_dir,
+                target_uri,
+                stage_name=target_stage_name,
+                token_cap=args.stage_token_cap,
+                priority_weights=priority_overrides,
+            )
+            print(
+                f"Merged delta shards into {target_uri} "
+                f"(stage={target_stage_name}, total_tokens={merged['n_tokens']:,})"
+            )
 
-    if args.delta_merge_uri and args.shards_out and not args.stage and not args.pack and not args.tokenize_pack:
+    if merge_targets and args.shards_out and not args.stage and not args.pack and not args.tokenize_pack:
         _maybe_delta_merge(args.shards_out)
         return
-
-    def _join_uri(base: str | Path, child: str) -> str:
-        s = str(base)
-        if s.startswith(("s3://", "memory://", "file://")):
-            return f"{s.rstrip('/')}/{child.lstrip('/')}"
-        return str(Path(s) / child)
 
     if args.stage:
         from src.data import datatrove_pipeline as dt
@@ -1252,6 +1312,8 @@ def main() -> None:
                         tokenize_bin=args.tokenize_bin,
                         seq_len=args.seq_len,
                         shard_size_mb=args.shard_size_mb,
+                        shard_prefix=args.shard_prefix,
+                        source_tag=source_tag,
                         fim_mode=args.fim_mode,
                         fim_rate=args.fim_rate,
                         fim_seed=args.fim_seed,
@@ -1286,6 +1348,8 @@ def main() -> None:
                 decontaminator=decon,
                 seq_len=args.seq_len,
                 shard_size_mb=args.shard_size_mb,
+                shard_prefix=args.shard_prefix,
+                source_tag=source_tag,
                 tokenizer=tok,
                 tokenize_bin=args.tokenize_bin,
                 tokenizer_path=args.tokenizer,
@@ -1357,6 +1421,8 @@ def main() -> None:
             tokenize_bin=args.tokenize_bin,
             seq_len=args.seq_len,
             shard_size_mb=args.shard_size_mb,
+            shard_prefix=args.shard_prefix,
+            source_tag=source_tag,
             fim_mode=args.fim_mode,
             fim_rate=args.fim_rate,
             fim_seed=args.fim_seed,
@@ -1408,7 +1474,7 @@ def main() -> None:
         ast_node_rate=args.ast_node_rate,
         r2_sync_uri=args.r2_sync,
     )
-    if args.pack and args.delta_merge_uri:
+    if args.pack and merge_targets:
         _maybe_delta_merge(args.shards_out or str(Path(args.out) / "shards"))
 
     # A streaming HF reader truncated by --limit leaves a non-daemon prefetch thread alive, which

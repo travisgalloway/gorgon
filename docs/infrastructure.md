@@ -950,11 +950,14 @@ below are the generic shape.
       --wrap-command "torchrun --standalone --nproc_per_node=4 scripts/train_dist.py --config config/gorgon-0.1.0.yaml --data-uri s3://gorgon-training/data/shards/ --stream-r2-shards --r2-cache-dir /tmp/gorgon-cache --verify-manifest --ep-size 4 --out /tmp/gorgon-spot-run --total-tokens 30000000000 --lr-schedule wsd --decay-frac 0.1 --decay-shape linear --freeze-router-bias-at-decay --ckpt-every-minutes 15 --r2-ckpt-uri s3://gorgon-training/ckpt/0.1.0/"
   ```
 
-  The wrapper installs a POSIX `EXIT`/`TERM`/`INT` trap and an internal idle watchdog polling
-  `/tmp/gorgon-spot-run/heartbeat.json` against `--idle-timeout` minutes (defaults to `1800` s /
-  30 min in `build_self_terminating_command` when `--idle-timeout` is unset). On exit, preemption,
-  or idle timeout it flushes pending checkpoints from `/tmp/gorgon-spot-run` to `--r2-ckpt-uri`
-  via `src.data.r2_sync.sync_checkpoint_to_r2` and terminates the pod via
+  The wrapper installs a POSIX `EXIT`/`TERM`/`INT` trap and an internal idle watchdog controlled by
+  `--heartbeat-mode {file,process}` (default `file`, polling `/tmp/gorgon-spot-run/heartbeat.json`
+  against `--idle-timeout` minutes, defaulting to `1800` s / 30 min in
+  `build_self_terminating_command` when `--idle-timeout` is unset; pass `--heartbeat-mode process`
+  for non-training data-pipeline offload jobs so the watchdog tracks child-process liveness via
+  `kill -0` instead of requiring training `heartbeat.json` writes). On exit, preemption, or idle
+  timeout it flushes pending checkpoints from `/tmp/gorgon-spot-run` to `--r2-ckpt-uri` via
+  `src.data.r2_sync.sync_checkpoint_to_r2` and terminates the pod via
   `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL `podTerminate`
   fallback (verifying `TERMINATED` status via `GetPod`), even if the initiating laptop sleeps or
   disconnects.
@@ -974,9 +977,72 @@ below are the generic shape.
   saved `(shard_idx, sample_offset, rng_state)` cursor onto the new `dp_size` with zero duplicated
   or skipped tokens.
 
-- **Incremental `--only-sources` R2 delta merges:** Append new canonical `corpus_registry` sources
-  (e.g. `--only-sources stack-github-issues,finepdfs-edu,commitpackft,official-docs`) atomically
-  into existing R2 stage manifests (`--delta-stage-name` in `stage1-8k` [default], `stage2-32k`,
-  `stage3-64k`) via `--delta-merge-uri`, with optional `--stage-token-cap` and `--source-priority`
-  overrides, without re-packing existing `62.93B` shards.
+- **Incremental `#569`/`#570` R2 delta staging, merge & RunPod offload:** Append new canonical
+  `corpus_registry` sources (`stack-github-issues`, `finepdfs-edu`, `commitpackft`, `official-docs`,
+  `official-docs-anneal`) and the 4 new `UPSTREAM_OFFICIAL_DOCS` repos (`nodejs-docs`,
+  `nextjs-docs`, `docker-docs`, `llvm-docs`) into existing R2 stage manifests (`stage1-8k`,
+  `stage2-32k`, `stage3-64k`) without re-packing existing `62.93B` baseline shards:
+
+  ```bash
+  set -a; . ./.env; set +a
+
+  # Option A — Launch a self-terminating RunPod offload job with process-liveness heartbeat:
+  python scripts/cloud_pod.py launch \
+      --template a40 --prebaked-image --heartbeat-mode process \
+      --idle-timeout 30 --max-budget 25 \
+      --wrap-command "python3 scripts/build_corpus.py --stage base --stage-official-docs --only-doc-sources nodejs-docs,nextjs-docs,docker-docs,llvm-docs --pretokenize --tokenize-pack --only-sources stack-github-issues,finepdfs-edu,official-docs --official-docs-dir s3://gorgon-training/data/official-docs-delta-569 --fim-mode ast --seq-len 8192 --shard-prefix delta-569-stage1-part- --tokenizer s3://gorgon-training/tokenizer/tokenizer.json --out s3://gorgon-training/data/cleaned/base-delta-569 --shards-out /workspace/delta-569/shards/stage1-8k --delta-merge-target stage1-8k=s3://gorgon-training/data/shards/stage1-8k && python3 -m src.data.r2_shard_stream --verify-uri s3://gorgon-training/data/shards/stage1-8k --seq-len 8192 --max-cache-shards 2"
+
+  # Or render the full 5-step pre-wrapped self-terminating bash script (stages 1/2/3 + verify):
+  python -c 'from scripts.cloud_pod import build_delta_569_offload_command; print(build_delta_569_offload_command())' > /tmp/delta_569_offload.sh
+
+  # Option B — Run the stages directly on a CPU/data pod (or use --stage-official-docs on build_corpus.py):
+  python -m src.data.official_docs_stager \
+      --out s3://gorgon-training/data/official-docs-delta-569 \
+      --only-doc-sources nodejs-docs,nextjs-docs,docker-docs,llvm-docs
+
+  python scripts/build_corpus.py \
+      --stage base --pretokenize --tokenize-pack \
+      --only-sources stack-github-issues,finepdfs-edu,official-docs \
+      --official-docs-dir s3://gorgon-training/data/official-docs-delta-569 \
+      --fim-mode ast --seq-len 8192 --shard-prefix delta-569-stage1-part- \
+      --tokenizer s3://gorgon-training/tokenizer/tokenizer.json \
+      --out s3://gorgon-training/data/cleaned/base-delta-569 \
+      --shards-out /workspace/delta-569/shards/stage1-8k \
+      --delta-merge-target stage1-8k=s3://gorgon-training/data/shards/stage1-8k
+
+  python scripts/build_corpus.py \
+      --stage anneal --pretokenize --tokenize-pack \
+      --only-sources commitpackft,official-docs-anneal \
+      --official-docs-dir s3://gorgon-training/data/official-docs-delta-569 \
+      --fim-mode ast --seq-len 32768 --shard-prefix delta-569-stage2-part- \
+      --tokenizer s3://gorgon-training/tokenizer/tokenizer.json \
+      --out s3://gorgon-training/data/cleaned/anneal-delta-569 \
+      --shards-out /workspace/delta-569/shards/stage2-32k \
+      --delta-merge-target stage2-32k=s3://gorgon-training/data/shards/stage2-32k
+
+  python scripts/build_corpus.py \
+      --stage anneal --tokenize-pack \
+      --from-cleaned s3://gorgon-training/data/cleaned/anneal-delta-569 \
+      --only-sources commitpackft,official-docs-anneal \
+      --fim-mode ast --seq-len 65536 --shard-prefix delta-569-stage3-part- \
+      --tokenizer s3://gorgon-training/tokenizer/tokenizer.json \
+      --out /workspace/delta-569/stage3-64k \
+      --shards-out /workspace/delta-569/shards/stage3-64k \
+      --delta-merge-target stage3-64k=s3://gorgon-training/data/shards/stage3-64k
+
+  # Bounded-cache streaming smoke verification across all 3 merged stage manifests:
+  python -m src.data.r2_shard_stream --verify-uri s3://gorgon-training/data/shards/stage1-8k --seq-len 8192 --max-cache-shards 2
+  python -m src.data.r2_shard_stream --verify-uri s3://gorgon-training/data/shards/stage2-32k --seq-len 32768 --max-cache-shards 2
+  python -m src.data.r2_shard_stream --verify-uri s3://gorgon-training/data/shards/stage3-64k --seq-len 65536 --max-cache-shards 2
+  ```
+
+  `build_delta_569_offload_command()` in [`scripts/cloud_pod.py`](../scripts/cloud_pod.py) emits the
+  complete self-terminating bash script (`heartbeat_mode="process"`, `verify_terminated=True`) for
+  all five steps above. Notice that `build_delta_569_offload_command()` already wraps its output
+  with `build_self_terminating_command()`; when invoking `scripts/cloud_pod.py launch --wrap-command`
+  with custom inner commands, pass `--heartbeat-mode process` directly so the pod watchdog monitors
+  child-process liveness without requiring a training `heartbeat.json`. Repeatable
+  `--delta-merge-target <stage>=<uri>` (and single-target `--delta-merge-uri` +
+  `--delta-stage-name`) also accepts optional `--stage-token-cap` and `--source-priority` JSON
+  overrides.
 

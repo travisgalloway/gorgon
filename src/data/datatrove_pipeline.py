@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import itertools
 import random
+import re
 import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -1920,6 +1921,66 @@ def _normalize_pack_record(
     return rec, dom_id, len(text_val.encode("utf-8"))
 
 
+_SAFE_SHARD_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _validate_shard_prefix(shard_prefix: str) -> str:
+    """Validate that `shard_prefix` is a safe filename prefix without path separators, whitespace, or shell metacharacters."""
+    if not isinstance(shard_prefix, str) or not shard_prefix:
+        raise ValueError(f"shard_prefix must be a non-empty string, got {shard_prefix!r}")
+    if (
+        "/" in shard_prefix
+        or "\\" in shard_prefix
+        or ".." in shard_prefix
+        or "\x00" in shard_prefix
+        or not _SAFE_SHARD_PREFIX_RE.match(shard_prefix)
+    ):
+        raise ValueError(
+            f"Invalid shard_prefix {shard_prefix!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ "
+            f"without path separators, whitespace, shell metacharacters, or '..'"
+        )
+    probe = f"{shard_prefix}00000"
+    if Path(probe).name != probe:
+        raise ValueError(
+            f"Invalid shard_prefix {shard_prefix!r}: must produce a plain filename without path components"
+        )
+    return shard_prefix
+
+
+def _materialize_tokenizer_json(
+    tokenizer_path: str | Path | None,
+    stack: Any,
+    *,
+    scratch_parent: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve `tokenizer_path` to a local `Path`, downloading remote fsspec URIs into `stack`."""
+    import shutil
+    import tempfile
+    from scripts.build_corpus import find_default_tokenizer
+    from .r2_sync import _fs_for
+
+    if tokenizer_path is not None and _is_remote_uri(tokenizer_path):
+        tok_fs, tok_remote = _fs_for(str(tokenizer_path))
+        tok_remote_clean = tok_remote.rstrip("/")
+        if tok_fs.isdir(tok_remote_clean) and tok_fs.exists(f"{tok_remote_clean}/tokenizer.json"):
+            tok_remote_clean = f"{tok_remote_clean}/tokenizer.json"
+        if not tok_fs.exists(tok_remote_clean) or tok_fs.isdir(tok_remote_clean):
+            return None
+        tok_tmp_dir = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="gorgon_tok_", dir=scratch_parent)
+        )
+        local_name = Path(tok_remote_clean).name or "tokenizer.json"
+        local_path = Path(tok_tmp_dir) / local_name
+        with tok_fs.open(tok_remote_clean, "rb") as src_f, open(local_path, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+        return local_path
+
+    tok_json = Path(tokenizer_path) if tokenizer_path else find_default_tokenizer()
+    if tok_json is not None and tok_json.is_dir() and (tok_json / "tokenizer.json").exists():
+        tok_json = tok_json / "tokenizer.json"
+    return tok_json
+
+
 def run_tokenization_packing(
     cleaned_uri: str | Path | None = None,
     shards_out_uri: str | Path = "s3://gorgon-training/data/shards",
@@ -1928,6 +1989,8 @@ def run_tokenization_packing(
     tokenize_bin: str | Path | None = None,
     seq_len: int = 8192,
     shard_size_mb: int = 512,
+    shard_prefix: str = "part-",
+    source_tag: Optional[str] = None,
     fim_mode: str = "joint",
     fim_rate: float = 0.5,
     fim_seed: int = 42,
@@ -1962,6 +2025,7 @@ def run_tokenization_packing(
     5. Publishes `manifest.json` strictly LAST via `upload_json_atomic` so
        `R2ShardStreamLoader` never observes partial shard sets.
     """
+    import contextlib
     import json
     import shutil
     import subprocess
@@ -1972,6 +2036,7 @@ def run_tokenization_packing(
     from .r2_sync import _fs_for, sha256_file
     from .shard import emit_domains_from_bounds, pack_sequences
 
+    shard_prefix = _validate_shard_prefix(shard_prefix)
     if pack_chunk_docs < 1:
         raise ValueError(f"pack_chunk_docs must be >= 1, got {pack_chunk_docs}")
     if pack_chunk_bytes < 1:
@@ -1980,235 +2045,310 @@ def run_tokenization_packing(
     shards_out_str = str(shards_out_uri)
     is_remote_dest = _is_remote_uri(shards_out_str)
 
-    # 1. Resolve tokenizer and binary (fail fast by default unless allow_fallback=True, #543)
-    from scripts.build_corpus import find_default_tokenizer, find_gorgon_tokenize
-    from src.data.tokenize import ByteTokenizer, M12_VOCAB_SIZE, M12Tokenizer, inspect_tokenizer_vocab_size
-
-    tok_bin = Path(tokenize_bin) if tokenize_bin else find_gorgon_tokenize()
-    tok_json = Path(tokenizer_path) if tokenizer_path else find_default_tokenizer()
-    if tok_json is not None and tok_json.is_dir() and (tok_json / "tokenizer.json").exists():
-        tok_json = tok_json / "tokenizer.json"
-
-    if not allow_fallback:
-        if tok_bin is None or not tok_bin.exists():
-            raise FileNotFoundError(
-                "gorgon-tokenize binary not found; build with "
-                "`cd harness && cargo build --release -p gorgon-tok` or pass "
-                "allow_fallback=True for offline tests"
-            )
-        if tok_json is None or not tok_json.exists():
-            raise FileNotFoundError(
-                "tokenizer.json not found; pass --tokenizer <path> or "
-                "allow_fallback=True for offline tests"
-            )
-        vocab_size = inspect_tokenizer_vocab_size(tok_json)
-        if vocab_size != M12_VOCAB_SIZE:
-            raise ValueError(
-                f"tokenizer {tok_json} has vocab_size={vocab_size}, expected {M12_VOCAB_SIZE}"
-            )
-
-    use_rust_bin = (
-        tok_bin is not None
-        and tok_bin.exists()
-        and tok_json is not None
-        and tok_json.exists()
-    )
-
-    # 2. Resolve input stream & clean manifest provenance
-    clean_manifest_data: Optional[Dict[str, Any]] = None
-    record_stream: Optional[Iterator[Any]] = None
-    active_repo_manifest: Optional[Path] = Path(repo_manifest) if repo_manifest else None
-
-    if docs is not None:
-        record_stream = iter(docs)
-    elif cleaned_uri is not None:
-        cp = Path(str(cleaned_uri))
-        if (not _is_remote_uri(cleaned_uri)) and cp.is_dir() and (cp / "repo_manifest.jsonl").exists() and not (cp / "cleaned.jsonl").exists() and not (cp / "cleaned").exists() and not (cp / "dedup" / "deduplicated").exists():
-            active_repo_manifest = cp / "repo_manifest.jsonl"
-            if (cp / "manifest.json").exists():
-                try:
-                    clean_manifest_data = json.loads((cp / "manifest.json").read_text(encoding="utf-8"))
-                except Exception:
-                    pass
-        else:
-            in_fs, part_files, clean_manifest_data = _discover_cleaned_partitions(cleaned_uri)
-            record_stream = _iter_partition_records(in_fs, part_files)
-
-    if clean_manifest_path:
-        cmp = Path(clean_manifest_path)
-        if cmp.exists():
-            try:
-                clean_manifest_data = json.loads(cmp.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-
-    # 3. Destination setup
-    dest_fs = None
-    dest_root = ""
-    local_dest_dir: Optional[Path] = None
-    if is_remote_dest and r2_upload:
-        dest_fs, dest_root = _fs_for(shards_out_str)
-        dest_root = dest_root.rstrip("/")
-        if dest_root:
-            dest_fs.makedirs(dest_root, exist_ok=True)
-    elif is_remote_dest:
-        local_dest_dir = Path(local_scratch_dir) if local_scratch_dir else Path(tempfile.mkdtemp(prefix="gorgon_shards_"))
-        local_dest_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        local_dest_dir = Path(shards_out_str)
-        local_dest_dir.mkdir(parents=True, exist_ok=True)
-
     scratch_parent: Optional[str] = None
     if local_scratch_dir:
         Path(local_scratch_dir).mkdir(parents=True, exist_ok=True)
         scratch_parent = str(local_scratch_dir)
 
-    is_ast_fim = str(fim_mode).lower() == "ast"
-    cli_fim_mode = "off" if is_ast_fim else str(fim_mode)
-    cli_fim_rate = "0.0" if is_ast_fim else str(fim_rate)
+    with contextlib.ExitStack() as tok_stack:
+        # 1. Resolve tokenizer and binary (fail fast by default unless allow_fallback=True, #543)
+        from scripts.build_corpus import find_gorgon_tokenize
+        from src.data.tokenize import ByteTokenizer, M12_VOCAB_SIZE, M12Tokenizer, inspect_tokenizer_vocab_size
 
-    total_ast_fim_stats: Optional[Dict[str, Any]] = (
-        {
-            "fim_mode": "ast",
-            "fim_rate": float(fim_rate),
-            "ast_node_rate": float(ast_node_rate),
-            "fim_seed": int(fim_seed),
-            "format_mode": fim_format_mode.lower(),
-            "total_docs": 0,
-            "code_docs": 0,
-            "fim_applied_docs": 0,
-            "ast_cut_docs": 0,
-            "fallback_cut_docs": 0,
-            "skipped_non_code_docs": 0,
-        }
-        if is_ast_fim
-        else None
-    )
+        tok_bin = Path(tokenize_bin) if tokenize_bin else find_gorgon_tokenize()
+        tok_json = _materialize_tokenizer_json(
+            tokenizer_path, tok_stack, scratch_parent=scratch_parent
+        )
 
-    fallback_tok = py_tokenizer if py_tokenizer is not None else ByteTokenizer()
-    fallback_tok_name = (
-        "m12" if isinstance(fallback_tok, M12Tokenizer)
-        else ("code" if isinstance(fallback_tok, ByteTokenizer) else "custom")
-    )
+        if not allow_fallback:
+            if tok_bin is None or not tok_bin.exists():
+                raise FileNotFoundError(
+                    "gorgon-tokenize binary not found; build with "
+                    "`cd harness && cargo build --release -p gorgon-tok` or pass "
+                    "allow_fallback=True for offline tests"
+                )
+            if tok_json is None or not tok_json.exists():
+                raise FileNotFoundError(
+                    "tokenizer.json not found; pass --tokenizer <path> or "
+                    "allow_fallback=True for offline tests"
+                )
+            vocab_size = inspect_tokenizer_vocab_size(tok_json)
+            if vocab_size != M12_VOCAB_SIZE:
+                raise ValueError(
+                    f"tokenizer {tok_json} has vocab_size={vocab_size}, expected {M12_VOCAB_SIZE}"
+                )
 
-    global_shard_idx = 0
-    total_n_docs = 0
-    total_n_seqs = 0
-    total_n_tokens = 0
-    resolved_dtype = "uint16"
-    resolved_tokenizer = "code" if use_rust_bin else fallback_tok_name
-    resolved_domain_map: Dict[str, int] = dict(DOMAIN_IDS)
-    all_shards: List[Dict[str, Any]] = []
-    uploaded_files: List[str] = []
+        use_rust_bin = (
+            tok_bin is not None
+            and tok_bin.exists()
+            and tok_json is not None
+            and tok_json.exists()
+        )
 
-    def _publish_chunk_shards(chunk_shards_dir: Path, chunk_manifest: Dict[str, Any]) -> None:
-        nonlocal global_shard_idx, total_n_docs, total_n_seqs, total_n_tokens
-        nonlocal resolved_dtype, resolved_tokenizer
+        # 2. Resolve input stream & clean manifest provenance
+        clean_manifest_data: Optional[Dict[str, Any]] = None
+        record_stream: Optional[Iterator[Any]] = None
+        active_repo_manifest: Optional[Path] = Path(repo_manifest) if repo_manifest else None
 
-        resolved_dtype = str(chunk_manifest.get("dtype", resolved_dtype))
-        resolved_tokenizer = str(chunk_manifest.get("tokenizer", resolved_tokenizer))
-        if chunk_manifest.get("domain_map"):
-            resolved_domain_map.update(chunk_manifest["domain_map"])
-        total_n_docs += int(chunk_manifest.get("n_documents", 0))
-        itemsize = np.dtype(resolved_dtype).itemsize
-
-        for shard_entry in chunk_manifest.get("shards", []):
-            old_name = str(shard_entry["name"])
-            new_name = f"part-{global_shard_idx:05d}"
-
-            bin_src = chunk_shards_dir / f"{old_name}.bin"
-            bnds_src = chunk_shards_dir / f"{old_name}.bounds"
-            doms_src = chunk_shards_dir / f"{old_name}.domains"
-
-            bin_bytes = int(bin_src.stat().st_size)
-            bin_sha = sha256_file(bin_src)
-            bnds_sha = sha256_file(bnds_src) if bnds_src.exists() else None
-            doms_sha = sha256_file(doms_src) if doms_src.exists() else None
-            n_tok = int(shard_entry.get("n_tokens", bin_bytes // itemsize))
-            n_seq = int(shard_entry.get("n_sequences", n_tok // seq_len))
-
-            if is_remote_dest and r2_upload:
-                assert dest_fs is not None
-                for src_path, ext in ((bin_src, ".bin"), (bnds_src, ".bounds"), (doms_src, ".domains")):
-                    if not src_path.exists():
-                        continue
-                    remote_path = f"{dest_root}/{new_name}{ext}"
-                    dest_fs.put_file(str(src_path), remote_path)
-                    uploaded_files.append(remote_path)
-                    # Immediately reclaim local shard scratch after upload succeeds.
+        if docs is not None:
+            record_stream = iter(docs)
+        elif cleaned_uri is not None:
+            cp = Path(str(cleaned_uri))
+            if (not _is_remote_uri(cleaned_uri)) and cp.is_dir() and (cp / "repo_manifest.jsonl").exists() and not (cp / "cleaned.jsonl").exists() and not (cp / "cleaned").exists() and not (cp / "dedup" / "deduplicated").exists():
+                active_repo_manifest = cp / "repo_manifest.jsonl"
+                if (cp / "manifest.json").exists():
                     try:
-                        src_path.unlink()
-                    except OSError:
+                        clean_manifest_data = json.loads((cp / "manifest.json").read_text(encoding="utf-8"))
+                    except Exception:
                         pass
             else:
-                assert local_dest_dir is not None
-                for src_path, ext in ((bin_src, ".bin"), (bnds_src, ".bounds"), (doms_src, ".domains")):
-                    if not src_path.exists():
-                        continue
-                    shutil.move(str(src_path), str(local_dest_dir / f"{new_name}{ext}"))
+                in_fs, part_files, clean_manifest_data = _discover_cleaned_partitions(cleaned_uri)
+                record_stream = _iter_partition_records(in_fs, part_files)
 
-            entry: Dict[str, Any] = {
-                "name": new_name,
-                "n_sequences": n_seq,
-                "n_tokens": n_tok,
-                "bytes": bin_bytes,
-                "size_bytes": bin_bytes,
-                "sha256": bin_sha,
-            }
-            if bnds_sha is not None:
-                entry["bounds_sha256"] = bnds_sha
-            if doms_sha is not None:
-                entry["domains_sha256"] = doms_sha
-            all_shards.append(entry)
+        if clean_manifest_path:
+            cmp = Path(clean_manifest_path)
+            if cmp.exists():
+                try:
+                    clean_manifest_data = json.loads(cmp.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
 
-            global_shard_idx += 1
-            total_n_seqs += n_seq
-            total_n_tokens += n_tok
-
-    def _flush_chunk(
-        chunk_records: List[Dict[str, Any]],
-        chunk_domains: List[int],
-        chunk_start_doc_idx: int,
-        chunk_idx: int = 0,
-    ) -> None:
-        if not chunk_records:
-            return
-        chunk_fim_stats: Optional[Dict[str, Any]] = None
-        if is_ast_fim:
-            from src.data.ast_fim import apply_ast_fim_to_docs
-
-            pack_records, chunk_fim_stats = apply_ast_fim_to_docs(
-                chunk_records,
-                seed=fim_seed,
-                fim_rate=fim_rate,
-                ast_node_rate=ast_node_rate,
-                format_mode=fim_format_mode,
-                doc_index_offset=chunk_start_doc_idx,
-            )
-            assert total_ast_fim_stats is not None
-            for k in (
-                "total_docs",
-                "code_docs",
-                "fim_applied_docs",
-                "ast_cut_docs",
-                "fallback_cut_docs",
-                "skipped_non_code_docs",
-            ):
-                total_ast_fim_stats[k] += int(chunk_fim_stats.get(k, 0))
+        # 3. Destination setup
+        dest_fs = None
+        dest_root = ""
+        local_dest_dir: Optional[Path] = None
+        if is_remote_dest and r2_upload:
+            dest_fs, dest_root = _fs_for(shards_out_str)
+            dest_root = dest_root.rstrip("/")
+            if dest_root:
+                dest_fs.makedirs(dest_root, exist_ok=True)
+        elif is_remote_dest:
+            local_dest_dir = Path(local_scratch_dir) if local_scratch_dir else Path(tempfile.mkdtemp(prefix="gorgon_shards_"))
+            local_dest_dir.mkdir(parents=True, exist_ok=True)
         else:
-            pack_records = chunk_records
+            local_dest_dir = Path(shards_out_str)
+            local_dest_dir.mkdir(parents=True, exist_ok=True)
 
-        with tempfile.TemporaryDirectory(prefix="gorgon_chunk_", dir=scratch_parent) as chunk_tmp_str:
-            chunk_tmp = Path(chunk_tmp_str)
-            chunk_shards_dir = chunk_tmp / "shards"
-            chunk_shards_dir.mkdir(parents=True, exist_ok=True)
+        is_ast_fim = str(fim_mode).lower() == "ast"
+        cli_fim_mode = "off" if is_ast_fim else str(fim_mode)
+        cli_fim_rate = "0.0" if is_ast_fim else str(fim_rate)
 
-            if use_rust_bin:
-                chunk_in = chunk_tmp / "chunk_input.jsonl"
-                with open(chunk_in, "w", encoding="utf-8") as wf:
-                    for rec in pack_records:
-                        wf.write(json.dumps(rec) + "\n")
-                chunk_fim_seed = fim_seed if is_ast_fim else (fim_seed + chunk_idx)
+        total_ast_fim_stats: Optional[Dict[str, Any]] = (
+            {
+                "fim_mode": "ast",
+                "fim_rate": float(fim_rate),
+                "ast_node_rate": float(ast_node_rate),
+                "fim_seed": int(fim_seed),
+                "format_mode": fim_format_mode.lower(),
+                "total_docs": 0,
+                "code_docs": 0,
+                "fim_applied_docs": 0,
+                "ast_cut_docs": 0,
+                "fallback_cut_docs": 0,
+                "skipped_non_code_docs": 0,
+            }
+            if is_ast_fim
+            else None
+        )
+
+        fallback_tok = py_tokenizer if py_tokenizer is not None else ByteTokenizer()
+        fallback_tok_name = (
+            "m12" if isinstance(fallback_tok, M12Tokenizer)
+            else ("code" if isinstance(fallback_tok, ByteTokenizer) else "custom")
+        )
+
+        global_shard_idx = 0
+        total_n_docs = 0
+        total_n_seqs = 0
+        total_n_tokens = 0
+        resolved_dtype = "uint16"
+        resolved_tokenizer = "code" if use_rust_bin else fallback_tok_name
+        resolved_domain_map: Dict[str, int] = dict(DOMAIN_IDS)
+        all_shards: List[Dict[str, Any]] = []
+        uploaded_files: List[str] = []
+
+        def _publish_chunk_shards(chunk_shards_dir: Path, chunk_manifest: Dict[str, Any]) -> None:
+            nonlocal global_shard_idx, total_n_docs, total_n_seqs, total_n_tokens
+            nonlocal resolved_dtype, resolved_tokenizer
+
+            resolved_dtype = str(chunk_manifest.get("dtype", resolved_dtype))
+            resolved_tokenizer = str(chunk_manifest.get("tokenizer", resolved_tokenizer))
+            if chunk_manifest.get("domain_map"):
+                resolved_domain_map.update(chunk_manifest["domain_map"])
+            total_n_docs += int(chunk_manifest.get("n_documents", 0))
+            itemsize = np.dtype(resolved_dtype).itemsize
+
+            for shard_entry in chunk_manifest.get("shards", []):
+                old_name = str(shard_entry["name"])
+                new_name = f"{shard_prefix}{global_shard_idx:05d}"
+
+                bin_src = chunk_shards_dir / f"{old_name}.bin"
+                bnds_src = chunk_shards_dir / f"{old_name}.bounds"
+                doms_src = chunk_shards_dir / f"{old_name}.domains"
+
+                bin_bytes = int(bin_src.stat().st_size)
+                bin_sha = sha256_file(bin_src)
+                bnds_sha = sha256_file(bnds_src) if bnds_src.exists() else None
+                doms_sha = sha256_file(doms_src) if doms_src.exists() else None
+                n_tok = int(shard_entry.get("n_tokens", bin_bytes // itemsize))
+                n_seq = int(shard_entry.get("n_sequences", n_tok // seq_len))
+
+                if is_remote_dest and r2_upload:
+                    assert dest_fs is not None
+                    for src_path, ext in ((bin_src, ".bin"), (bnds_src, ".bounds"), (doms_src, ".domains")):
+                        if not src_path.exists():
+                            continue
+                        remote_path = f"{dest_root}/{new_name}{ext}"
+                        dest_fs.put_file(str(src_path), remote_path)
+                        uploaded_files.append(remote_path)
+                        # Immediately reclaim local shard scratch after upload succeeds.
+                        try:
+                            src_path.unlink()
+                        except OSError:
+                            pass
+                else:
+                    assert local_dest_dir is not None
+                    for src_path, ext in ((bin_src, ".bin"), (bnds_src, ".bounds"), (doms_src, ".domains")):
+                        if not src_path.exists():
+                            continue
+                        shutil.move(str(src_path), str(local_dest_dir / f"{new_name}{ext}"))
+
+                entry: Dict[str, Any] = {
+                    "name": new_name,
+                    "n_sequences": n_seq,
+                    "n_tokens": n_tok,
+                    "bytes": bin_bytes,
+                    "size_bytes": bin_bytes,
+                    "sha256": bin_sha,
+                }
+                if bnds_sha is not None:
+                    entry["bounds_sha256"] = bnds_sha
+                if doms_sha is not None:
+                    entry["domains_sha256"] = doms_sha
+                if source_tag:
+                    entry["source"] = str(source_tag)
+                elif shard_entry.get("source"):
+                    entry["source"] = str(shard_entry["source"])
+                all_shards.append(entry)
+
+                global_shard_idx += 1
+                total_n_seqs += n_seq
+                total_n_tokens += n_tok
+
+        def _flush_chunk(
+            chunk_records: List[Dict[str, Any]],
+            chunk_domains: List[int],
+            chunk_start_doc_idx: int,
+            chunk_idx: int = 0,
+        ) -> None:
+            if not chunk_records:
+                return
+            chunk_fim_stats: Optional[Dict[str, Any]] = None
+            if is_ast_fim:
+                from src.data.ast_fim import apply_ast_fim_to_docs
+
+                pack_records, chunk_fim_stats = apply_ast_fim_to_docs(
+                    chunk_records,
+                    seed=fim_seed,
+                    fim_rate=fim_rate,
+                    ast_node_rate=ast_node_rate,
+                    format_mode=fim_format_mode,
+                    doc_index_offset=chunk_start_doc_idx,
+                )
+                assert total_ast_fim_stats is not None
+                for k in (
+                    "total_docs",
+                    "code_docs",
+                    "fim_applied_docs",
+                    "ast_cut_docs",
+                    "fallback_cut_docs",
+                    "skipped_non_code_docs",
+                ):
+                    total_ast_fim_stats[k] += int(chunk_fim_stats.get(k, 0))
+            else:
+                pack_records = chunk_records
+
+            with tempfile.TemporaryDirectory(prefix="gorgon_chunk_", dir=scratch_parent) as chunk_tmp_str:
+                chunk_tmp = Path(chunk_tmp_str)
+                chunk_shards_dir = chunk_tmp / "shards"
+                chunk_shards_dir.mkdir(parents=True, exist_ok=True)
+
+                if use_rust_bin:
+                    chunk_in = chunk_tmp / "chunk_input.jsonl"
+                    with open(chunk_in, "w", encoding="utf-8") as wf:
+                        for rec in pack_records:
+                            wf.write(json.dumps(rec) + "\n")
+                    chunk_fim_seed = fim_seed if is_ast_fim else (fim_seed + chunk_idx)
+                    cmd = [
+                        str(tok_bin), "pack",
+                        "--tokenizer", str(tok_json),
+                        "--out", str(chunk_shards_dir),
+                        "--seq-len", str(seq_len),
+                        "--shard-size-mb", str(shard_size_mb),
+                        "--fim-mode", cli_fim_mode,
+                        "--fim-rate", cli_fim_rate,
+                        "--fim-seed", str(chunk_fim_seed),
+                        "--in", str(chunk_in),
+                    ]
+                    if chunk_align:
+                        cmd.extend(["--chunk-align", str(chunk_align)])
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} {res.stdout}")
+                    emit_domains_from_bounds(chunk_shards_dir, chunk_domains)
+                else:
+                    tokenized = [fallback_tok.encode(str(r["text"])) for r in pack_records]
+                    pack_sequences(
+                        tokenized,
+                        chunk_shards_dir,
+                        seq_len=seq_len,
+                        shard_size_mb=shard_size_mb,
+                        tokenizer=fallback_tok_name,
+                        doc_domains=chunk_domains,
+                        fim_metadata=chunk_fim_stats,
+                    )
+
+                chunk_mf_path = chunk_shards_dir / "manifest.json"
+                if not chunk_mf_path.exists():
+                    raise RuntimeError(f"Packing step failed to emit {chunk_mf_path}")
+                chunk_manifest = json.loads(chunk_mf_path.read_text(encoding="utf-8"))
+                _publish_chunk_shards(chunk_shards_dir, chunk_manifest)
+
+        # 4. Execute bounded chunked streaming packing (or repo_manifest packing)
+        if record_stream is not None:
+            chunk_records: List[Dict[str, Any]] = []
+            chunk_domains: List[int] = []
+            chunk_bytes = 0
+            chunk_start_idx = 0
+            chunk_idx = 0
+            global_doc_idx = 0
+
+            for raw_obj in record_stream:
+                norm = _normalize_pack_record(raw_obj)
+                if norm is None:
+                    continue
+                rec, dom_id, rec_bytes = norm
+                chunk_records.append(rec)
+                chunk_domains.append(dom_id)
+                chunk_bytes += rec_bytes
+                global_doc_idx += 1
+
+                if len(chunk_records) >= pack_chunk_docs or chunk_bytes >= pack_chunk_bytes:
+                    _flush_chunk(chunk_records, chunk_domains, chunk_start_idx, chunk_idx)
+                    chunk_records = []
+                    chunk_domains = []
+                    chunk_bytes = 0
+                    chunk_start_idx = global_doc_idx
+                    chunk_idx += 1
+
+            if chunk_records:
+                _flush_chunk(chunk_records, chunk_domains, chunk_start_idx, chunk_idx)
+        elif active_repo_manifest is not None and active_repo_manifest.exists():
+            if not use_rust_bin:
+                raise RuntimeError("repo_manifest packing requires gorgon-tokenize binary and tokenizer.json")
+            with tempfile.TemporaryDirectory(prefix="gorgon_chunk_", dir=scratch_parent) as chunk_tmp_str:
+                chunk_shards_dir = Path(chunk_tmp_str) / "shards"
+                chunk_shards_dir.mkdir(parents=True, exist_ok=True)
                 cmd = [
                     str(tok_bin), "pack",
                     "--tokenizer", str(tok_json),
@@ -2217,95 +2357,26 @@ def run_tokenization_packing(
                     "--shard-size-mb", str(shard_size_mb),
                     "--fim-mode", cli_fim_mode,
                     "--fim-rate", cli_fim_rate,
-                    "--fim-seed", str(chunk_fim_seed),
-                    "--in", str(chunk_in),
+                    "--fim-seed", str(fim_seed),
+                    "--repo-manifest", str(active_repo_manifest),
                 ]
                 if chunk_align:
                     cmd.extend(["--chunk-align", str(chunk_align)])
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 if res.returncode != 0:
                     raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} {res.stdout}")
-                emit_domains_from_bounds(chunk_shards_dir, chunk_domains)
-            else:
-                tokenized = [fallback_tok.encode(str(r["text"])) for r in pack_records]
-                pack_sequences(
-                    tokenized,
-                    chunk_shards_dir,
-                    seq_len=seq_len,
-                    shard_size_mb=shard_size_mb,
-                    tokenizer=fallback_tok_name,
-                    doc_domains=chunk_domains,
-                    fim_metadata=chunk_fim_stats,
-                )
-
-            chunk_mf_path = chunk_shards_dir / "manifest.json"
-            if not chunk_mf_path.exists():
-                raise RuntimeError(f"Packing step failed to emit {chunk_mf_path}")
-            chunk_manifest = json.loads(chunk_mf_path.read_text(encoding="utf-8"))
-            _publish_chunk_shards(chunk_shards_dir, chunk_manifest)
-
-    # 4. Execute bounded chunked streaming packing (or repo_manifest packing)
-    if record_stream is not None:
-        chunk_records: List[Dict[str, Any]] = []
-        chunk_domains: List[int] = []
-        chunk_bytes = 0
-        chunk_start_idx = 0
-        chunk_idx = 0
-        global_doc_idx = 0
-
-        for raw_obj in record_stream:
-            norm = _normalize_pack_record(raw_obj)
-            if norm is None:
-                continue
-            rec, dom_id, rec_bytes = norm
-            chunk_records.append(rec)
-            chunk_domains.append(dom_id)
-            chunk_bytes += rec_bytes
-            global_doc_idx += 1
-
-            if len(chunk_records) >= pack_chunk_docs or chunk_bytes >= pack_chunk_bytes:
-                _flush_chunk(chunk_records, chunk_domains, chunk_start_idx, chunk_idx)
-                chunk_records = []
-                chunk_domains = []
-                chunk_bytes = 0
-                chunk_start_idx = global_doc_idx
-                chunk_idx += 1
-
-        if chunk_records:
-            _flush_chunk(chunk_records, chunk_domains, chunk_start_idx, chunk_idx)
-    elif active_repo_manifest is not None and active_repo_manifest.exists():
-        if not use_rust_bin:
-            raise RuntimeError("repo_manifest packing requires gorgon-tokenize binary and tokenizer.json")
-        with tempfile.TemporaryDirectory(prefix="gorgon_chunk_", dir=scratch_parent) as chunk_tmp_str:
-            chunk_shards_dir = Path(chunk_tmp_str) / "shards"
-            chunk_shards_dir.mkdir(parents=True, exist_ok=True)
-            cmd = [
-                str(tok_bin), "pack",
-                "--tokenizer", str(tok_json),
-                "--out", str(chunk_shards_dir),
-                "--seq-len", str(seq_len),
-                "--shard-size-mb", str(shard_size_mb),
-                "--fim-mode", cli_fim_mode,
-                "--fim-rate", cli_fim_rate,
-                "--fim-seed", str(fim_seed),
-                "--repo-manifest", str(active_repo_manifest),
-            ]
-            if chunk_align:
-                cmd.extend(["--chunk-align", str(chunk_align)])
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"gorgon-tokenize pack failed: {res.stderr} {res.stdout}")
-            emit_domains_from_bounds(chunk_shards_dir, [DOMAIN_IDS["code"]])
-            chunk_manifest = json.loads((chunk_shards_dir / "manifest.json").read_text(encoding="utf-8"))
-            _publish_chunk_shards(chunk_shards_dir, chunk_manifest)
-    else:
-        raise ValueError("Must provide docs, cleaned_uri, or repo_manifest")
+                emit_domains_from_bounds(chunk_shards_dir, [DOMAIN_IDS["code"]])
+                chunk_manifest = json.loads((chunk_shards_dir / "manifest.json").read_text(encoding="utf-8"))
+                _publish_chunk_shards(chunk_shards_dir, chunk_manifest)
+        else:
+            raise ValueError("Must provide docs, cleaned_uri, or repo_manifest")
 
     # 5. Publish manifest.json STRICTLY LAST (atomic manifest-last R2 publication, #544)
     extra_meta: Dict[str, Any] = {
         "destination_uri": shards_out_str,
         "has_domains": True,
         "domain_map": resolved_domain_map,
+        "shard_prefix": shard_prefix,
     }
     if total_ast_fim_stats is not None:
         extra_meta["fim_metadata"] = total_ast_fim_stats
@@ -2524,11 +2595,14 @@ def merge_delta_manifest(
     stage_name: str,
     token_cap: Optional[int] = None,
     priority_weights: Optional[Dict[str, float]] = None,
+    delta_manifest_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Atomically append delta shard entries into an existing R2 stage manifest (#576).
+    """Atomically append delta shard entries into an existing R2 stage manifest (#576, #570).
 
     Preserves all existing shard entries untouched, validates SHA-256 checksums and
-    collision-free names, and optionally computes a priority-ordered `stage_selection`
+    collision-free names, merges/preserves top-level `has_domains`, `domain_map`,
+    `fim_metadata`, `decontamination.zero_overlap_verified`, and rebalanced
+    `blend_weights`, and optionally computes a priority-ordered `stage_selection`
     view honoring `token_cap` and `priority_weights` without deleting underlying shards.
     """
     import copy
@@ -2538,43 +2612,153 @@ def merge_delta_manifest(
     if token_cap is not None and (isinstance(token_cap, bool) or not isinstance(token_cap, int) or token_cap < 1):
         raise ValueError(f"token_cap must be an int >= 1, got {token_cap!r}")
 
-    merged = copy.deepcopy(base_manifest) if base_manifest else {"dtype": "uint16", "n_tokens": 0, "shards": []}
+    delta_meta = dict(delta_manifest_meta) if isinstance(delta_manifest_meta, dict) else {}
+    has_base = bool(base_manifest)
+    merged = (
+        copy.deepcopy(base_manifest)
+        if has_base
+        else {
+            "dtype": str(delta_meta.get("dtype", "uint16")),
+            "n_tokens": 0,
+            "shards": [],
+        }
+    )
+    if "seq_len" not in merged and "seq_len" in delta_meta:
+        merged["seq_len"] = delta_meta["seq_len"]
+
     existing_shards = list(merged.get("shards") or [])
     existing_by_name = {str(s.get("name", "")): s for s in existing_shards}
+    base_tokens = int(sum(int(s.get("n_tokens", 0)) for s in existing_shards))
 
     appended: list[Dict[str, Any]] = []
     for idx, entry in enumerate(delta_shards):
         if not isinstance(entry, dict):
             raise ValueError(f"delta_shards[{idx}] must be a dict, got {type(entry).__name__}")
-        name = str(entry.get("name", "")).strip()
-        if not name:
-            raise ValueError(f"delta_shards[{idx}] missing required 'name'")
+        name = str(entry.get("name", ""))
+        if not name or name != name.strip():
+            raise ValueError(f"delta_shards[{idx}] missing valid 'name': {name!r}")
+        _validate_shard_prefix(name)
         if "n_tokens" not in entry or int(entry["n_tokens"]) < 0:
             raise ValueError(f"delta shard {name!r} missing valid 'n_tokens'")
         if not entry.get("sha256"):
             raise ValueError(f"delta shard {name!r} missing required 'sha256' checksum")
         if name in existing_by_name:
             prev = existing_by_name[name]
-            if (
+            same_bin = (
                 str(prev.get("sha256", "")) == str(entry.get("sha256", ""))
                 and int(prev.get("n_tokens", -1)) == int(entry["n_tokens"])
-            ):
+            )
+            same_bounds = (
+                not prev.get("bounds_sha256")
+                or not entry.get("bounds_sha256")
+                or str(prev.get("bounds_sha256")) == str(entry.get("bounds_sha256"))
+            )
+            same_domains = (
+                not prev.get("domains_sha256")
+                or not entry.get("domains_sha256")
+                or str(prev.get("domains_sha256")) == str(entry.get("domains_sha256"))
+            )
+            if same_bin and same_bounds and same_domains:
                 continue
             raise ValueError(f"delta shard name collision with existing manifest shard: {name!r}")
         existing_by_name[name] = entry
         appended.append(copy.deepcopy(entry))
 
     all_shards = existing_shards + appended
+    added_tokens = int(sum(int(s.get("n_tokens", 0)) for s in appended))
     merged["shards"] = all_shards
     merged["n_tokens"] = int(sum(int(s.get("n_tokens", 0)) for s in all_shards))
     merged["stage_name"] = stage_name
+    if "actual_packed_tokens" in merged:
+        merged["actual_packed_tokens"] = merged["n_tokens"]
+    if "total_tokens" in merged:
+        merged["total_tokens"] = max(int(merged["total_tokens"]), merged["n_tokens"])
+    if "total_token_count" in merged:
+        merged["total_token_count"] = max(int(merged["total_token_count"]), merged["n_tokens"])
+
+    # Merge / preserve top-level sidecar, FIM, decontamination, and blend metadata (#570).
+    if "has_domains" in delta_meta:
+        if "has_domains" in merged:
+            merged["has_domains"] = bool(merged["has_domains"]) and bool(delta_meta["has_domains"])
+        else:
+            merged["has_domains"] = bool(delta_meta["has_domains"])
+
+    if isinstance(delta_meta.get("domain_map"), dict) or isinstance(merged.get("domain_map"), dict):
+        combined_dmap = dict(merged.get("domain_map") or {})
+        if isinstance(delta_meta.get("domain_map"), dict):
+            combined_dmap.update(delta_meta["domain_map"])
+        if combined_dmap:
+            merged["domain_map"] = combined_dmap
+
+    delta_fim = delta_meta.get("fim_metadata")
+    base_fim = merged.get("fim_metadata")
+    if isinstance(delta_fim, dict):
+        if isinstance(base_fim, dict):
+            if appended:
+                combined_fim = copy.deepcopy(base_fim)
+                for k in (
+                    "total_docs",
+                    "code_docs",
+                    "fim_applied_docs",
+                    "ast_cut_docs",
+                    "fallback_cut_docs",
+                    "skipped_non_code_docs",
+                ):
+                    if k in combined_fim or k in delta_fim:
+                        combined_fim[k] = int(combined_fim.get(k, 0)) + int(delta_fim.get(k, 0))
+                merged["fim_metadata"] = combined_fim
+        else:
+            merged["fim_metadata"] = copy.deepcopy(delta_fim)
+
+    delta_decon = delta_meta.get("decontamination")
+    base_decon = merged.get("decontamination")
+    if isinstance(delta_decon, dict):
+        if isinstance(base_decon, dict):
+            combined_decon = copy.deepcopy(base_decon)
+            base_ok = bool(base_decon.get("zero_overlap_verified", False))
+            delta_ok = bool(delta_decon.get("zero_overlap_verified", False))
+            combined_decon["applied"] = bool(base_decon.get("applied", False) or delta_decon.get("applied", False))
+            if appended:
+                combined_decon["overlap_count"] = int(base_decon.get("overlap_count", 0)) + int(
+                    delta_decon.get("overlap_count", 0)
+                )
+            combined_decon["zero_overlap_verified"] = bool(base_ok and delta_ok)
+            eval_sets_merged: list[str] = []
+            for es in list(base_decon.get("eval_sets") or []) + list(delta_decon.get("eval_sets") or []):
+                if es not in eval_sets_merged:
+                    eval_sets_merged.append(es)
+            if eval_sets_merged:
+                combined_decon["eval_sets"] = eval_sets_merged
+            merged["decontamination"] = combined_decon
+        else:
+            merged["decontamination"] = copy.deepcopy(delta_decon)
+
+    delta_blend = delta_meta.get("blend_weights")
+    base_blend = merged.get("blend_weights")
+    if isinstance(delta_blend, dict) and delta_blend:
+        if isinstance(base_blend, dict) and base_blend:
+            if appended:
+                total_tok = base_tokens + added_tokens
+                base_share = (base_tokens / total_tok) if total_tok > 0 else 0.5
+                delta_share = (added_tokens / total_tok) if total_tok > 0 else 0.5
+                rebalanced: Dict[str, float] = {}
+                for k, v in base_blend.items():
+                    rebalanced[str(k)] = rebalanced.get(str(k), 0.0) + float(v) * base_share
+                for k, v in delta_blend.items():
+                    rebalanced[str(k)] = rebalanced.get(str(k), 0.0) + float(v) * delta_share
+                w_sum = sum(rebalanced.values())
+                if w_sum > 0:
+                    rebalanced = {k: v / w_sum for k, v in rebalanced.items()}
+                merged["blend_weights"] = rebalanced
+        else:
+            merged["blend_weights"] = copy.deepcopy(delta_blend)
 
     history = list(merged.get("delta_merges") or [])
     history.append(
         {
             "stage_name": stage_name,
             "added_shards": [s["name"] for s in appended],
-            "added_tokens": int(sum(int(s.get("n_tokens", 0)) for s in appended)),
+            "added_tokens": added_tokens,
             "timestamp": time.time(),
         }
     )
@@ -2611,6 +2795,35 @@ def merge_delta_manifest(
     return merged
 
 
+def _hash_and_size_fsspec_file(
+    fs: Any,
+    path: str,
+    *,
+    validate_binary_bounds: bool = False,
+) -> Tuple[str, int]:
+    """Stream-compute `(sha256_hex, size_bytes)` for an fsspec/local file.
+
+    When `validate_binary_bounds=True`, also asserts every byte is a valid uint8 doc-start flag in `{0, 1}`.
+    """
+    import hashlib
+    import numpy as np
+
+    h = hashlib.sha256()
+    total = 0
+    with fs.open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            if validate_binary_bounds and chunk:
+                arr = np.frombuffer(chunk, dtype=np.uint8)
+                max_val = int(arr.max())
+                if max_val > 1:
+                    raise ValueError(
+                        f"Corrupt .bounds sidecar {path!r}: found out-of-range flag value {max_val} (expected 0 or 1)"
+                    )
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
 def publish_delta_shards_atomic(
     delta_dir: Path | str,
     target_stage_uri: str,
@@ -2619,78 +2832,141 @@ def publish_delta_shards_atomic(
     token_cap: Optional[int] = None,
     priority_weights: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    """Upload delta shard payloads first, then atomically replace `manifest.json` at `target_stage_uri` (#576)."""
-    import hashlib
+    """Validate and upload delta shard payloads first, then atomically replace `manifest.json` at `target_stage_uri` (#576, #570).
+
+    Supports local paths and fsspec URIs (`s3://`, `memory://`, `file://`) for both
+    `delta_dir` and `target_stage_uri`. Verifies `.bin`, `.bounds`, and `.domains`
+    existence, exact token-length alignment, and SHA-256 checksums before uploading any
+    payloads, and writes `manifest.json` strictly last.
+    """
+    import copy
     import json
     import os
     import shutil
     import tempfile
+    import numpy as np
+    from .r2_sync import _fs_for, read_json_if_exists, upload_json_atomic
 
-    delta_root = Path(delta_dir)
-    delta_manifest_path = delta_root / "manifest.json"
-    if not delta_manifest_path.is_file():
-        raise FileNotFoundError(f"Delta manifest not found: {delta_manifest_path}")
-    delta_manifest = json.loads(delta_manifest_path.read_text(encoding="utf-8"))
-    delta_shards = list(delta_manifest.get("shards") or [])
+    delta_uri_str = str(delta_dir)
+    delta_fs, delta_root = _fs_for(delta_uri_str)
+    delta_root = delta_root.rstrip("/")
+    delta_manifest_path = f"{delta_root}/manifest.json"
+    if not delta_fs.exists(delta_manifest_path):
+        raise FileNotFoundError(f"Delta manifest not found: {delta_uri_str}/manifest.json")
+    with delta_fs.open(delta_manifest_path, "rb") as f:
+        delta_manifest = json.loads(f.read().decode("utf-8"))
+    delta_shards = [copy.deepcopy(s) for s in (delta_manifest.get("shards") or [])]
 
+    dtype_name = str(delta_manifest.get("dtype", "uint16"))
+    itemsize = int(np.dtype(dtype_name).itemsize)
+
+    # 1. Pre-upload integrity validation: existence, alignment, and SHA-256 digests.
     for shard in delta_shards:
-        bin_path = delta_root / f"{shard['name']}.bin"
-        if bin_path.is_file() and not shard.get("sha256"):
-            h = hashlib.sha256()
-            with bin_path.open("rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            shard["sha256"] = h.hexdigest()
-
-    is_remote = str(target_stage_uri).startswith("s3://")
-    if is_remote:
-        import fsspec
-        from .r2_sync import r2_storage_options, read_json_if_exists, upload_json_atomic
-
-        base_uri = str(target_stage_uri).rstrip("/")
-        manifest_uri = f"{base_uri}/manifest.json"
-        base_manifest = read_json_if_exists(manifest_uri) or {}
-        merged = merge_delta_manifest(
-            base_manifest,
-            delta_shards,
-            stage_name=stage_name,
-            token_cap=token_cap,
-            priority_weights=priority_weights,
+        name = str(shard.get("name", "")).strip()
+        if not name:
+            raise ValueError(f"Delta manifest shard entry missing 'name': {shard}")
+        _validate_shard_prefix(name)
+        bin_path = f"{delta_root}/{name}.bin"
+        bounds_path = f"{delta_root}/{name}.bounds"
+        domains_path = f"{delta_root}/{name}.domains"
+        for sidecar_ext, p in ((".bin", bin_path), (".bounds", bounds_path), (".domains", domains_path)):
+            if not delta_fs.exists(p):
+                raise FileNotFoundError(
+                    f"Delta shard {name!r} missing required {sidecar_ext} file at {delta_uri_str}/{name}{sidecar_ext}"
+                )
+        bin_sha, bin_bytes = _hash_and_size_fsspec_file(delta_fs, bin_path)
+        bounds_sha, bounds_bytes = _hash_and_size_fsspec_file(
+            delta_fs, bounds_path, validate_binary_bounds=True
         )
-        fs, _ = fsspec.core.url_to_fs(base_uri, **r2_storage_options())
-        for shard in delta_shards:
-            name = shard["name"]
-            for ext in (".bin", ".bounds", ".domains"):
-                src_file = delta_root / f"{name}{ext}"
-                if src_file.is_file():
-                    dst_uri = f"{base_uri}/{name}{ext}"
-                    with src_file.open("rb") as fin, fs.open(dst_uri, "wb") as fout:
-                        shutil.copyfileobj(fin, fout, length=4 << 20)
-        upload_json_atomic(merged, manifest_uri)
-        return merged
+        domains_sha, domains_bytes = _hash_and_size_fsspec_file(delta_fs, domains_path)
 
-    target_root = Path(target_stage_uri)
-    target_root.mkdir(parents=True, exist_ok=True)
-    target_manifest_path = target_root / "manifest.json"
-    base_manifest = (
-        json.loads(target_manifest_path.read_text(encoding="utf-8"))
-        if target_manifest_path.is_file()
-        else {}
-    )
+        if bin_bytes % itemsize != 0:
+            raise ValueError(
+                f"Delta shard {name!r} .bin byte length {bin_bytes} is not divisible by {dtype_name} itemsize {itemsize}"
+            )
+        n_tokens = bin_bytes // itemsize
+        if bounds_bytes != n_tokens:
+            raise ValueError(
+                f"Delta shard {name!r} .bounds length {bounds_bytes} != token count {n_tokens}"
+            )
+        if domains_bytes != n_tokens:
+            raise ValueError(
+                f"Delta shard {name!r} .domains length {domains_bytes} != token count {n_tokens}"
+            )
+        if "n_tokens" in shard and int(shard["n_tokens"]) != n_tokens:
+            raise ValueError(
+                f"Delta shard {name!r} manifest n_tokens={shard['n_tokens']} != .bin token count {n_tokens}"
+            )
+        if shard.get("sha256") and str(shard["sha256"]) != bin_sha:
+            raise ValueError(
+                f"Delta shard {name!r} .bin sha256 mismatch: manifest={shard['sha256']} actual={bin_sha}"
+            )
+        if shard.get("bounds_sha256") and str(shard["bounds_sha256"]) != bounds_sha:
+            raise ValueError(
+                f"Delta shard {name!r} .bounds sha256 mismatch: manifest={shard['bounds_sha256']} actual={bounds_sha}"
+            )
+        if shard.get("domains_sha256") and str(shard["domains_sha256"]) != domains_sha:
+            raise ValueError(
+                f"Delta shard {name!r} .domains sha256 mismatch: manifest={shard['domains_sha256']} actual={domains_sha}"
+            )
+
+        shard["n_tokens"] = n_tokens
+        shard["bytes"] = bin_bytes
+        shard["size_bytes"] = bin_bytes
+        shard["sha256"] = bin_sha
+        shard["bounds_sha256"] = bounds_sha
+        shard["domains_sha256"] = domains_sha
+
+    # 2. Load target manifest & validate merge (collision check) BEFORE uploading any payload.
+    target_uri_str = str(target_stage_uri).rstrip("/")
+    is_remote_target = _is_remote_uri(target_uri_str)
+    target_fs, target_root = _fs_for(target_uri_str)
+    target_root = target_root.rstrip("/")
+    manifest_uri = f"{target_uri_str}/manifest.json"
+    base_manifest = read_json_if_exists(manifest_uri) or {}
+
+    delta_meta: Dict[str, Any] = {
+        "dtype": dtype_name,
+        "has_domains": delta_manifest.get("has_domains", True),
+    }
+    for k in ("seq_len", "domain_map", "fim_metadata", "decontamination", "blend_weights"):
+        if k in delta_manifest:
+            delta_meta[k] = delta_manifest[k]
+
     merged = merge_delta_manifest(
         base_manifest,
         delta_shards,
         stage_name=stage_name,
         token_cap=token_cap,
         priority_weights=priority_weights,
+        delta_manifest_meta=delta_meta,
     )
+
+    # 3. Upload newly appended `.bin`, `.bounds`, `.domains` payloads strictly before manifest publication.
+    # Skip re-uploading already-identical shards on idempotent re-merge (also prevents self-truncation
+    # if delta_dir == target_stage_uri).
+    added_names = set((merged.get("delta_merges") or [{}])[-1].get("added_shards") or [])
+    if target_root:
+        target_fs.makedirs(target_root, exist_ok=True)
     for shard in delta_shards:
         name = shard["name"]
         for ext in (".bin", ".bounds", ".domains"):
-            src_file = delta_root / f"{name}{ext}"
-            if src_file.is_file():
-                shutil.copy2(src_file, target_root / f"{name}{ext}")
-    fd, tmp = tempfile.mkstemp(dir=str(target_root), prefix=".tmp-manifest-", suffix=".json")
+            src_path = f"{delta_root}/{name}{ext}"
+            dst_path = f"{target_root}/{name}{ext}"
+            if name not in added_names and target_fs.exists(dst_path):
+                continue
+            with delta_fs.open(src_path, "rb") as fin, target_fs.open(dst_path, "wb") as fout:
+                shutil.copyfileobj(fin, fout, length=4 << 20)
+
+    # 4. Atomically publish manifest.json LAST.
+    if is_remote_target:
+        upload_json_atomic(merged, manifest_uri)
+        return merged
+
+    target_root_path = Path(target_root)
+    target_root_path.mkdir(parents=True, exist_ok=True)
+    target_manifest_path = target_root_path / "manifest.json"
+    fd, tmp = tempfile.mkstemp(dir=str(target_root_path), prefix=".tmp-manifest-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(merged, f, indent=2)
@@ -3827,6 +4103,8 @@ def build_stage_shards(
     enforce_canaries: bool = True,
     seq_len: int = 64,
     shard_size_mb: int = 1,
+    shard_prefix: str = "part-",
+    source_tag: Optional[str] = None,
     tokenizer=None,
     tokenize_bin: str | Path | None = None,
     tokenizer_path: str | Path | None = None,
@@ -3932,6 +4210,10 @@ def build_stage_shards(
             **blend_prov,
         }
 
+    eff_source_tag = source_tag
+    if eff_source_tag is None and only_sources is not None:
+        eff_source_tag = ",".join(str(s) for s in only_sources)
+
     manifest = run_tokenization_packing(
         docs=_filtered_stage_docs(),
         shards_out_uri=out_dir,
@@ -3939,6 +4221,8 @@ def build_stage_shards(
         tokenize_bin=eff_tok_bin,
         seq_len=seq_len,
         shard_size_mb=shard_size_mb,
+        shard_prefix=shard_prefix,
+        source_tag=eff_source_tag,
         fim_mode=fim_mode,
         fim_rate=fim_rate,
         fim_seed=fim_seed,

@@ -1608,3 +1608,125 @@ def test_prebaked_dockerfile_and_skypilot_010_recipe() -> None:
     assert "--r2-cache-dir" in run_script
     assert "--ckpt-every-minutes" in run_script
 
+
+def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -> None:
+    """heartbeat_mode='process' prevents false idle kills on active data jobs while firing EXIT trap immediately (#570)."""
+    import stat
+    import subprocess
+    from scripts.cloud_pod import build_self_terminating_command
+
+    with pytest.raises(ValueError, match="heartbeat_mode"):
+        build_self_terminating_command("echo hi", heartbeat_mode="invalid")
+
+    # Fake runpodctl shim to observe real EXIT-trap pod termination invocations
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    term_log = tmp_path / "terminated.log"
+    fake_ctl = bin_dir / "runpodctl"
+    fake_ctl.write_text(
+        f"#!/bin/sh\necho \"$@\" >> {str(term_log)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_ctl.chmod(fake_ctl.stat().st_mode | stat.S_IXUSR)
+
+    hb_file = tmp_path / "hb" / "heartbeat.json"
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "RUNPOD_POD_ID": "pod-data-569",
+    }
+
+    # 1. Active process runs 2.5s (> idle_timeout_seconds=1) without writing heartbeat.json itself:
+    #    heartbeat_mode='process' must keep it alive, complete rc=0, and trigger EXIT teardown.
+    ok_script = build_self_terminating_command(
+        "sleep 2.5 && echo DONE_OK",
+        local_ckpt_dir=str(tmp_path / "ckpt"),
+        heartbeat_file=str(hb_file),
+        heartbeat_mode="process",
+        idle_timeout_seconds=1,
+        verify_terminated=False,
+    )
+    assert "GORGON_HEARTBEAT_MODE=process" in ok_script
+    assert subprocess.run(["bash", "-n"], input=ok_script, text=True, capture_output=True).returncode == 0
+    res_ok = subprocess.run(["bash", "-c", ok_script], text=True, capture_output=True, env=env)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert "DONE_OK" in res_ok.stdout
+    assert "triggering self-termination" not in res_ok.stdout
+    assert hb_file.is_file()
+    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+
+    # 2. Non-zero failure fires EXIT trap immediately and propagates failure exit code
+    term_log.unlink()
+    t0 = time.monotonic()
+    fail_script = build_self_terminating_command(
+        "echo FAILING; exit 17",
+        local_ckpt_dir=str(tmp_path / "ckpt"),
+        heartbeat_file=str(hb_file),
+        heartbeat_mode="process",
+        idle_timeout_seconds=60,
+        verify_terminated=False,
+    )
+    res_fail = subprocess.run(["bash", "-c", fail_script], text=True, capture_output=True, env=env)
+    elapsed = time.monotonic() - t0
+    assert res_fail.returncode == 17
+    assert elapsed < 3.0, f"Failure teardown hung for {elapsed:.2f}s"
+    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+
+    # 3. heartbeat_mode='process' without GORGON_HEARTBEAT_FILE (empty string) must still keep
+    #    live process alive past idle_timeout_seconds and self-terminate on completion.
+    term_log.unlink()
+    no_hb_script = build_self_terminating_command(
+        "sleep 2.2 && echo NO_HB_OK",
+        local_ckpt_dir=str(tmp_path / "ckpt"),
+        heartbeat_file="",
+        heartbeat_mode="process",
+        idle_timeout_seconds=1,
+        verify_terminated=False,
+    )
+    assert subprocess.run(["bash", "-n"], input=no_hb_script, text=True, capture_output=True).returncode == 0
+    res_no_hb = subprocess.run(["bash", "-c", no_hb_script], text=True, capture_output=True, env=env)
+    assert res_no_hb.returncode == 0, res_no_hb.stderr
+    assert "NO_HB_OK" in res_no_hb.stdout
+    assert "triggering self-termination" not in res_no_hb.stdout
+    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+
+
+def test_build_delta_569_offload_command_flags_and_syntax() -> None:
+    """build_delta_569_offload_command composes official_docs_stager, Stage A/B AST-FIM packs, merges, and smoke reads (#570)."""
+    import subprocess
+    from scripts.cloud_pod import build_delta_569_offload_command
+
+    script = build_delta_569_offload_command()
+    assert subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode == 0
+    for required in (
+        "GORGON_HEARTBEAT_MODE=process",
+        "trap '_gorgon_on_exit' EXIT TERM INT",
+        "src.data.official_docs_stager",
+        "--only-doc-sources",
+        "nodejs-docs,nextjs-docs,docker-docs,llvm-docs",
+        "--only-sources",
+        "stack-github-issues,finepdfs-edu,official-docs",
+        "commitpackft,official-docs-anneal",
+        "--fim-mode ast",
+        "--shard-prefix delta-569-stage1-part-",
+        "--shard-prefix delta-569-stage2-part-",
+        "--shard-prefix delta-569-stage3-part-",
+        "--delta-merge-target",
+        "stage1-8k=s3://gorgon-training/data/shards/stage1-8k",
+        "stage2-32k=s3://gorgon-training/data/shards/stage2-32k",
+        "stage3-64k=s3://gorgon-training/data/shards/stage3-64k",
+        "src.data.r2_shard_stream",
+        "--verify-uri",
+        "--max-cache-shards 2",
+        'runpodctl remove pod "$RUNPOD_POD_ID"',
+    ):
+        assert required in script, f"Missing required fragment {required!r} in delta-569 offload command"
+
+    # Shell metacharacters / spaces in user-supplied URIs or paths must remain safely quoted
+    tricky_script = build_delta_569_offload_command(
+        r2_bucket_uri="s3://bucket with space/$(id)",
+        workspace_dir="/tmp/ws 'quoted' $HOME",
+        only_doc_sources="nodejs-docs,nextjs-docs;echo pwn",
+    )
+    assert subprocess.run(["bash", "-n"], input=tricky_script, text=True, capture_output=True).returncode == 0
+    assert "'/tmp/ws '\"'\"'quoted'\"'\"' $HOME'" in tricky_script
+

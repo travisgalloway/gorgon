@@ -166,32 +166,74 @@ For M12 pretraining corpora, [`scripts/build_corpus.py`](../scripts/build_corpus
   emits aligned uint8 `.domains` sidecars alongside `.bin`/`.bounds`, records per-shard `sha256`
   and `bytes` in `manifest.json`, and uploads shards to R2 atomically with `manifest.json` written
   strictly last.
-- **Incremental `--only-sources` & atomic R2 delta merges (`#576`):** Append new canonical
-  `corpus_registry` sources into an existing R2 or local stage shard directory without re-packing
-  existing shards:
+- **Incremental `--only-sources`, official-docs staging & atomic R2 delta merges (`#569`/`#570`/`#576`):**
+  Stage new `UPSTREAM_OFFICIAL_DOCS` repos, pack only incremental `corpus_registry` sources with a
+  collision-free `--shard-prefix`, atomically merge into one or more existing R2/local stage
+  manifests via `--delta-merge-target <stage>=<uri>` (or `--delta-merge-uri` + `--delta-stage-name`),
+  and smoke-verify the merged `.bin`/`.bounds`/`.domains` sidecars with bounded-cache streaming:
 
 ```bash
-# 1. Validate & pack only a subset of canonical corpus_registry sources:
-.venv-dt/bin/python scripts/build_corpus.py \
-    --stage base --only-sources stack-github-issues,finepdfs-edu,official-docs \
-    --official-docs-dir s3://gorgon-training/official-docs-snapshots \
-    --fim-mode ast --ast-node-rate 0.70 --out data/delta-stage1
+# 1. Stage new UPSTREAM_OFFICIAL_DOCS snapshots into .jsonl.gz + manifest.json
+#    (supports --local-mirror <doc_source>=<path> and --max-files-per-source N;
+#    or pass --stage-official-docs --only-doc-sources ... directly to scripts/build_corpus.py):
+.venv/bin/python -m src.data.official_docs_stager \
+    --out s3://gorgon-training/data/official-docs-delta-569 \
+    --only-doc-sources nodejs-docs,nextjs-docs,docker-docs,llvm-docs
 
-# 2. Atomically merge packed delta shards into an existing R2 stage manifest
-#    (--delta-stage-name: stage1-8k [default] | stage2-32k | stage3-64k):
-.venv/bin/python scripts/build_corpus.py \
-    --shards-out data/delta-stage1 \
-    --delta-merge-uri s3://gorgon-training/data/shards/stage1-8k \
-    --delta-stage-name stage1-8k \
-    --stage-token-cap 23400000000 \
-    --source-priority '{"stack-edu": 100, "official-docs": 90, "stack-github-issues": 85}'
+# 2. Pack incremental Stage A sources with collision-free --shard-prefix & merge into stage1-8k:
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage base --pretokenize --tokenize-pack \
+    --only-sources stack-github-issues,finepdfs-edu,official-docs \
+    --official-docs-dir s3://gorgon-training/data/official-docs-delta-569 \
+    --fim-mode ast --seq-len 8192 --shard-prefix delta-569-stage1-part- \
+    --tokenizer s3://gorgon-training/tokenizer/tokenizer.json \
+    --out s3://gorgon-training/data/cleaned/base-delta-569 \
+    --shards-out data/delta-569/shards/stage1-8k \
+    --delta-merge-target stage1-8k=s3://gorgon-training/data/shards/stage1-8k
+
+# 3. Pack incremental Stage B sources (32k -> stage2-32k, then reuse cleaned text for 64k -> stage3-64k):
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage anneal --pretokenize --tokenize-pack \
+    --only-sources commitpackft,official-docs-anneal \
+    --official-docs-dir s3://gorgon-training/data/official-docs-delta-569 \
+    --fim-mode ast --seq-len 32768 --shard-prefix delta-569-stage2-part- \
+    --tokenizer s3://gorgon-training/tokenizer/tokenizer.json \
+    --out s3://gorgon-training/data/cleaned/anneal-delta-569 \
+    --shards-out data/delta-569/shards/stage2-32k \
+    --delta-merge-target stage2-32k=s3://gorgon-training/data/shards/stage2-32k
+
+.venv-dt/bin/python scripts/build_corpus.py \
+    --stage anneal --tokenize-pack \
+    --from-cleaned s3://gorgon-training/data/cleaned/anneal-delta-569 \
+    --only-sources commitpackft,official-docs-anneal \
+    --fim-mode ast --seq-len 65536 --shard-prefix delta-569-stage3-part- \
+    --tokenizer s3://gorgon-training/tokenizer/tokenizer.json \
+    --out data/delta-569/stage3-64k \
+    --shards-out data/delta-569/shards/stage3-64k \
+    --delta-merge-target stage3-64k=s3://gorgon-training/data/shards/stage3-64k
+
+# 4. Bounded-cache streaming smoke verification across merged stage manifests:
+.venv/bin/python -m src.data.r2_shard_stream \
+    --verify-uri s3://gorgon-training/data/shards/stage1-8k --seq-len 8192 --max-cache-shards 2
+.venv/bin/python -m src.data.r2_shard_stream \
+    --verify-uri s3://gorgon-training/data/shards/stage2-32k --seq-len 32768 --max-cache-shards 2
+.venv/bin/python -m src.data.r2_shard_stream \
+    --verify-uri s3://gorgon-training/data/shards/stage3-64k --seq-len 65536 --max-cache-shards 2
 ```
 
   `--only-sources` validates every name against `corpus_registry` (and the active `--stage`, when
-  set) before execution. `--delta-merge-uri` preserves all existing shards untouched, checks
-  SHA-256 digests and name collisions, writes `manifest.json` atomically last, and optionally
-  records a priority-ordered `stage_selection` view capped at `--stage-token-cap` using
-  `DEFAULT_010_SOURCE_PRIORITY` (overridden via `--source-priority` JSON).
+  set) before execution; `--only-doc-sources` validates against `UPSTREAM_OFFICIAL_DOCS`; and
+  `--shard-prefix` (default `part-`) rejects path separators to keep delta shard filenames
+  collision-free. Repeatable `--delta-merge-target <stage>=<uri>` (and single-target
+  `--delta-merge-uri` + `--delta-stage-name`) preserves all existing baseline shards untouched,
+  verifies `.bin`/`.bounds`/`.domains` existence, alignment, and SHA-256 digests, merges manifest
+  metadata (`has_domains`, `domain_map`, `fim_metadata`, `decontamination.zero_overlap_verified`,
+  rebalanced `blend_weights`), writes `manifest.json` atomically last, and optionally records a
+  priority-ordered `stage_selection` view capped at `--stage-token-cap` using
+  `DEFAULT_010_SOURCE_PRIORITY` (overridden via `--source-priority` JSON). `python -m
+  src.data.r2_shard_stream --verify-uri` streams `--max-batches` (default `2`) through
+  `R2ShardStreamLoader` within `--max-cache-shards` (default `2`) and verifies all delta shards
+  plus `--sample-shards` (default `4`, or `--verify-all-sidecars`) baseline shards.
 
 ---
 
