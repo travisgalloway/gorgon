@@ -10,12 +10,14 @@ Supports:
     python scripts/cloud_pod.py stop <pod_id>
     python scripts/cloud_pod.py terminate <pod_id>
     python scripts/cloud_pod.py templates
+    python scripts/cloud_pod.py prices [--filter H100] [--json]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -357,6 +359,27 @@ def evaluate_limits(
     return False, None, None
 
 
+def _parse_positive_float(val: Any) -> float | None:
+    """Return a finite positive float, or None for null/zero/negative/non-numeric values."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
+
+
+def _format_vram_gb(val: Any) -> str:
+    """Format GPU VRAM in GB safely for display."""
+    num = _parse_positive_float(val)
+    if num is None:
+        return "-"
+    return f"{int(num)}GB"
+
+
 class RunPodClient:
     """Client for RunPod GraphQL and REST APIs."""
 
@@ -380,7 +403,12 @@ class RunPodClient:
         if self.transport is not None:
             res = self.transport("graphql", query=query, variables=variables)
         else:
-            url = f"{self.api_url}/graphql"
+            gql_base = (
+                "https://api.runpod.io"
+                if self.api_url == "https://rest.runpod.io"
+                else self.api_url
+            )
+            url = f"{gql_base}/graphql"
             headers = {
                 "Content-Type": "application/json",
                 "User-Agent": "gorgon-cloud-pod/1.0",
@@ -688,6 +716,46 @@ class RunPodClient:
         variables = {"input": input_vars}
         res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
+
+    def get_gpu_prices(self, gpu_filter: str | None = None) -> list[dict[str, Any]]:
+        """Query live RunPod GPU pricing (Community Cloud vs. Secure Cloud).
+
+        RunPod's `gpuTypes` pricing catalog is served over GraphQL; `rest` and `sdk`
+        modes fall back to `execute_graphql` automatically.
+        """
+        query = """
+        query GpuTypes {
+            gpuTypes {
+                id
+                displayName
+                memoryInGb
+                communityPrice
+                securePrice
+                communitySpotPrice
+                secureSpotPrice
+            }
+        }
+        """
+        res = self.execute_graphql(query)
+        raw_gpus = (res.get("data") or {}).get("gpuTypes") or []
+        gpus = [g for g in raw_gpus if isinstance(g, dict)]
+        if gpu_filter is not None:
+            needle = gpu_filter.strip().lower()
+            if needle:
+                gpus = [
+                    g
+                    for g in gpus
+                    if needle in str(g.get("displayName") or "").lower()
+                    or needle in str(g.get("id") or "").lower()
+                ]
+
+        def _sort_key(g: dict[str, Any]) -> tuple[float, str]:
+            comm = _parse_positive_float(g.get("communityPrice"))
+            sec = _parse_positive_float(g.get("securePrice"))
+            price = comm if comm is not None else (sec if sec is not None else float("inf"))
+            return (price, str(g.get("displayName") or ""))
+
+        return sorted(gpus, key=_sort_key)
 
 
 _INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED", "STOPPED"})
@@ -1497,6 +1565,11 @@ def main() -> None:
     p_tmpl = sub.add_parser("templates", help="List formalized hardware templates")
     p_tmpl.add_argument("--json", action="store_true", help="Output JSON")
 
+    # Prices
+    p_prices = sub.add_parser("prices", help="Query live RunPod Community vs. Secure GPU pricing")
+    p_prices.add_argument("--filter", dest="gpu_filter", help="Case-insensitive substring filter on GPU name or ID")
+    p_prices.add_argument("--json", action="store_true", help="Output raw JSON")
+
     args = ap.parse_args()
 
     # Templates command requires no API credentials
@@ -1535,6 +1608,41 @@ def main() -> None:
     api_mode = env.get("RUNPOD_API_MODE", "graphql")
     api_url = env.get("RUNPOD_API_BASE_URL", "https://api.runpod.io")
     client = RunPodClient(api_key=api_key, api_url=api_url, api_mode=api_mode)
+
+    if args.command == "prices":
+        gpus = client.get_gpu_prices(gpu_filter=args.gpu_filter)
+        if args.json:
+            print(json.dumps(gpus, indent=2))
+            return
+        if not gpus:
+            if args.gpu_filter and args.gpu_filter.strip():
+                print(f"No GPUs matched filter {args.gpu_filter!r}.")
+            else:
+                print("No GPU types returned by RunPod.")
+            return
+        print(f"{'GPU':<18} {'RunPod ID':<32} {'VRAM':<7} {'Community/hr':<14} {'Secure/hr':<12} {'8x Comm/hr'}")
+        print("-" * 100)
+        spot_count = 0
+        for g in gpus:
+            comm = _parse_positive_float(g.get("communityPrice"))
+            sec = _parse_positive_float(g.get("securePrice"))
+            if (
+                _parse_positive_float(g.get("communitySpotPrice")) is not None
+                or _parse_positive_float(g.get("secureSpotPrice")) is not None
+            ):
+                spot_count += 1
+            comm_str = f"${comm:.2f}" if comm is not None else "-"
+            sec_str = f"${sec:.2f}" if sec is not None else "-"
+            comm_8x = f"${comm * 8:.2f}" if comm is not None else "-"
+            vram_str = _format_vram_gb(g.get("memoryInGb"))
+            print(
+                f"{str(g.get('displayName') or ''):<18} "
+                f"{str(g.get('id') or ''):<32} "
+                f"{vram_str:<7} {comm_str:<14} {sec_str:<12} {comm_8x}"
+            )
+        if spot_count == 0:
+            print("\nNote: RunPod currently exposes 0 GPUs with spot pricing; use --cloud-type COMMUNITY for lowest rates.")
+        return
 
     if args.command == "list":
         pods = client.get_pods()

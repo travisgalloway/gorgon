@@ -460,7 +460,8 @@ def test_skypilot_benchmark_recipe_schema_and_no_hardcoded_secrets() -> None:
     doc = yaml.safe_load(raw)
 
     assert doc["name"] == "gorgon-cuda-moe-fp8-bench"
-    assert doc["resources"]["use_spot"] is True
+    # RunPod retired Spot pods; RunPod-pinned recipe keeps use_spot=False (override with --use-spot --cloud any)
+    assert doc["resources"]["use_spot"] is False
     assert "H100" in str(doc["resources"]["accelerators"])
     assert 'torchrun --standalone --nproc_per_node="${GORGON_EP_SIZE}"' in doc["run"]
     assert "scripts/bench_cuda_moe_fp8.py" in doc["run"]

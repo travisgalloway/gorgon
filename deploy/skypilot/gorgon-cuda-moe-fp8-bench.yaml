@@ -1,13 +1,13 @@
 # SkyPilot Managed Jobs Wave 2 CUDA MoE / SM90 FP8 / Fused-CE benchmark recipe (#532).
 #
-# Targets Spot H100 SXM (`~$0.00248/TFLOP-hr`, default `H100:4`, overridable to
-# `--gpus H100:8` or `--gpus A100-80GB:4`) to evaluate all Wave 2 Go/No-Go gates
+# Targets H100 SXM (default `H100:4`, overridable to
+# `--gpus H100:8` or `--gpus A100-80GB:4`; add `--use-spot --cloud any` on spot-capable clouds) to evaluate all Wave 2 Go/No-Go gates
 # before committing Stage 3 pretraining cloud budget.
 #
-# Dry-run validation:
-#   sky jobs launch --dryrun deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml
+# Dry-run validation (SkyPilot 0.15+: use `sky launch --dryrun`):
+#   sky launch --dryrun deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml
 #
-# Launch on Spot 4x H100 SXM:
+# Launch on 4x H100 SXM (add `--use-spot --cloud any` on spot-capable clouds):
 #   sky jobs launch -n gorgon-wave2-bench deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml
 #
 # Override to 8x H100 SXM or 4x A100-80GB:
@@ -21,11 +21,11 @@ name: gorgon-cuda-moe-fp8-bench
 num_nodes: 1
 
 resources:
-  # Primary Wave 2 target: Spot H100 SXM (~$0.00248/TFLOP-hr)
+  # Primary Wave 2 target: H100 SXM (RunPod retired Spot pods; use `--use-spot --cloud any` on spot-capable clouds)
   accelerators: H100:4
-  use_spot: true
+  use_spot: false
   image_id: docker:ghcr.io/travisgalloway/gorgon-cuda:0.1.0
-  # Remove `cloud: runpod` (or pass `--cloud any`) to allow multi-cloud spot failover.
+  # Remove `cloud: runpod` (or pass `--cloud any --use-spot`) to allow multi-cloud spot failover.
   cloud: runpod
   job_recovery:
     strategy: FAILOVER

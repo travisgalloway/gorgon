@@ -70,6 +70,12 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-verify-manifest", action="store_true", help="Disable per-shard SHA-256 verification")
     parser.add_argument("--network-volume-id", default=None, help="Optional RunPod network volume ID")
     parser.add_argument(
+        "--cloud-type",
+        choices=("ALL", "COMMUNITY", "SECURE"),
+        default=None,
+        help="Optional RunPod cloud tier (e.g. COMMUNITY for lowest H100/A100 rates)",
+    )
+    parser.add_argument(
         "--r2-ckpt-uri",
         default=DEFAULT_R2_CKPT_URI,
         help="R2 checkpoint sync URI (default: s3://gorgon-training/ckpt/mvp/)",
@@ -117,6 +123,7 @@ def _plan_from_args(args: argparse.Namespace) -> MVPPretrainPlan:
         r2_cache_dir=args.r2_cache_dir,
         verify_manifest=not args.no_verify_manifest,
         network_volume_id=args.network_volume_id,
+        cloud_type=args.cloud_type,
         r2_ckpt_uri=None if args.no_r2_ckpt_sync else args.r2_ckpt_uri,
         ckpt_every=args.ckpt_every,
         ckpt_every_minutes=args.ckpt_every_minutes,

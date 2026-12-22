@@ -397,7 +397,12 @@ def test_skypilot_spot_pretrain_yaml_schema_and_secret_hygiene() -> None:
 
     resources = spec["resources"]
     assert isinstance(resources, dict)
-    assert resources.get("use_spot") is True
+    # RunPod retired Spot/Interruptible pods; RunPod-pinned recipes must keep use_spot=False
+    # so `sky launch --dryrun` resolves cleanly (spot-capable clouds opt in via `--use-spot --cloud any`).
+    if resources.get("cloud") == "runpod":
+        assert resources.get("use_spot") is False
+    else:
+        assert isinstance(resources.get("use_spot"), bool)
     assert isinstance(resources.get("accelerators"), str) and ":" in resources["accelerators"]
 
     job_recovery = resources.get("job_recovery")
@@ -473,16 +478,17 @@ def test_skypilot_spot_pretrain_yaml_schema_and_secret_hygiene() -> None:
     assert (repo_root / parsed.config).is_file(), f"Referenced config missing: {parsed.config}"
 
     # Optional dry-run validation when SkyPilot CLI is installed locally
+    # (SkyPilot 0.15+: `--dryrun -y` resolves resources without provisioning).
     sky_bin = shutil.which("sky")
     if sky_bin is not None:
         proc = subprocess.run(
-            [sky_bin, "jobs", "launch", "--dryrun", str(recipe_path)],
+            [sky_bin, "launch", "--dryrun", "-y", str(recipe_path)],
             cwd=repo_root,
             capture_output=True,
             text=True,
             timeout=60,
         )
-        assert proc.returncode == 0, f"sky jobs launch --dryrun failed:\n{proc.stderr}"
+        assert proc.returncode == 0, f"sky launch --dryrun -y failed:\n{proc.stderr}\n{proc.stdout}"
 
 
 def test_trackio_logger_adversarial_payloads_wal_snapshots_and_close_idempotency(tmp_path: Path) -> None:
