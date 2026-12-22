@@ -714,9 +714,10 @@ def build_self_terminating_command(
     heartbeat_file: str = "/tmp/gorgon-spot-run/heartbeat.json",
     heartbeat_mode: str = "file",
     idle_timeout_seconds: int = 1800,
+    max_runtime_seconds: int = 0,
     verify_terminated: bool = True,
 ) -> str:
-    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle watchdog (#576, #570).
+    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle/runtime watchdog (#576, #570).
 
     Ensures the pod flushes pending atomic R2 checkpoint syncs and terminates itself via
     `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL
@@ -727,6 +728,10 @@ def build_self_terminating_command(
       - `"process"`: keeps `heartbeat_file` fresh while the wrapped child process is alive
         (for non-training data-pipeline pods that do not emit training `heartbeat.json`),
         while still terminating immediately on child completion, non-zero exit, or SIGTERM.
+    `max_runtime_seconds`:
+      - Optional hard wall-clock runtime cap enforced in-pod for both `"file"` and `"process"`
+        modes (0 = disabled). Bounds hung jobs (e.g., stalled R2 requests) even if the child PID
+        remains alive and the initiating workstation disconnects.
     """
     import shlex
 
@@ -734,12 +739,15 @@ def build_self_terminating_command(
         raise ValueError("command must be a non-empty shell command")
     if idle_timeout_seconds < 0:
         raise ValueError(f"idle_timeout_seconds must be >= 0, got {idle_timeout_seconds}")
+    if max_runtime_seconds < 0:
+        raise ValueError(f"max_runtime_seconds must be >= 0, got {max_runtime_seconds}")
     if heartbeat_mode not in ("file", "process"):
         raise ValueError(f"heartbeat_mode must be 'file' or 'process', got {heartbeat_mode!r}")
 
     r2_uri = (r2_ckpt_uri or "").strip()
     verify_flag = "1" if verify_terminated else "0"
-    poll_interval = min(30, max(1, int(idle_timeout_seconds) // 2)) if idle_timeout_seconds > 0 else 30
+    positive_limits = [v for v in (int(idle_timeout_seconds), int(max_runtime_seconds)) if v > 0]
+    poll_interval = min(30, max(1, min(positive_limits) // 2)) if positive_limits else 30
     lines = [
         "set -uo pipefail",
         f"export GORGON_R2_CKPT_URI={shlex.quote(r2_uri)}",
@@ -747,6 +755,7 @@ def build_self_terminating_command(
         f"export GORGON_HEARTBEAT_FILE={shlex.quote(heartbeat_file)}",
         f"export GORGON_HEARTBEAT_MODE={shlex.quote(heartbeat_mode)}",
         f"export GORGON_IDLE_TIMEOUT_SECONDS={int(idle_timeout_seconds)}",
+        f"export GORGON_MAX_RUNTIME_SECONDS={int(max_runtime_seconds)}",
         f"export GORGON_VERIFY_TERMINATED={verify_flag}",
         "_GORGON_CLEANED_UP=0",
         "_GORGON_WATCHDOG_PID=''",
@@ -820,7 +829,7 @@ def build_self_terminating_command(
         f"({command.strip()}) &",
         "_GORGON_CHILD_PID=$!",
         "",
-        'if [ "${GORGON_IDLE_TIMEOUT_SECONDS}" -gt 0 ]; then',
+        'if [ "${GORGON_IDLE_TIMEOUT_SECONDS}" -gt 0 ] || [ "${GORGON_MAX_RUNTIME_SECONDS}" -gt 0 ]; then',
         "  (",
         "    _GORGON_SLEEP_PID=''",
         "    trap 'if [ -n \"${_GORGON_SLEEP_PID}\" ]; then kill \"${_GORGON_SLEEP_PID}\" 2>/dev/null || true; fi; exit 0' TERM INT EXIT",
@@ -830,6 +839,13 @@ def build_self_terminating_command(
         "      _GORGON_SLEEP_PID=$!",
         '      wait "${_GORGON_SLEEP_PID}" 2>/dev/null || true',
         '      now=$(date +%s)',
+        '      elapsed=$((now - _gorgon_wd_start))',
+        '      if [ "${GORGON_MAX_RUNTIME_SECONDS}" -gt 0 ] && [ "${elapsed}" -ge "${GORGON_MAX_RUNTIME_SECONDS}" ]; then',
+        '        echo "[gorgon-watchdog] runtime=${elapsed}s >= ${GORGON_MAX_RUNTIME_SECONDS}s; triggering self-termination"',
+        '        if [ -n "${_GORGON_CHILD_PID}" ]; then kill -TERM "${_GORGON_CHILD_PID}" 2>/dev/null || true; fi',
+        '        kill -TERM $$ 2>/dev/null || true',
+        "        exit 0",
+        "      fi",
         '      if [ "${GORGON_HEARTBEAT_MODE}" = "process" ]; then',
         '        if [ -n "${_GORGON_CHILD_PID}" ] && kill -0 "${_GORGON_CHILD_PID}" 2>/dev/null; then',
         '          if [ -n "${GORGON_HEARTBEAT_FILE}" ]; then',
@@ -841,17 +857,19 @@ def build_self_terminating_command(
         "          exit 0",
         "        fi",
         "      fi",
-        '      if [ -f "${GORGON_HEARTBEAT_FILE}" ]; then',
-        '        mtime=$(python3 -c "import os, sys; print(int(os.path.getmtime(sys.argv[1])))" "${GORGON_HEARTBEAT_FILE}" 2>/dev/null || echo "${now}")',
-        "      else",
-        '        mtime="${_gorgon_wd_start}"',
-        "      fi",
-        '      idle=$((now - mtime))',
-        '      if [ "${idle}" -ge "${GORGON_IDLE_TIMEOUT_SECONDS}" ]; then',
-        '        echo "[gorgon-watchdog] idle=${idle}s >= ${GORGON_IDLE_TIMEOUT_SECONDS}s; triggering self-termination"',
-        '        if [ -n "${_GORGON_CHILD_PID}" ]; then kill -TERM "${_GORGON_CHILD_PID}" 2>/dev/null || true; fi',
-        '        kill -TERM $$ 2>/dev/null || true',
-        "        exit 0",
+        '      if [ "${GORGON_IDLE_TIMEOUT_SECONDS}" -gt 0 ]; then',
+        '        if [ -f "${GORGON_HEARTBEAT_FILE}" ]; then',
+        '          mtime=$(python3 -c "import os, sys; print(int(os.path.getmtime(sys.argv[1])))" "${GORGON_HEARTBEAT_FILE}" 2>/dev/null || echo "${now}")',
+        "        else",
+        '          mtime="${_gorgon_wd_start}"',
+        "        fi",
+        '        idle=$((now - mtime))',
+        '        if [ "${idle}" -ge "${GORGON_IDLE_TIMEOUT_SECONDS}" ]; then',
+        '          echo "[gorgon-watchdog] idle=${idle}s >= ${GORGON_IDLE_TIMEOUT_SECONDS}s; triggering self-termination"',
+        '          if [ -n "${_GORGON_CHILD_PID}" ]; then kill -TERM "${_GORGON_CHILD_PID}" 2>/dev/null || true; fi',
+        '          kill -TERM $$ 2>/dev/null || true',
+        "          exit 0",
+        "        fi",
         "      fi",
         "    done",
         "  ) &",
@@ -877,6 +895,7 @@ def build_delta_569_offload_command(
     stage2_uri: str | None = None,
     stage3_uri: str | None = None,
     idle_timeout_seconds: int = 1800,
+    max_runtime_seconds: int = 21600,
     verify_terminated: bool = True,
     python_bin: str = "python3",
 ) -> str:
@@ -969,6 +988,7 @@ def build_delta_569_offload_command(
         heartbeat_file=f"{ws}/heartbeat.json",
         heartbeat_mode="process",
         idle_timeout_seconds=idle_timeout_seconds,
+        max_runtime_seconds=max_runtime_seconds,
         verify_terminated=verify_terminated,
     )
 

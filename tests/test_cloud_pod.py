@@ -1617,6 +1617,8 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
 
     with pytest.raises(ValueError, match="heartbeat_mode"):
         build_self_terminating_command("echo hi", heartbeat_mode="invalid")
+    with pytest.raises(ValueError, match="max_runtime_seconds"):
+        build_self_terminating_command("echo hi", max_runtime_seconds=-1)
 
     # Fake runpodctl shim to observe real EXIT-trap pod termination invocations
     bin_dir = tmp_path / "fakebin"
@@ -1689,6 +1691,26 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     assert "triggering self-termination" not in res_no_hb.stdout
     assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
 
+    # 4. Hung child process in heartbeat_mode='process' is still bounded by max_runtime_seconds
+    term_log.unlink()
+    t0 = time.monotonic()
+    hung_script = build_self_terminating_command(
+        "sleep 30",
+        local_ckpt_dir=str(tmp_path / "ckpt"),
+        heartbeat_file=str(hb_file),
+        heartbeat_mode="process",
+        idle_timeout_seconds=1,
+        max_runtime_seconds=2,
+        verify_terminated=False,
+    )
+    assert "GORGON_MAX_RUNTIME_SECONDS=2" in hung_script
+    assert subprocess.run(["bash", "-n"], input=hung_script, text=True, capture_output=True).returncode == 0
+    res_hung = subprocess.run(["bash", "-c", hung_script], text=True, capture_output=True, env=env)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 6.0, f"max_runtime_seconds failed to bound hung child ({elapsed:.2f}s)"
+    assert "runtime=" in res_hung.stdout and "triggering self-termination" in res_hung.stdout
+    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+
 
 def test_build_delta_569_offload_command_flags_and_syntax() -> None:
     """build_delta_569_offload_command composes official_docs_stager, Stage A/B AST-FIM packs, merges, and smoke reads (#570)."""
@@ -1699,6 +1721,7 @@ def test_build_delta_569_offload_command_flags_and_syntax() -> None:
     assert subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode == 0
     for required in (
         "GORGON_HEARTBEAT_MODE=process",
+        "GORGON_MAX_RUNTIME_SECONDS=21600",
         "trap '_gorgon_on_exit' EXIT TERM INT",
         "src.data.official_docs_stager",
         "--only-doc-sources",

@@ -392,6 +392,26 @@ def test_delta_merge_fsspec_memory_sidecars_metadata_and_multistage(tmp_path: Pa
             [{"name": "../evil-00000", "n_tokens": 16, "sha256": "a" * 64}],
             stage_name="stage2-32k",
         )
+    # Dtype mismatch (uint32 delta into uint16 target) rejected before uploading payloads
+    with pytest.raises(ValueError, match="dtype"):
+        dt.merge_delta_manifest(
+            base_m,
+            [{"name": "delta-569-u32-part-00000", "n_tokens": 16, "sha256": "b" * 64}],
+            stage_name="stage2-32k",
+            delta_manifest_meta={"dtype": "uint32"},
+        )
+    u32_dir = tmp_path / "u32_delta"
+    u32_dir.mkdir()
+    (u32_dir / "delta-569-u32-part-00000.bin").write_bytes(b"\x07\x00\x00\x00" * 16)
+    (u32_dir / "delta-569-u32-part-00000.bounds").write_bytes(b"\x00" * 16)
+    (u32_dir / "delta-569-u32-part-00000.domains").write_bytes(b"\x01" * 16)
+    (u32_dir / "manifest.json").write_text(
+        json.dumps({"dtype": "uint32", "n_tokens": 16, "shards": [{"name": "delta-569-u32-part-00000", "n_tokens": 16}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="dtype"):
+        dt.publish_delta_shards_atomic(u32_dir, s2_uri, stage_name="stage2-32k")
+    assert not mem.exists(f"{s2_uri.replace('memory://', '')}/delta-569-u32-part-00000.bin")
 
     # CLI fail-fast on invalid --shard-prefix and invalid --delta-merge-target stage name
     with mock.patch.object(sys, "argv", ["build_corpus.py", "--out", str(tmp_path / "u"), "--shard-prefix", "bad;rm"]):
@@ -465,6 +485,40 @@ def test_official_docs_stager_local_mirrors_and_cli_hook(tmp_path: Path) -> None
     assert empty_m["document_count"] == 0
     assert empty_m["sources"]["nodejs-docs"]["document_count"] == 0
     assert empty_m["sources"]["nodejs-docs"]["license"] == "mit"
+
+    # Re-staging a subset into the same directory removes stale partitions and honors manifest.json
+    subset_m = stage_official_docs(
+        staged_dir,
+        only_doc_sources="nodejs-docs",
+        local_mirrors=mirrors,
+    )
+    assert subset_m["partitions"] == ["nodejs-docs.jsonl.gz"]
+    assert (staged_dir / "nodejs-docs.jsonl.gz").exists()
+    assert not (staged_dir / "nextjs-docs.jsonl.gz").exists()
+    assert not (staged_dir / "docker-docs.jsonl.gz").exists()
+    # Even if an unselected .jsonl.gz is dropped into staged_dir later, iter_official_docs_records honors manifest partitions
+    import gzip
+    with gzip.open(staged_dir / "docker-docs.jsonl.gz", "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps({"text": "stale docker doc", "doc_source": "docker-docs", "license": "apache-2.0"}) + "\n")
+    subset_recs = list(dt.iter_official_docs_records(staged_dir))
+    assert [r.meta["doc_source"] for r in subset_recs] == ["nodejs-docs"]
+
+    # Non-Git source `rfcs` is excluded from default Git selection and requires --local-mirror
+    from src.data.official_docs_stager import DEFAULT_GIT_OFFICIAL_DOCS, NON_GIT_OFFICIAL_DOCS
+    assert "rfcs" in NON_GIT_OFFICIAL_DOCS
+    assert "rfcs" not in DEFAULT_GIT_OFFICIAL_DOCS
+    with pytest.raises(ValueError, match="non-Git URL"):
+        stage_official_docs(tmp_path / "rfcs_no_mirror", only_doc_sources="rfcs")
+    rfc_mirror = tmp_path / "mirrors" / "rfcs"
+    rfc_mirror.mkdir(parents=True)
+    (rfc_mirror / "rfc9110.txt").write_text("HTTP Semantics RFC 9110 specification text.\n", encoding="utf-8")
+    rfc_m = stage_official_docs(
+        tmp_path / "rfcs_staged",
+        only_doc_sources="rfcs",
+        local_mirrors={"rfcs": rfc_mirror},
+    )
+    assert rfc_m["document_count"] == 1
+    assert rfc_m["sources"]["rfcs"]["license"] == "ietf-trust"
 
 
 def test_sparse_shallow_clone_preserves_subdirs_for_dot_subpaths(tmp_path: Path) -> None:

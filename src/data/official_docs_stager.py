@@ -54,6 +54,26 @@ _OFFICIAL_DOCS_BY_NAME: Dict[str, Tuple[str, str, str]] = {
 }
 
 
+def _is_git_repo_url(url: str) -> bool:
+    """Return True if `url` is a Git-cloneable repository URL."""
+    u = url.strip().lower()
+    return (
+        u.endswith(".git")
+        or u.startswith(("https://github.com/", "https://gitlab.com/", "https://codeberg.org/", "git@", "ssh://"))
+    )
+
+
+#: Non-Git `UPSTREAM_OFFICIAL_DOCS` sources that require `--local-mirror` (e.g. `rfcs`).
+NON_GIT_OFFICIAL_DOCS: Tuple[str, ...] = tuple(
+    name for name, url, _lic in UPSTREAM_OFFICIAL_DOCS if not _is_git_repo_url(url)
+)
+
+#: Default Git-backed `UPSTREAM_OFFICIAL_DOCS` sources staged when `--only-doc-sources` is omitted.
+DEFAULT_GIT_OFFICIAL_DOCS: Tuple[str, ...] = tuple(
+    name for name, url, _lic in UPSTREAM_OFFICIAL_DOCS if _is_git_repo_url(url)
+)
+
+
 def parse_only_doc_sources(raw: Optional[str | Sequence[str]]) -> Optional[Tuple[str, ...]]:
     """Parse a comma-separated string or sequence of official-docs source names."""
     if raw is None:
@@ -204,7 +224,12 @@ def stage_official_docs(
     if only_doc_sources is not None:
         selected_names = validate_only_doc_sources(only_doc_sources)
     else:
-        selected_names = tuple(name for name, _url, _lic in UPSTREAM_OFFICIAL_DOCS)
+        mirror_keys = set(local_mirrors.keys()) if local_mirrors else set()
+        selected_names = tuple(
+            name
+            for name, url, _lic in UPSTREAM_OFFICIAL_DOCS
+            if _is_git_repo_url(url) or name in mirror_keys
+        )
 
     out_uri_str = str(out_uri).rstrip("/")
     is_remote = out_uri_str.startswith(("s3://", "memory://"))
@@ -234,6 +259,11 @@ def stage_official_docs(
                 else:
                     repo_root = mirror_path
             else:
+                if not _is_git_repo_url(repo_url):
+                    raise ValueError(
+                        f"Official-docs source {name!r} uses non-Git URL {repo_url!r} and cannot be "
+                        f"git-cloned directly; pass --local-mirror {name}=<path> to stage it locally"
+                    )
                 repo_root = tmp_dir / "repo"
                 _sparse_shallow_clone(repo_url, subpaths, repo_root, timeout=git_timeout)
 
@@ -290,6 +320,22 @@ def stage_official_docs(
                 "total_bytes": src_bytes,
                 "partition": part_name,
             }
+
+    # Remove stale .jsonl.gz partitions left from prior staging runs in the same output directory.
+    selected_parts = set(partitions)
+    try:
+        existing_entries = fs.ls(root, detail=False) if root and fs.exists(root) else []
+    except Exception:
+        existing_entries = []
+    for entry in existing_entries:
+        entry_str = str(entry).rstrip("/")
+        fname = entry_str.rsplit("/", 1)[-1]
+        if fname.endswith(".jsonl.gz") and fname not in selected_parts:
+            try:
+                if fs.isfile(entry_str):
+                    fs.rm(entry_str)
+            except FileNotFoundError:
+                pass
 
     manifest: Dict[str, Any] = {
         "dataset": "upstream/official-docs",

@@ -1122,5 +1122,34 @@ def test_verify_merged_stage_shards_failure_modes() -> None:
     with pytest.raises(ValueError, match=r"domains_sha256 mismatch"):
         verify_merged_stage_shards(u7, seq_len=16, max_batches=1)
 
+    # 8. delta_merges.added_shards referencing a shard absent from manifest["shards"] rejected in both modes
+    u8 = f"memory://{ns}/missing_recorded_delta"
+    m8 = _write_memory_merged_stage(mem, u8, seq_len=16)
+    m8["delta_merges"][0]["added_shards"].append("delta-569-stage1-part-99999")
+    with mem.open(f"{ns}/missing_recorded_delta/manifest.json", "wb") as f:
+        f.write(json.dumps(m8).encode("utf-8"))
+    with pytest.raises(ValueError, match=r"absent from manifest\['shards'\]"):
+        verify_merged_stage_shards(u8, seq_len=16, max_batches=1, verify_all_sidecars=False)
+    with pytest.raises(ValueError, match=r"absent from manifest\['shards'\]"):
+        verify_merged_stage_shards(u8, seq_len=16, max_batches=1, verify_all_sidecars=True)
+
+    # 9. Non-uint16 manifest (e.g. uint32 with aligned sidecars) rejected by expected_dtype='uint16'
+    import hashlib
+    u9 = f"memory://{ns}/wrong_dtype"
+    m9 = _write_memory_merged_stage(mem, u9, seq_len=16)
+    m9["dtype"] = "uint32"
+    for s in m9["shards"]:
+        n_tok = s["n_tokens"]
+        u32_bytes = (np.arange(n_tok, dtype=np.uint32) % 256).tobytes()
+        with mem.open(f"{ns}/wrong_dtype/{s['name']}.bin", "wb") as f:
+            f.write(u32_bytes)
+        s["bytes"] = len(u32_bytes)
+        s["size_bytes"] = len(u32_bytes)
+        s["sha256"] = hashlib.sha256(u32_bytes).hexdigest()
+    with mem.open(f"{ns}/wrong_dtype/manifest.json", "wb") as f:
+        f.write(json.dumps(m9).encode("utf-8"))
+    with pytest.raises(ValueError, match=r"dtype='uint16'"):
+        verify_merged_stage_shards(u9, seq_len=16, max_batches=1)
+
 
 

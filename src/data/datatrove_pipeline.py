@@ -2614,6 +2614,13 @@ def merge_delta_manifest(
 
     delta_meta = dict(delta_manifest_meta) if isinstance(delta_manifest_meta, dict) else {}
     has_base = bool(base_manifest)
+    if has_base and "dtype" in delta_meta:
+        base_dtype = str(base_manifest.get("dtype", "uint16")).strip()
+        delta_dtype = str(delta_meta["dtype"]).strip()
+        if base_dtype != delta_dtype:
+            raise ValueError(
+                f"Delta shard dtype {delta_dtype!r} does not match target stage manifest dtype {base_dtype!r}"
+            )
     merged = (
         copy.deepcopy(base_manifest)
         if has_base
@@ -2623,6 +2630,8 @@ def merge_delta_manifest(
             "shards": [],
         }
     )
+    if "dtype" not in merged:
+        merged["dtype"] = str(delta_meta.get("dtype", "uint16"))
     if "seq_len" not in merged and "seq_len" in delta_meta:
         merged["seq_len"] = delta_meta["seq_len"]
 
@@ -3163,11 +3172,30 @@ def iter_official_docs_records(
     if fs.isfile(root):
         files = [root]
     else:
-        files = sorted(
-            f for f in fs.find(root)
-            if str(f).lower().endswith(supported_exts)
-            and str(f).rsplit("/", 1)[-1] != "manifest.json"
-        )
+        manifest_path = f"{root}/manifest.json"
+        manifest_files: Optional[List[str]] = None
+        if fs.exists(manifest_path):
+            import json
+
+            try:
+                with fs.open(manifest_path, "rb") as mf:
+                    manifest_data = json.loads(mf.read().decode("utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                manifest_data = None
+            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("partitions"), list):
+                manifest_files = [
+                    f"{root}/{str(p).lstrip('/')}"
+                    for p in manifest_data["partitions"]
+                    if str(p).strip()
+                ]
+        if manifest_files is not None:
+            files = manifest_files
+        else:
+            files = sorted(
+                f for f in fs.find(root)
+                if str(f).lower().endswith(supported_exts)
+                and str(f).rsplit("/", 1)[-1] != "manifest.json"
+            )
     if world_size > 1:
         files = files[rank::world_size]
 

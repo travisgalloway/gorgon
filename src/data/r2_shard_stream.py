@@ -749,14 +749,15 @@ def verify_merged_stage_shards(
     verify_all_sidecars: bool = False,
     sample_shards: int = 4,
     require_zero_overlap: bool = True,
+    expected_dtype: str = "uint16",
 ) -> dict[str, Any]:
     """Bounded-cache streaming smoke verifier for merged R2/fsspec stage manifests (#570).
 
     Streams up to `max_batches` via `R2ShardStreamLoader(..., verify_checksums=True,
     max_cache_shards=max_cache_shards)` and verifies `.bin`, `.bounds`, and `.domains`
-    existence, exact token-to-sidecar byte alignment, SHA-256 digests (`sha256`,
-    `bounds_sha256`, `domains_sha256`), `has_domains: True`, and
-    `decontamination.zero_overlap_verified: True`.
+    existence, `expected_dtype` (default `"uint16"`), exact token-to-sidecar byte alignment,
+    SHA-256 digests (`sha256`, `bounds_sha256`, `domains_sha256`), `has_domains: True`,
+    and `decontamination.zero_overlap_verified: True`.
     """
     if max_batches < 1:
         raise ValueError(f"max_batches must be >= 1, got {max_batches}")
@@ -773,6 +774,12 @@ def verify_merged_stage_shards(
         drop_last=False,
     ) as loader:
         manifest = loader.manifest
+        expected_np_dtype = np.dtype(expected_dtype)
+        if loader.dtype != expected_np_dtype:
+            raise ValueError(
+                f"Merged stage manifest at {data_uri} must have dtype={expected_np_dtype.name!r}, "
+                f"got {loader.dtype.name!r}"
+            )
         if manifest.get("has_domains") is not True:
             raise ValueError(
                 f"Merged stage manifest at {data_uri} must have has_domains=True, "
@@ -808,11 +815,19 @@ def verify_merged_stage_shards(
 
         # 2. Select shards to verify sidecars & checksums: all delta shards + baseline sample (or all).
         raw_shards: list[dict[str, Any]] = list(manifest.get("shards") or [])
+        manifest_shard_names = {str(s.get("name", "")) for s in raw_shards}
         delta_names: set[str] = set()
         for merge_rec in manifest.get("delta_merges") or []:
             if isinstance(merge_rec, dict):
                 for s_name in merge_rec.get("added_shards") or []:
                     delta_names.add(str(s_name))
+
+        missing_delta_shards = sorted(delta_names - manifest_shard_names)
+        if missing_delta_shards:
+            raise ValueError(
+                f"Merged stage manifest at {data_uri} records delta_merges.added_shards absent from "
+                f"manifest['shards']: {missing_delta_shards}"
+            )
 
         if verify_all_sidecars:
             target_entries = raw_shards
