@@ -22,6 +22,10 @@ import numpy as np
 from src.serve.spec_decode import spec_decode
 
 ACCEPT_RATE_CLAIM_THRESHOLD: float = 0.60
+CLAIMABLE_PROVENANCE_KINDS: tuple[str, ...] = (
+    "trained_checkpoint",
+    "local_trained_small_checkpoint",
+)
 
 DEFAULT_EVAL_PATHS: Dict[str, str] = {
     "humaneval_ts": "eval_sets/humaneval_ts/humaneval_ts.jsonl",
@@ -250,12 +254,14 @@ def evaluate_mtp_code_benchmark(
     mean_prompt_accept_rate = float(np.mean([row["accept_rate"] for row in per_prompt]))
     tokens_per_round = (total_generated / total_rounds) if total_rounds > 0 else 0.0
     tokens_per_second = (total_generated / total_elapsed) if total_elapsed > 0 else 0.0
-    meets_60pct = bool(accept_rate > ACCEPT_RATE_CLAIM_THRESHOLD)
+    claim_eligible = provenance_kind in CLAIMABLE_PROVENANCE_KINDS
+    meets_60pct = bool(claim_eligible and accept_rate > ACCEPT_RATE_CLAIM_THRESHOLD)
 
     report: Dict[str, Any] = {
         "issue": 446,
         "related_issue": 356,
         "provenance_kind": provenance_kind,
+        "claim_eligible": claim_eligible,
         "eval_set": eval_set,
         "eval_path": eval_path or DEFAULT_EVAL_PATHS.get(eval_set),
         "checkpoint": checkpoint,

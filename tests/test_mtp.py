@@ -881,7 +881,7 @@ class _PortableMockMTPModel:
         return self._one_hot(pred), h_last
 
 
-def test_mtp_code_bench_loaders_and_fail_fast_without_mtp_heads():
+def test_mtp_code_bench_loaders_and_fail_fast_without_mtp_heads(tmp_path):
     import subprocess
     import sys
     from pathlib import Path
@@ -971,6 +971,26 @@ def test_mtp_code_bench_loaders_and_fail_fast_without_mtp_heads():
     assert res_missing.returncode != 0
     assert "Traceback" not in res_missing.stderr
 
+    # CLI must fail fast when --config has mtp_depth >= 1 but --checkpoint is omitted
+    mtp_cfg_path = tmp_path / "mtp_only.yaml"
+    mtp_cfg_path.write_text(
+        "d_model: 32\nn_layers: 2\nhead_dim: 16\nd_state: 8\nvocab_size: 256\nseq_len: 64\nmtp_depth: 1\n",
+        encoding="utf-8",
+    )
+    res_no_ckpt = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--config", str(mtp_cfg_path),
+            "--byte-tokenizer",
+            "--limit", "1",
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res_no_ckpt.returncode != 0
+    assert "--checkpoint" in (res_no_ckpt.stderr + res_no_ckpt.stdout)
+    assert "Traceback" not in res_no_ckpt.stderr
+
     # CLI must exit cleanly (no raw traceback) on invalid --max-new / --eval-path
     res_bad_val = subprocess.run(
         [
@@ -1005,7 +1025,19 @@ def test_mtp_code_bench_portable_acceptance_and_greedy_equivalence():
     )
     assert rep_hi["total_drafted"] > 0
     assert rep_hi["accept_rate"] == pytest.approx(1.0)
+    assert rep_hi["claim_eligible"] is True
     assert rep_hi["meets_60pct_claim"] is True
+
+    # Non-claimable provenance (untrained_init / in-memory smoke) must never satisfy >60% claim
+    for non_claimable in ("untrained_init", "local_trained_in_memory_smoke"):
+        rep_nc = evaluate_mtp_code_benchmark(
+            perfect_model, prompts[:1], enc,
+            max_new=8, gamma=1, verify_greedy=True,
+            provenance_kind=non_claimable,
+        )
+        assert rep_nc["accept_rate"] == pytest.approx(1.0)
+        assert rep_nc["claim_eligible"] is False
+        assert rep_nc["meets_60pct_claim"] is False
     assert rep_hi["greedy_verified"] is True
     assert rep_hi["mtp_depth"] == 1
     assert rep_hi["mtp_soft_kl_weight"] == pytest.approx(1.0)

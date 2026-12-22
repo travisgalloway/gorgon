@@ -371,6 +371,23 @@ def test_recall_acceptance_verification():
     assert r_stub_explicit["passed"] is False
     assert r_stub_explicit["status"] == "STUB_ONLY"
 
+    # Untrained / non-trained provenance fails closed even when MRR > min_mrr
+    r_untrained = verify_recall_acceptance(good_res, min_mrr=0.15, provenance_kind="untrained_init")
+    assert r_untrained["passed"] is False
+    assert r_untrained["status"] == "UNTRAINED_INIT"
+
+    r_other = verify_recall_acceptance(good_res, min_mrr=0.15, provenance_kind="unverified_run")
+    assert r_other["passed"] is False
+    assert r_other["status"] == "UNVERIFIED_PROVENANCE"
+
+    untrained_suite = {
+        "config": {"model": {"kind": "mlx", "config": "config/code-small-moe.yaml", "checkpoint": None}},
+        "summaries": {"recall": {"overall": {"mrr": 0.80, "rank_top1_rate": 0.70, "ce": 1.0}}},
+    }
+    r_untrained_suite = verify_recall_acceptance(untrained_suite, min_mrr=0.15)
+    assert r_untrained_suite["passed"] is False
+    assert r_untrained_suite["status"] == "UNTRAINED_INIT"
+
 
 def test_overall_small_moe_acceptance():
     """Verify combined acceptance gate requires both recall and routing to pass."""
@@ -398,6 +415,11 @@ def test_overall_small_moe_acceptance():
     res4 = verify_small_moe_acceptance(routing_data, good_recall, provenance_kind="stub_offline")
     assert res4["accepted"] is False
     assert res4["recall_check"]["status"] == "STUB_ONLY"
+
+    # Untrained init provenance -> never accepted even when routing & MRR are high
+    res5 = verify_small_moe_acceptance(routing_data, good_recall, provenance_kind="untrained_init")
+    assert res5["accepted"] is False
+    assert res5["recall_check"]["status"] == "UNTRAINED_INIT"
 
 
 # ==============================================================================

@@ -12,6 +12,7 @@ imports ``mlx``, ``torch``, or ``bitsandbytes``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 from pathlib import Path
 import sys
@@ -21,6 +22,8 @@ from src.train.small_moe_run import (
     verify_recall_acceptance,
     verify_small_moe_acceptance,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 VALID_SUITES: Tuple[str, ...] = (
     "recall",
@@ -121,6 +124,10 @@ class POCPostTrainEvalPlan:
             if not self.stub_model and not self.config_path:
                 raise ValueError(
                     "non-stub diagnostic run requires config_path (or pass suite_results_path / stub_model=True)"
+                )
+            if not self.stub_model and not self.checkpoint_path:
+                raise ValueError(
+                    "non-stub diagnostic run requires checkpoint_path (refusing untrained_init live evaluation)"
                 )
             if not self.byte_tokenizer and not self.tokenizer_json:
                 raise ValueError(
@@ -233,6 +240,62 @@ def extract_routing_payload(routing_report: Optional[Dict[str, Any]]) -> Optiona
     return None
 
 
+def _extract_suite_model_info(suite_results: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract normalized model metadata dict from ``eval_code_suite.py`` output."""
+    if not isinstance(suite_results, dict):
+        return {}
+    cfg = suite_results.get("config")
+    model_info = cfg.get("model") if isinstance(cfg, dict) else None
+    if isinstance(model_info, dict) and model_info:
+        return model_info
+    top_model = suite_results.get("model")
+    if isinstance(top_model, dict):
+        return top_model
+    return {}
+
+
+def _check_artifact_provenance_match(
+    suite_results: Dict[str, Any],
+    routing_report: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Return a BLIND mismatch explanation if recall and routing artifacts describe different models."""
+    if not isinstance(routing_report, dict):
+        return None
+
+    model_info = _extract_suite_model_info(suite_results)
+    suite_cfg_raw = model_info.get("config")
+    suite_ckpt_raw = model_info.get("checkpoint")
+
+    model_spec = routing_report.get("model_spec")
+    if not isinstance(model_spec, dict):
+        model_spec = {}
+    routing_cfg_raw = model_spec.get("config_path") or routing_report.get("config")
+    routing_ckpt_raw = model_spec.get("checkpoint") or routing_report.get("checkpoint")
+
+    if isinstance(suite_cfg_raw, str) and suite_cfg_raw.strip() and isinstance(routing_cfg_raw, str) and routing_cfg_raw.strip():
+        suite_cfg_name = Path(suite_cfg_raw).name
+        routing_cfg_name = Path(routing_cfg_raw).name
+        if suite_cfg_name != routing_cfg_name:
+            return (
+                f"BLIND: provenance mismatch between recall config ({suite_cfg_name}) "
+                f"and routing report config ({routing_cfg_name})."
+            )
+
+    if isinstance(suite_ckpt_raw, str) and suite_ckpt_raw.strip() and isinstance(routing_ckpt_raw, str) and routing_ckpt_raw.strip():
+        if suite_ckpt_raw.strip() != routing_ckpt_raw.strip():
+            try:
+                same_resolved = Path(suite_ckpt_raw).resolve() == Path(routing_ckpt_raw).resolve()
+            except OSError:
+                same_resolved = False
+            if not same_resolved:
+                return (
+                    f"BLIND: provenance mismatch between recall checkpoint ({suite_ckpt_raw}) "
+                    f"and routing report checkpoint ({routing_ckpt_raw})."
+                )
+
+    return None
+
+
 def infer_provenance_kind(
     suite_results: Dict[str, Any],
     *,
@@ -241,17 +304,13 @@ def infer_provenance_kind(
     """Classify provenance as ``stub_offline``, ``trained_checkpoint``, or ``untrained_init``."""
     if stub_model:
         return "stub_offline"
-    cfg = suite_results.get("config") if isinstance(suite_results, dict) else None
-    model_info = cfg.get("model") if isinstance(cfg, dict) else None
-    if not isinstance(model_info, dict) and isinstance(suite_results, dict):
-        top_model = suite_results.get("model")
-        if isinstance(top_model, dict):
-            model_info = top_model
-    if isinstance(model_info, dict):
+    model_info = _extract_suite_model_info(suite_results)
+    if model_info:
         kind = str(model_info.get("kind") or "").lower()
         if "stub" in kind:
             return "stub_offline"
-        if model_info.get("checkpoint"):
+        ckpt = model_info.get("checkpoint")
+        if isinstance(ckpt, str) and ckpt.strip():
             return "trained_checkpoint"
     return "untrained_init"
 
@@ -268,8 +327,13 @@ def evaluate_poc_post_train_gate(
     """Bridge ``eval_code_suite.py`` output and routing report into the Small-MoE acceptance gate."""
     resolved_provenance = provenance_kind or infer_provenance_kind(suite_results)
     routing_payload = extract_routing_payload(routing_report)
+    mismatch_msg = (
+        _check_artifact_provenance_match(suite_results, routing_report)
+        if routing_payload is not None
+        else None
+    )
 
-    if routing_payload is not None:
+    if routing_payload is not None and mismatch_msg is None:
         acceptance = verify_small_moe_acceptance(
             routing_payload,
             suite_results,
@@ -285,6 +349,11 @@ def evaluate_poc_post_train_gate(
             provenance_kind=resolved_provenance,
         )
         pair_key = "|".join(sorted(kill_pair))
+        routing_msg = (
+            mismatch_msg
+            if mismatch_msg is not None
+            else "BLIND: no routing specialization report provided (--routing-report)."
+        )
         routing_check = {
             "status": "BLIND",
             "passed": False,
@@ -292,7 +361,7 @@ def evaluate_poc_post_train_gate(
             "kill_triggered": None,
             "pair": pair_key,
             "overlap": None,
-            "message": "BLIND: no routing specialization report provided (--routing-report).",
+            "message": routing_msg,
         }
         acceptance = {
             "issue": 222,
@@ -301,21 +370,87 @@ def evaluate_poc_post_train_gate(
             "accepted": False,
             "routing_check": routing_check,
             "recall_check": recall_check,
-            "summary": f"ACCEPTANCE FAILED: routing={routing_check['status']}, recall={recall_check['status']}.",
+            "summary": (
+                f"ACCEPTANCE {mismatch_msg}"
+                if mismatch_msg is not None
+                else f"ACCEPTANCE FAILED: routing={routing_check['status']}, recall={recall_check['status']}."
+            ),
         }
+        if mismatch_msg is not None:
+            acceptance["provenance_mismatch"] = mismatch_msg
 
     acceptance["provenance_kind"] = resolved_provenance
     return acceptance
 
 
-def _is_full_scale_poc_checkpoint(model_info: Dict[str, Any]) -> bool:
-    """Return True only when a real trained checkpoint uses the 685M Small-MoE config."""
-    cfg_str = str(model_info.get("config") or "")
-    ckpt_str = str(model_info.get("checkpoint") or "")
+def _resolve_existing_file(raw_path: str, repo_root: Path = REPO_ROOT) -> Optional[Path]:
+    """Resolve a path relative to CWD or repo_root and return it only if it is a regular file."""
+    if not raw_path or not raw_path.strip():
+        return None
+    cand = Path(raw_path)
+    if cand.is_file():
+        return cand
+    if not cand.is_absolute():
+        alt = repo_root / cand
+        if alt.is_file():
+            return alt
+    return None
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file in streaming 1 MiB chunks."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_full_scale_poc_artifacts(
+    model_info: Dict[str, Any],
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Verify that a real, non-empty 685M Small-MoE checkpoint and config exist on disk.
+
+    Returns ``(is_verified_full_scale, config_sha256, checkpoint_sha256)``.
+    In offline replay mode, fabricated or missing paths cannot clear ``hardware_pending``.
+    """
+    cfg_str = str(model_info.get("config") or "").strip()
+    ckpt_str = str(model_info.get("checkpoint") or "").strip()
     kind_str = str(model_info.get("kind") or "").lower()
+
+    cfg_path = _resolve_existing_file(cfg_str, repo_root=repo_root)
+    ckpt_path = _resolve_existing_file(ckpt_str, repo_root=repo_root)
+    cfg_sha = _sha256_file(cfg_path) if cfg_path is not None else None
+    ckpt_sha = (
+        _sha256_file(ckpt_path)
+        if ckpt_path is not None and ckpt_path.stat().st_size > 0
+        else None
+    )
+
     if not ckpt_str or "stub" in kind_str:
-        return False
-    return Path(cfg_str).name == "code-small-moe.yaml"
+        return False, cfg_sha, ckpt_sha
+    if Path(cfg_str).name != "code-small-moe.yaml":
+        return False, cfg_sha, ckpt_sha
+    if cfg_sha is None or ckpt_sha is None:
+        return False, cfg_sha, ckpt_sha
+
+    recorded_sha = model_info.get("checkpoint_sha256")
+    if isinstance(recorded_sha, str) and recorded_sha.strip() and recorded_sha.strip() != ckpt_sha:
+        return False, cfg_sha, ckpt_sha
+
+    return True, cfg_sha, ckpt_sha
+
+
+def _is_full_scale_poc_checkpoint(
+    model_info: Dict[str, Any],
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> bool:
+    """Return True only when a real trained checkpoint and 685M Small-MoE config exist on disk."""
+    verified, _, _ = _verify_full_scale_poc_artifacts(model_info, repo_root=repo_root)
+    return verified
 
 
 def build_poc_post_train_report(
@@ -326,6 +461,7 @@ def build_poc_post_train_report(
     command: Optional[str] = None,
     provenance_kind: Optional[str] = None,
     notes: Optional[Sequence[str]] = None,
+    repo_root: Path = REPO_ROOT,
 ) -> Dict[str, Any]:
     """Assemble the canonical ``results/poc_post_train_eval.json`` report with full provenance."""
     plan.validate()
@@ -342,14 +478,8 @@ def build_poc_post_train_report(
     )
 
     suite_cfg = suite_results.get("config") if isinstance(suite_results, dict) else {}
-    model_info = suite_cfg.get("model") if isinstance(suite_cfg, dict) else {}
-    if (not isinstance(model_info, dict) or not model_info) and isinstance(suite_results, dict):
-        top_model = suite_results.get("model")
-        if isinstance(top_model, dict):
-            model_info = top_model
+    model_info = _extract_suite_model_info(suite_results)
     tok_info = suite_cfg.get("tokenizer") if isinstance(suite_cfg, dict) else {}
-    if not isinstance(model_info, dict):
-        model_info = {}
     if not isinstance(tok_info, dict):
         tok_info = {}
 
@@ -357,6 +487,8 @@ def build_poc_post_train_report(
     routing_status = acceptance["routing_check"]["status"]
     if resolved_provenance == "stub_offline" or recall_status == "STUB_ONLY":
         gate_status = "STUB_ONLY"
+    elif recall_status in ("UNTRAINED_INIT", "UNVERIFIED_PROVENANCE"):
+        gate_status = recall_status
     elif acceptance["accepted"]:
         gate_status = "PASSED"
     elif recall_status == "BLIND" or routing_status == "BLIND":
@@ -364,7 +496,9 @@ def build_poc_post_train_report(
     else:
         gate_status = "FAILED"
 
-    full_scale_poc = _is_full_scale_poc_checkpoint(model_info)
+    full_scale_poc, config_sha256, checkpoint_sha256 = _verify_full_scale_poc_artifacts(
+        model_info, repo_root=repo_root
+    )
     hardware_pending = not full_scale_poc
 
     sources = suite_results.get("sources") if isinstance(suite_results, dict) else {}
@@ -375,7 +509,10 @@ def build_poc_post_train_report(
     provenance = {
         "command": command,
         "checkpoint": model_info.get("checkpoint") or plan.checkpoint_path,
+        "checkpoint_sha256": checkpoint_sha256,
         "config": model_info.get("config") or plan.config_path,
+        "config_sha256": config_sha256,
+        "artifacts_verified_on_disk": full_scale_poc,
         "backend": model_info.get("kind") or ("stub" if plan.stub_model else plan.backend),
         "tokenizer": tok_info if tok_info else (
             {"kind": "byte", "vocab_size": 256}

@@ -4,6 +4,7 @@
     "issue": 222,
     "milestone": "M12 (MHM-P4)",
     "provenance_kind": "trained_checkpoint",
+    "provenance_mismatch": "BLIND: provenance mismatch between recall config (code-small-dense.yaml) and routing report config (code-small-moe.yaml).",
     "recall_check": {
       "ce_nats": 22.857231357544347,
       "message": "Recall evals passed: MRR 0.4000 > 0.1500.",
@@ -15,22 +16,19 @@
       "top1": 0.0
     },
     "routing_check": {
-      "code_vs_noncode_overlap": 0.922607421875,
-      "kill_triggered": true,
-      "mean_overall_overlap": 0.9216715494791666,
-      "message": "Routing kill-criterion triggered! math|typescript overlap 0.9211 >= 0.90",
-      "overlap": 0.92108154296875,
+      "kill_triggered": null,
+      "message": "BLIND: provenance mismatch between recall config (code-small-dense.yaml) and routing report config (code-small-moe.yaml).",
+      "overlap": null,
       "pair": "math|typescript",
       "passed": false,
-      "specializing": false,
-      "status": "FAILED",
-      "threshold": 0.9
+      "specializing": null,
+      "status": "BLIND"
     },
     "run": "Small-model full run (50\u201370B tokens)",
-    "summary": "ACCEPTANCE FAILED: routing=FAILED, recall=PASSED."
+    "summary": "ACCEPTANCE BLIND: provenance mismatch between recall config (code-small-dense.yaml) and routing report config (code-small-moe.yaml)."
   },
   "accepted": false,
-  "gate_status": "FAILED",
+  "gate_status": "BLIND",
   "hardware_pending": true,
   "issue": 426,
   "n_records": 40,
@@ -39,11 +37,14 @@
   ],
   "poc_685m_signoff_status": "hardware_pending",
   "provenance": {
+    "artifacts_verified_on_disk": false,
     "backend": "mlx",
     "batch_size": 4,
     "checkpoint": "runs/tier1-poc/weights.safetensors",
+    "checkpoint_sha256": null,
     "command": ".venv/bin/python scripts/eval_poc_post_train.py --suite-results results/poc_code_suite.json --routing-report results/routing_specialization_poc.json --output results/poc_post_train_eval.json",
     "config": "config/code-small-dense.yaml",
+    "config_sha256": "58f915e0afb422f094295052ce90d6fbeaafbf2e7fc4fc51f55a4a0588587b96",
     "context_lens": [
       512,
       1024

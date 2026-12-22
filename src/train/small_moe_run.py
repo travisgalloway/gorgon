@@ -385,24 +385,34 @@ def verify_routing_specialization(
     }
 
 
-def _extract_recall_payload(recall_results: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+def _extract_recall_payload(
+    recall_results: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Optional[str], Optional[bool]]:
     """Normalize either a flat recall dict or a full eval_code_suite.py output dict.
 
-    Returns ``(metrics_dict, detected_model_kind)``.
+    Returns ``(metrics_dict, detected_model_kind, detected_has_checkpoint)``.
+    ``detected_has_checkpoint`` is ``None`` when no model metadata block is present,
+    ``True`` when a non-empty checkpoint is recorded, and ``False`` when a model block
+    is present without a checkpoint (untrained initialization).
     """
     if not isinstance(recall_results, dict):
-        return {}, None
+        return {}, None, None
+
+    model_info: Optional[Dict[str, Any]] = None
+    cfg = recall_results.get("config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+        model_info = cfg["model"]
+    elif isinstance(recall_results.get("model"), dict):
+        model_info = recall_results["model"]
 
     model_kind: Optional[str] = None
-    cfg = recall_results.get("config")
-    if isinstance(cfg, dict):
-        model_info = cfg.get("model")
-        if isinstance(model_info, dict) and isinstance(model_info.get("kind"), str):
-            model_kind = model_info["kind"]
-    if model_kind is None and isinstance(recall_results.get("model"), dict):
-        mk = recall_results["model"].get("kind")
+    has_checkpoint: Optional[bool] = None
+    if model_info is not None:
+        mk = model_info.get("kind")
         if isinstance(mk, str):
             model_kind = mk
+        ckpt = model_info.get("checkpoint")
+        has_checkpoint = bool(isinstance(ckpt, str) and ckpt.strip())
 
     summaries = recall_results.get("summaries")
     if isinstance(summaries, dict):
@@ -410,15 +420,15 @@ def _extract_recall_payload(recall_results: Dict[str, Any]) -> Tuple[Dict[str, A
         if isinstance(recall_summary, dict):
             overall = recall_summary.get("overall")
             if isinstance(overall, dict):
-                return overall, model_kind
-            return recall_summary, model_kind
-        return {}, model_kind
+                return overall, model_kind, has_checkpoint
+            return recall_summary, model_kind, has_checkpoint
+        return {}, model_kind, has_checkpoint
 
     overall = recall_results.get("overall")
     if isinstance(overall, dict):
-        return overall, model_kind
+        return overall, model_kind, has_checkpoint
 
-    return recall_results, model_kind
+    return recall_results, model_kind, has_checkpoint
 
 
 def _first_present(mapping: Dict[str, Any], *keys: str) -> Any:
@@ -439,9 +449,10 @@ def verify_recall_acceptance(
 
     Natively accepts both flat recall dicts and full ``scripts/eval_code_suite.py``
     output dicts (``summaries.recall.overall``). Fails closed when ``mrr`` is missing
-    (``BLIND``) or when provenance indicates a stub model (``STUB_ONLY``).
+    (``BLIND``), when provenance indicates a stub model (``STUB_ONLY``), or when
+    provenance is not a trained checkpoint (``UNTRAINED_INIT`` / ``UNVERIFIED_PROVENANCE``).
     """
-    metrics, detected_model_kind = _extract_recall_payload(recall_results)
+    metrics, detected_model_kind, detected_has_checkpoint = _extract_recall_payload(recall_results)
 
     mrr = _first_present(metrics, "mrr")
     top1 = _first_present(metrics, "rank_top1_rate", "rank_top1", "top1")
@@ -467,6 +478,44 @@ def verify_recall_acceptance(
             "message": (
                 "STUB_ONLY: stub-model recall metrics are offline determinism checks "
                 "and cannot satisfy quality acceptance."
+            ),
+        }
+
+    if not isinstance(recall_results, dict):
+        return {
+            "status": "BLIND",
+            "passed": False,
+            "mrr": None,
+            "top1": None,
+            "ce_nats": None,
+            "token_accuracy": None,
+            "min_mrr": min_mrr,
+            "message": "BLIND: recall_results is not a JSON object.",
+        }
+
+    effective_non_trained: Optional[str] = None
+    if provenance_kind is not None and provenance_kind != "trained_checkpoint":
+        effective_non_trained = provenance_kind
+    elif provenance_kind is None and detected_has_checkpoint is False:
+        effective_non_trained = "untrained_init"
+
+    if effective_non_trained is not None:
+        status = (
+            "UNTRAINED_INIT"
+            if effective_non_trained == "untrained_init"
+            else "UNVERIFIED_PROVENANCE"
+        )
+        return {
+            "status": status,
+            "passed": False,
+            "mrr": mrr,
+            "top1": top1,
+            "ce_nats": ce,
+            "token_accuracy": tok_acc,
+            "min_mrr": min_mrr,
+            "message": (
+                f"{status}: provenance_kind={effective_non_trained!r} is not a trained "
+                "checkpoint and cannot satisfy quality acceptance."
             ),
         }
 

@@ -348,6 +348,14 @@ def test_poc_post_train_plan_supports_32k_needle_and_fails_fast_on_invalid_confi
     with pytest.raises(ValueError, match="config_path"):
         POCPostTrainEvalPlan(stub_model=False, byte_tokenizer=True).validate()
 
+    # Missing checkpoint for non-stub live run fails fast (refusing untrained_init)
+    with pytest.raises(ValueError, match="checkpoint_path"):
+        POCPostTrainEvalPlan(
+            config_path="config/code-small-moe.yaml",
+            stub_model=False,
+            byte_tokenizer=True,
+        ).validate()
+
     # NaN / out-of-range depths fail fast
     with pytest.raises(ValueError, match="depths"):
         POCPostTrainEvalPlan(
@@ -355,15 +363,18 @@ def test_poc_post_train_plan_supports_32k_needle_and_fails_fast_on_invalid_confi
         ).validate()
 
 
-def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed():
+def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed(tmp_path):
     from src.eval.poc_post_train_eval import (
         POCPostTrainEvalPlan,
         build_poc_post_train_report,
     )
 
+    real_ckpt = tmp_path / "weights.safetensors"
+    real_ckpt.write_bytes(b"safetensors-test-fixture-bytes")
+
     plan = POCPostTrainEvalPlan(
         config_path="config/code-small-moe.yaml",
-        checkpoint_path="runs/poc_685m/weights.safetensors",
+        checkpoint_path=str(real_ckpt),
         backend="cuda",
         tokenizer_json="artifacts/tokenizer.json",
         context_lens=(512, 1024, 4096, 16384, 32768),
@@ -373,7 +384,7 @@ def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed():
             "model": {
                 "kind": "cuda",
                 "config": "config/code-small-moe.yaml",
-                "checkpoint": "runs/poc_685m/weights.safetensors",
+                "checkpoint": str(real_ckpt),
             },
             "tokenizer": {"kind": "swift", "tokenizer_json": "artifacts/tokenizer.json"},
             "seed": 0,
@@ -388,10 +399,11 @@ def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed():
         "n_records": 40,
     }
     passing_routing = {
+        "model_spec": {"config_path": "config/code-small-moe.yaml"},
         "histograms": {
             "typescript": [[100, 100, 100, 100, 0, 0, 0, 0]],
             "math": [[0, 0, 0, 0, 100, 100, 100, 100]],
-        }
+        },
     }
 
     rep_pass = build_poc_post_train_report(
@@ -401,9 +413,38 @@ def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed():
     assert rep_pass["gate_status"] == "PASSED"
     assert rep_pass["provenance_kind"] == "trained_checkpoint"
     assert rep_pass["hardware_pending"] is False
+    assert rep_pass["provenance"]["artifacts_verified_on_disk"] is True
+    assert rep_pass["provenance"]["checkpoint_sha256"] is not None
     assert rep_pass["poc_685m_signoff_status"] == "verified"
     assert rep_pass["acceptance"]["recall_check"]["passed"] is True
     assert rep_pass["acceptance"]["routing_check"]["passed"] is True
+
+    # Fabricated / non-existent checkpoint path in offline replay mode cannot clear hardware_pending
+    fabricated_suite = json.loads(json.dumps(passing_suite))
+    fabricated_suite["config"]["model"]["checkpoint"] = "runs/does_not_exist_685m/weights.safetensors"
+    rep_fab = build_poc_post_train_report(plan, fabricated_suite, routing_report=passing_routing)
+    assert rep_fab["hardware_pending"] is True
+    assert rep_fab["provenance"]["artifacts_verified_on_disk"] is False
+    assert rep_fab["provenance"]["checkpoint_sha256"] is None
+    assert rep_fab["poc_685m_signoff_status"] == "hardware_pending"
+
+    # Untrained initialization (missing checkpoint) fails closed even when MRR and routing pass
+    untrained_suite = json.loads(json.dumps(passing_suite))
+    untrained_suite["config"]["model"]["checkpoint"] = None
+    rep_untrained = build_poc_post_train_report(plan, untrained_suite, routing_report=passing_routing)
+    assert rep_untrained["accepted"] is False
+    assert rep_untrained["provenance_kind"] == "untrained_init"
+    assert rep_untrained["gate_status"] == "UNTRAINED_INIT"
+    assert rep_untrained["acceptance"]["recall_check"]["status"] == "UNTRAINED_INIT"
+
+    # Mismatched config provenance between recall and routing artifacts fails closed as BLIND
+    mismatched_routing = json.loads(json.dumps(passing_routing))
+    mismatched_routing["model_spec"]["config_path"] = "config/code-small-dense.yaml"
+    rep_mismatch = build_poc_post_train_report(plan, passing_suite, routing_report=mismatched_routing)
+    assert rep_mismatch["accepted"] is False
+    assert rep_mismatch["gate_status"] == "BLIND"
+    assert rep_mismatch["acceptance"]["routing_check"]["status"] == "BLIND"
+    assert "provenance mismatch" in rep_mismatch["acceptance"]["routing_check"]["message"]
 
     # Below-threshold MRR fails honestly with exact MRR and threshold in message
     low_mrr_suite = json.loads(json.dumps(passing_suite))
@@ -480,8 +521,10 @@ def test_poc_post_train_cli_stub_fails_closed(tmp_path):
     assert res_strict.returncode == 1
     strict_rep = json.loads((tmp_path / "strict.json").read_text())
     assert strict_rep["provenance_kind"] == "trained_checkpoint"
+    assert strict_rep["gate_status"] == "BLIND"
     assert strict_rep["acceptance"]["recall_check"]["passed"] is True
     assert strict_rep["acceptance"]["routing_check"]["passed"] is False
+    assert strict_rep["acceptance"]["routing_check"]["status"] == "BLIND"
     assert strict_rep["accepted"] is False
     assert strict_rep["hardware_pending"] is True
 

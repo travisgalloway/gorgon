@@ -27,6 +27,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -94,6 +95,14 @@ def _format_reproducible_command(argv: Optional[List[str]] = None) -> str:
     raw = argv if argv is not None else sys.argv[1:]
     parts = [".venv/bin/python", "scripts/eval_mtp_code_bench.py", *raw]
     return " ".join(shlex.quote(p) for p in parts)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _train_local_mtp_model(
@@ -177,22 +186,27 @@ def _train_local_mtp_model(
         final_loss = float(res["loss"])
 
     saved_str = None
+    saved_sha = None
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
         save_weights(model, str(save_path), config=cfg)
         saved_str = str(save_path)
+        saved_sha = _sha256_file(save_path)
 
     train_meta = {
         "train_corpus": "eval_sets/code_recall/fixture_repo.jsonl",
+        "train_corpus_sha256": _sha256_file(fixture_path),
         "train_corpus_license": "clean-license repo fixtures (MIT/in-repo TypeScript)",
         "train_steps": steps,
         "train_lr": lr,
+        "seed": seed,
         "final_loss": final_loss,
         "d_model": cfg.d_model,
         "n_layers": cfg.n_layers,
         "vocab_size": cfg.vocab_size,
         "num_parameters": cfg.num_parameters(),
         "saved_checkpoint": saved_str,
+        "saved_checkpoint_sha256": saved_sha,
     }
     return model, cfg, train_meta
 
@@ -245,12 +259,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         except (ValueError, FileNotFoundError) as exc:
             raise SystemExit(str(exc)) from exc
-        provenance_kind = "local_trained_small_checkpoint"
+        has_saved_ckpt = bool(train_meta.get("saved_checkpoint"))
+        provenance_kind = (
+            "local_trained_small_checkpoint"
+            if has_saved_ckpt
+            else "local_trained_in_memory_smoke"
+        )
         config_str = (
             f"inline(d_model={cfg.d_model},n_layers={cfg.n_layers},"
             f"mtp_depth={cfg.mtp_depth},mtp_soft_kl_weight={cfg.mtp_soft_kl_weight})"
         )
-        checkpoint_str = train_meta.get("saved_checkpoint") or "ephemeral_local_trained"
+        checkpoint_str = train_meta.get("saved_checkpoint") or "in_memory_local_smoke"
         extra_meta["local_training"] = train_meta
     else:
         try:
@@ -263,18 +282,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"MTP code benchmark requires mtp_depth >= 1, got mtp_depth={cfg.mtp_depth} "
                 f"in {args.config}. Refusing to fall back to prompt-lookup drafting."
             )
+        if args.checkpoint is None:
+            raise SystemExit(
+                "--checkpoint is required when evaluating with --config "
+                "(refusing untrained_init benchmark; pass --checkpoint or --train-local-steps > 0)"
+            )
         backend_obj.seed(args.seed)
         model = backend_obj.model_cls(cfg)
-        if args.checkpoint is not None:
-            try:
-                load_weights(model, str(args.checkpoint))
-            except (ValueError, FileNotFoundError) as exc:
-                raise SystemExit(str(exc)) from exc
-            provenance_kind = "trained_checkpoint"
-        else:
-            provenance_kind = "untrained_init"
+        try:
+            load_weights(model, str(args.checkpoint))
+        except (ValueError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from exc
+        provenance_kind = "trained_checkpoint"
         config_str = str(args.config)
-        checkpoint_str = str(args.checkpoint) if args.checkpoint else None
+        checkpoint_str = str(args.checkpoint)
 
     try:
         validate_mtp_model(model)
