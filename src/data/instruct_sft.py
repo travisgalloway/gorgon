@@ -75,9 +75,16 @@ def _record_from_messages(messages: List[dict], tokenizer, max_seq_len: Optional
         return None
     if max_seq_len is not None and len(seq) - 1 > max_seq_len:
         return None
-    if vocab is not None and seq and max(seq) >= vocab:
-        raise ValueError(
-            f"token id {max(seq)} >= tokenizer vocab_size {vocab} — wrong tokenizer?")
+    if seq:
+        lo, hi = min(seq), max(seq)
+        if lo < 0:
+            raise ValueError(f"negative token id {lo} emitted by tokenizer")
+        if vocab is not None and hi >= vocab:
+            raise ValueError(
+                f"token id {hi} >= tokenizer vocab_size {vocab} — wrong tokenizer?")
+        if vocab is not None and vocab <= 65536 and hi >= 65536:
+            raise ValueError(
+                f"token id {hi} exceeds uint16 ceiling 65535 for vocab_size {vocab}")
 
     # mask[j] == 1 iff target_ids[j] (= seq[j+1]) is an assistant-span token (content + <|im_end|>).
     mask = [0] * (len(seq) - 1)
@@ -124,7 +131,7 @@ def _load_tokenizer(tokenizer: str, model_id: Optional[str], byte_fallback: bool
     return loaders[tokenizer](model_id)
 
 
-def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen3",
+def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "m12",
                        model_id: Optional[str] = None, seq_len: int = 8192,
                        byte_fallback: bool = False, max_seq_len: int = 8192,
                        decontaminator=None, enforce_canaries: bool = True) -> dict:
@@ -146,20 +153,27 @@ def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen
                                   decontam_stats=decontam_stats)
 
     tok = _load_tokenizer(tokenizer, model_id, byte_fallback)
+    vocab_size = _effective_vocab_size(tok)
+    token_dtype = "uint16" if (vocab_size is not None and vocab_size <= 65536) else "uint32"
     tok_dir.mkdir(parents=True, exist_ok=True)
     stats: dict = {}
     n_tokens = 0
     sources: dict = {}
+    licenses: dict = {}
     with open(tokenized_path, "w", encoding="utf-8", newline="\n") as f:
         for row, out in _records_with_source(cleaned_rows, tok, max_seq_len, stats):
             f.write(json.dumps(out) + "\n")
             n_tokens += len(out["input_ids"])
-            sources[row["source"]] = sources.get(row["source"], 0) + 1
+            src = row["source"]
+            sources[src] = sources.get(src, 0) + 1
+            licenses.setdefault(src, row.get("license", "unknown"))
 
     manifest = {
         "tokenizer": tokenizer,
         "model_id": getattr(tok, "name_or_path", None) if not byte_fallback else None,
         "byte_fallback": byte_fallback,
+        "vocab_size": vocab_size,
+        "token_dtype": token_dtype,
         "template": "qwen-chatml",
         "chat_eos": chat_template.CHAT_EOS,
         "seq_len": seq_len,
@@ -167,8 +181,10 @@ def build_instruct_sft(rows: Iterable[dict], out_root, *, tokenizer: str = "qwen
         "n_records": stats.get("kept", 0),
         "n_skipped": stats.get("skipped", 0),
         "n_decontam_dropped": decontam_stats["n_decontam_dropped"],
+        "zero_canary_overlap": bool(active_decon is not None),
         "n_tokens": n_tokens,
         "sources": sources,
+        "licenses": licenses,
         "cleaned_path": str(cleaned_path),
         "tokenized_path": str(tokenized_path),
     }

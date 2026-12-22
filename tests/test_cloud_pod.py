@@ -1754,6 +1754,46 @@ def test_build_delta_569_offload_command_flags_and_syntax() -> None:
     assert "'/tmp/ws '\"'\"'quoted'\"'\"' $HOME'" in tricky_script
 
 
+def test_build_sft_dpo_delta_569_offload_command_flags_and_syntax() -> None:
+    """build_sft_dpo_delta_569_offload_command composes posttrain_delta + --verify in process heartbeat wrapper (#571)."""
+    import subprocess
+    from scripts.cloud_pod import build_sft_dpo_delta_569_offload_command
+
+    script = build_sft_dpo_delta_569_offload_command()
+    assert subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode == 0
+    for required in (
+        "GORGON_HEARTBEAT_MODE=process",
+        "GORGON_MAX_RUNTIME_SECONDS=21600",
+        "trap '_gorgon_on_exit' EXIT TERM INT",
+        "src.data.posttrain_delta",
+        "--sft-sources oasst2 aya_dataset taco_sft",
+        "--dpo-sources oasst2 helpsteer2",
+        "--tokenizer m12",
+        "--tokenizer-uri s3://gorgon-training/tokenizer/tokenizer.json",
+        "--sft-out s3://gorgon-training/data/sft/delta-569",
+        "--dpo-out s3://gorgon-training/data/dpo/delta-569",
+        "--verify",
+        'runpodctl remove pod "$RUNPOD_POD_ID"',
+    ):
+        assert required in script, f"Missing required fragment {required!r} in sft/dpo delta-569 offload command"
+
+    tricky_script = build_sft_dpo_delta_569_offload_command(
+        r2_bucket_uri="s3://bucket with space/$(id)",
+        workspace_dir="/tmp/ws 'quoted' $HOME",
+    )
+    assert subprocess.run(["bash", "-n"], input=tricky_script, text=True, capture_output=True).returncode == 0
+    assert "'/tmp/ws '\"'\"'quoted'\"'\"' $HOME'" in tricky_script
+
+    with pytest.raises(ValueError, match="sft_sources"):
+        build_sft_dpo_delta_569_offload_command(sft_sources=())
+    with pytest.raises(ValueError, match="dpo_sources"):
+        build_sft_dpo_delta_569_offload_command(dpo_sources=())
+    with pytest.raises(ValueError, match="seq_len"):
+        build_sft_dpo_delta_569_offload_command(seq_len=0)
+    with pytest.raises(ValueError, match="max_runtime_seconds"):
+        build_sft_dpo_delta_569_offload_command(max_runtime_seconds=0)
+
+
 def test_launch_cli_process_heartbeat_enforces_max_runtime_seconds(tmp_path: Path) -> None:
     """cloud_pod.py launch enforces a finite max_runtime_seconds in --heartbeat-mode process (#570)."""
     import scripts.cloud_pod as cloud_pod

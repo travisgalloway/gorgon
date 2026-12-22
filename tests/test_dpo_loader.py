@@ -8,7 +8,7 @@ import json
 import numpy as np
 import pytest
 
-from src.data.dpo_loader import DPOLoader
+from src.data.dpo_loader import DPOLoader, load_dpo_records
 
 
 def _rec(c_ids, c_mask, r_ids, r_mask):
@@ -51,8 +51,13 @@ def test_exposes_loop_surface(tmp_path):
 def test_vocab_guard_raises(tmp_path):
     p = _write(tmp_path, [_rec([1, 2, 3], [1, 1], [1, 99, 3], [1, 1])])
     loader = DPOLoader(p, 8, 1, vocab_size=32)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=">= vocab_size"):
         next(iter(loader.epoch()))
+
+    p_neg = _write(tmp_path, [_rec([-1, 2, 3], [1, 1], [1, 2, 3], [1, 1])])
+    loader_neg = DPOLoader(p_neg, 8, 1, vocab_size=32)
+    with pytest.raises(ValueError, match="negative token id"):
+        next(iter(loader_neg.epoch()))
 
 
 def test_shuffle_seed_deterministic(tmp_path):
@@ -61,3 +66,127 @@ def test_shuffle_seed_deterministic(tmp_path):
     a = [b[0].tolist() for b in DPOLoader(p, 8, 2, seed=3).epoch()]
     b = [b[0].tolist() for b in DPOLoader(p, 8, 2, seed=3).epoch()]
     assert a == b
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "match"),
+    [
+        ("{not-json", "malformed DPO record"),
+        (json.dumps({"chosen_input_ids": [1], "chosen_target_ids": [2]}), "missing"),
+        (
+            json.dumps({
+                "chosen_input_ids": "not-a-list", "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "must be lists",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1, "x"], "chosen_target_ids": [2, 3], "chosen_mask": [1, 1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "non-numeric",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1, 2], "chosen_target_ids": [2, 3], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "chosen field lengths disagree",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1, 2], "rejected_target_ids": [2], "rejected_mask": [1, 1],
+            }),
+            "rejected field lengths disagree",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1.5], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "token ids must be integers",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [True], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "token ids must be integers",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [], "chosen_target_ids": [], "chosen_mask": [],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "chosen sequence is empty",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [], "rejected_target_ids": [], "rejected_mask": [],
+            }),
+            "rejected sequence is empty",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [True],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [-1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [0.5],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [2],
+            }),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [float("nan")],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [1],
+            }, allow_nan=True),
+            "response masks must be binary",
+        ),
+        (
+            json.dumps({
+                "chosen_input_ids": [1], "chosen_target_ids": [2], "chosen_mask": [1],
+                "rejected_input_ids": [1], "rejected_target_ids": [2], "rejected_mask": [float("inf")],
+            }, allow_nan=True),
+            "response masks must be binary",
+        ),
+    ],
+)
+def test_load_dpo_records_rejects_malformed_with_path_and_line(tmp_path, bad_line, match):
+    good = json.dumps(_rec([1, 2, 3], [0.0, 1.0], [1, 2, 3], [0, 1]))
+    p = tmp_path / "bad_dpo.jsonl"
+    p.write_text(f"{good}\n{bad_line}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=match) as exc_info:
+        load_dpo_records(p)
+    assert f"{p}:2:" in str(exc_info.value)
+
+
+def test_dpo_loader_in_memory_records(tmp_path):
+    recs = [_rec([1, 2, 3], [0, 1], [1, 2, 4], [0, 1])]
+    loader = DPOLoader(tmp_path / "virtual.jsonl", seq_len=8, batch_size=1, records=recs)
+    batch = next(iter(loader.epoch()))
+    assert batch[0].tolist() == [[1, 2]]
+    assert batch[5].tolist() == [[0.0, 1.0]]
+    with pytest.raises(ValueError, match="no DPO records supplied"):
+        DPOLoader(tmp_path / "virtual.jsonl", seq_len=8, batch_size=1, records=[])

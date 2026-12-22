@@ -76,6 +76,7 @@ PORTABLE_MODULES = [
     "src.data.dpo_loader",
     "src.data.dpo_sources",
     "src.data.dpo_trajectories",
+    "src.data.posttrain_delta",
     "src.data.rlvr_sources",
     "src.train.dpo_math",
     "src.train.grpo",
