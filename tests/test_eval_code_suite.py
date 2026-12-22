@@ -303,3 +303,201 @@ def test_eval_code_suite_moe_diag_outputs_specialization_report(tmp_path):
     assert "moe_domain_overlap_noncode" in diag
     assert "moe_domain_overlap_code_vs_prose" in diag
     assert "cross_domain_alert" in diag
+
+
+# --------------------------------------------------------------------------------------- #
+# POC Post-Train Diagnostic Orchestrator & Acceptance Bridge (#426)
+# --------------------------------------------------------------------------------------- #
+
+POC_SCRIPT = REPO_ROOT / "scripts/eval_poc_post_train.py"
+
+
+def test_poc_post_train_plan_supports_32k_needle_and_fails_fast_on_invalid_config():
+    from src.eval.poc_post_train_eval import FULL_32K_CONTEXT_LENS, POCPostTrainEvalPlan
+
+    plan = POCPostTrainEvalPlan(
+        suites=("recall", "needle", "fim", "external"),
+        context_lens=FULL_32K_CONTEXT_LENS,
+        config_path="config/code-small-moe.yaml",
+        checkpoint_path="runs/poc/weights.safetensors",
+        backend="cuda",
+        tokenizer_json="artifacts/tokenizer.json",
+    )
+    plan.validate()
+    cmd = plan.build_eval_code_suite_cmd(suite_output_path="/tmp/out.json")
+    ctx_idx = cmd.index("--context-lens")
+    assert cmd[ctx_idx + 1] == "512,1024,4096,16384,32768"
+    suites_idx = cmd.index("--suites")
+    assert cmd[suites_idx + 1] == "recall,needle,fim,external"
+
+    # Non-positive context length
+    with pytest.raises(ValueError, match="positive integers"):
+        POCPostTrainEvalPlan(
+            context_lens=(512, 0, 32768), stub_model=True, byte_tokenizer=True
+        ).validate()
+
+    # Empty suite list
+    with pytest.raises(ValueError, match="suites must be non-empty"):
+        POCPostTrainEvalPlan(suites=(), stub_model=True, byte_tokenizer=True).validate()
+
+    # Unknown suite name
+    with pytest.raises(ValueError, match="unknown suite"):
+        POCPostTrainEvalPlan(suites=("recall", "bogus"), stub_model=True, byte_tokenizer=True).validate()
+
+    # Missing config for non-stub run
+    with pytest.raises(ValueError, match="config_path"):
+        POCPostTrainEvalPlan(stub_model=False, byte_tokenizer=True).validate()
+
+    # NaN / out-of-range depths fail fast
+    with pytest.raises(ValueError, match="depths"):
+        POCPostTrainEvalPlan(
+            depths=(0.0, float("nan")), stub_model=True, byte_tokenizer=True
+        ).validate()
+
+
+def test_poc_post_train_acceptance_bridge_trained_vs_fail_closed():
+    from src.eval.poc_post_train_eval import (
+        POCPostTrainEvalPlan,
+        build_poc_post_train_report,
+    )
+
+    plan = POCPostTrainEvalPlan(
+        config_path="config/code-small-moe.yaml",
+        checkpoint_path="runs/poc_685m/weights.safetensors",
+        backend="cuda",
+        tokenizer_json="artifacts/tokenizer.json",
+        context_lens=(512, 1024, 4096, 16384, 32768),
+    )
+    passing_suite = {
+        "config": {
+            "model": {
+                "kind": "cuda",
+                "config": "config/code-small-moe.yaml",
+                "checkpoint": "runs/poc_685m/weights.safetensors",
+            },
+            "tokenizer": {"kind": "swift", "tokenizer_json": "artifacts/tokenizer.json"},
+            "seed": 0,
+        },
+        "summaries": {
+            "recall": {"overall": {"mrr": 0.42, "rank_top1_rate": 0.30, "ce": 2.9, "token_accuracy": 0.45}},
+            "needle": {"overall": {"ce": 2.1, "token_accuracy": 0.60}},
+            "fim": {"overall": {"ce": 2.5, "token_accuracy": 0.50}},
+            "external": {"overall": {"ce": 2.7, "token_accuracy": 0.48}},
+        },
+        "suites_skipped": {},
+        "n_records": 40,
+    }
+    passing_routing = {
+        "histograms": {
+            "typescript": [[100, 100, 100, 100, 0, 0, 0, 0]],
+            "math": [[0, 0, 0, 0, 100, 100, 100, 100]],
+        }
+    }
+
+    rep_pass = build_poc_post_train_report(
+        plan, passing_suite, routing_report=passing_routing, command="eval_poc_post_train.py ..."
+    )
+    assert rep_pass["accepted"] is True
+    assert rep_pass["gate_status"] == "PASSED"
+    assert rep_pass["provenance_kind"] == "trained_checkpoint"
+    assert rep_pass["hardware_pending"] is False
+    assert rep_pass["poc_685m_signoff_status"] == "verified"
+    assert rep_pass["acceptance"]["recall_check"]["passed"] is True
+    assert rep_pass["acceptance"]["routing_check"]["passed"] is True
+
+    # Below-threshold MRR fails honestly with exact MRR and threshold in message
+    low_mrr_suite = json.loads(json.dumps(passing_suite))
+    low_mrr_suite["summaries"]["recall"]["overall"]["mrr"] = 0.10
+    rep_fail = build_poc_post_train_report(plan, low_mrr_suite, routing_report=passing_routing)
+    assert rep_fail["accepted"] is False
+    assert rep_fail["gate_status"] == "FAILED"
+    assert rep_fail["hardware_pending"] is False
+    assert rep_fail["poc_685m_signoff_status"] == "failed"
+    assert rep_fail["acceptance"]["recall_check"]["passed"] is False
+    assert "0.1000" in rep_fail["acceptance"]["recall_check"]["message"]
+    assert "0.1500" in rep_fail["acceptance"]["recall_check"]["message"]
+
+    # Missing MRR -> BLIND, accepted == False
+    blind_suite = json.loads(json.dumps(passing_suite))
+    blind_suite["summaries"]["recall"]["overall"]["mrr"] = None
+    rep_blind = build_poc_post_train_report(plan, blind_suite, routing_report=passing_routing)
+    assert rep_blind["accepted"] is False
+    assert rep_blind["gate_status"] == "BLIND"
+    assert rep_blind["hardware_pending"] is False
+    assert rep_blind["poc_685m_signoff_status"] == "blind"
+    assert rep_blind["acceptance"]["recall_check"]["status"] == "BLIND"
+
+    # Malformed non-dict suite_results fails closed as BLIND without crashing
+    rep_malformed = build_poc_post_train_report(plan, ["not-a-dict"], routing_report=passing_routing)  # type: ignore[arg-type]
+    assert rep_malformed["accepted"] is False
+    assert rep_malformed["gate_status"] == "BLIND"
+
+    # Top-level model.kind=stub keeps provenance_kind, gate_status, and provenance.backend consistent
+    top_stub_suite = {
+        "model": {"kind": "stub"},
+        "summaries": {"recall": {"overall": {"mrr": 0.90}}},
+    }
+    rep_top_stub = build_poc_post_train_report(plan, top_stub_suite, routing_report=passing_routing)
+    assert rep_top_stub["accepted"] is False
+    assert rep_top_stub["provenance_kind"] == "stub_offline"
+    assert rep_top_stub["gate_status"] == "STUB_ONLY"
+    assert rep_top_stub["provenance"]["backend"] == "stub"
+
+
+def test_poc_post_train_cli_stub_fails_closed(tmp_path):
+    out = tmp_path / "poc_stub.json"
+    res = subprocess.run(
+        [
+            sys.executable, str(POC_SCRIPT),
+            "--stub-model", "--byte-tokenizer",
+            "--suites", "recall,needle,fim,external",
+            "--context-lens", "512",
+            "--depths", "0.0,1.0",
+            "--limit", "2",
+            "--output", str(out),
+        ],
+        cwd=REPO_ROOT, capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    report = json.loads(out.read_text())
+    assert report["provenance_kind"] == "stub_offline"
+    assert report["gate_status"] == "STUB_ONLY"
+    assert report["accepted"] is False
+    assert report["hardware_pending"] is True
+    assert set(report["summaries"]) == {"recall", "needle", "fim", "external"}
+
+    # --strict exits non-zero when not accepted
+    res_strict = subprocess.run(
+        [
+            sys.executable, str(POC_SCRIPT),
+            "--suite-results", str(REPO_ROOT / "results/poc_code_suite.json"),
+            "--routing-report", str(REPO_ROOT / "results/routing_specialization_poc.json"),
+            "--strict",
+            "--output", str(tmp_path / "strict.json"),
+        ],
+        cwd=REPO_ROOT, capture_output=True, text=True,
+    )
+    assert res_strict.returncode == 1
+    strict_rep = json.loads((tmp_path / "strict.json").read_text())
+    assert strict_rep["provenance_kind"] == "trained_checkpoint"
+    assert strict_rep["acceptance"]["recall_check"]["passed"] is True
+    assert strict_rep["acceptance"]["routing_check"]["passed"] is False
+    assert strict_rep["accepted"] is False
+    assert strict_rep["hardware_pending"] is True
+
+    # Malformed CLI flags and non-object JSON fail cleanly without tracebacks
+    res_bad_ctx = subprocess.run(
+        [sys.executable, str(POC_SCRIPT), "--stub-model", "--byte-tokenizer", "--context-lens", "abc"],
+        cwd=REPO_ROOT, capture_output=True, text=True,
+    )
+    assert res_bad_ctx.returncode != 0
+    assert "Traceback" not in res_bad_ctx.stderr
+
+    bad_json = tmp_path / "bad_suite.json"
+    bad_json.write_text("[1, 2, 3]", encoding="utf-8")
+    res_bad_json = subprocess.run(
+        [sys.executable, str(POC_SCRIPT), "--suite-results", str(bad_json)],
+        cwd=REPO_ROOT, capture_output=True, text=True,
+    )
+    assert res_bad_json.returncode != 0
+    assert "Traceback" not in res_bad_json.stderr

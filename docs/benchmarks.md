@@ -367,6 +367,55 @@ sky jobs launch -n gorgon-wave2-bench deploy/skypilot/gorgon-cuda-moe-fp8-bench.
 - Resident Expert-Parallel sharding (`wrap_backbone(..., resident_ep_experts=True)`): verified in `tests/test_cuda_distributed.py` (`test_v7b`, `test_v7c`) that sparse routed `MoEBlock.experts` remain plain resident tensors (zero FSDP2 wrapping / zero per-microbatch all-gather) while dense `mixer`/`router`/`shared_experts` stay FSDP2-sharded with exact `DP=2 x EP=2` multi-step fp32 parity.
 - Fused linear cross-entropy PyTorch fallback + `Soft-MTP` (`mtp_depth=1`) forward+backward finiteness and graceful `unavailable` reporting when optional CUDA packages (`sonic-moe`, `torchao`, `transformer_engine`, `liger-kernel`, `cut-cross-entropy`) are absent.
 
+### POC Post-Train Diagnostic Code Suite (`scripts/eval_poc_post_train.py`, #426)
+
+Bridges `scripts/eval_code_suite.py` (`recall`, `needle` up to `32768` tokens, `fim`, `external`) and MoE routing specialization reports into `src/train/small_moe_run.py::verify_small_moe_acceptance()` with fail-closed gating (`BLIND` on missing MRR, `STUB_ONLY` on stub-model runs). Recorded artifact: `results/poc_post_train_eval.json`.
+
+| Metric / Gate | Observed | Threshold / Target | Provenance / Status |
+|---|---|---|---|
+| Cross-file symbol recall (`recall.overall.mrr`) | `0.4000` (`rank_top1_rate=0.0`, `ce=22.857`, `n=5`) | `MRR > 0.15` | **PASSED** (`results/poc_code_suite.json`: MLX, `config/code-small-dense.yaml`, `runs/tier1-poc/weights.safetensors`, byte tokenizer) |
+| Long-context needle (`needle.overall.ce`) | `18.678` (`token_accuracy=0.0167`, `ctx=512,1024`, `n=5`) | Tracked across `512..32768` | Local diagnostic slice (`results/poc_code_suite.json`); 32k grid awaits 685M GPU checkpoint |
+| MoE routing specialization (`math\|typescript` overlap) | `0.9211` (`kill_triggered=true`) | `< 0.90` | **FAILED** (`results/routing_specialization_poc.json`: 685M Small-MoE routing diagnostic) |
+| Combined Small-MoE acceptance gate (`accepted`) | `false` (`gate_status=FAILED`) | Both recall & routing pass | `hardware_pending=true` — full 685M post-trained Small-MoE (`config/code-small-moe.yaml`) checkpoint not checked into local disk |
+
+Reproducible commands:
+```bash
+# Local reproducible gate over checked-in real-checkpoint diagnostic + routing artifacts:
+.venv/bin/python scripts/eval_poc_post_train.py \
+    --suite-results results/poc_code_suite.json \
+    --routing-report results/routing_specialization_poc.json \
+    --output results/poc_post_train_eval.json
+
+# Full 32k-context GPU command once a 685M post-trained Small-MoE checkpoint is available:
+.venv/bin/python scripts/eval_poc_post_train.py \
+    --config config/code-small-moe.yaml \
+    --checkpoint runs/poc_post_train/weights.safetensors \
+    --backend cuda --tokenizer-json artifacts/tokenizer.json \
+    --suites recall,needle,fim,external \
+    --context-lens 512,1024,4096,16384,32768 \
+    --routing-report results/routing_specialization_poc.json \
+    --output results/poc_post_train_eval.json --strict
+```
+
+### MTP Code-Completion Speculative Acceptance Benchmark (`scripts/eval_mtp_code_bench.py`, #446 / #356)
+
+Measures native Multi-Token Prediction (`src/serve/spec_decode.py::spec_decode(..., use_mtp=True)`) draft acceptance over checked-in code-completion prompts (`eval_sets/humaneval_ts/humaneval_ts.jsonl`) with exact unspeculated greedy token-equivalence verification. Recorded artifact: `results/mtp_code_benchmark.json`.
+
+| Eval Set | Prompts | Accepted / Drafted | Aggregate Accept Rate | Mean Prompt Accept Rate | Greedy Verified | Throughput | Meets `>60%` Claim (`#356`) | Provenance |
+|---|---|---|---|---|---|---|---|---|
+| `eval_sets/humaneval_ts/humaneval_ts.jsonl` | 20 (`max_new=32`, `gamma=1`) | `139 / 492` | **28.25%** | 28.86% | `true` (100% exact) | `412.4 tok/s` (`1.30 tok/round`) | **`false`** (`28.25% <= 60%`) | **local trained small checkpoint** (Apple Silicon MLX, `108,520` params, `d_model=64`, `n_layers=2`, `mtp_depth=1`, `mtp_soft_kl_weight=1.0`, 120 steps on clean-license `eval_sets/code_recall/fixture_repo.jsonl`, byte tokenizer, `seed=42`) |
+
+**Claim reconciliation (`#356` / `#446`):** Issue `#356`'s `>60%` MTP acceptance claim was previously backed only by a synthetic 6-token repeating cycle test (now renamed `test_spec_decode_native_mtp_synthetic_cycle` in `tests/test_mtp.py`). On real TypeScript prompts from `eval_sets/humaneval_ts/humaneval_ts.jsonl`, the local small checkpoint achieves **28.25%** with exact greedy equivalence. The `>60%` real-code acceptance claim remains **unverified** pending a full-scale MTP checkpoint trained with Soft-MTP KL gradient recovery (`mtp_soft_kl_weight=1.0`).
+
+Reproducible command:
+```bash
+.venv/bin/python scripts/eval_mtp_code_bench.py \
+    --backend mlx --byte-tokenizer --eval-set humaneval_ts --limit 20 \
+    --train-local-steps 120 --mtp-depth 1 --mtp-soft-kl-weight 1.0 \
+    --max-new 32 --gamma 1 --seed 42 --verify-greedy \
+    --output results/mtp_code_benchmark.json
+```
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row

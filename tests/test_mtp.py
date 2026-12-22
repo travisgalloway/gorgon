@@ -5,7 +5,7 @@ Covers:
 2. Portable MTPBlock specification and reference evaluation.
 3. MTP forward pass outputting auxiliary logits with shape (batch, seq_len - k, vocab_size).
 4. Gradient propagation across all active MTP heads without loss scale collapse (MLX + CUDA).
-5. Native MTP speculative decoding proposals and code completion benchmark acceptance (>60%).
+5. Native MTP speculative decoding proposals and synthetic repeating-cycle acceptance mechanics.
 """
 
 import numpy as np
@@ -242,9 +242,14 @@ def test_cuda_mtp_training_gradients_and_loss_scale_stability():
 
 
 @pytest.mark.skipif(not HAVE_MLX, reason="requires mlx")
-def test_spec_decode_native_mtp_code_benchmark():
-    """Acceptance criterion: spec_decode completes generation using native MTP proposals
-    with acceptance rates above 60% on code completion benchmarks."""
+def test_spec_decode_native_mtp_synthetic_cycle():
+    """Verify native MTP speculative decoding mechanics on a synthetic repeating 6-token cycle.
+
+    Trains a 2-layer toy model on a deterministic repeating 6-integer cycle to exercise
+    native MTP drafting and verification mechanics (not a real code completion benchmark;
+    see ``scripts/eval_mtp_code_bench.py`` and ``results/mtp_code_benchmark.json`` for real
+    code-completion acceptance measurements).
+    """
     cfg = MambaConfig(
         d_model=32, n_layers=2, head_dim=16, d_state=8,
         vocab_size=64, seq_len=32, mtp_depth=1, mtp_loss_weight=0.5, precision="fp32"
@@ -252,20 +257,20 @@ def test_spec_decode_native_mtp_code_benchmark():
     mx.random.seed(42)
     model = MLXMambaModel(cfg)
 
-    # Train on typical structured code pattern (control flow, indentation, expressions)
-    code_pattern = [1, 2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32] * 6
+    # Synthetic repeating 6-token cycle for fast deterministic MTP mechanics verification
+    synthetic_cycle = [1, 2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32] * 6
     train_step = make_mlx_train_step(model, optim.AdamW(learning_rate=3e-3))
-    batch_inp = np.array([code_pattern[:-1]], dtype=np.int64)
-    batch_tgt = np.array([code_pattern[1:]], dtype=np.int64)
+    batch_inp = np.array([synthetic_cycle[:-1]], dtype=np.int64)
+    batch_tgt = np.array([synthetic_cycle[1:]], dtype=np.int64)
     for _ in range(70):
         train_step(model, [(batch_inp, batch_tgt)], 3e-3)
 
-    prompt = code_pattern[:6]
+    prompt = synthetic_cycle[:6]
     gen, _elapsed, stats = spec_decode(model, prompt, max_new=36, use_mtp=True)
 
     assert len(gen) == 36
     assert stats["drafted"] > 0
-    assert stats["accept_rate"] > 0.60, f"Acceptance rate {stats['accept_rate']:.2%} is below 60%"
+    assert stats["accept_rate"] > 0.60, f"Synthetic cycle acceptance rate {stats['accept_rate']:.2%} is below 60%"
     assert stats["tokens_per_second"] > 0.0
 
 
@@ -826,3 +831,283 @@ def test_soft_mtp_cuda_mlx_gradient_parity():
             np.testing.assert_allclose(gm, gc, rtol=1e-4, atol=1e-4, err_msg=f"CUDA/MLX mismatch on {name}")
             checked += 1
     assert checked > 0, "Expected at least one matched MTP parameter between CUDA and MLX"
+
+
+# ==============================================================================
+# MTP Code-Completion Benchmark (#446)
+# ==============================================================================
+
+
+class _PortableMockMTPModel:
+    """Deterministic pure-numpy mock exposing the ModelInterface MTP step contract."""
+
+    def __init__(self, *, vocab_size: int = 256, mtp_depth: int = 1, mtp_hit_every: int = 1):
+        self.cfg = MambaConfig(
+            d_model=16, n_layers=1, head_dim=8, d_state=4,
+            vocab_size=vocab_size, seq_len=32, mtp_depth=mtp_depth, mtp_soft_kl_weight=1.0,
+        )
+        self.mtp_blocks = [object() for _ in range(mtp_depth)]
+        self.vocab_size = vocab_size
+        self.mtp_hit_every = mtp_hit_every
+
+    def init_state(self, batch_size: int = 1):
+        return {"last_tok": 0, "step": 0}
+
+    def _next_token(self, tok: int) -> int:
+        return (int(tok) + 1) % self.vocab_size
+
+    def _one_hot(self, idx: int) -> np.ndarray:
+        logits = np.full((1, self.vocab_size), -10.0, dtype=np.float32)
+        logits[0, idx % self.vocab_size] = 10.0
+        return logits
+
+    def step(self, tokens, state, return_hidden: bool = False):
+        tok = int(np.asarray(tokens).reshape(-1)[0])
+        nxt = self._next_token(tok)
+        new_state = {"last_tok": tok, "step": state["step"] + 1}
+        logits = self._one_hot(nxt)
+        if return_hidden:
+            h = np.array([[float(tok), float(new_state["step"])]], dtype=np.float32)
+            return logits, new_state, h
+        return logits, new_state
+
+    def step_mtp(self, h_last, next_token: int, depth: int = 1):
+        step_idx = int(np.asarray(h_last)[0, 1])
+        true_next = self._next_token(next_token)
+        if self.mtp_hit_every > 0 and (step_idx % self.mtp_hit_every == 0):
+            pred = true_next
+        else:
+            pred = (true_next + 7) % self.vocab_size
+        return self._one_hot(pred), h_last
+
+
+def test_mtp_code_bench_loaders_and_fail_fast_without_mtp_heads():
+    import subprocess
+    import sys
+    from pathlib import Path
+    from src.eval.mtp_code_bench import load_code_prompts, validate_mtp_model
+
+    repo_root = Path(__file__).resolve().parents[1]
+    he_prompts = load_code_prompts("humaneval_ts", limit=5, repo_root=repo_root)
+    assert len(he_prompts) == 5
+    assert all(p.prompt_id and p.text for p in he_prompts)
+
+    cr_prompts = load_code_prompts("code_recall", limit=4, repo_root=repo_root)
+    assert len(cr_prompts) == 4
+    assert all(p.prompt_id and len(p.text) >= 16 for p in cr_prompts)
+
+    no_mtp = _PortableMockMTPModel(mtp_depth=0)
+    with pytest.raises(ValueError, match="mtp_depth >= 1"):
+        validate_mtp_model(no_mtp)
+
+    # CLI must also fail fast when config has mtp_depth == 0
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--config", str(repo_root / "config/toy.yaml"),
+            "--byte-tokenizer",
+            "--limit", "1",
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res.returncode != 0
+    assert "mtp_depth >= 1" in (res.stderr + res.stdout)
+
+    # CLI must fail fast on negative --train-local-steps
+    res_neg = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--config", str(repo_root / "config/toy.yaml"),
+            "--train-local-steps", "-1",
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res_neg.returncode != 0
+    assert "non-negative" in (res_neg.stderr + res_neg.stdout)
+    assert "Traceback" not in res_neg.stderr
+
+    # CLI must reject --train-local-steps paired with --tokenizer-json
+    res_tok = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--train-local-steps", "1",
+            "--tokenizer-json", "artifacts/tokenizer.json",
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res_tok.returncode != 0
+    assert "--tokenizer-json" in (res_tok.stderr + res_tok.stdout)
+    assert "Traceback" not in res_tok.stderr
+
+    # CLI must reject --train-local-steps combined with --config or --checkpoint
+    for extra_flag in (["--config", str(repo_root / "config/toy.yaml")], ["--checkpoint", "fake.safetensors"]):
+        res_combo = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "scripts/eval_mtp_code_bench.py"),
+                "--train-local-steps", "1",
+                "--byte-tokenizer",
+                *extra_flag,
+            ],
+            cwd=repo_root, capture_output=True, text=True,
+        )
+        assert res_combo.returncode != 0
+        assert "cannot be combined" in (res_combo.stderr + res_combo.stdout)
+        assert "Traceback" not in res_combo.stderr
+
+    # CLI must exit cleanly (no raw traceback) on missing config file
+    res_missing = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--config", str(repo_root / "config/does_not_exist_mtp.yaml"),
+            "--byte-tokenizer",
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res_missing.returncode != 0
+    assert "Traceback" not in res_missing.stderr
+
+    # CLI must exit cleanly (no raw traceback) on invalid --max-new / --eval-path
+    res_bad_val = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--train-local-steps", "1",
+            "--byte-tokenizer",
+            "--eval-path", str(repo_root / "eval_sets/does_not_exist_mtp.jsonl"),
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res_bad_val.returncode != 0
+    assert "Traceback" not in res_bad_val.stderr
+
+
+def test_mtp_code_bench_portable_acceptance_and_greedy_equivalence():
+    from pathlib import Path
+    from src.eval.code_suite import make_byte_encoder
+    from src.eval.mtp_code_bench import evaluate_mtp_code_benchmark, load_code_prompts
+
+    repo_root = Path(__file__).resolve().parents[1]
+    prompts = load_code_prompts("humaneval_ts", limit=3, repo_root=repo_root)
+    enc = make_byte_encoder()
+
+    # 100% hit mock -> meets_60pct_claim == True, greedy equivalence verified
+    perfect_model = _PortableMockMTPModel(mtp_depth=1, mtp_hit_every=1)
+    rep_hi = evaluate_mtp_code_benchmark(
+        perfect_model, prompts, enc,
+        max_new=12, gamma=1, verify_greedy=True,
+        eval_set="humaneval_ts", checkpoint="mock/perfect", config_path="mock.yaml",
+        backend="numpy", command="eval_mtp_code_bench.py ...",
+    )
+    assert rep_hi["total_drafted"] > 0
+    assert rep_hi["accept_rate"] == pytest.approx(1.0)
+    assert rep_hi["meets_60pct_claim"] is True
+    assert rep_hi["greedy_verified"] is True
+    assert rep_hi["mtp_depth"] == 1
+    assert rep_hi["mtp_soft_kl_weight"] == pytest.approx(1.0)
+    assert rep_hi["gamma"] == 1
+    assert rep_hi["effective_gamma"] == 1
+
+    # gamma > 1 still records effective_gamma == 1 because spec_decode(use_mtp=True) drafts 1 token/round
+    rep_g3 = evaluate_mtp_code_benchmark(
+        perfect_model, prompts[:1], enc,
+        max_new=6, gamma=3, verify_greedy=True,
+    )
+    assert rep_g3["gamma"] == 3
+    assert rep_g3["effective_gamma"] == 1
+
+    # Out-of-range token IDs must raise ValueError instead of silently modulo-wrapping
+    small_vocab_model = _PortableMockMTPModel(vocab_size=32, mtp_depth=1, mtp_hit_every=1)
+    with pytest.raises(ValueError, match="vocab_size mismatch"):
+        evaluate_mtp_code_benchmark(
+            small_vocab_model, prompts[:1], lambda _s: [1, 2, 32], max_new=4, gamma=1
+        )
+    with pytest.raises(ValueError, match="vocab_size mismatch"):
+        evaluate_mtp_code_benchmark(
+            small_vocab_model, prompts[:1], lambda _s: [-1, 2, 3], max_new=4, gamma=1
+        )
+
+    # 0% hit mock -> meets_60pct_claim == False, still greedy-equivalent
+    miss_model = _PortableMockMTPModel(mtp_depth=1, mtp_hit_every=0)
+    rep_lo = evaluate_mtp_code_benchmark(
+        miss_model, prompts, enc,
+        max_new=12, gamma=1, verify_greedy=True,
+        eval_set="humaneval_ts", checkpoint="mock/miss", config_path="mock.yaml",
+        backend="numpy", command="eval_mtp_code_bench.py ...",
+    )
+    assert rep_lo["total_drafted"] > 0
+    assert rep_lo["accept_rate"] == pytest.approx(0.0)
+    assert rep_lo["meets_60pct_claim"] is False
+    assert rep_lo["greedy_verified"] is True
+
+    # Invalid max_prompt_tokens fails fast
+    for bad_mpt in (0, -4):
+        with pytest.raises(ValueError, match="max_prompt_tokens"):
+            evaluate_mtp_code_benchmark(
+                perfect_model, prompts[:1], enc, max_new=4, max_prompt_tokens=bad_mpt
+            )
+
+    # Exact 60.0% boundary (3/5) must NOT satisfy strict > 60% claim
+    class _Exact60Mock(_PortableMockMTPModel):
+        def __init__(self):
+            super().__init__(mtp_depth=1, mtp_hit_every=1)
+            self._calls = 0
+
+        def step_mtp(self, h_last, next_token: int, depth: int = 1):
+            self._calls += 1
+            true_next = self._next_token(next_token)
+            pred = true_next if (self._calls % 5 in (1, 2, 3)) else (true_next + 7) % self.vocab_size
+            return self._one_hot(pred), h_last
+
+    rep_60 = evaluate_mtp_code_benchmark(
+        _Exact60Mock(), prompts[:1], enc, max_new=9, gamma=1, verify_greedy=True
+    )
+    assert rep_60["total_drafted"] == 5 and rep_60["total_accepted"] == 3
+    assert rep_60["accept_rate"] == pytest.approx(0.60)
+    assert rep_60["meets_60pct_claim"] is False
+
+    # Greedy-equivalence mismatch must raise RuntimeError when verify_greedy=True
+    class _DivergentMock(_PortableMockMTPModel):
+        def step(self, tokens, state, return_hidden: bool = False):
+            logits, new_state = super().step(tokens, state, return_hidden=False)[:2]
+            if return_hidden:
+                # Corrupt logits when called via spec_decode's return_hidden=True path
+                bad_tok = (int(np.argmax(logits)) + 3) % self.vocab_size
+                h = np.array([[float(new_state["last_tok"]), float(new_state["step"])]], dtype=np.float32)
+                return self._one_hot(bad_tok), new_state, h
+            return logits, new_state
+
+    with pytest.raises(RuntimeError, match="Greedy equivalence mismatch"):
+        evaluate_mtp_code_benchmark(
+            _DivergentMock(mtp_depth=1), prompts[:1], enc, max_new=6, gamma=1, verify_greedy=True
+        )
+
+
+@pytest.mark.skipif(not HAVE_MLX, reason="requires mlx")
+def test_mtp_code_bench_mlx_greedy_equivalence_on_humaneval_ts():
+    from pathlib import Path
+    from src.eval.code_suite import make_byte_encoder
+    from src.eval.mtp_code_bench import evaluate_mtp_code_benchmark, load_code_prompts
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = MambaConfig(
+        d_model=32, n_layers=2, head_dim=16, d_state=8,
+        vocab_size=256, seq_len=64, mtp_depth=1, mtp_loss_weight=0.5,
+        mtp_soft_kl_weight=1.0, precision="fp32",
+    )
+    mx.random.seed(0)
+    model = MLXMambaModel(cfg)
+    prompts = load_code_prompts("humaneval_ts", limit=2, repo_root=repo_root)
+    rep = evaluate_mtp_code_benchmark(
+        model, prompts, make_byte_encoder(),
+        max_new=8, gamma=1, max_prompt_tokens=32, verify_greedy=True,
+        eval_set="humaneval_ts", backend="mlx",
+    )
+    assert rep["n_prompts"] == 2
+    assert rep["total_drafted"] > 0
+    assert rep["greedy_verified"] is True
+    assert 0.0 <= rep["accept_rate"] <= 1.0

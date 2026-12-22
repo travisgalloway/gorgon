@@ -1,0 +1,317 @@
+{
+  "acceptance": {
+    "accepted": false,
+    "issue": 222,
+    "milestone": "M12 (MHM-P4)",
+    "provenance_kind": "trained_checkpoint",
+    "recall_check": {
+      "ce_nats": 22.857231357544347,
+      "message": "Recall evals passed: MRR 0.4000 > 0.1500.",
+      "min_mrr": 0.15,
+      "mrr": 0.4,
+      "passed": true,
+      "status": "PASSED",
+      "token_accuracy": 0.0,
+      "top1": 0.0
+    },
+    "routing_check": {
+      "code_vs_noncode_overlap": 0.922607421875,
+      "kill_triggered": true,
+      "mean_overall_overlap": 0.9216715494791666,
+      "message": "Routing kill-criterion triggered! math|typescript overlap 0.9211 >= 0.90",
+      "overlap": 0.92108154296875,
+      "pair": "math|typescript",
+      "passed": false,
+      "specializing": false,
+      "status": "FAILED",
+      "threshold": 0.9
+    },
+    "run": "Small-model full run (50\u201370B tokens)",
+    "summary": "ACCEPTANCE FAILED: routing=FAILED, recall=PASSED."
+  },
+  "accepted": false,
+  "gate_status": "FAILED",
+  "hardware_pending": true,
+  "issue": 426,
+  "n_records": 40,
+  "notes": [
+    "Full 685M post-trained Small-MoE (config/code-small-moe.yaml) sign-off is hardware_pending: no trained 685M post-trained checkpoint is checked into local disk."
+  ],
+  "poc_685m_signoff_status": "hardware_pending",
+  "provenance": {
+    "backend": "mlx",
+    "batch_size": 4,
+    "checkpoint": "runs/tier1-poc/weights.safetensors",
+    "command": ".venv/bin/python scripts/eval_poc_post_train.py --suite-results results/poc_code_suite.json --routing-report results/routing_specialization_poc.json --output results/poc_post_train_eval.json",
+    "config": "config/code-small-dense.yaml",
+    "context_lens": [
+      512,
+      1024
+    ],
+    "depths": [
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "limit": 5,
+    "routing_report_path": "results/routing_specialization_poc.json",
+    "seed": 0,
+    "suite_results_path": "results/poc_code_suite.json",
+    "suites": [
+      "recall",
+      "needle",
+      "fim",
+      "external"
+    ],
+    "tokenizer": {
+      "kind": "byte",
+      "vocab_size": 256
+    }
+  },
+  "provenance_kind": "trained_checkpoint",
+  "recall_metrics": {
+    "by_bucket": {
+      "long": {
+        "ce": 22.8590718140471,
+        "exact_match_rate": 0.0,
+        "mrr": 0.41666666666666663,
+        "n_instances": 2,
+        "n_tokens": 24,
+        "perplexity": 8463865440.268489,
+        "rank_top1_rate": 0.0,
+        "token_accuracy": 0.0
+      },
+      "medium": {
+        "ce": 22.85404666343918,
+        "exact_match_rate": 0.0,
+        "mrr": 0.41666666666666663,
+        "n_instances": 2,
+        "n_tokens": 24,
+        "perplexity": 8421439928.277554,
+        "rank_top1_rate": 0.0,
+        "token_accuracy": 0.0
+      },
+      "short": {
+        "ce": 22.85991983274917,
+        "exact_match_rate": 0.0,
+        "mrr": 0.3333333333333333,
+        "n_instances": 1,
+        "n_tokens": 12,
+        "perplexity": 8471046000.64809,
+        "rank_top1_rate": 0.0,
+        "token_accuracy": 0.0
+      }
+    },
+    "ce": 22.857231357544347,
+    "exact_match_rate": 0.0,
+    "mrr": 0.4,
+    "n_instances": 5,
+    "n_tokens": 60,
+    "rank_top1_rate": 0.0,
+    "token_accuracy": 0.0
+  },
+  "suites_skipped": {},
+  "summaries": {
+    "external": {
+      "by_bucket": {
+        "long": null,
+        "medium": {
+          "ce": 22.45690017468546,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 5,
+          "n_tokens": 81,
+          "perplexity": 5661191247.007512,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.012345679012345678
+        },
+        "short": {
+          "ce": 19.868783993793517,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 20,
+          "n_tokens": 728,
+          "perplexity": 425503611.5809562,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.10302197802197802
+        }
+      },
+      "by_set": {
+        "crosscodeeval": {
+          "n_rows": 5,
+          "n_scored": 5
+        },
+        "mceval": {
+          "n_rows": 5,
+          "n_scored": 5
+        },
+        "multipl-e-humaneval-ts": {
+          "n_rows": 5,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "multipl-e-mbpp-ts": {
+          "n_rows": 5,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "real-fim-eval": {
+          "n_rows": 5,
+          "n_scored": 5
+        },
+        "repobench": {
+          "n_rows": 5,
+          "n_scored": 5
+        },
+        "safim": {
+          "n_rows": 5,
+          "n_scored": 5
+        }
+      },
+      "overall": {
+        "ce": 20.127915527356247,
+        "exact_match_rate": 0.0,
+        "mrr": null,
+        "n_instances": 25,
+        "n_tokens": 809,
+        "perplexity": 551369382.0504785,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.09394313967861558
+      }
+    },
+    "fim": {
+      "advisory": null,
+      "by_key": {
+        "prefix_len": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 19.916873396776705,
+            "exact_match_rate": 0.0,
+            "n_examples": 5,
+            "n_tokens": 232,
+            "perplexity": 446465816.5969921,
+            "token_accuracy": 0.09051724137931035
+          }
+        },
+        "recall_distance": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 19.916873396776705,
+            "exact_match_rate": 0.0,
+            "n_examples": 5,
+            "n_tokens": 232,
+            "perplexity": 446465816.5969921,
+            "token_accuracy": 0.09051724137931035
+          }
+        }
+      },
+      "overall": {
+        "ce": 19.916873396776705,
+        "exact_match_rate": 0.0,
+        "n_examples": 5,
+        "n_tokens": 232,
+        "perplexity": 446465816.5969921,
+        "token_accuracy": 0.09051724137931035
+      }
+    },
+    "needle": {
+      "by_bucket": {
+        "ctx1024_d0.00": null,
+        "ctx1024_d0.25": null,
+        "ctx1024_d0.50": null,
+        "ctx1024_d0.75": null,
+        "ctx1024_d1.00": null,
+        "ctx512_d0.00": {
+          "ce": 17.871879122197615,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 2,
+          "n_tokens": 24,
+          "perplexity": 57764162.8929203,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.041666666666666664
+        },
+        "ctx512_d0.25": {
+          "ce": 18.346593115598647,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 2,
+          "n_tokens": 24,
+          "perplexity": 92859031.9435016,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.0
+        },
+        "ctx512_d0.50": {
+          "ce": 20.955554985050508,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 12,
+          "perplexity": 1261484431.9310238,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.0
+        },
+        "ctx512_d0.75": null,
+        "ctx512_d1.00": null
+      },
+      "overall": {
+        "ce": 18.678499892128606,
+        "exact_match_rate": 0.0,
+        "mrr": null,
+        "n_instances": 5,
+        "n_tokens": 60,
+        "perplexity": 129410475.62542681,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.016666666666666666
+      }
+    },
+    "recall": {
+      "by_bucket": {
+        "long": {
+          "ce": 22.8590718140471,
+          "exact_match_rate": 0.0,
+          "mrr": 0.41666666666666663,
+          "n_instances": 2,
+          "n_tokens": 24,
+          "perplexity": 8463865440.268489,
+          "rank_top1_rate": 0.0,
+          "token_accuracy": 0.0
+        },
+        "medium": {
+          "ce": 22.85404666343918,
+          "exact_match_rate": 0.0,
+          "mrr": 0.41666666666666663,
+          "n_instances": 2,
+          "n_tokens": 24,
+          "perplexity": 8421439928.277554,
+          "rank_top1_rate": 0.0,
+          "token_accuracy": 0.0
+        },
+        "short": {
+          "ce": 22.85991983274917,
+          "exact_match_rate": 0.0,
+          "mrr": 0.3333333333333333,
+          "n_instances": 1,
+          "n_tokens": 12,
+          "perplexity": 8471046000.64809,
+          "rank_top1_rate": 0.0,
+          "token_accuracy": 0.0
+        }
+      },
+      "overall": {
+        "ce": 22.857231357544347,
+        "exact_match_rate": 0.0,
+        "mrr": 0.4,
+        "n_instances": 5,
+        "n_tokens": 60,
+        "perplexity": 8448302390.032071,
+        "rank_top1_rate": 0.0,
+        "token_accuracy": 0.0
+      }
+    }
+  }
+}

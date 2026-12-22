@@ -132,6 +132,8 @@ PORTABLE_MODULES = [
     "src.eval.long_context",
     "src.eval.fim_eval",
     "src.eval.code_suite",
+    "src.eval.poc_post_train_eval",
+    "src.eval.mtp_code_bench",
     "src.eval.code_recall",
     "src.eval.prose_recall",
     "src.eval.code_needle",

@@ -208,7 +208,7 @@ def propose_mtp(
             return []
         try:
             tokens = [int(t) for t in context]
-            batch = [tokens]
+            batch = np.array([tokens], dtype=np.int64)
             logits = model.forward(batch)
             l_np = to_numpy(logits)
             if next_token is None:

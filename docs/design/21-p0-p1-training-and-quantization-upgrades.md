@@ -95,6 +95,7 @@ flowchart LR
 ### P1.3 — Soft-MTP Gradient Recovery (MTP Heads)
 - **Primary source:** *Multi-Token Prediction Done Right (Soft-MTP)* (Jayden Teoh, Oct 2026, [arXiv:2610.38331](https://arxiv.org/abs/2610.38331)).
 - **Action:** When training MTP draft heads (`#356` / `#446`), adopt KL gradient-recovery straight-through routing (`lambda_MTP = 1.0`, validated across 167M–1.2B params) so auxiliary MTP loss does not inject noisy residual gradients into the primary next-token prediction trunk, and measure real speculative acceptance rates on trained code checkpoints.
+- **Baseline measurement (`#446`):** Reproducible local measurement via `scripts/eval_mtp_code_bench.py` (`results/mtp_code_benchmark.json`) on `eval_sets/humaneval_ts/humaneval_ts.jsonl` with a 108k-param local Soft-MTP checkpoint (`mtp_depth=1`, `mtp_soft_kl_weight=1.0`, 120 steps on clean-license `eval_sets/code_recall/fixture_repo.jsonl`) achieved **28.25%** draft acceptance (`139/492`, 100% greedy-equivalent, `meets_60pct_claim: false`). Issue `#356`'s `>60%` real-code acceptance claim remains **unverified** pending full-scale MTP checkpoint training with Soft-MTP KL gradient recovery.
 
 ---
 
