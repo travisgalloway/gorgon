@@ -302,14 +302,98 @@ def test_routing_specialization_blind_rule():
 
 
 def test_recall_acceptance_verification():
-    """Verify recall acceptance threshold checking."""
+    """Verify recall acceptance threshold checking, nested schema extraction, and fail-closed rules."""
     # High MRR passes
     good_res = {"mrr": 0.45, "rank_top1": 0.38, "ce_nats": 2.8}
-    assert verify_recall_acceptance(good_res, min_mrr=0.15)["passed"] is True
+    r_good = verify_recall_acceptance(good_res, min_mrr=0.15)
+    assert r_good["passed"] is True
+    assert r_good["status"] == "PASSED"
 
-    # Low MRR fails
+    # Low MRR and exact boundary (mrr <= min_mrr) fail with explicit message
     bad_res = {"mrr": 0.05, "rank_top1": 0.01, "ce_nats": 6.5}
-    assert verify_recall_acceptance(bad_res, min_mrr=0.15)["passed"] is False
+    r_bad = verify_recall_acceptance(bad_res, min_mrr=0.15)
+    assert r_bad["passed"] is False
+    assert r_bad["status"] == "FAILED"
+    assert "0.0500" in r_bad["message"] and "0.1500" in r_bad["message"]
+
+    r_eq = verify_recall_acceptance({"mrr": 0.15, "rank_top1_rate": 0.0}, min_mrr=0.15)
+    assert r_eq["passed"] is False
+    assert r_eq["top1"] == 0.0
+
+    # Nested eval_code_suite.py output schema (summaries.recall.overall)
+    nested_suite = {
+        "config": {"model": {"kind": "mlx", "checkpoint": "runs/demo/weights.safetensors"}},
+        "summaries": {
+            "recall": {
+                "overall": {
+                    "mrr": 0.40,
+                    "rank_top1_rate": 0.0,
+                    "ce": 4.25,
+                    "token_accuracy": 0.25,
+                }
+            }
+        },
+    }
+    r_nested = verify_recall_acceptance(nested_suite, min_mrr=0.15)
+    assert r_nested["passed"] is True
+    assert r_nested["status"] == "PASSED"
+    assert r_nested["mrr"] == pytest.approx(0.40)
+    assert r_nested["top1"] == 0.0
+    assert r_nested["ce_nats"] == pytest.approx(4.25)
+    assert r_nested["token_accuracy"] == pytest.approx(0.25)
+
+    # Missing MRR fails closed as BLIND (even when token_accuracy > 0)
+    r_blind = verify_recall_acceptance({"mrr": None, "token_accuracy": 0.5, "rank_top1_rate": 0.3})
+    assert r_blind["passed"] is False
+    assert r_blind["status"] == "BLIND"
+
+    r_empty = verify_recall_acceptance({"summaries": {"needle": {"overall": {"ce": 2.0}}}})
+    assert r_empty["passed"] is False
+    assert r_empty["status"] == "BLIND"
+
+    # Malformed / bool / NaN MRR must fail closed as BLIND (never coerce True -> 1.0 or crash)
+    for bad_mrr in (True, False, "not-a-number", float("nan"), float("inf")):
+        r_malformed = verify_recall_acceptance({"mrr": bad_mrr}, min_mrr=0.15)
+        assert r_malformed["passed"] is False
+        assert r_malformed["status"] == "BLIND"
+        assert r_malformed["mrr"] is None
+
+    # Stub-model provenance fails closed as STUB_ONLY even if MRR > min_mrr
+    stub_suite = {
+        "config": {"model": {"kind": "stub", "vocab_size": 256}},
+        "summaries": {"recall": {"overall": {"mrr": 0.80, "rank_top1_rate": 0.70, "ce": 1.0}}},
+    }
+    r_stub = verify_recall_acceptance(stub_suite, min_mrr=0.15)
+    assert r_stub["passed"] is False
+    assert r_stub["status"] == "STUB_ONLY"
+
+    r_stub_explicit = verify_recall_acceptance(good_res, min_mrr=0.15, provenance_kind="stub_offline")
+    assert r_stub_explicit["passed"] is False
+    assert r_stub_explicit["status"] == "STUB_ONLY"
+
+    # Untrained / non-trained provenance fails closed even when MRR > min_mrr
+    r_untrained = verify_recall_acceptance(good_res, min_mrr=0.15, provenance_kind="untrained_init")
+    assert r_untrained["passed"] is False
+    assert r_untrained["status"] == "UNTRAINED_INIT"
+
+    r_other = verify_recall_acceptance(good_res, min_mrr=0.15, provenance_kind="unverified_run")
+    assert r_other["passed"] is False
+    assert r_other["status"] == "UNVERIFIED_PROVENANCE"
+
+    untrained_suite = {
+        "config": {"model": {"kind": "mlx", "config": "config/code-small-moe.yaml", "checkpoint": None}},
+        "summaries": {"recall": {"overall": {"mrr": 0.80, "rank_top1_rate": 0.70, "ce": 1.0}}},
+    }
+    r_untrained_suite = verify_recall_acceptance(untrained_suite, min_mrr=0.15)
+    assert r_untrained_suite["passed"] is False
+    assert r_untrained_suite["status"] == "UNTRAINED_INIT"
+
+    # Explicit provenance_kind="trained_checkpoint" must NOT override contradictory checkpoint=None metadata
+    r_untrained_override = verify_recall_acceptance(
+        untrained_suite, min_mrr=0.15, provenance_kind="trained_checkpoint"
+    )
+    assert r_untrained_override["passed"] is False
+    assert r_untrained_override["status"] == "UNTRAINED_INIT"
 
 
 def test_overall_small_moe_acceptance():
@@ -333,6 +417,16 @@ def test_overall_small_moe_acceptance():
     bad_routing = {"typescript": [[50] * 8], "math": [[50] * 8]}
     res3 = verify_small_moe_acceptance(bad_routing, good_recall)
     assert res3["accepted"] is False
+
+    # Stub provenance -> never accepted even when routing & MRR are high
+    res4 = verify_small_moe_acceptance(routing_data, good_recall, provenance_kind="stub_offline")
+    assert res4["accepted"] is False
+    assert res4["recall_check"]["status"] == "STUB_ONLY"
+
+    # Untrained init provenance -> never accepted even when routing & MRR are high
+    res5 = verify_small_moe_acceptance(routing_data, good_recall, provenance_kind="untrained_init")
+    assert res5["accepted"] is False
+    assert res5["recall_check"]["status"] == "UNTRAINED_INIT"
 
 
 # ==============================================================================

@@ -1442,6 +1442,93 @@ Recorded smoke-rung Apple Silicon baselines and gate verdicts live in
 ([`scripts/eval_selective_loss_gate.py`](../scripts/eval_selective_loss_gate.py),
 [`scripts/eval_engram_scale_ablation.py`](../scripts/eval_engram_scale_ablation.py)).
 
+### POC Post-Train & Wave 3a Diagnostic Code Suite (`scripts/eval_poc_post_train.py`, `#426`)
+
+[`scripts/eval_poc_post_train.py`](../scripts/eval_poc_post_train.py) orchestrates
+[`scripts/eval_code_suite.py`](../scripts/eval_code_suite.py) across `recall`, `needle`
+(context lengths up to `32768` tokens), `fim`, and `external`, pairs results with an optional
+MoE routing specialization report (`--routing-report`), evaluates the fail-closed Small-MoE
+acceptance gate (`src/train/small_moe_run.py::verify_small_moe_acceptance()`), and writes
+provenance-tracked JSON to `results/poc_post_train_eval.json` (override with `--output`).
+
+```bash
+# 1. Offline replay mode — gate an existing eval_code_suite.py JSON + routing report:
+.venv/bin/python scripts/eval_poc_post_train.py \
+    --suite-results results/poc_code_suite.json \
+    --routing-report results/routing_specialization_poc.json \
+    --output results/poc_post_train_eval.json
+
+# 2. Live checkpoint mode — full 32k needle grid + Recall/FIM/External + routing gate:
+.venv/bin/python scripts/eval_poc_post_train.py \
+    --config config/code-small-moe.yaml \
+    --checkpoint runs/poc_post_train/weights.safetensors \
+    --backend cuda --tokenizer-json artifacts/tokenizer.json \
+    --suites recall,needle,fim,external \
+    --context-lens 512,1024,4096,16384,32768 \
+    --depths 0.0,0.25,0.5,0.75,1.0 \
+    --routing-report results/routing_specialization_poc.json \
+    --output results/poc_post_train_eval.json --strict
+
+# 3. Offline determinism smoke check (always fails closed with gate_status=STUB_ONLY):
+.venv/bin/python scripts/eval_poc_post_train.py \
+    --stub-model --byte-tokenizer --limit 2 --output /tmp/poc_stub_eval.json
+```
+
+- **Key flags:** `--config`, `--checkpoint` (`--weights`), `--backend {auto,mlx,cuda}`,
+  `--tokenizer-json` / `--byte-tokenizer`, `--suites` (default `recall,needle,fim,external`),
+  `--context-lens` (default `512,1024`; supports up to `32768`), `--depths` (default
+  `0.0,0.25,0.5,0.75,1.0`), `--limit`, `--batch-size` (`4`), `--seed` (`0`), `--transcript`,
+  `--suite-results`, `--routing-report`, `--min-mrr` (`0.15`), `--kill-pair` (`typescript,math`),
+  `--kill-threshold` (`0.90`), `--output` (`results/poc_post_train_eval.json`), and `--strict`
+  (exits `1` unless `accepted == true`).
+- **Fail-closed gating:** missing recall MRR evaluates to `BLIND`, `--stub-model` runs evaluate
+  to `STUB_ONLY`, and runs without a local 685M `code-small-moe.yaml` checkpoint record
+  `hardware_pending: true`. Recorded results live in
+  [`benchmarks.md`](benchmarks.md#poc-post-train-diagnostic-code-suite-scriptseval_poc_post_trainpy-426)
+  (`results/poc_post_train_eval.json`).
+
+### MTP Code-Completion Speculative Acceptance Benchmark (`scripts/eval_mtp_code_bench.py`, `#446` / `#356`)
+
+[`scripts/eval_mtp_code_bench.py`](../scripts/eval_mtp_code_bench.py) measures native
+Multi-Token Prediction speculative decoding (`src/serve/spec_decode.py::spec_decode(...,
+use_mtp=True)`) on checked-in code-completion prompt sets (`humaneval_ts` →
+`eval_sets/humaneval_ts/humaneval_ts.jsonl`, or `code_recall` →
+`eval_sets/code_recall/fixture_repo.jsonl`), verifies exact token-for-token greedy equivalence
+against unspeculated decoding (`--verify-greedy`, enabled by default), and writes structured
+provenance to `results/mtp_code_benchmark.json` (override with `--output`).
+
+```bash
+# 1. Checkpoint mode — evaluate a trained MTP checkpoint (requires mtp_depth >= 1):
+.venv/bin/python scripts/eval_mtp_code_bench.py \
+    --config config/code-small-moe.yaml \
+    --checkpoint runs/mtp_ckpt/weights.safetensors \
+    --backend cuda --tokenizer-json artifacts/tokenizer.json \
+    --eval-set humaneval_ts --max-new 32 --gamma 1 --verify-greedy \
+    --output results/mtp_code_benchmark.json
+
+# 2. Local Soft-MTP mode — deterministically train a small checkpoint on clean-license fixtures
+#    (eval_sets/code_recall/fixture_repo.jsonl) and benchmark on humaneval_ts:
+.venv/bin/python scripts/eval_mtp_code_bench.py \
+    --backend mlx --byte-tokenizer --eval-set humaneval_ts --limit 20 \
+    --train-local-steps 120 --mtp-depth 1 --mtp-soft-kl-weight 1.0 \
+    --max-new 32 --gamma 1 --seed 42 --verify-greedy \
+    --output results/mtp_code_benchmark.json
+```
+
+- **Key flags:** `--config`, `--checkpoint` (`--weights`), `--backend {auto,mlx,cuda}`,
+  `--eval-set {humaneval_ts,code_recall}` (default `humaneval_ts`), `--eval-path`, `--limit`,
+  `--max-prompt-tokens` (`128`), `--byte-tokenizer` / `--tokenizer-json` (`--tokenizer-bin`),
+  `--max-new` (`32`), `--gamma` (`1`), `--seed` (`42`), `--verify-greedy` / `--no-verify-greedy`
+  (default enabled), `--train-local-steps` (`0`), `--mtp-depth` (`1`), `--mtp-soft-kl-weight`
+  (`1.0`), `--local-lr` (`3e-3`), `--save-checkpoint`, `--output`
+  (`results/mtp_code_benchmark.json`), and `--strict-60pct` (exits `1` if `accept_rate <= 0.60`).
+- **No silent fallback:** configs or models with `mtp_depth < 1` (or missing `mtp_blocks`) fail
+  fast rather than falling back to prompt-lookup drafting. Recorded baseline results and `#356`
+  claim reconciliation live in
+  [`benchmarks.md`](benchmarks.md#mtp-code-completion-speculative-acceptance-benchmark-scriptseval_mtp_code_benchpy-446--356)
+  and [`design/21-p0-p1-training-and-quantization-upgrades.md`](design/21-p0-p1-training-and-quantization-upgrades.md)
+  (`results/mtp_code_benchmark.json`).
+
 ---
 
 ## Local Candle model server (`gorgon-serve`, `#552`)

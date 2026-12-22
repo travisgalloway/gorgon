@@ -72,7 +72,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | MODEL-10 | A person can serve with Native FP16/BF16 and Mixed Precision W4 + KV8 | done | done | done | done | Shipped | #168 | design/16 |
 | MODEL-11 | A person can attach an auxiliary decision-critic head to a backbone's hidden states | done | done | done | n/a | Shipped | #386 | design/13 |
 | MODEL-12 | A person can configure a hybrid layer to use Multi-Head Latent Attention instead of plain MHA | done | done | done | n/a | Shipped | #355 | design/13 |
-| MODEL-13 | A person can train with sequential Multi-Token Prediction and a speculative head | done | done | done | n/a | Shipped | #356 | design/13 |
+| MODEL-13 | A person can train with sequential Multi-Token Prediction and a speculative head (note: `#356` `>60%` real-code acceptance claim unverified — local small-checkpoint `humaneval_ts` rate is `28.25%`; full-scale Soft-MTP checkpoint pending) | done | done | done | n/a | Shipped | #356, #446 | design/13, design/21 |
 | MODEL-14 | A person can run an architecture ablation sweep and an AR-harness ablation comparison | done | done | done | n/a | Shipped | #219, #200, #201 | design/13 |
 | MODEL-15 | A person gets fused Metal SSD-scan/conv/GDN-2 decode kernels and zero-copy, zero-host-sync `SwitchGLU` (`mx.gather_mm`) MoE inference (with quantized MoE fallback) on the MLX backend | n/a | done | n/a | n/a | Shipped | #171, #443, #535 | design/14, design/25 |
 | MODEL-16 | A person can enable Engram conditional N-gram memory (`use_engram`) with `uint64` wraparound parity, scaled prime table sizing (`1,048,573`), per-row symmetric INT8 table export/serving, portable `mmap` host-RAM lookup (`1.0 KB/token`), and Stage 2 `6% -> ~20%` A/B gate tooling | done | done | done | n/a | Shipped | #461, #482, #550 | design/19, design/23, design/27 |
@@ -146,7 +146,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | EVAL-3 | A person can probe long-context behaviour | done | done | n/a | n/a | Shipped | — | design/06 |
 | EVAL-4 | A person can evaluate against the real external code suites | done | n/a | n/a | n/a | Shipped | #304 | design/13 |
 | EVAL-5 | A person can evaluate FIM infilling | done | done | n/a | n/a | Shipped | — | design/13 |
-| EVAL-6 | A person can measure code recall and cross-file needle retrieval | done | done | n/a | n/a | Shipped | #217 | design/13 |
+| EVAL-6 | A person can measure code recall, cross-file needle retrieval (up to 32k), FIM, and external suites through the fail-closed POC post-train acceptance bridge | done | done | n/a | n/a | Shipped | #217, #426 | design/13 |
 | EVAL-7 | A person can run synthetic retrieval probes | done | done | n/a | n/a | Shipped | — | design/06 |
 | EVAL-8 | A person can inspect MoE routing histograms | done | done | done | done | Shipped | #217 | design/13 |
 | EVAL-9 | A person can evaluate tool-calling with BFCL | done | done | n/a | n/a | Shipped | — | design/11 |
