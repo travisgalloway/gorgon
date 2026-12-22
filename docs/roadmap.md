@@ -4,7 +4,7 @@ This roadmap tracks the full lifecycle from **local development** through **loca
 
 ```mermaid
 flowchart LR
-    S1["Stage 1: Local Dev<br/>P0/P1 (Shipped) + v2+ Flags"] --> S2["Stage 2: Local Testing<br/>Parity + v2+ Small-Rung Gates"]
+    S1["Stage 1: Local Dev<br/>P0/P1 (Shipped) + 0.1.0+ Flags"] --> S2["Stage 2: Local Testing<br/>Parity + Small-Rung Gates"]
     S2 --> S3["Stage 3: Cloud Corpus & Train<br/>50B-70B R2 + Multi-GPU FSDP2"]
     S3 --> S4["Stage 4: Post-Training<br/>SFT + GSPO/AZR RLVR + DPO"]
     S4 --> S6["Stage 6: Full Model Test<br/>Quant + Benchmarks + gorgon-serve"]
@@ -16,7 +16,7 @@ flowchart LR
 
 ## Stage 1 — Local Development (Zero GPU Cost)
 
-**Goal:** Eliminate cloud durability/security bugs and implement all P0/P1 & `v2+` architecture/training upgrades cleanly behind config flags.
+**Goal:** Eliminate cloud durability/security bugs and implement all P0/P1 & `0.1.0+` architecture/training upgrades cleanly behind config flags.
 
 1. **Pre-Cloud Audit Blockers *(shipped, `#440`–`#445`)*:**
    - Atomic R2 upload ordering so `LATEST` is never published before checkpoint slot files (`#440`).
@@ -34,7 +34,7 @@ flowchart LR
    - **Soft-MTP** KL gradient recovery for sequential MTP heads.
    - **CUDA & MLX Kernel Adoptions (`#531`, `#535`):** Adopt `fla-org/flash-linear-attention` Triton GDN/Mamba-2 + `cu_seqlens` kernels behind `src/model/cuda_backend.py` (`#531`), and adopt `mlx-lm` `SwitchGLU` / GDN Metal kernel patterns in `src/model/mlx_backend.py` (`#535`).
    - **Experiment Tracking & Spot Failover (`#534`):** Add local-first `Trackio` SQLite/Parquet tracking in `src/train/logging.py` and an optional `SkyPilot` Managed Jobs spot failover recipe for R2 + RunPod.
-4. **Config-Gated `v2+` Capacity & Low-Param Scaling Candidates *(planned, `#547`–`#550`)* ([27-capacity-and-small-model-scaling.md](design/27-capacity-and-small-model-scaling.md)):**
+4. **Config-Gated `0.1.0+` Capacity & Low-Param Scaling Candidates *(shipped behind flags, `#547`–`#550`)* ([27-capacity-and-small-model-scaling.md](design/27-capacity-and-small-model-scaling.md)):**
    - **Block Attention Residuals (`Block AttnRes`, `#547`, `arXiv:2603.15031`):** Config-gated (`use_block_attn_res: false`, `attn_res_block_size: 4`) inter-layer residual bank (~43K params across 28L, `< 2%` inference overhead) across MLX and CUDA.
    - **Stable LatentMoE (`moe_latent_dim: null`, `#548`, `arXiv:2601.18089`):** Config-gated $d \to d/2$ routed-expert latent projection + aggregate-latent RMSNorm for small-rung `64 top-8` vs `32 top-4` evaluation.
    - **Selective Token Loss (`Rho-1` / online `ESLM`, `#549`, `arXiv:2404.07965`):** Portable token-loss mask hook in `src/train/loop.py` to concentrate the 50B–70B budget on high-excess-loss tokens.
@@ -54,41 +54,39 @@ flowchart LR
 2. **Small-Rung Empirical Ablations (`config/code-small-dense.yaml` / `config/code-small-moe.yaml` / v2 paired):**
    - **Engram A/B (`6% → ~20%` sparse share, `#550`, [design/27](design/27-capacity-and-small-model-scaling.md)):** Verify held-out code BPB + `src/eval/code_recall.py` win with `< 2%` local decode regression across `[2, 14]` placement and scaled `engram_table_size` (`~20%` sparse share, INT8 serving).
    - **Backbone & Shape Ablation *(shipped, `#489` — froze `config/code-large-v2.yaml` baseline)* ([22-gdn2-phase-hybrid.md](design/22-gdn2-phase-hybrid.md), [24-architecture-research-review.md](design/24-architecture-research-review.md)):** Matched-budget A/B test of from-scratch **paired Mamba-2 (`d_state=128`, 6:1 Gated GQA)** vs. **paired Phase-Rotated GDN-2 (3:1 Gated GQA)** vs. Drop-Upcycled (`r=0.5`) `768/56L` on `code_needle.py`, `code_recall.py`, val BPB, and MLX tok/s.
-   - **`v2+` Capacity & Efficiency Gates *(planned, `#547`–`#550`)* ([27-capacity-and-small-model-scaling.md](design/27-capacity-and-small-model-scaling.md)):** Run matched-budget A/B checks for (1) **Block AttnRes** (`#547`) vs standard PreNorm residuals, (2) **Stable LatentMoE** (`#548`, `d → d/2`, `64 top-8`, aggregate RMSNorm) vs `32 top-4` on val BPB, `code_recall`, and Apple Silicon Metal `M=1` tok/s, and (3) **Rho-1 / ESLM** (`#549`) token-loss masking stability with Muon + ID Balancing. Promote passing `v2+` flags into `config/code-large-v2.yaml` before Stage 3 launch.
+   - **`0.1.0+` Capacity & Efficiency Gates *(shipped, `#547`–`#550`)* ([27-capacity-and-small-model-scaling.md](design/27-capacity-and-small-model-scaling.md)):** Run matched-budget A/B checks for (1) **Block AttnRes** (`#547`) vs standard PreNorm residuals, (2) **Stable LatentMoE** (`#548`, `d → d/2`, `64 top-8`, aggregate RMSNorm) vs `32 top-4` on val BPB, `code_recall`, and Apple Silicon Metal `M=1` tok/s, and (3) **Rho-1 / ESLM** (`#549`) token-loss masking stability with Muon + ID Balancing. Promote at most 1–2 empirically verified low-risk flags for `0.1.0` (deferring the rest to `0.2.0` `#577`).
    - **Muon `out_proj`-only & ID Balancing A/B (`#487`, `#491`):** Verify lower val BPB excluding Mamba `in_proj`/`x_proj` from Muon and zero routing oscillation on first MoE layer.
 
 ---
 
-## Stage 3 — Cloud Corpus Scaling & CUDA Pretraining (RunPod / Multi-GPU)
+## Stage 3 — Cloud Corpus Scaling & CUDA Pretraining (RunPod / Multi-GPU, Wave 0, `#570`, `#573`)
 
-**Goal:** Produce real, durable, hardware-verified POC and MVP base weights (closing the current simulation-only gap).
+**Goal:** Produce real, durable, hardware-verified `0.1.0` base weights on RunPod (offloading heavy compute to GPU pods via `scripts/cloud_pod.py` with `volumeMountPath=/workspace`, split `R2_*`/`AWS_*` credentials, and **in-pod self-termination** of idle/completed/failed pods).
 
-1. **Full Corpus Packing & Frozen HF Tokenizer to R2 (`DATA-7`, `#543`–`#546`):**
-   - Migrate `gorgon-tok` to standard HuggingFace `tokenizer.json` + `tokenizer_config.json` (`#543`), extract the 2025–2026 clean corpus and freeze the production 49,152-vocab HF tokenizer on R2 (`#545`).
-   - Run Datatrove + MinHash dedup + PII scrubbing + AST decontamination + native `uint16` AST-FIM/SPM WSD stage shard packing (`8k`/`32k`/`64k`) to **50B–70B tokens** on R2 (`#430`, `#431`, `#544`, `#546`).
-   - Verify shard checksums and manifest integrity before launching GPUs.
-2. **POC Dense + Small MoE Real GPU Run (1× A40 / A100):**
-   - Train `config/code-small-dense.yaml` (2B-token tranche) → Drop-Upcycle → train `config/code-small-moe.yaml` on real CUDA hardware.
-   - Verify real routing specialization, Smooth BPB curves, and exact kill-and-resume recovery (`#431`).
-3. **MVP Large A / v2 Multi-GPU Pretraining (`#430`, `#431`, `#432`, `#532`):**
-   - Benchmark `SonicMoE` vs. `torch._grouped_mm` + `torchao` Hopper FP8 and validate resident-EP (`EP=4`/`EP=8`, no FSDP2 expert all-gather) on real A100/H100 hardware (`#532`).
-   - 4×–8× A100/H100 (FSDP2 + resident EP + Polar Express Muon + MuonClip + Global-Batch / ID Balancing + WSD schedule) on `config/code-large-v2.yaml` (`32 top-4 + 1 shared`, `d_model=1536`, `28L`, `d_state=128` + Engram).
-   - Run long-context length curriculum (2k → 8k → 32k → 64k+) and verify Hopper FP8 (`#240`, `#532`) equivalence on real sm_90 hardware.
-   - Consolidate final portable `safetensors` weights (`#432`).
+0. **Wave 0 Pre-Flight Gate (Local, $0 GPU Cost):**
+   - Add in-pod self-termination trap to `scripts/cloud_pod.py` (never relying solely on a local laptop watcher).
+   - Add `--only-sources` + atomic R2 delta manifest merge to `src/data/datatrove_pipeline.py` / `scripts/build_corpus.py`.
+   - Freeze the exact `0.1.0` training config flags (proven baseline + at most 1–2 empirically verified low-risk flags such as `Block AttnRes` + baseline `Engram`; do not stack all four unablated capacity flags simultaneously on a `65B`-token run — defer remaining upgrades to `0.2.0` `#577`).
+   - Pass a local synthetic `train → quantize → gorgon-serve → gorgon` E2E checkpoint seam smoke test before launching cloud GPUs.
+1. **Full Corpus Packing & Incremental Delta to R2 (`DATA-7`, `#543`–`#546`, `#569`, `#570`):**
+   - `#545`/`#546` *(shipped)*: Frozen `49,152`-vocab HF tokenizer (`s3://gorgon-training/tokenizer/`) and `62.93B` packed AST-FIM `uint16` WSD tokens (`54.56B` Stage A + `8.37B` Stage B across `stage1-8k`/`stage2-32k`/`stage3-64k` + `data/val/`).
+   - `#570`: Incremental `--only-sources` delta extraction, hygiene filtering (`is_permissive_spdx()`), and AST-FIM packing for `#569` additions using the existing frozen tokenizer, mixing `stack-github-issues` + `finepdfs-edu` into Stage 1 (`8k`) and `commitpackft` into both Stage 2 (`32k` mid-train) and Stage 3 (`64k` anneal) to avoid late-decay forgetting.
+2. **POC Dense + Small MoE Real GPU Run & `0.1.0` Multi-GPU Pretraining (`#532`, `#573`):**
+   - Benchmark `SonicMoE` vs. `torch._grouped_mm` + `torchao` Hopper FP8 (`#532`).
+   - Run POC dense → small MoE sanity check, then execute full `0.1.0` multi-GPU pretraining (`4×–8× A100/H100`, FSDP2 + resident EP + Polar Express Muon + MuonClip + Global-Batch / ID Balancing + 3-stage WSD `8k → 32k → 64k`) and consolidate portable `safetensors` base weights to `s3://gorgon-training/checkpoints/0.1.0-base/` (`#573`), followed by intermediate `#426`/`#446` diagnostic checks before Stage 4.
 
 ---
 
-## Stage 4 — Post-Training: SFT, GSPO RLVR & DPO (Cloud CUDA)
+## Stage 4 — Post-Training: SFT → Lightweight DPO → 3-Tier Staged RLVR (Cloud CUDA, `#571`, `#572`, `#574`)
 
-**Goal:** Turn the pretrained base model into a high-reliability, tool-using TypeScript/coding agent.
+**Goal:** Turn the pretrained `0.1.0` base weights into a high-reliability, tool-using coding agent via RunPod GPU pods with in-pod self-termination.
 
-1. **Multi-Turn Instruction & Repository Reasoning SFT (`#424`, `#433`):**
-   - Chat-template adherence, tool-call schemas, FIM, and multi-file editing traces.
-2. **Compiler & LSP-Guided GSPO RLVR + Clean-License Self-Play (`#425`, `#434`, `#439`, `#533`, `#551`, [design/27](design/27-capacity-and-small-model-scaling.md)):**
-   - Run `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) + unit tests + mutation testing + blast-radius verifiers inside isolated containers (`src/runtime/sandbox.py`) strictly as **RLVR reward signals**, overlapped with GPU policy updates via a bounded async rollout/verifier queue + TIS and router-drift telemetry (`#533`).
-   - Run strictly **after** SFT to preserve base `pass@k` coverage (`arXiv:2504.13837`), using **GSPO** + DAPO dynamic sampling with execution-gated static rewards, and layer clean-license **AZR** proposer–solver self-play (`arXiv:2505.03335`) + on-policy self-distillation (`SDPO`/`GKD`) with zero external teacher data.
-3. **DPO / Rejection Fine-Tuning (`#435`):**
-   - On-policy preference pairs for concise, accurate tool-use and safe abstention.
+1. **Expanded Clean-License SFT/DPO & RLVR Data Materialization (`#571`, `#572`):**
+   - Materialize tokenized SFT (`oasst2`, `aya_dataset`, `taco_sft`) and DPO (`oasst2`, `helpsteer2`) deltas (`#571`) plus sandbox-verified, eval-decontaminated multilingual/CLI RLVR prompt sets (`SWE-rebench-V2`, `Multi-SWE-RL`, `SWE-Gym`, procedural `SWE-smith`, `commit0`, `UltraTerminal`) (`#572`).
+2. **Execute Post-Training Pipeline (`#574` — No Offline DPO After RLVR):**
+   - **4.1 Multi-Turn & Dual-Mode SFT (`scripts/mvp_sft.py`):** Establish ChatML, FIM direct, `<think>` reasoning, and tool/MCP/skills formatting.
+   - **4.2 Optional Lightweight DPO (`scripts/mvp_dpo.py` — strictly *before* RLVR):** Apply clean-license preference alignment (`oasst1`/`oasst2`, `helpsteer2`) for tone and safe abstention *before* RLVR (avoiding offline DPO after RLVR, which degrades coding `pass@1`).
+   - **4.3 3-Tier Staged GSPO + R3 + AZR/SDPO RLVR (`scripts/mvp_rlvr.py`, `scripts/azr_sdpo.py`):** Progress from (a) fast single-turn unit-test code/math + `AZR` warm-up → (b) procedural single-file & CLI tasks (`SWE-smith` procedural, `UltraTerminal`) → (c) multi-file Docker repos (`SWE-rebench-V2`, `Multi-SWE-RL`, `SWE-Gym`, `Commit0`) using `src/lsp/` + `src/runtime/sandbox.py` read-only test mounts, publishing final `0.1.0` agent `safetensors` to `s3://gorgon-training/checkpoints/0.1.0/`.
 
 ---
 
@@ -107,19 +105,18 @@ flowchart LR
 
 ---
 
-## Stage 6 — Full Model End-to-End Testing, Quantization & Release (`v1.0.0` Gate)
+## Stage 6 — Full Model End-to-End Testing, Quantization & Release (`0.1.0` Gate)
 
-**Goal:** Validate the real trained MVP model end-to-end through the Rust harness across all target platforms. Passing this release gate marks **`1.0.0`** under [Semantic Versioning](../CHANGELOG.md) (pre-1.0 development follows `0.y.z` in lockstep across `pyproject.toml`, `src/__init__.py`, and `harness/Cargo.toml`).
+**Goal:** Validate the real trained Gorgon `0.1.0` model end-to-end through the **Rust/Candle harness** (`gorgon-serve` + `gorgon`) across all target platforms. Passing this release gate marks **`0.1.0`** under [Semantic Versioning](../CHANGELOG.md) in lockstep across `pyproject.toml`, `src/__init__.py`, and `harness/Cargo.toml`.
 
 1. **Quantization, Compression & Speculative Decoding (`#438`, `#446`, `#462`, [design/27](design/27-capacity-and-small-model-scaling.md)):**
-   - Apply **MambaQuant KLT + Smooth-Fused** or **Quamba2** offline rotations (forbidding plain Hadamard on Mamba-2) + expert-balanced MoE calibration for **W4+KV8** (keeping `dt`, `A_log`, `D`, `conv1d`, `h` in FP16/FP32) and verify `≤ 2%` BPB degradation + 32k–128k `code_needle.py` state-drift parity vs. FP16.
+   - Apply **MambaQuant KLT + Smooth-Fused** or **Quamba2** offline rotations (forbidding plain Hadamard on Mamba-2) + expert-balanced MoE calibration for **W4+KV8** (keeping `dt`, `A_log`, `D`, `conv1d`, `h` in FP16/FP32) and verify `≤ 2%` BPB degradation + 32k–128k `code_needle.py` state-drift parity vs. FP16; if uniform `W4A16` exceeds `2%` BPB loss on `1.14B`-active `0.1.0`, fall back to **`W8A16` Mamba-2/GQA trunk + `W4A16` routed MoE experts**.
    - For tighter edge tiers, optionally apply sensitivity-guided **aligned 2-bit/4-bit cold-expert quantization** (`BitsMoE`/`PMQ`, avoiding unaligned 3-bit on Metal) or **REAP** router-weighted expert pruning (`arXiv:2510.13999`; never expert merging).
    - Measure real **Soft-MTP** speculative acceptance rate and speedup on code benchmarks (`#446`).
-2. **Full Benchmark Battery (`#426`, `#428`, `#436`, `#437`):**
+2. **Full Benchmark Battery & Candle Throughput Profiling (`#426`, `#428`, `#436`, `#437`):**
    - **Code quality:** EvalPlus (`HumanEval+`/`MBPP+`), HumanEval-TS, `Multi-SWE-bench` (TS subset via `Inspect AI` / `Harbor`), RepoBench, FIM, `code_recall.py`, `code_needle.py` (64k–256k), and autonomous multi-turn agent harness tasks.
-   - **Local hardware win (`docs/benchmarks.md`):** Measure real tok/s, TTFT, and peak RAM across Linux CUDA, Windows CUDA/CPU, and MLX backends under both FP16/BF16 and W4+KV8.
-3. **Cross-Platform Release Gate & Local/Post-MVP Serving (`#536`, `#552`, `#553`, [26-local-candle-serving-harness.md](design/26-local-candle-serving-harness.md), [27-capacity-and-small-model-scaling.md](design/27-capacity-and-small-model-scaling.md)):**
-   - Build headless Rust/Candle local model server (`harness/crates/gorgon-serve`, `#552`) exposing Google GenAI (Antigravity/Gemini CLI first), Anthropic Messages (Claude Code), and OpenAI Chat Completions with turn-boundary SSM/KV prefix caching, INT8 host-RAM/`mmap`-prefetched `EngramBlock`, `Block AttnRes`, and W4 MoE quantization (no NVMe MoE expert streaming).
-   - Wire **S\* execution-grounded test-time selection** (`#553`, `arXiv:2502.14382`, parallel candidates via $O(1)$ SSM rewind + distinguishing tests) + `MODEL-11` auxiliary critic (`SERVE-6`) into `gorgon-agent`.
-   - Rust `gorgon` binary passes E2E agent smoke tests against the live stateful server on Linux, Windows, and macOS.
-   - Evaluate post-MVP `llama.cpp` (GGUF with `--ctx-checkpoints`) and `vLLM v1` out-of-tree plugin paths for high-concurrency CUDA serving (`#536`).
+   - **Candle local hardware profiling (`#437`, `docs/benchmarks.md`):** Measure real tok/s (`>= 80–120 tok/s` baseline on M1 Pro Metal, `>= 250 tok/s` stretch with custom fused Metal kernels), TTFT, prefix-cache hits, and peak RAM in pure Rust/Candle `gorgon-serve` across Apple Silicon (Metal) and Linux CUDA under FP16/BF16 and W4+KV8.
+3. **Cross-Platform `0.1.0` Release Gate & Post-0.1.0 Serving (`#536`, `#552`, `#553`, `#575`, [26-local-candle-serving-harness.md](design/26-local-candle-serving-harness.md)):**
+   - Package quantized `0.1.0` weights into `harness/crates/gorgon-serve` (`#552`, `#575`) exposing Google GenAI (Antigravity/Gemini CLI), Anthropic Messages (Claude Code), and OpenAI Chat Completions with turn-boundary SSM/KV prefix caching, INT8 `EngramBlock`, `Block AttnRes`, and W4 MoE quantization (no NVMe MoE expert streaming; legacy `swift/engine/` superseded).
+   - Native `gorgon` Rust harness (`S*` execution-grounded selection + `MODEL-11` critic, `#553`) passes live E2E coding tasks against `gorgon-serve` on macOS, Linux, and Windows (`#575`).
+   - Evaluate post-`0.1.0` `llama.cpp` (GGUF) and `vLLM v1` / `SGLang` high-concurrency CUDA serving paths (`#536`).

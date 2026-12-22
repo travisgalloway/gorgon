@@ -82,7 +82,7 @@ flowchart TB
 
 - `swift/Sources/GorgonLSP/`: **Retired (`#467`)** (eliminated POSIX-only `Glibc`/`Darwin` pipe and signal-handling code in `PipeTransport.swift` and `ProcessSupervisor.swift`).
 - `src/agent/`: **Retired (`#467`)** once `gorgon-agent` and `gorgon-tools` passed `benchmark.py` parity. `src/runtime/sandbox.py` is **retained** exclusively for Python/Linux RLVR verifier execution (`src/train/verifiers/`, `scripts/rlvr.py`), not live serving.
-- `swift/Sources/GorgonTokenizer/`: **Retired (`#468`)** after `harness/crates/gorgon-tok` passed byte-for-byte parity against Swift on `parity-corpus.jsonl` (`tokenizer.json`, `manifest.json`, and FIM `part-*.bin`/`.bounds` shards across `off`, `psm`, `spm`, `joint`), with golden SHA-256 verification gated across Linux, macOS, and Windows in `ci.yml`. `swift/engine/` (`GorgonEngine`, `gorgon-generate`, etc.) remains intact and invokes Rust `gorgon-tokenize` for `--tokenizer` paths. (`#543` migrates `gorgon-tok` from its legacy `v1` JSON schema to standard HuggingFace `tokenizer.json` for `gorgon-serve` and ecosystem parity.)
+- `swift/`: **Fully retired and removed.** `swift/Sources/GorgonTokenizer/` was retired in `#468` (replaced by `harness/crates/gorgon-tok` with HF `tokenizer.json` migration in `#543`), and `swift/engine/` was retired and removed in favor of the pure-Rust Candle local server (`harness/crates/gorgon-serve`, `#552`).
 
 ---
 
@@ -109,7 +109,7 @@ Because LSP logit masking is removed from live inference, the harness never bloc
 2. **Phase 2 *(shipped, #466)* — `gorgon-tools` + `gorgon-client` (Rust):** Implemented native cross-platform file tools, Docker/Podman API + WASI sandbox drivers, and the streaming SSE/rewind + OpenAI-compat client with 3-OS CI and `cargo kani` proofs (`#485`).
 3. **Phase 3 *(shipped, #467)* — `gorgon-agent` + `gorgon-cli` (Rust):** Ported the ReAct loop, context compaction, planning, and safety gates from `src/agent/`; verified parity on the agent benchmark suite, and retired `src/agent/` and `swift/Sources/GorgonLSP/`.
 4. **Phase 4 *(shipped, #468)* — `gorgon-tok` (Rust):** Ported BPE + pure-Rust Parquet + SplitMix64 FIM + uint16/repo-DAG packing into `harness/crates/gorgon-tok` (`gorgon-tokenize`), verified byte-for-byte parity against Swift before retirement, retired `swift/Sources/GorgonTokenizer/` + root `swift/Package.swift` + Swift tokenizer CI jobs, and gated 3-OS golden SHA-256 bit-identity in `.github/workflows/ci.yml`.
-5. **Phase 5 *(specified, [design/26](26-local-candle-serving-harness.md))* — `gorgon-serve` (Rust/Candle):** Headless zero-Python local model server targeting Gorgon v2 (post-Stage 3/4 weights) for Antigravity/Gemini CLI, Claude Code, OpenAI clients, and `gorgon-client`.
+5. **Phase 5 *(shipped, `#552`, [design/26](26-local-candle-serving-harness.md))* — `gorgon-serve` (Rust/Candle):** Headless zero-Python local model server targeting Gorgon `0.1.0` for Antigravity/Gemini CLI, Claude Code, OpenAI clients, and `gorgon-client`.
 
 ---
 

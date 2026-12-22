@@ -2,7 +2,7 @@
 
 [← Index](README.md)
 
-**Status:** Adopted ecosystem audit & build-vs-buy plan (`#531`–`#536`, `#436`). Follow-on `v2+` post-training (`AZR`/`SDPO`) and compression (`BitsMoE`/`PMQ`/`REAP`) recommendations live in [27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md).
+**Status:** Adopted ecosystem audit & build-vs-buy plan (`#531`–`#536`, `#436`). Follow-on `0.1.0+` post-training (`AZR`/`SDPO`) and compression (`BitsMoE`/`PMQ`/`REAP`) recommendations live in [27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md).
 
 This document records the 2025–2026 audit of open-source pretraining, kernel, RLVR/post-training, Apple Silicon MLX, stateful serving, quantization, data, evaluation, and cloud orchestration frameworks against Gorgon's from-scratch hybrid SSM/Transformer MoE architecture (`Mamba-2` / `GDN-2` + `Gated GQA` + `MoE` + `Engram` + `Soft-MTP`) and single hardware seam (`src/model/interface.py`).
 

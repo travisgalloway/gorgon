@@ -8,7 +8,7 @@ context: |
   - Shipping harness (harness/ Rust workspace) must build and pass tests on macOS, Linux, and Windows, communicating with pluggable stateful model servers over streaming HTTP/SSE + O(1) SSM snapshot/rewind.
   - Numerical conformance (forward==step, prefill==decode, doc_boundary, MLX==CUDA) is verified in fp32 at ~1e-4 rel tolerance.
   - Training data is strictly clean-license third-party corpora (no Claude-generated text).
-  - Semantic Versioning (SemVer 2.0.0, 0.1.0 baseline) is kept in lockstep across pyproject.toml, src/__init__.py, harness/Cargo.toml, and CHANGELOG.md (pre-1.0: MINOR for milestone/architecture/API changes, PATCH for fixes/docs; 1.0.0 for the first hardware-verified end-to-end trained Gorgon v2 release).
+  - Semantic Versioning (SemVer 2.0.0) is kept in lockstep across pyproject.toml, src/__init__.py, harness/Cargo.toml, and CHANGELOG.md: 0.1.0 marks the first hardware-verified end-to-end trained and post-trained (SFT + RLVR + DPO) Gorgon release on the Rust/Candle harness (gorgon-serve + gorgon); drop the legacy "Gorgon v2" moniker and Swift engine track in favor of pure SemVer and Candle.
   - Designs and tasks for harness/ and gorgon-tok must cover Linux, Windows, and macOS.
 
 rules:

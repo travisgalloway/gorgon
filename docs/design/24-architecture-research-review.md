@@ -1,8 +1,8 @@
-# 2024–2026 Architecture Research Review & Gorgon v2 Recommendations
+# 2024–2026 Architecture Research Review & Gorgon 0.1.0 Recommendations
 
 [← Index](README.md)
 
-**Status:** Adopted research review & pre-cloud revision plan (`#487`–`#491`, `#462`). Follow-on `v2+` capacity and low-parameter scaling ablations (`Block AttnRes`, `Engram 6% → 20%`, `Stable LatentMoE`, `Rho-1/ESLM`, `AZR`, `S*`) are specified in [27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md).
+**Status:** Adopted research review & pre-cloud revision plan (`#487`–`#491`, `#462`). Follow-on `0.1.0+` capacity and low-parameter scaling ablations (`Block AttnRes`, `Engram 6% → 20%`, `Stable LatentMoE`, `Rho-1/ESLM`, `AZR`, `S*`) are specified in [27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md).
 
 This document records the 2024–2026 literature review of Gorgon's Mamba-2 / GDN-2 hybrid MoE code model, compares Gorgon's current `code-large-a` shape against production peer models (`Granite 4.0 H-Tiny`, `Nemotron-H`, `Nemotron 3 Nano`, `Qwen3-Next`, `Kimi Linear`), and specifies the concrete architecture, optimizer, data, RLVR, and quantization revisions gated ahead of Stage 3 cloud pretraining.
 

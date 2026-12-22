@@ -116,7 +116,6 @@ JOB_OVERHEAD_ALLOWANCE_SECONDS = 240
 MACOS_JOBS = {
     SUITE_JOB: 17,
     PARITY_JOB: 15,
-    "swift-engine": 20,
 }
 
 # What `full-macos`'s suite step may skip. Each entry must be justified by coverage

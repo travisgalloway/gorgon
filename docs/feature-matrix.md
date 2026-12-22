@@ -15,7 +15,7 @@ Status is one of `Planned`, `In progress`, `Shipped`, `Deprecated` — nothing e
 meaning *partially done*; that state lives in the per-layer columns. A capability reaches
 `Shipped` only when its full definition of done passes.
 
-Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-19 for Rust harness/tokenizer retirements (`#467`, `#468`), `gorgon-serve` (`design/26`), and `v2+` scaling plan (`design/27`).
+Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-19 for Rust harness/tokenizer retirements (`#467`, `#468`), `gorgon-serve` (`design/26`), and `0.1.0+` scaling plan (`design/27`).
 
 **‡ Code-complete / simulated verification only (not yet hardware-verified on cloud GPUs).**
 Rows marked `‡` (including POC/MVP pipeline runs `#421`–`#423`) have verified code paths and

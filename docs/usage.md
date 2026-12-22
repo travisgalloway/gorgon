@@ -996,7 +996,7 @@ The `gorgon` binary (`harness/crates/gorgon-cli`) runs end-to-end coding session
 (cd harness && cargo run --release -p gorgon-cli -- run \
     --prompt "Fix the off-by-one bug in src/lib.rs and verify with tests." \
     --workspace /path/to/repo \
-    --serve-url http://127.0.0.1:8080 --model gorgon-v2 \
+    --serve-url http://127.0.0.1:8080 --model gorgon-0.1.0 \
     --turn-timeout-secs 60 --run-timeout-secs 300 --stream-idle-timeout-secs 30 \
     --transcript runs/agent-transcript.jsonl)
 
@@ -1012,7 +1012,7 @@ The `gorgon` binary (`harness/crates/gorgon-cli`) runs end-to-end coding session
 (cd harness && cargo run --release -p gorgon-cli -- run \
     --prompt "Fix the off-by-one bug in src/lib.rs and verify with tests." \
     --workspace /path/to/repo \
-    --serve-url http://127.0.0.1:8080 --model gorgon-v2 \
+    --serve-url http://127.0.0.1:8080 --model gorgon-0.1.0 \
     --turn-timeout-secs 60 --run-timeout-secs 300 --stream-idle-timeout-secs 30 \
     --tts-candidates 4 --tts-debug-rounds 2 --tts-timeout-secs 300 \
     --tts-test-cmd "cargo test --quiet" \
@@ -1117,7 +1117,7 @@ and returns numbers,"** not leaderboard position. Long-context and retrieval pro
 [`scripts/probes.py`](../scripts/probes.py) — these become the headline metric vs a same-size
 Transformer once a student layout validates.
 
-### Stage 2 v2+ Backbone A/B Gates: Block AttnRes (`#547`) & Stable LatentMoE (`#548`)
+### Stage 2 Capacity Backbone A/B Gates: Block AttnRes (`#547`) & Stable LatentMoE (`#548`)
 
 Two opt-in `MambaConfig` architecture knobs (design:
 [`design/27-capacity-and-small-model-scaling.md`](design/27-capacity-and-small-model-scaling.md))
@@ -1163,7 +1163,7 @@ Recorded toy-rung Apple Silicon baselines and gate verdicts live in
 ([`scripts/eval_attnres_ablation.py`](../scripts/eval_attnres_ablation.py),
 [`scripts/eval_latent_moe_ablation.py`](../scripts/eval_latent_moe_ablation.py)).
 
-### Stage 2 v2+ Selective Token Loss (`#549`) & Scaled INT8 Engram (`#550`)
+### Stage 2 Selective Token Loss (`#549`) & Scaled INT8 Engram (`#550`)
 
 Both Stage 2 Phase 2 capabilities are implemented behind the portable seam across MLX and CUDA
 (design: [`design/27-capacity-and-small-model-scaling.md`](design/27-capacity-and-small-model-scaling.md),
@@ -1242,7 +1242,7 @@ Recorded smoke-rung Apple Silicon baselines and gate verdicts live in
 ## Local Candle model server (`gorgon-serve`, `#552`)
 
 `harness/crates/gorgon-serve` is a zero-Python, single-binary Rust/Candle inference server for
-portable Gorgon v2 `.safetensors` + `.config.json` checkpoints and frozen HuggingFace
+portable Gorgon `0.1.0` `.safetensors` + `.config.json` checkpoints and frozen HuggingFace
 `tokenizer.json` files (workspace `unsafe_code = "forbid"` across `harness/`):
 
 ```bash
@@ -1252,7 +1252,7 @@ portable Gorgon v2 `.safetensors` + `.config.json` checkpoints and frozen Huggin
     --weights ../runs/v2/weights.safetensors \
     --tokenizer ../data/tokenizer/tokenizer.json \
     --host 127.0.0.1 --port 8080 --device cpu \
-    --model-id gorgon-v2 --cache-entries 64 --quantum-tokens 6 \
+    --model-id gorgon-0.1.0 --cache-entries 64 --quantum-tokens 6 \
     --spec-max-k 3 --moe-spec-budget 8)
 
 # Optional: pass `--config <path.config.json>` if the sidecar is not co-located with `--weights`.
@@ -1264,7 +1264,7 @@ portable Gorgon v2 `.safetensors` + `.config.json` checkpoints and frozen Huggin
 
 CLI flags (`harness/crates/gorgon-serve/src/main.rs`): `--weights`, `--config` (optional sidecar
 override), `--tokenizer`, `--host` (`127.0.0.1`), `--port` (`8080`), `--device` (`cpu|metal|cuda`),
-`--model-id` (`gorgon-v2`), `--cache-entries` (`64`), `--quantum-tokens` (`6`), `--spec-max-k`
+`--model-id` (`gorgon-0.1.0`), `--cache-entries` (`64`), `--quantum-tokens` (`6`), `--spec-max-k`
 (`3`; `0` disables speculative decoding), `--moe-spec-budget` (`8`; applied when `K >= 3`), and
 `--parity-fixture <dir>`.
 
