@@ -688,6 +688,16 @@ def _v7b_worker(rank, world_size, tmp_path, init_sd_path: str, batches_path: str
 
     mesh = build_mesh(dp_size=dp_size, ep_size=ep_size)
     wrap_backbone(model, mesh["dp"], reshard_after_forward=True)
+    from torch.distributed.tensor import DTensor
+    for moe in model.moe_blocks():
+        assert not hasattr(moe, "unshard"), "resident EP MoEBlock must not be FSDP2-wrapped"
+        assert not hasattr(moe.experts, "unshard"), "resident EP experts must not be FSDP2-wrapped"
+        assert all(not isinstance(p, DTensor) for p in moe.experts.parameters()), (
+            "resident EP expert params must remain plain local tensors, not DTensors"
+        )
+        assert all(isinstance(p, DTensor) for p in moe.router.parameters()), (
+            "MoE router must remain FSDP2-sharded over dp_mesh"
+        )
     ep_pg = ep_group(mesh)
     model.set_ep_group(ep_pg)
 
@@ -810,6 +820,103 @@ def test_v7b_combined_fsdp2_ep_muon_adamw_multistep_parity(tmp_path):
             atol=1e-5,
             msg=f"final portable weight mismatch on {k}",
         )
+
+
+# --------------------------------------------------------------------------- #
+# V7c — Resident Expert-Parallel sharding (#532): under ep_size > 1 (both
+# DP=1, EP=2 single-node EP and PairedBlock with shared experts), routed experts
+# remain resident plain tensors (no FSDP2 wrapping / no all-gather) while dense
+# submodules (mixer, router, shared_experts, embedding) are FSDP2-sharded.
+# --------------------------------------------------------------------------- #
+def _v7c_worker(rank, world_size, tmp_path):
+    from torch.distributed.tensor import DTensor
+    from src.model.cuda_backend import PairedBlock
+    from src.model.cuda_distributed import build_mesh, ep_group, wrap_backbone
+
+    mesh = build_mesh(dp_size=1, ep_size=world_size)
+    ep_pg = ep_group(mesh)
+
+    # PairedBlock with shared experts (mirrors Gorgon 0.1.0 topology)
+    torch.manual_seed(0)
+    paired_cfg = _cfg(
+        block_mode="paired",
+        n_layers=2,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_impl="gather",
+    )
+    paired_model = CUDAMambaModel(paired_cfg, ep_size=world_size, ep_rank=rank)
+    wrap_backbone(paired_model, mesh["dp"], reshard_after_forward=True, resident_ep_experts=True)
+    paired_model.set_ep_group(ep_pg)
+
+    paired_experts_plain = True
+    paired_dense_sharded = True
+    for layer in paired_model.layers:
+        assert isinstance(layer, PairedBlock)
+        if not all(isinstance(p, DTensor) for p in layer.mixer.parameters()):
+            paired_dense_sharded = False
+        if not all(isinstance(p, DTensor) for p in layer.moe.router.parameters()):
+            paired_dense_sharded = False
+        for se in layer.moe.shared_experts:
+            if not all(isinstance(p, DTensor) for p in se.parameters()):
+                paired_dense_sharded = False
+        if hasattr(layer.moe, "unshard") or hasattr(layer.moe.experts, "unshard"):
+            paired_experts_plain = False
+        if any(isinstance(p, DTensor) for p in layer.moe.experts.parameters()):
+            paired_experts_plain = False
+
+    # Run a forward+backward pass on PairedBlock under outer bf16 autocast to confirm
+    # end-to-end execution and that FSDP2-sharded router preserves fp32 logits (#488/#532).
+    router_dtypes = []
+    router_hooks = [
+        layer.moe.router.register_forward_hook(lambda _m, _i, out: router_dtypes.append(out.dtype))
+        for layer in paired_model.layers
+    ]
+    tokens = np.random.default_rng(rank).integers(0, paired_cfg.vocab_size, size=(2, 8)).astype(np.int32)
+    try:
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            logits = paired_model.forward(tokens)
+    finally:
+        for h in router_hooks:
+            h.remove()
+    loss = logits.float().pow(2).mean()
+    loss.backward()
+    paired_finite = bool(
+        torch.isfinite(logits).all()
+        and torch.isfinite(loss)
+        and router_dtypes
+        and all(dt == torch.float32 for dt in router_dtypes)
+    )
+
+    # Opt-out path (`resident_ep_experts=False`) still FSDP2-wraps the whole MoEBlock
+    legacy_model = CUDAMambaModel(paired_cfg, ep_size=world_size, ep_rank=rank)
+    wrap_backbone(legacy_model, mesh["dp"], reshard_after_forward=True, resident_ep_experts=False)
+    legacy_experts_dtensor = all(
+        isinstance(p, DTensor)
+        for moe in legacy_model.moe_blocks()
+        for p in moe.experts.parameters()
+    )
+
+    torch.save(
+        {
+            "paired_experts_plain": paired_experts_plain,
+            "paired_dense_sharded": paired_dense_sharded,
+            "paired_finite": paired_finite,
+            "legacy_experts_dtensor": legacy_experts_dtensor,
+        },
+        str(tmp_path / f"v7c_{rank}.pt"),
+    )
+
+
+def test_v7c_resident_ep_experts_paired_and_opt_out(tmp_path):
+    _spawn_gloo(_v7c_worker, world_size=2, tmp_path=tmp_path)
+    for r in range(2):
+        res = torch.load(str(tmp_path / f"v7c_{r}.pt"))
+        assert res["paired_experts_plain"], "PairedBlock routed experts must stay resident plain tensors"
+        assert res["paired_dense_sharded"], "PairedBlock mixer/router/shared_experts must be FSDP2-sharded"
+        assert res["paired_finite"], "PairedBlock resident-EP forward+backward must be finite"
+        assert res["legacy_experts_dtensor"], "resident_ep_experts=False must preserve legacy FSDP2 wrap"
 
 
 # --------------------------------------------------------------------------- #

@@ -410,6 +410,12 @@ def _linear(layer: nn.Linear, x: Array, cd) -> Array:
     (fp16 @ fp32 would promote back to fp32, so BOTH operands must be cast)."""
     if cd == torch.float32:
         return layer(x)
+    # When `layer` is itself an FSDP2 unit (e.g. `latent_down`/`latent_up` under
+    # resident-EP sharding, #532), call `layer(...)` through module `__call__` under
+    # autocast so FSDP2's forward/backward unshard+reduce-scatter hooks fire.
+    if hasattr(layer, "unshard"):
+        with torch.amp.autocast(device_type=x.device.type, dtype=cd):
+            return layer(x.to(cd))
     y = x.to(cd) @ layer.weight.to(cd).t()
     if layer.bias is not None:                       # in/x/out_proj are bias-free; dt_proj has bias
         y = y + layer.bias.to(cd)
@@ -2339,8 +2345,15 @@ class MoEBlock(nn.Module):
         cd = _DTYPES[self.config.precision]
         E, k = self.config.n_experts, self.config.top_k
         # #488 FP32 router projection guard: promote both activations and router weights
-        # to fp32 BEFORE the linear matmul regardless of `config.precision` (bf16/fp16).
-        logits = F.linear(_f32(xn), _f32(self.router.weight))  # (..., E) — strictly fp32
+        # to fp32 BEFORE the linear matmul regardless of `config.precision` (bf16/fp16)
+        # or any outer `torch.amp.autocast` context. Route through `self.router(...)`
+        # when master weights are fp32 so FSDP2 hooks fire cleanly when `self.router`
+        # is independently sharded under resident EP (#532).
+        with torch.amp.autocast(device_type=xn.device.type, enabled=False):
+            if self.router.weight.dtype == torch.float32:
+                logits = self.router(_f32(xn))
+            else:
+                logits = F.linear(_f32(xn), _f32(self.router.weight))  # (..., E) — strictly fp32
         probs = F.softmax(logits, dim=-1)                    # UNBIASED — always the gate weight
         seq_aux: Optional[Array] = None
 

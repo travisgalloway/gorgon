@@ -320,6 +320,53 @@ Measured batch-1 decode (`16` warmup steps + `64` timed `model.step` + `mx.eval`
 
 *Memory profile & quantized fallback*: When expert weights match compute dtype (`fp32`), `SwitchGLU` stacks each layer's experts once on first inference, rebinds `e.{gate,up,down}.weight` to zero-copy slices `W[i]`, and passes transposed views `W.swapaxes(-1, -2)` to `mx.gather_mm` — adding only ~93 MiB transient packing peak (and ~0.4 MiB steady-state active memory) on `code-small-moe` instead of duplicating the ~1.72 GiB expert weights (**-1.63 GiB** peak vs. naive copy). Under mixed precision (`bf16`/`fp16`), `fp32` master weights remain untouched and only the cast `SwitchGLU` cache is allocated for inference. Quantized MoE experts (`nn.QuantizedLinear`) automatically fall back to the standard quantized gather path.
 
+## CUDA MoE, SM90 FP8, Fused-CE & Wave 2 Go/No-Go Gate (#532)
+
+Empirically gates Gorgon `0.1.0` (`config/gorgon-0.1.0.yaml`: 28 paired `[Mamba-2 + MoE]` blocks, `32 top-4 + 1 shared` experts, `d_model=1536`, `moe_d_ff=1024`, `vocab_size=49152`) before committing Stage 3 pretraining cloud budget.
+
+### How to reproduce
+
+```bash
+# Deterministic CPU smoke & dense-oracle parity check (runs on macOS / CI without GPUs):
+.venv/bin/python scripts/bench_cuda_moe_fp8.py --mode all --device cpu --smoke
+
+# Live Wave 2 Go/No-Go gate on a CUDA host (Spot 4x/8x H100 SXM or A100-SXM4, resident EP=4):
+torchrun --standalone --nproc_per_node=4 scripts/bench_cuda_moe_fp8.py \
+    --config config/gorgon-0.1.0.yaml \
+    --mode all --device cuda --ep-size 4 --seq-lens 8192 65536 \
+    --json runs/wave2_h100.json --strict-gates
+
+# One-command Spot H100 SXM SkyPilot benchmark job (dry-run with `--dryrun`):
+sky jobs launch -n gorgon-wave2-bench deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml
+```
+
+- **Optional SM90 FP8 extra (`pyproject.toml`):** `pip install -e ".[dev,data,cuda-torchao]"` installs PyTorch-native `torchao>=0.8` (`float8_training` rowwise/tensorwise recipes) without perturbing `cuda-fp8` (Transformer Engine) or CPU/MLX installs.
+- **CLI flags, exit codes & JSON output (`scripts/bench_cuda_moe_fp8.py`):** Supports `--mode {moe,fp8,ce,ep,compile,stability,all}`, `--device {auto,cuda,cpu}`, `--smoke`, `--ep-size`, `--seq-lens`, `--warmup`, `--iters`, `--stability-steps`, `--seed`, `--json <path>`, and `--strict-gates`. `--json` emits strictly RFC 8259 compliant JSON (`allow_nan=False`, sanitizing non-finite floats to `"NaN"`/`"Infinity"`/`"-Infinity"`). Default exit code is `0` on `go` or `hardware_pending` and `1` on `no_go`; `--strict-gates` exits `0` only when every gate evaluates to `PASS` (`verdict == "go"`), exiting `1` on `no_go` or `hardware_pending`.
+
+### Target hardware profiles (`scripts/cloud_pod.py`, `deploy/skypilot/`)
+
+| Profile | GPU / VRAM | Indicative Rate | Role |
+|---|---|---|---|
+| `4x-h100-sxm` / `8x-h100-sxm` (SkyPilot `use_spot: true`) | 4x / 8x NVIDIA H100 80GB HBM3 SXM | `~$0.00248/TFLOP-hr` (Spot) | Primary Stage 3 pretraining & Wave 2 Go/No-Go gate (`EP=4`/`EP=8`, resident routed experts) |
+| `4x-a100-sxm4` / `8x-a100-sxm4` | 4x / 8x NVIDIA A100-SXM4 80GB | RunPod Secure / Spot | BF16 baseline & pre-Hopper comparison |
+| `l40s` (`scripts/cloud_pod.py`) | 1x NVIDIA L40S 48GB | `~$0.71–$0.79/hr` | Stage 4 SFT, DPO, and evaluation runs |
+
+### Wave 2 Go/No-Go gate ledger (`src/train/cuda_bench_gates.py`)
+
+| Gate | Threshold | Observed | Provenance / Status |
+|---|---|---|---|
+| BF16 MFU | `>= 38.0%` (target `38–45%`) | *Hardware-pending* | *Hardware-pending* — awaiting live H100/A100 run |
+| SM90 FP8 Speedup (`torchao` vs BF16 / TE) | `>= 1.35x` | *Hardware-pending* | *Hardware-pending* — requires NVIDIA Hopper (SM90+) |
+| Peak HBM @ `8k` context | `< 72.0 GB` / 80GB H100 | *Hardware-pending* | *Hardware-pending* — awaiting live H100 run |
+| Peak HBM @ `64k` context | `< 72.0 GB` / 80GB H100 | *Hardware-pending* | *Hardware-pending* — awaiting live H100 run |
+| Numerical Stability | `0` NaN/Inf over `50` steps | *Hardware-pending* (CPU smoke: `0` NaN/Inf over `3` steps) | Local CPU smoke verified (`scripts/bench_cuda_moe_fp8.py --mode all --device cpu --smoke`); 50-step CUDA run pending |
+| Regional `torch.compile` Cold Start | `< 90.0s` to step 1 | *Hardware-pending* | *Hardware-pending* — awaiting live H100 run |
+
+**Locally CPU-verified (non-GPU) checks:**
+- MoE grouped-gather forward+backward fp32 parity against `MoEBlock._moe_dense` oracle (`rtol=1e-4, atol=1e-5`).
+- Resident Expert-Parallel sharding (`wrap_backbone(..., resident_ep_experts=True)`): verified in `tests/test_cuda_distributed.py` (`test_v7b`, `test_v7c`) that sparse routed `MoEBlock.experts` remain plain resident tensors (zero FSDP2 wrapping / zero per-microbatch all-gather) while dense `mixer`/`router`/`shared_experts` stay FSDP2-sharded with exact `DP=2 x EP=2` multi-step fp32 parity.
+- Fused linear cross-entropy PyTorch fallback + `Soft-MTP` (`mtp_depth=1`) forward+backward finiteness and graceful `unavailable` reporting when optional CUDA packages (`sonic-moe`, `torchao`, `transformer_engine`, `liger-kernel`, `cut-cross-entropy`) are absent.
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row

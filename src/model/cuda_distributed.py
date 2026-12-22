@@ -102,7 +102,13 @@ def dp_mesh(mesh: DeviceMesh) -> DeviceMesh:
 # --------------------------------------------------------------------------- #
 # FSDP2 wrapping
 # --------------------------------------------------------------------------- #
-def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True) -> Any:
+def wrap_backbone(
+    model,
+    mesh: DeviceMesh,
+    *,
+    reshard_after_forward: bool = True,
+    resident_ep_experts: bool = True,
+) -> Any:
     """Wrap `model`'s layers + remaining top-level leaves with FSDP2 (`fully_shard`) —
     ZeRO-2 (`reshard_after_forward=False`, keep params materialized after forward, less
     comm — the small-rung default) or ZeRO-3-equivalent (`True` — Large A). `mesh` is
@@ -123,6 +129,14 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     `MoEBlock`) are plain `nn.Module` subclasses and wrap fine; only the ABC-rooted
     top-level model cannot itself be a `fully_shard` target.
 
+    Resident Expert-Parallel sharding (`resident_ep_experts=True`, #532): when an
+    `MoEBlock` (standalone or `layer.moe` inside `PairedBlock`) has `ep_size > 1`,
+    sparse routed `moe.experts` stay resident on their owning EP ranks without FSDP2
+    wrapping or per-microbatch all-gather (OLMo-core 3 lesson). Dense 2D submodules
+    (`router`, `shared_experts`, `latent_down`/`latent_up`) remain FSDP2-sharded over
+    `mesh`, and when `mesh.size() > 1` post-accumulate grad hooks average `moe.experts`,
+    `moe.norm`, and `moe.latent_norm` gradients across DP to preserve exact fp32 parity.
+
     Wrapping `model.embedding` directly (rather than via a root call) still gives the
     tied embedding (`_head` reads `self.embedding.weight.t()`) shard-consistency: both
     reads hit the SAME sharded parameter object, not two independently-resharded
@@ -130,12 +144,37 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     `model.norm_f` (a handful of scalars) is deliberately left unsharded — there is
     nothing to save there.
     """
-    from .cuda_backend import PairedBlock
+    from .cuda_backend import MoEBlock, PairedBlock
+
+    unsharded_modules: List[Any] = []
+
+    def _wrap_moe_block(moe: MoEBlock) -> None:
+        if resident_ep_experts and getattr(moe, "ep_size", 1) > 1:
+            # Keep sparse routed experts resident on their owning EP ranks (no FSDP2
+            # all-gather per microbatch). Shard only dense 2D submodules over `mesh`.
+            fully_shard(moe.router, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            for se in getattr(moe, "shared_experts", ()):
+                fully_shard(se, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            latent_down = getattr(moe, "latent_down", None)
+            if latent_down is not None:
+                fully_shard(latent_down, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            latent_up = getattr(moe, "latent_up", None)
+            if latent_up is not None:
+                fully_shard(latent_up, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            unsharded_modules.append(moe.experts)
+            unsharded_modules.append(moe.norm)
+            latent_norm = getattr(moe, "latent_norm", None)
+            if latent_norm is not None:
+                unsharded_modules.append(latent_norm)
+        else:
+            fully_shard(moe, mesh=mesh, reshard_after_forward=reshard_after_forward)
 
     for layer in model.layers:
         if isinstance(layer, PairedBlock):
             fully_shard(layer.mixer, mesh=mesh, reshard_after_forward=reshard_after_forward)
-            fully_shard(layer.moe, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            _wrap_moe_block(layer.moe)
+        elif isinstance(layer, MoEBlock):
+            _wrap_moe_block(layer)
         else:
             fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
@@ -150,10 +189,10 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
     fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if not model._tie_embeddings:
         fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)
-    # `model.norm_f` and `model.attn_res` (#547) are intentionally left unsharded (1D
-    # vectors with negligible memory and no `d_model % dp_size == 0` constraint). Register
-    # a post-accumulate grad hook so their gradients are averaged across `mesh` (DP) on
-    # every backward pass — using SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
+    # `model.norm_f`, `model.attn_res` (#547), and resident EP expert/norm modules (#532)
+    # are intentionally left unsharded. Register a post-accumulate grad hook so their
+    # gradients are averaged across `mesh` (DP) on every backward pass — using
+    # SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
     if mesh.size() > 1:
         dp_group = mesh.get_group()
         dp_size = mesh.size()
@@ -165,7 +204,6 @@ def wrap_backbone(model, mesh: DeviceMesh, *, reshard_after_forward: bool = True
                     param.grad.div_(size)
             return _hook
 
-        unsharded_modules = []
         if hasattr(model, "norm_f") and model.norm_f is not None:
             unsharded_modules.append(model.norm_f)
         if getattr(model, "_use_block_attn_res", False) and hasattr(model, "attn_res"):
