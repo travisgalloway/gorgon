@@ -2,15 +2,15 @@
 
 [← Index](README.md)
 
-**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`; gates `0.1.0` training config upgrades ahead of `63B+`-token cloud pretraining, plus Stage 4 post-training and Stage 6 serving multipliers).
+**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`; gates `0.1.0` lean `30B` and `0.2.0` `65B+` cloud pretraining upgrades, plus Stage 4 post-training and Stage 6 serving multipliers).
 
-> **`0.1.0` Flag-Freeze & Quantization Discipline (2026-12-21):** Do not stack all four unablated `0.1.0+` capacity flags (`Block AttnRes`, `20% Engram`, `LatentMoE`, `Rho-1`) simultaneously on the initial `65B`-token `0.1.0` cloud run. Freeze `0.1.0` to the proven paired Mamba-2/MoE baseline plus at most 1–2 empirically verified low-risk flags (e.g., `Block AttnRes` + baseline `Engram`), deferring `LatentMoE` / `Rho-1` unless their combined small-rung gate passes with Muon + ID Balancing. For Stage 6 quantization (`#438`), if uniform `W4A16` exceeds `2%` BPB loss on `1.14B`-active `0.1.0`, fall back to `W8A16` on the Mamba-2/GQA trunk + `W4A16` on routed MoE experts.
+> **`0.1.0` Lean `30B` WSD & `0.2.0` Continuation Discipline (2026-12-21, `#573`, `#576`, `#577`):** Do not stack all four unablated `0.1.0+` capacity flags (`Block AttnRes`, `20% Engram`, `LatentMoE`, `Rho-1`) simultaneously on the initial **lean `30B`-token** `0.1.0` Spot RunPod run (matching the canonical `0.78 / 0.12 / 0.10` WSD fractions: `23.4B` `8k` + `3.6B` `32k` → snapshot `0.1.0-stable-27B` → `3.0B` `64k` anneal). Freeze `0.1.0` to the proven paired Mamba-2/MoE baseline plus at most 1–2 empirically verified low-risk flags (e.g., `Block AttnRes` + baseline `Engram`), deferring `LatentMoE` / `20%` Engram / `Rho-1` and zero-waste `27B → 65B+` WSD continuation to `0.2.0` (`#577`). For Stage 6 quantization (`#438`), if uniform `W4A16` exceeds `2%` BPB loss on `1.14B`-active `0.1.0`, fall back to `W8A16` on the Mamba-2/GQA trunk + `W4A16` on routed MoE experts.
 
-This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon `0.1.0` (`~1.14B` active / `~5.11B` total, `63B+` pretraining tokens, Candle `gorgon-serve` M1 Pro `>= 80–120 tok/s` baseline / `>= 250 tok/s` stretch target).
+This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon `0.1.0` (`~1.14B` active / `~5.11B` total, lean `30B` WSD `0.1.0` → `65B+` `0.2.0`, Candle `gorgon-serve` M1 Pro `>= 80–120 tok/s` baseline / `>= 250 tok/s` `0.2.0` stretch target).
 
 ```mermaid
 flowchart LR
-    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 50B-70B Pretrain<br/>Frozen 0.1.0+ Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
+    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 30B 0.1.0 -> 65B+ 0.2.0<br/>Frozen Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
     S3 --> S4["Stage 4: Clean Post-Train<br/>SFT -> GSPO/R3 RLVR<br/>+ AZR Self-Play + SDPO"]
     S4 --> S6["Stage 6: Serving & Agent<br/>gorgon-serve (W4 + INT8 Engram)<br/>+ S* Selection + Critic BoN<br/>+ Optional 2b Cold / REAP"]
 ```

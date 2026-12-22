@@ -238,8 +238,12 @@ The same rule picks the card for the dress rehearsal in the bring-up order below
 smoke gate, train-step bench) are deliberately cheap-card work before step 4 commits to the real
 card — tier the pod to the step, not to the run.
 
-Ordering only, no $/hr figures: **H100 ≫ A40/4090 ≫ CPU**. Rates are an external market that
+Ordering only, no $/hr figures: **H200 > H100 SXM ≫ L40S/A40/4090 ≫ CPU**. Rates are an external market that
 changes; re-price at rental time (the same discipline the reserve run's cost notes keep,
+always re-checking live rates). For Gorgon `0.1.0` (`5.11B` total params), **Spot H100 SXM** is the
+primary `$/TFLOP` winner for multi-GPU pretraining (`#573`, avoiding H200's ~35% higher `$/TFLOP`
+when 80GB/GPU HBM is already sufficient with FSDP2+EP), while **L40S** is the cost-optimal tier for
+SFT, DPO, evals, and `1×–2×` RLVR rollouts (`#574`, `#426`–`#436`).
 [`reserve/path-b-run.md`](reserve/path-b-run.md)).
 
 ### Billing hygiene — stop is not terminate; the Startup Program
