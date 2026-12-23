@@ -22,7 +22,7 @@ from typing import Any, Callable, List, Optional
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
 
 # --------------------------------------------------------------------------- #
@@ -149,59 +149,75 @@ def wrap_backbone(
     """
     from .cuda_backend import MoEBlock, PairedBlock
 
+    use_bf16_mp = (
+        getattr(getattr(model, "config", None), "precision", "fp32") == "bf16"
+        and mesh.device_type == "cuda"
+    )
+    mp_policy = (
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        if use_bf16_mp
+        else None
+    )
+    fsdp_kw: dict[str, Any] = {"mesh": mesh, "reshard_after_forward": reshard_after_forward}
+    if mp_policy is not None:
+        fsdp_kw["mp_policy"] = mp_policy
+
     unsharded_modules: List[Any] = []
 
     def _wrap_moe_block(moe: MoEBlock) -> None:
         if resident_ep_experts and getattr(moe, "ep_size", 1) > 1:
             # Keep sparse routed experts resident on their owning EP ranks (no FSDP2
             # all-gather per microbatch). Shard only dense 2D submodules over `mesh`.
-            fully_shard(moe.router, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(moe.router, **fsdp_kw)
             for se in getattr(moe, "shared_experts", ()):
-                fully_shard(se, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                fully_shard(se, **fsdp_kw)
             latent_down = getattr(moe, "latent_down", None)
             if latent_down is not None:
-                fully_shard(latent_down, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                fully_shard(latent_down, **fsdp_kw)
             latent_up = getattr(moe, "latent_up", None)
             if latent_up is not None:
-                fully_shard(latent_up, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                fully_shard(latent_up, **fsdp_kw)
             unsharded_modules.append(moe.experts)
             unsharded_modules.append(moe.norm)
             latent_norm = getattr(moe, "latent_norm", None)
             if latent_norm is not None:
                 unsharded_modules.append(latent_norm)
         else:
-            fully_shard(moe, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(moe, **fsdp_kw)
 
     for layer in model.layers:
         if isinstance(layer, PairedBlock):
-            fully_shard(layer.mixer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(layer.mixer, **fsdp_kw)
             _wrap_moe_block(layer.moe)
         elif isinstance(layer, MoEBlock):
             _wrap_moe_block(layer)
         else:
-            fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(layer, **fsdp_kw)
     if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
         for block in model.engram_blocks:
-            fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(block, **fsdp_kw)
     for block in getattr(model, "mtp_blocks", ()):
-        fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        fully_shard(block, **fsdp_kw)
     critic_heads = getattr(model, "critic_heads", None)
     if critic_heads is not None:
         for head in critic_heads.values():
-            fully_shard(head, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(head, **fsdp_kw)
     fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
     if not model._tie_embeddings:
         fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)
     # `model.norm_f`, `model.attn_res` (#547), and resident EP expert/norm modules (#532)
     # are intentionally left unsharded. Register a post-accumulate grad hook so their
-    # gradients are averaged across `mesh` (DP) on every backward pass — using
-    # SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
+    # gradients are averaged across `mesh` (DP) on direct `.backward()` calls; during
+    # multi-microbatch `_accumulate_and_step`, `_defer_unsharded_dp_sync` defers the
+    # reduction to a single async wave via `sync_unsharded_dp_grads(model)`.
     if mesh.size() > 1:
         dp_group = mesh.get_group()
         dp_size = mesh.size()
 
         def _make_dp_avg_hook(group, size: int):
             def _hook(param: torch.Tensor) -> None:
+                if getattr(model, "_defer_unsharded_dp_sync", False):
+                    return
                 if param.grad is not None:
                     dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=group)
                     param.grad.div_(size)
@@ -212,11 +228,36 @@ def wrap_backbone(
         if getattr(model, "_use_block_attn_res", False) and hasattr(model, "attn_res"):
             unsharded_modules.append(model.attn_res)
 
+        unsharded_params: List[torch.nn.Parameter] = []
         for mod in unsharded_modules:
             for p in mod.parameters():
                 if p.requires_grad:
+                    unsharded_params.append(p)
                     p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
+        model._unsharded_dp_sync = (dp_group, dp_size, unsharded_params)
+        model._defer_unsharded_dp_sync = False
     return model
+
+
+def sync_unsharded_dp_grads(model) -> None:
+    """Async-coalesced DP gradient average for unsharded params after final microbatch."""
+    info = getattr(model, "_unsharded_dp_sync", None)
+    if info is None or not is_distributed():
+        return
+    dp_group, dp_size, params = info
+    if dp_size <= 1 or not params:
+        return
+    works = []
+    synced = []
+    for p in params:
+        if p.grad is not None:
+            works.append(dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=dp_group, async_op=True))
+            synced.append(p)
+    for w in works:
+        w.wait()
+    inv = 1.0 / dp_size
+    for p in synced:
+        p.grad.mul_(inv)
 
 
 # --------------------------------------------------------------------------- #

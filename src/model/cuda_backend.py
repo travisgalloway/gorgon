@@ -91,6 +91,70 @@ except Exception:
     _CAUSAL_CONV1D = None
 
 
+@_dynamo_disable
+def _call_fused_scan(fn, X, delta, a, B_in, C_in, Q, *, D, seq_idx, dt_softplus, **extra_kw):
+    return fn(
+        X, delta, a, B_in, C_in, Q,
+        D=D, seq_idx=seq_idx, dt_softplus=dt_softplus, **extra_kw,
+    )
+
+
+@_dynamo_disable
+def _call_causal_conv1d(x_t, w, bias):
+    return _CAUSAL_CONV1D(x_t, w, bias, activation=None)
+
+
+_GROUPED_MM_FN = None          # sentinel: None = not yet probed; False = unavailable
+
+
+def _grouped_mm_fn():
+    """Return `torch._grouped_mm` (or `F.grouped_mm`) on CUDA SM80+ unless disabled."""
+    global _GROUPED_MM_FN
+    if os.environ.get("GORGON_DISABLE_GROUPED_MM", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if _GROUPED_MM_FN is None:
+        fn = getattr(torch, "_grouped_mm", None) or getattr(F, "grouped_mm", None)
+        if fn is not None and torch.cuda.is_available():
+            try:
+                major, _ = torch.cuda.get_device_capability()
+                _GROUPED_MM_FN = fn if major >= 8 else False
+            except Exception:
+                _GROUPED_MM_FN = False
+        else:
+            _GROUPED_MM_FN = False
+    return _GROUPED_MM_FN if _GROUPED_MM_FN else None
+
+
+@_dynamo_disable
+def _run_grouped_mm_experts(
+    gmm_fn,
+    sorted_x: Array,
+    counts: Array,
+    experts: nn.ModuleDict,
+    expert_ids: Sequence[int],
+    cd,
+) -> Array:
+    """Fused SwiGLU expert execution via `torch._grouped_mm` (2 grouped GEMMs, zero host sync)."""
+    offs = counts.cumsum(dim=0, dtype=torch.int32)
+    w_gu = torch.stack(
+        [
+            torch.cat(
+                [experts[str(gid)].gate.weight, experts[str(gid)].up.weight], dim=0
+            ).t()
+            for gid in expert_ids
+        ],
+        dim=0,
+    ).to(cd)
+    w_down = torch.stack(
+        [experts[str(gid)].down.weight.t() for gid in expert_ids],
+        dim=0,
+    ).to(cd)
+    gu = gmm_fn(sorted_x.to(cd), w_gu, offs=offs)
+    g, u = gu.chunk(2, dim=-1)
+    h = _silu(g) * u
+    return gmm_fn(h, w_down, offs=offs)
+
+
 _FAST_PATH_REPORTED = False
 
 
@@ -667,13 +731,17 @@ class SelectiveSSM(nn.Module):
                     # `return_final_states=True` makes the kernel return (out, final_states)
                     # with final_states (B,H,P,N) — the same carry-out the fallback reads off
                     # new_states[:, -1]. Kept off the no-state call so that shape is unchanged.
-                    Y, final = fn(X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                                  D=self.D, seq_idx=si, dt_softplus=False,
-                                  return_final_states=True, **extra_kw)
+                    Y, final = _call_fused_scan(
+                        fn, X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
+                        D=self.D, seq_idx=si, dt_softplus=False,
+                        return_final_states=True, **extra_kw,
+                    )
                     final = _f32(final).reshape(B_, H, P, N)
                     return _cast(Y.reshape(B_, L, d_inner), cd), final
-                Y = fn(X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                       D=self.D, seq_idx=si, dt_softplus=False, **extra_kw)    # (B,L,H,P) fp32
+                Y = _call_fused_scan(
+                    fn, X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
+                    D=self.D, seq_idx=si, dt_softplus=False, **extra_kw,
+                )    # (B,L,H,P) fp32
                 return _cast(Y.reshape(B_, L, d_inner), cd)
 
         # --- pure-PyTorch fallback ------------------------------------------------
@@ -812,8 +880,7 @@ class MambaBlock(nn.Module):
             # causal_conv1d_fn: (B, C, L) x (C, K) -> (B, C, L), no extra padding needed.
             # Our weight is (d_inner, 1, K) in torch Conv1d format; squeeze the group dim.
             w = c.weight.to(cd).squeeze(1)             # (d_inner, K)
-            y = _CAUSAL_CONV1D(x_main.transpose(1, 2).to(cd), w,
-                               c.bias.to(cd), activation=None)
+            y = _call_causal_conv1d(x_main.transpose(1, 2).to(cd), w, c.bias.to(cd))
             return y.transpose(1, 2)
         y = F.conv1d(x_main.transpose(1, 2).to(cd), c.weight.to(cd), c.bias.to(cd),
                      c.stride, c.padding, c.dilation, c.groups)
@@ -1569,11 +1636,11 @@ class AttentionBlock(nn.Module):
 
     @torch.no_grad()
     def _record_qk_max(self, q: Array, k: Array, scale: float,
-                       seg_ids: Array = None, chunk_size: int = 256) -> None:
+                       seg_ids: Array = None, chunk_size: int = 1024) -> None:
         """Record per-head max pre-softmax causal attention logit without O(L^2) peak RAM."""
         L = q.shape[2]
-        q_f = q.detach().float()
-        k_f = k.detach().float()
+        q_f = q.detach()
+        k_f = k.detach()
         head_max: Optional[torch.Tensor] = None
         for start in range(0, L, chunk_size):
             end = min(L, start + chunk_size)
@@ -1589,7 +1656,7 @@ class AttentionBlock(nn.Module):
                 scores = scores.masked_fill(~allow[:, None, :, :], float("-inf"))
             else:
                 scores = scores.masked_fill(~allow[None, None, :, :], float("-inf"))
-            c_max = scores.amax(dim=(0, 2, 3))                       # (H,)
+            c_max = scores.amax(dim=(0, 2, 3)).float()               # (H,)
             head_max = c_max if head_max is None else torch.maximum(head_max, c_max)
         if head_max is not None:
             if self._qk_max_logits is None:
@@ -2250,20 +2317,34 @@ class MoEBlock(nn.Module):
         sorted_expert = dispatch_expert[perm]
         sorted_x = dispatch.index_select(0, perm)            # deterministic gather
 
-        counts = torch.bincount(sorted_expert, minlength=E).tolist()   # one host sync
-        chunks = []
-        offset = 0
-        for e in range(E):                     # ALL experts — see the no-`continue` note above
-            c = counts[e]
-            chunks.append(self.experts[str(e)](sorted_x[offset:offset + c], cd))
-            offset += c
-        out_sorted = torch.cat(chunks, dim=0)                 # (N*k, D)
+        counts_t = torch.bincount(sorted_expert, minlength=E)
+        gmm_fn = _grouped_mm_fn()
+        if (
+            gmm_fn is not None
+            and cd == torch.bfloat16
+            and sorted_x.is_cuda
+            and sorted_x.shape[0] > 0
+            and not (self.config.fp8_experts and fp8_status())
+        ):
+            out_sorted = _run_grouped_mm_experts(
+                gmm_fn, sorted_x, counts_t, self.experts, range(E), cd,
+            )
+        else:
+            counts = counts_t.tolist()   # one host sync
+            chunks = []
+            offset = 0
+            for e in range(E):                     # ALL experts — see the no-`continue` note above
+                c = counts[e]
+                chunks.append(self.experts[str(e)](sorted_x[offset:offset + c], cd))
+                offset += c
+            out_sorted = torch.cat(chunks, dim=0)                 # (N*k, D)
 
         inv_perm = torch.argsort(perm)                        # undo the grouping sort
         out_dispatch = out_sorted.index_select(0, inv_perm).reshape(N, k, D)
         combined = torch.sum(_f32(out_dispatch) * flat_gate.unsqueeze(-1), dim=1)   # (N,D)
         return combined.reshape(*lead_shape, D)
 
+    @_dynamo_disable
     def _moe_gather_ep(self, xn: Array, cd, topk_ids: Array, gate_kept: Array) -> Array:
         """Expert-parallel twin of `_moe_gather` (#271): each token's top_k dispatch
         rows are routed via TWO `all_to_all_single` round trips through `self.ep_group`
@@ -2321,16 +2402,29 @@ class MoEBlock(nn.Module):
         recv_expert_sorted = recv_expert[local_perm]
         recv_x_sorted = recv_x.index_select(0, local_perm)
         local_counts = (torch.bincount(recv_expert_sorted - lo, minlength=n_local)
-                        if recv_expert_sorted.numel() else torch.zeros(n_local, dtype=torch.long))
-        local_counts_list = local_counts.tolist()
-        chunks = []
-        offset = 0
-        for i, gid in enumerate(local_ids):    # no `continue` on c==0 — see _moe_gather's note
-            c = local_counts_list[i]
-            chunks.append(self.experts[str(gid)](recv_x_sorted[offset:offset + c], cd))
-            offset += c
-        out_local_sorted = (torch.cat(chunks, dim=0) if chunks
-                            else recv_x_sorted.new_zeros((0, D)))
+                        if recv_expert_sorted.numel() else torch.zeros(n_local, dtype=torch.long, device=recv_x_sorted.device))
+        gmm_fn = _grouped_mm_fn()
+        if (
+            gmm_fn is not None
+            and cd == torch.bfloat16
+            and recv_x_sorted.is_cuda
+            and recv_x_sorted.shape[0] > 0
+            and n_local > 0
+            and not (self.config.fp8_experts and fp8_status())
+        ):
+            out_local_sorted = _run_grouped_mm_experts(
+                gmm_fn, recv_x_sorted, local_counts, self.experts, local_ids, cd,
+            )
+        else:
+            local_counts_list = local_counts.tolist()
+            chunks = []
+            offset = 0
+            for i, gid in enumerate(local_ids):    # no `continue` on c==0 — see _moe_gather's note
+                c = local_counts_list[i]
+                chunks.append(self.experts[str(gid)](recv_x_sorted[offset:offset + c], cd))
+                offset += c
+            out_local_sorted = (torch.cat(chunks, dim=0) if chunks
+                                else recv_x_sorted.new_zeros((0, D)))
 
         inv_local_perm = torch.argsort(local_perm)
         out_recv_order = out_local_sorted.index_select(0, inv_local_perm)
@@ -2975,7 +3069,7 @@ class EngramBlock(nn.Module):
         c = self.conv
         if _CAUSAL_CONV1D is not None and x_in.device.type == "cuda" and self.conv_width in (2, 3, 4):
             w = c.weight.to(cd).squeeze(1)
-            y = _CAUSAL_CONV1D(x_in.transpose(1, 2).to(cd), w, c.bias.to(cd), activation=None)
+            y = _call_causal_conv1d(x_in.transpose(1, 2).to(cd), w, c.bias.to(cd))
             return y.transpose(1, 2)
         y = F.conv1d(x_in.transpose(1, 2).to(cd), c.weight.to(cd), c.bias.to(cd),
                      c.stride, c.padding, c.dilation, c.groups)

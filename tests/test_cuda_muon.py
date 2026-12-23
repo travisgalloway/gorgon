@@ -454,3 +454,19 @@ def test_muon_moe_train_step_emits_first_layer_load_span_telemetry():
         out["moe_first_layer_max_vio"] + out["moe_first_layer_min_vio"], abs=1e-12
     )
     assert out["moe_max_vio"] >= out["moe_first_layer_max_vio"] - 1e-12
+
+
+def test_polar_express_batched_matches_single():
+    """Batched `_polar_express_batched` matches per-matrix `_polar_express` on tall, square, and wide shapes."""
+    from src.model.cuda_muon import _polar_express_batched
+
+    for shape in [(4, 16, 16), (5, 32, 12), (3, 12, 32)]:
+        torch.manual_seed(123)
+        G = torch.randn(shape, dtype=torch.float32)
+        batched = _polar_express_batched(G, steps=5)
+        single = torch.stack([_polar_express(G[i], steps=5) for i in range(shape[0])], dim=0)
+        assert torch.allclose(batched, single, atol=1e-5, rtol=1e-4), (
+            f"batched vs single Polar Express mismatch for shape {shape}: "
+            f"max_abs={(batched - single).abs().max().item():.2e}"
+        )
+

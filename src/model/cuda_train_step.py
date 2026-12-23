@@ -182,15 +182,36 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     n = len(micro_batches)
     s = scaler.scale if scaler else 1.0
     optimizer.zero_grad(set_to_none=True)
-    acc_loss = 0.0
-    for mb in micro_batches:
-        with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
-            loss = loss_fn(mb)
-            # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
-            # gradient (matches MLX's acc_grads / n).
-            (loss * (s / n)).backward()
-        acc_loss += float(loss.detach())
-    loss = acc_loss / n
+    fsdp_mods = [
+        m for m in model.modules() if hasattr(m, "set_requires_gradient_sync")
+    ] if n > 1 else []
+    has_unsharded_dp = getattr(model, "_unsharded_dp_sync", None) is not None
+    acc_loss_t: Optional[torch.Tensor] = None
+    try:
+        if has_unsharded_dp:
+            model._defer_unsharded_dp_sync = True
+        for idx, mb in enumerate(micro_batches):
+            is_last = (idx == n - 1)
+            if fsdp_mods:
+                for m in fsdp_mods:
+                    m.set_requires_gradient_sync(is_last)
+            with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
+                loss = loss_fn(mb)
+                # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
+                # gradient (matches MLX's acc_grads / n).
+                (loss * (s / n)).backward()
+            ld = loss.detach().float()
+            acc_loss_t = ld if acc_loss_t is None else (acc_loss_t + ld)
+        if has_unsharded_dp:
+            from .cuda_distributed import sync_unsharded_dp_grads
+            sync_unsharded_dp_grads(model)
+    finally:
+        if fsdp_mods:
+            for m in fsdp_mods:
+                m.set_requires_gradient_sync(True)
+        if has_unsharded_dp:
+            model._defer_unsharded_dp_sync = False
+    loss = float(acc_loss_t.item()) / n if acc_loss_t is not None else 0.0
 
     ep_size = (
         torch.distributed.get_world_size(ep_group)
