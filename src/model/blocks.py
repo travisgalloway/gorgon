@@ -109,6 +109,12 @@ class MambaConfig:
     # memory cut — required at poc scale (without it the 24-layer backward exceeds
     # 32GB and swaps). Off for toy/smoke (tiny; keep exact-resume cheap).
     grad_checkpoint: bool = False
+    # Selective Activation Checkpointing (SAC) policy when `grad_checkpoint=True`:
+    #   "full"     (default, byte-identical): checkpoint every layer.
+    #   "every_2"  checkpoint even-indexed layers only (~50% lower recompute tax).
+    #   "moe_only" checkpoint MoE sublayers only (keep Mamba-2/GQA mixer activations).
+    #   "none"     disable checkpointing regardless of `grad_checkpoint`.
+    grad_checkpoint_mode: str = "full"
 
     # CUDA-only (#145, #239): compile the student forward with torch.compile (inductor) to
     # fuse the SSD scan + hybrid forward's many small ops (~1.3-2x on GPU). Tri-state:
@@ -303,6 +309,11 @@ class MambaConfig:
     gdn_conv_width: int = 4                     # short causal depthwise conv on (q, k, v)
 
     def __post_init__(self):
+        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "none"):
+            raise ValueError(
+                f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
+                "'full', 'every_2', 'moe_only', 'none'"
+            )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
         if not isinstance(self.mtp_loss_weight, (int, float)) or isinstance(self.mtp_loss_weight, bool) or self.mtp_loss_weight < 0.0:
@@ -957,6 +968,11 @@ class MambaConfig:
                     f"{self.precision!r} (bf16 recommended: no loss-scaler conflict "
                     "with Transformer Engine's DelayedScaling)."
                 )
+        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "none"):
+            raise ValueError(
+                f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
+                "'full', 'every_2', 'moe_only', 'none'"
+            )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
         if not isinstance(self.mtp_loss_weight, (int, float)) or isinstance(self.mtp_loss_weight, bool) or self.mtp_loss_weight < 0.0:

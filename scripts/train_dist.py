@@ -73,6 +73,9 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--reshard-after-forward", action="store_true",
                     help="ZeRO-3-equivalent (default: ZeRO-2, keep params materialized "
                          "after forward — see cuda_distributed.wrap_backbone)")
+    ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "none"),
+                    default=None,
+                    help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | none")
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--init", type=Path, default=None,
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
@@ -356,6 +359,10 @@ def main() -> None:
 
     try:
         cfg = load_config(str(args.config))
+        if args.grad_checkpoint_mode is not None:
+            cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
+            if args.grad_checkpoint_mode == "none":
+                cfg.grad_checkpoint = False
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
                               n_experts=cfg.n_experts if cfg.n_moe_layers else None)
         dp_rank = rank // pcfg.ep_size

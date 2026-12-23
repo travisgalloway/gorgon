@@ -372,3 +372,53 @@ def test_moe_block_selection_obeys_double_argsort_tie_break(impl):
     n_tokens = 2 * 5
     assert [i for i, c in enumerate(loads) if c > 0] == [0, 5, 6]
     assert all(loads[i] == n_tokens for i in (0, 5, 6))
+
+
+@pytest.mark.parametrize("mode", ["full", "every_2", "moe_only", "none"])
+def test_grad_checkpoint_modes_gradient_parity(mode: str):
+    """Selective Activation Checkpointing modes produce identical loss and grads to uncheckpointed baseline."""
+    from src.model.blocks import MambaConfig
+    from src.model.cuda_backend import CUDAMambaModel
+
+    base_kw = dict(
+        block_mode="paired",
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        head_dim=16,
+        attn_every=2,
+        n_attn_heads=2,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=32,
+        moe_seq_aux_loss_alpha=1e-4,
+        use_block_attn_res=True,
+        attn_res_block_size=2,
+        vocab_size=64,
+        seq_len=16,
+        precision="fp32",
+        torch_compile=False,
+    )
+    torch.manual_seed(7)
+    ref = CUDAMambaModel(MambaConfig(**base_kw, grad_checkpoint=False))
+    torch.manual_seed(7)
+    dut = CUDAMambaModel(MambaConfig(**base_kw, grad_checkpoint=True, grad_checkpoint_mode=mode))
+
+    x = torch.randint(0, 64, (2, 12))
+    y = torch.randint(0, 64, (2, 12))
+
+    loss_ref = torch.nn.functional.cross_entropy(ref.forward(x).reshape(-1, 64), y.reshape(-1))
+    loss_ref.backward()
+    loss_dut = torch.nn.functional.cross_entropy(dut.forward(x).reshape(-1, 64), y.reshape(-1))
+    loss_dut.backward()
+
+    assert torch.allclose(loss_dut.detach(), loss_ref.detach(), atol=1e-5, rtol=1e-4)
+    for (n1, p1), (n2, p2) in zip(ref.named_parameters(), dut.named_parameters()):
+        assert n1 == n2
+        assert (p1.grad is None) == (p2.grad is None), f"grad presence mismatch on {n1}"
+        if p1.grad is not None:
+            assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-4), (
+                f"grad mismatch on {n1} for mode={mode}"
+            )
+

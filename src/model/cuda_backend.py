@@ -489,6 +489,31 @@ def _linear(layer: nn.Linear, x: Array, cd) -> Array:
 # --------------------------------------------------------------------------- #
 # Building blocks
 # --------------------------------------------------------------------------- #
+_LIGER_RMS_NORM_FN = None       # sentinel: None = not yet probed; False = unavailable
+
+
+def _liger_rms_norm_fn():
+    """Return `LigerRMSNormFunction.apply` on CUDA unless disabled via `GORGON_DISABLE_LIGER=1`."""
+    global _LIGER_RMS_NORM_FN
+    if os.environ.get("GORGON_DISABLE_LIGER", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if _LIGER_RMS_NORM_FN is None:
+        if torch.cuda.is_available():
+            try:
+                from liger_kernel.ops.rms_norm import LigerRMSNormFunction  # type: ignore[import-not-found]
+                _LIGER_RMS_NORM_FN = LigerRMSNormFunction.apply
+            except Exception:
+                _LIGER_RMS_NORM_FN = False
+        else:
+            _LIGER_RMS_NORM_FN = False
+    return _LIGER_RMS_NORM_FN if _LIGER_RMS_NORM_FN else None
+
+
+@_dynamo_disable
+def _call_liger_rms_norm(fn, x: Array, weight: Array, eps: float) -> Array:
+    return fn(x, weight, eps, 0.0, "llama", False)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, d_model: int, eps: float = 1e-5):
         super().__init__()
@@ -499,6 +524,10 @@ class RMSNorm(nn.Module):
         if x.dtype == torch.float32:                 # fp32 path: original op, bit-identical
             norm = torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps)
             return self.weight * (x * norm)
+        if x.is_cuda:
+            fn = _liger_rms_norm_fn()
+            if fn is not None:
+                return _call_liger_rms_norm(fn, x, self.weight.to(x.dtype), self.eps)
         # Mixed precision: reduce in fp32 (weight is fp32), return in x's dtype.
         xf = x.to(torch.float32)
         norm = torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + self.eps)
@@ -3359,15 +3388,38 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return h @ self.embedding.weight.t()
         return self.lm_head(h)
 
+    def _ckpt_mode(self) -> str:
+        if not (self.config.grad_checkpoint and torch.is_grad_enabled()):
+            return "none"
+        return getattr(self.config, "grad_checkpoint_mode", "full")
+
+    def _should_ckpt_layer(self, layer_idx: int) -> bool:
+        mode = self._ckpt_mode()
+        if mode == "none":
+            return False
+        if mode == "every_2":
+            return (layer_idx % 2) == 0
+        return True
+
     def _layer_forward(self, layer: "MambaBlock | AttentionBlock | MoEBlock", h: Array,
-                       seg_ids: Array = None) -> Array:
+                       seg_ids: Array = None, *, layer_idx: int = 0) -> Array:
         # Gradient checkpointing: recompute the layer's forward in backward instead of
         # retaining its activations. Only meaningful under autograd; use_reentrant=False
         # runs normally in no-grad (eval/parity) contexts.
         # Calling layer through __call__ (rather than .forward_seq) triggers FSDP2's (#271/#288)
         # pre-forward and post-forward hooks automatically, cleanly cycling unshard and
         # reshard states per block during both forward and backward recomputation.
-        if self.config.grad_checkpoint and torch.is_grad_enabled():
+        if self._should_ckpt_layer(layer_idx):
+            mode = self._ckpt_mode()
+            if mode == "moe_only" and isinstance(layer, PairedBlock):
+                h = layer.mixer(h) if seg_ids is None else layer.mixer(h, seg_ids)
+                if self.config.fp8_experts and fp8_status():
+                    import transformer_engine.pytorch as te
+                    with layer.moe._fp8_ctx():
+                        return te.checkpoint(layer.moe, h) if seg_ids is None else te.checkpoint(layer.moe, h, seg_ids)
+                return _checkpoint(layer.moe, h, use_reentrant=False) if seg_ids is None else _checkpoint(layer.moe, h, seg_ids, use_reentrant=False)
+            if mode == "moe_only" and not isinstance(layer, MoEBlock):
+                return layer(h) if seg_ids is None else layer(h, seg_ids)
             if self.config.fp8_experts and fp8_status() and isinstance(layer, PairedBlock):
                 import transformer_engine.pytorch as te
                 if seg_ids is None:
@@ -3379,15 +3431,6 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                         return te.checkpoint(layer.moe, h)
                     return te.checkpoint(layer.moe, h, seg_ids)
             if self.config.fp8_experts and fp8_status() and isinstance(layer, MoEBlock):
-                # `transformer_engine.pytorch.checkpoint`, NOT `torch.utils.checkpoint`
-                # (#214/#240): plain checkpoint's recompute pass re-runs the fp8_autocast
-                # region and double-updates the amax history TE uses to calibrate the fp8
-                # scale, which `te.checkpoint` knows to skip. It has NO `use_reentrant`
-                # kwarg — passing one is a TypeError, unlike the plain-checkpoint call
-                # below. Gated on `fp8_status()` (not just the config flag) so this import
-                # only fires when TE/Hopper is actually available — `fp8_experts=True` on
-                # CPU/CI or non-Hopper CUDA must fall through to the plain-checkpoint path
-                # below, matching `MoEBlock._fp8_ctx`'s own fp8_status() gate.
                 import transformer_engine.pytorch as te
                 with layer._fp8_ctx():
                     if seg_ids is None:
@@ -3401,9 +3444,17 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         return layer(h, seg_ids)
 
     def _layer_forward_with_aux(self, layer: "MoEBlock | PairedBlock", h: Array,
-                                seg_ids: Array = None) -> Tuple[Array, Array]:
+                                seg_ids: Array = None, *, layer_idx: int = 0) -> Tuple[Array, Array]:
         """Checkpoint-safe forward returning `(h, seq_aux_loss)` for MoE/Paired layers (#491)."""
-        if self.config.grad_checkpoint and torch.is_grad_enabled():
+        if self._should_ckpt_layer(layer_idx):
+            mode = self._ckpt_mode()
+            if mode == "moe_only" and isinstance(layer, PairedBlock):
+                h = layer.mixer(h) if seg_ids is None else layer.mixer(h, seg_ids)
+                if self.config.fp8_experts and fp8_status():
+                    import transformer_engine.pytorch as te
+                    with layer.moe._fp8_ctx():
+                        return te.checkpoint(layer.moe, h, seg_ids, True)
+                return _checkpoint(layer.moe, h, seg_ids, True, use_reentrant=False)
             if self.config.fp8_experts and fp8_status() and isinstance(layer, PairedBlock):
                 import transformer_engine.pytorch as te
                 if seg_ids is None:
@@ -3476,7 +3527,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         return _uint64_mod_i64(stacked, self.config.engram_table_size), window[:, 1:]
 
     def _engram_forward(self, block: EngramBlock, h: Array, indices: Array, seg_ids: Array = None) -> Array:
-        if self.config.grad_checkpoint and torch.is_grad_enabled():
+        if self._ckpt_mode() == "full":
             if seg_ids is None:
                 return _checkpoint(block, h, indices, use_reentrant=False)
             return _checkpoint(block, h, indices, seg_ids, use_reentrant=False)
@@ -3486,7 +3537,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
 
     def _engram_forward_delta(self, block: EngramBlock, h: Array, indices: Array, seg_ids: Array = None) -> Array:
         # Call through `__call__` (not `.forward_delta`) so FSDP2 hooks fire cleanly.
-        if self.config.grad_checkpoint and torch.is_grad_enabled():
+        if self._ckpt_mode() == "full":
             if seg_ids is None:
                 return _checkpoint(block, h, indices, use_reentrant=False, return_delta=True)
             return _checkpoint(block, h, indices, seg_ids, use_reentrant=False, return_delta=True)
@@ -3494,10 +3545,28 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return block(h, indices, return_delta=True)
         return block(h, indices, seg_ids, return_delta=True)
 
-    def _layer_forward_delta(self, layer: nn.Module, h: Array, seg_ids: Array = None) -> Array:
+    def _layer_forward_delta(self, layer: nn.Module, h: Array, seg_ids: Array = None, *, layer_idx: int = 0) -> Array:
         # Call through `__call__` (not `.forward_delta`) so FSDP2 pre/post-forward hooks
         # fire cleanly during both forward and backward recomputation.
-        if self.config.grad_checkpoint and torch.is_grad_enabled():
+        if self._should_ckpt_layer(layer_idx):
+            mode = self._ckpt_mode()
+            if mode == "moe_only" and isinstance(layer, PairedBlock):
+                d_mix = layer.mixer(h, return_delta=True) if seg_ids is None else layer.mixer(h, seg_ids, return_delta=True)
+                if self.config.fp8_experts and fp8_status():
+                    import transformer_engine.pytorch as te
+                    with layer.moe._fp8_ctx():
+                        d_moe = te.checkpoint(
+                            lambda x_, s_=None: layer.moe(x_, s_, return_delta=True),
+                            h + d_mix,
+                            seg_ids,
+                        )
+                elif seg_ids is None:
+                    d_moe = _checkpoint(layer.moe, h + d_mix, use_reentrant=False, return_delta=True)
+                else:
+                    d_moe = _checkpoint(layer.moe, h + d_mix, seg_ids, use_reentrant=False, return_delta=True)
+                return d_mix + d_moe
+            if mode == "moe_only" and not isinstance(layer, MoEBlock):
+                return layer(h, return_delta=True) if seg_ids is None else layer(h, seg_ids, return_delta=True)
             if self.config.fp8_experts and fp8_status() and isinstance(layer, PairedBlock):
                 import transformer_engine.pytorch as te
                 if seg_ids is None:
@@ -3526,9 +3595,23 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return layer(h, return_delta=True)
         return layer(h, seg_ids, return_delta=True)
 
-    def _layer_forward_delta_with_aux(self, layer: nn.Module, h: Array, seg_ids: Array = None) -> Tuple[Array, Array]:
+    def _layer_forward_delta_with_aux(self, layer: nn.Module, h: Array, seg_ids: Array = None, *, layer_idx: int = 0) -> Tuple[Array, Array]:
         # Call through `__call__` (not `.forward_delta_with_aux`) so FSDP2 hooks fire cleanly.
-        if self.config.grad_checkpoint and torch.is_grad_enabled():
+        if self._should_ckpt_layer(layer_idx):
+            mode = self._ckpt_mode()
+            if mode == "moe_only" and isinstance(layer, PairedBlock):
+                d_mix = layer.mixer(h, return_delta=True) if seg_ids is None else layer.mixer(h, seg_ids, return_delta=True)
+                if self.config.fp8_experts and fp8_status():
+                    import transformer_engine.pytorch as te
+                    with layer.moe._fp8_ctx():
+                        d_moe, aux = te.checkpoint(
+                            lambda x_, s_=None: layer.moe(x_, s_, True, return_delta=True),
+                            h + d_mix,
+                            seg_ids,
+                        )
+                else:
+                    d_moe, aux = _checkpoint(layer.moe, h + d_mix, seg_ids, True, use_reentrant=False, return_delta=True)
+                return d_mix + d_moe, aux
             if self.config.fp8_experts and fp8_status() and isinstance(layer, PairedBlock):
                 import transformer_engine.pytorch as te
                 if seg_ids is None:
@@ -3574,17 +3657,17 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     if e_idx is not None:
                         e_delta = self._engram_forward_delta(self.engram_blocks[e_idx], h_mix, engram_indices, seg)
                         h_mix = h_mix + e_delta
-                d_mix = self._layer_forward_delta(layer.mixer, h_mix, seg)
+                d_mix = self._layer_forward_delta(layer.mixer, h_mix, seg, layer_idx=i)
                 if e_delta is not None:
                     d_mix = e_delta + d_mix
                 partial = d_mix if partial is None else (partial + d_mix)
 
                 h_moe = self.attn_res.read(2 * i + 1, bank, partial, self._cd)
                 if want_aux:
-                    d_moe, aux = self._layer_forward_delta_with_aux(layer.moe, h_moe, seg)
+                    d_moe, aux = self._layer_forward_delta_with_aux(layer.moe, h_moe, seg, layer_idx=i)
                     aux_losses.append(aux)
                 else:
-                    d_moe = self._layer_forward_delta(layer.moe, h_moe, seg)
+                    d_moe = self._layer_forward_delta(layer.moe, h_moe, seg, layer_idx=i)
                 partial = partial + d_moe
 
                 if (i + 1) % block_size == 0:
@@ -3603,10 +3686,10 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     e_delta = self._engram_forward_delta(self.engram_blocks[e_idx], h_in, engram_indices, seg)
                     h_in = h_in + e_delta
             if want_aux and isinstance(layer, (MoEBlock, PairedBlock)):
-                delta, aux = self._layer_forward_delta_with_aux(layer, h_in, seg)
+                delta, aux = self._layer_forward_delta_with_aux(layer, h_in, seg, layer_idx=i)
                 aux_losses.append(aux)
             else:
-                delta = self._layer_forward_delta(layer, h_in, seg)
+                delta = self._layer_forward_delta(layer, h_in, seg, layer_idx=i)
             if e_delta is not None:
                 delta = e_delta + delta
             partial = delta if partial is None else (partial + delta)
@@ -3627,15 +3710,15 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if not want_aux:
             self._last_seq_aux_loss = None
             if not self._use_engram:
-                for layer in self.layers:
-                    h = self._layer_forward(layer, h, seg)
+                for i, layer in enumerate(self.layers):
+                    h = self._layer_forward(layer, h, seg, layer_idx=i)
                 return h
             engram_indices = self._engram_indices_seq(ids, seg)
             for i, layer in enumerate(self.layers):
                 e_idx = self._engram_layer_map.get(i)
                 if e_idx is not None:
                     h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices, seg)
-                h = self._layer_forward(layer, h, seg)
+                h = self._layer_forward(layer, h, seg, layer_idx=i)
             return h
 
         aux_losses: list[Array] = []
@@ -3646,10 +3729,10 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 if e_idx is not None:
                     h = self._engram_forward(self.engram_blocks[e_idx], h, engram_indices, seg)
             if isinstance(layer, (MoEBlock, PairedBlock)):
-                h, aux = self._layer_forward_with_aux(layer, h, seg)
+                h, aux = self._layer_forward_with_aux(layer, h, seg, layer_idx=i)
                 aux_losses.append(aux)
             else:
-                h = self._layer_forward(layer, h, seg)
+                h = self._layer_forward(layer, h, seg, layer_idx=i)
         self._last_seq_aux_loss = torch.stack(aux_losses).mean() if aux_losses else None
         return h
 
@@ -3663,8 +3746,8 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         ):
             h = self._run_layers(ids, h, seg)
         else:
-            for layer in self.layers:
-                h = self._layer_forward(layer, h, seg)
+            for i, layer in enumerate(self.layers):
+                h = self._layer_forward(layer, h, seg, layer_idx=i)
         return self._head(self.norm_f(h))
 
     # --- ModelInterface ---
