@@ -129,3 +129,86 @@ When `wrap_backbone` wraps a model in ZeRO-2 mode (`reshard_after_forward=False`
 #### Scenario: Invalid dp_mode raises ValueError
 - **WHEN** `wrap_backbone(model, mesh, dp_mode="invalid")` is called
 - **THEN** a `ValueError` is raised listing the supported modes (`"fsdp2"`, `"ddp"`).
+
+### Requirement: Coarsened FSDP2 Wrapping and Explicit Prefetch
+`wrap_backbone` in `src/model/cuda_distributed.py` MUST collapse per-`MoEBlock` FSDP2 wrapping into a single BF16 `fully_shard` unit when `ep_size == 1` and `ignored_params` is supported, keeping FP32 `moe.router` and `moe.norm` unsharded and synchronized via `sync_unsharded_dp_grads`. `wrap_backbone` MUST configure explicit forward and backward prefetching (`set_modules_to_forward_prefetch` and `set_modules_to_backward_prefetch`) across the ordered FSDP2 units when supported.
+
+#### Scenario: Paired MoE layer wraps as one BF16 FSDP2 unit with FP32 router preserved
+- **WHEN** `wrap_backbone` wraps a BF16 paired `[Mamba-2 + MoE]` model on CUDA with `ep_size == 1`
+- **THEN** each `MoEBlock` is wrapped by a single `fully_shard` unit rather than separate `router`, `experts`, and `shared_experts` units, while `moe.router` stays FP32 and synchronized across DP ranks.
+
+#### Scenario: Explicit forward and backward prefetch links consecutive FSDP2 modules
+- **WHEN** `wrap_backbone` completes FSDP2 wrapping on a multi-layer model where modules expose `set_modules_to_forward_prefetch` and `set_modules_to_backward_prefetch`
+- **THEN** each wrapped unit (except the tail/head boundary) registers up to 2 lookahead modules for forward and backward prefetching.
+
+### Requirement: Foreach Optimizer, Foreach Grad Norm, and Fused CUDA AdamW
+`Muon.step()` in `src/model/cuda_muon.py` and `_global_grad_norm` / grad clipping in `src/model/cuda_train_step.py` MUST vectorize same-device/same-dtype tensor updates using `torch._foreach_*` ops rather than per-parameter scalar Python loops, while preserving exact FP32 update parity. `scripts/train_dist.py` MUST construct `torch.optim.AdamW` with `fused=True` on CUDA when supported.
+
+#### Scenario: Foreach Muon and grad-norm match scalar FP32 reference
+- **WHEN** `Muon.step()` and `_global_grad_norm()` execute on FP32 parameters with gradients
+- **THEN** the computed global norm and post-step weights match the scalar reference within `1e-5` relative tolerance.
+
+#### Scenario: CUDA AdamW enables fused kernel when available
+- **WHEN** `scripts/train_dist.py` creates `AdamW` on a CUDA device where `torch.optim.AdamW` accepts `fused=True`
+- **THEN** `fused=True` is passed to `AdamW`.
+
+### Requirement: Batched MoE Routing Stats Host Transfer
+`CUDAMambaModel.pop_moe_routing_stats()` MUST aggregate per-layer routing load counts and entropy sums on device before transferring to Python host lists/floats, issuing at most two host synchronizations across all MoE layers rather than two per layer.
+
+#### Scenario: Multi-layer MoE stats pop preserves exact per-layer load and entropy values
+- **WHEN** `pop_moe_routing_stats()` is called after a forward pass on a multi-layer MoE model
+- **THEN** each layer's returned `load` counts and `entropy` match individual `pop_routing_stats()` values and all layer counters are reset.
+
+### Requirement: Fused Mamba-2 Gate, Native SDPA GQA, and Cached BlockAttnRes Norms
+On BF16 CUDA runs, `SelectiveSSM._project` MUST avoid unnecessary BF16-to-FP32-to-BF16 round-trips for `B` and `C` when the fused CUDA scan path runs, and `MambaBlock.forward` MUST pass `z=z` directly into `mamba_chunk_scan_combined` when supported instead of a separate `y * silu(z)` pass. `AttentionBlock.forward` MUST use `scaled_dot_product_attention(..., enable_gqa=True)` when `seg_ids is None` and `n_rep > 1` without materializing `repeat_interleave` KV copies. `BlockAttnRes` MUST cache `key_norm` outputs for completed blocks across layer reads so only the active partial sum is normalized per read.
+
+#### Scenario: Mamba-2 fused z-gating matches unfused reference in FP32
+- **WHEN** `MambaBlock.forward` runs with fused `z=z` passed to `mamba_chunk_scan_combined`
+- **THEN** outputs match the unfused `y * silu(z)` path within `1e-4` relative tolerance in FP32.
+
+#### Scenario: Cached BlockAttnRes key_norm matches uncached read
+- **WHEN** `_run_layers_attn_res` executes across multiple completed residual blocks with cached `key_norm` entries
+- **THEN** outputs match uncached `BlockAttnRes.read()` within `1e-5` relative tolerance.
+
+#### Scenario: SDPA native GQA matches repeat_interleave attention
+- **WHEN** `AttentionBlock.forward` runs with `n_kv_heads < n_attn_heads` and `seg_ids is None`
+- **THEN** outputs match explicit `repeat_interleave` attention within `1e-4` relative tolerance in FP32.
+
+### Requirement: Custom-Op Registered Triton Grouped GEMM
+`_triton_grouped_mm` in `src/model/cuda_backend.py` MUST be exposed through `torch.library.custom_op` (`gorgon::triton_grouped_mm` with `register_fake` and `register_autograd`) so TorchDynamo and TorchInductor trace `_triton_grouped_mm` without graph breaks while preserving exact forward, `dA`, `dB`, and empty-expert zero-gradient semantics.
+
+#### Scenario: Triton grouped GEMM custom op registers fake and autograd metadata
+- **WHEN** `torch.ops.gorgon.triton_grouped_mm` is inspected after importing `src/model/cuda_backend.py`
+- **THEN** the custom op exists with a fake tensor implementation returning shape `(a.shape[0], b.shape[2])` and dtype `a.dtype`.
+
+### Requirement: Unbroken Regional Compilation of MoEBlock Fast Path
+`MoEBlock.forward` and `_run_grouped_mm_3d` MUST NOT be unconditionally decorated with `@_dynamo_disable`. Routing token counts MUST be accumulated in a non-persistent tensor buffer (`_n_routed_t`) rather than mutating a Python `int` attribute inside `forward`, so `torch.compile` traces `MoEBlock` (router, top-k, permute, grouped GEMM, SwiGLU, unpermute, shared experts, residual) without graph breaks on the `_Fused3DExperts` grouped-GEMM path.
+
+#### Scenario: MoEBlock forward compiles cleanly under torch.compile without Dynamo errors
+- **WHEN** a `MoEBlock` with `moe_fused_3d=True` is compiled with `torch.compile` and executed on forward + backward
+- **THEN** outputs and gradients match eager execution within FP32 tolerance and routing stats (`load`, `entropy`, `n_tokens`) remain exact.
+
+### Requirement: Opt-In Hopper FP8 Training Configuration and CLI
+`MambaConfig` MUST expose `fp8_training: bool = False` (validated to require `precision == "bf16"` when `True`), and `scripts/train_dist.py` MUST expose `--fp8` to enable `cfg.fp8_training = True` without affecting default BF16 or FP32 runs.
+
+#### Scenario: fp8_training with non-BF16 precision raises ValueError
+- **WHEN** `MambaConfig(precision="fp32", fp8_training=True)` is constructed
+- **THEN** a `ValueError` is raised requiring `precision="bf16"`.
+
+### Requirement: Precision-Safe Dense FP8 Conversion with FSDP2 FP8 All-Gather
+`apply_fp8_training(model, *, enable_fsdp_all_gather: bool = True)` in `src/model/cuda_distributed.py` MUST convert only 16-aligned dense `nn.Linear` layers outside `MambaBlock`, `MoEBlock.router`, `embedding`, `lm_head`, `mtp_blocks`, `critic_heads`, and `attn_res` via `torchao.float8.convert_to_float8_training` on Hopper+ CUDA (SM >= 9.0), and MUST gracefully return `0` without raising when `torchao` is absent or the device is pre-SM 9.0.
+
+#### Scenario: FP8 module filter excludes MambaBlock, router, and embeddings
+- **WHEN** the FP8 linear filter evaluates FQNs from a paired `[Mamba-2 + MoE]` model
+- **THEN** `MambaBlock` linears, `moe.router`, `embedding`, and unaligned linears return `False`, while 16-aligned `AttentionBlock` and `shared_experts` linears return `True`.
+
+#### Scenario: Missing torchao or non-Hopper GPU degrades gracefully
+- **WHEN** `apply_fp8_training(model)` runs on CPU or without `torchao` installed
+- **THEN** it returns `0` without modifying model layers or raising an exception.
+
+### Requirement: Rowwise FP8 Scaled Grouped GEMM with BF16 Fallback
+When `config.fp8_training` is `True` on SM 9.0+ CUDA with 16-aligned expert dimensions and a verified `torch._scaled_grouped_mm` probe, `_Fused3DExperts.forward` MUST execute routed expert GEMMs in FP8 via `_fp8_rowwise_grouped_mm`; when unsupported, unaligned, or disabled via `GORGON_DISABLE_FP8_GROUPED_MM=1`, it MUST fall back transparently to BF16 grouped GEMM.
+
+#### Scenario: Disabled FP8 grouped GEMM falls back to BF16 grouped GEMM
+- **WHEN** `GORGON_DISABLE_FP8_GROUPED_MM=1` is set
+- **THEN** `_scaled_grouped_mm_fn()` returns `None` and `_Fused3DExperts.forward` executes on the BF16 grouped-GEMM path.

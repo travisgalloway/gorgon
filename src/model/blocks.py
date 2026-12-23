@@ -272,6 +272,9 @@ class MambaConfig:
     # un-skipped but gated on the `_hopper` fixture (sm_90+), so they have never executed —
     # #240 stays open until they run green on a Hopper pod.
     fp8_experts: bool = False
+    # Opt-in Hopper SM 9.0+ FP8 training (`torchao` Float8Linear + `torch._scaled_grouped_mm`).
+    # Requires `precision == "bf16"`; excludes MambaBlock SSM, MoE router, norms, and embeddings.
+    fp8_training: bool = False
 
     # --- training-free long-context extension (#54) ---
     # INFERENCE-TIME receptive-field enlargement (LongMamba). Divides the SSM
@@ -326,6 +329,10 @@ class MambaConfig:
             raise ValueError(
                 f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
                 "'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'"
+            )
+        if self.fp8_training and self.precision != "bf16":
+            raise ValueError(
+                f"fp8_training=True requires precision='bf16'; got precision={self.precision!r}"
             )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
@@ -990,6 +997,10 @@ class MambaConfig:
             raise ValueError(
                 f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
                 "'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'"
+            )
+        if self.fp8_training and self.precision != "bf16":
+            raise ValueError(
+                f"fp8_training=True requires precision='bf16'; got precision={self.precision!r}"
             )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")

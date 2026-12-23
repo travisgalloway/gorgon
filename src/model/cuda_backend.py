@@ -97,6 +97,7 @@ def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None):
 
 
 _GROUPED_MM_FN = None          # sentinel: None = not yet probed; False = unavailable
+_SCALED_GROUPED_MM_FN = None   # sentinel: None = not yet probed; False = unavailable
 _TRITON_GMM_KERNELS = None     # lazy (fwd_kernel, wgrad_kernel) tuple or False
 
 
@@ -250,93 +251,124 @@ def _get_triton_gmm_kernels():
     return _TRITON_GMM_KERNELS if _TRITON_GMM_KERNELS else None
 
 
-class _TritonGroupedMM(torch.autograd.Function):
-    """Differentiable 1-launch persistent Triton grouped GEMM across SM 8.0, SM 9.0, and SM 12.0."""
-
-    @staticmethod
-    def forward(ctx, a: Array, b: Array, offs: Array) -> Array:
-        kernels = _get_triton_gmm_kernels()
-        if kernels is None:
-            raise RuntimeError("Triton grouped-GEMM kernels are unavailable")
-        fwd_kernel, _ = kernels
-        a_c = a.contiguous()
-        b_c = b.to(a_c.dtype).contiguous() if b.dtype != a_c.dtype else b.contiguous()
-        offs_c = offs.to(torch.int32).contiguous()
-        total_m, k_dim = a_c.shape
+def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = False) -> Array:
+    kernels = _get_triton_gmm_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton grouped-GEMM kernels are unavailable")
+    fwd_kernel, _ = kernels
+    a_c = a.contiguous()
+    b_c = b.to(a_c.dtype).contiguous() if b.dtype != a_c.dtype else b.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    total_m, k_dim = a_c.shape
+    if transpose_b:
+        n_experts, n_dim, b_k = b_c.shape
+        stride_bk, stride_bn = b_c.stride(2), b_c.stride(1)
+    else:
         n_experts, b_k, n_dim = b_c.shape
-        if b_k != k_dim:
-            raise ValueError(f"_triton_grouped_mm K mismatch: a={a_c.shape}, b={b_c.shape}")
-        if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
-            y = torch.empty((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
-            num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
-            in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
-            fwd_kernel[(num_ctas,)](
-                a_c, b_c, y, offs_c,
-                n_experts, k_dim, n_dim,
-                a_c.stride(0), a_c.stride(1),
-                b_c.stride(0), b_c.stride(1), b_c.stride(2),
-                y.stride(0), y.stride(1),
-                NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
-                INPUT_PRECISION=in_prec,
-                num_warps=4, num_stages=3,
-            )
-        else:
-            y = torch.zeros((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
-        ctx.save_for_backward(a_c, b_c, offs_c)
-        return y
-
-    @staticmethod
-    def backward(ctx, dy: Array):
-        a_c, b_c, offs_c = ctx.saved_tensors
-        kernels = _get_triton_gmm_kernels()
-        if kernels is None:
-            raise RuntimeError("Triton grouped-GEMM kernels are unavailable")
-        fwd_kernel, wgrad_kernel = kernels
-        dy_c = dy.to(a_c.dtype).contiguous()
-        total_m, k_dim = a_c.shape
-        n_experts, _, n_dim = b_c.shape
+        stride_bk, stride_bn = b_c.stride(1), b_c.stride(2)
+    if b_k != k_dim:
+        raise ValueError(f"_triton_grouped_mm K mismatch: a={a_c.shape}, b={b_c.shape}")
+    if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
+        y = torch.empty((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
+        num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
         in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
-        da = None
-        db = None
-        if ctx.needs_input_grad[0]:
-            if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
-                da = torch.empty_like(a_c)
-                num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
-                # dA[e] = dY[e] @ B[e]^T -> reuse fwd_kernel with B strides swapped
-                fwd_kernel[(num_ctas,)](
-                    dy_c, b_c, da, offs_c,
-                    n_experts, n_dim, k_dim,
-                    dy_c.stride(0), dy_c.stride(1),
-                    b_c.stride(0), b_c.stride(2), b_c.stride(1),
-                    da.stride(0), da.stride(1),
-                    NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
-                    INPUT_PRECISION=in_prec,
-                    num_warps=4, num_stages=3,
-                )
-            else:
-                da = torch.zeros_like(a_c)
-        if ctx.needs_input_grad[1]:
-            if n_experts > 0 and total_m > 0 and k_dim > 0 and n_dim > 0:
-                db = torch.empty_like(b_c)
-                grid_kn = ((k_dim + 63) // 64) * ((n_dim + 63) // 64)
-                wgrad_kernel[(grid_kn, n_experts)](
-                    a_c, dy_c, db, offs_c,
-                    k_dim, n_dim,
-                    a_c.stride(0), a_c.stride(1),
-                    dy_c.stride(0), dy_c.stride(1),
-                    db.stride(0), db.stride(1), db.stride(2),
-                    BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
-                    INPUT_PRECISION=in_prec,
-                    num_warps=4, num_stages=3,
-                )
-            else:
-                db = torch.zeros_like(b_c)
-        return da, db, None
+        fwd_kernel[(num_ctas,)](
+            a_c, b_c, y, offs_c,
+            n_experts, k_dim, n_dim,
+            a_c.stride(0), a_c.stride(1),
+            b_c.stride(0), stride_bk, stride_bn,
+            y.stride(0), y.stride(1),
+            NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+            INPUT_PRECISION=in_prec,
+            num_warps=4, num_stages=3,
+        )
+        return y
+    return torch.zeros((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
+
+
+def _launch_triton_gmm_db(a: Array, dy: Array, offs: Array) -> Array:
+    kernels = _get_triton_gmm_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton grouped-GEMM kernels are unavailable")
+    _, wgrad_kernel = kernels
+    a_c = a.contiguous()
+    dy_c = dy.to(a_c.dtype).contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    total_m, k_dim = a_c.shape
+    n_experts = offs_c.shape[0]
+    n_dim = dy_c.shape[1]
+    in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
+    if n_experts > 0 and total_m > 0 and k_dim > 0 and n_dim > 0:
+        db = torch.empty((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
+        grid_kn = ((k_dim + 63) // 64) * ((n_dim + 63) // 64)
+        wgrad_kernel[(grid_kn, n_experts)](
+            a_c, dy_c, db, offs_c,
+            k_dim, n_dim,
+            a_c.stride(0), a_c.stride(1),
+            dy_c.stride(0), dy_c.stride(1),
+            db.stride(0), db.stride(1), db.stride(2),
+            BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+            INPUT_PRECISION=in_prec,
+            num_warps=4, num_stages=3,
+        )
+        return db
+    return torch.zeros((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
+
+
+@torch.library.custom_op("gorgon::triton_grouped_mm", mutates_args=())
+def _op_triton_grouped_mm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return _launch_triton_gmm_fwd(a, b, offs, transpose_b=False)
+
+
+@_op_triton_grouped_mm.register_fake
+def _op_triton_grouped_mm_fake(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return a.new_empty((a.shape[0], b.shape[2]))
+
+
+@torch.library.custom_op("gorgon::triton_grouped_mm_da", mutates_args=())
+def _op_triton_grouped_mm_da(dy: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return _launch_triton_gmm_fwd(dy, b, offs, transpose_b=True)
+
+
+@_op_triton_grouped_mm_da.register_fake
+def _op_triton_grouped_mm_da_fake(dy: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return dy.new_empty((dy.shape[0], b.shape[1]))
+
+
+@torch.library.custom_op("gorgon::triton_grouped_mm_db", mutates_args=())
+def _op_triton_grouped_mm_db(a: torch.Tensor, dy: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return _launch_triton_gmm_db(a, dy, offs)
+
+
+@_op_triton_grouped_mm_db.register_fake
+def _op_triton_grouped_mm_db_fake(a: torch.Tensor, dy: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return a.new_empty((offs.shape[0], a.shape[1], dy.shape[1]))
+
+
+def _triton_gmm_setup_context(ctx, inputs, output):
+    a, b, offs = inputs
+    ctx.save_for_backward(a, b, offs)
+
+
+def _triton_gmm_backward(ctx, dy):
+    a, b, offs = ctx.saved_tensors
+    dy_a = dy if dy.dtype == a.dtype else dy.to(a.dtype)
+    da = torch.ops.gorgon.triton_grouped_mm_da(dy_a, b, offs) if ctx.needs_input_grad[0] else None
+    db = torch.ops.gorgon.triton_grouped_mm_db(a, dy_a, offs) if ctx.needs_input_grad[1] else None
+    if db is not None and db.dtype != b.dtype:
+        db = db.to(b.dtype)
+    return da, db, None
+
+
+_op_triton_grouped_mm.register_autograd(_triton_gmm_backward, setup_context=_triton_gmm_setup_context)
 
 
 def _triton_grouped_mm(a: Array, b: Array, *, offs: Array) -> Array:
-    """Drop-in replacement for `torch._grouped_mm(a, b, offs=offs)` across SM 8.0/9.0/12.0."""
-    return _TritonGroupedMM.apply(a, b, offs)
+    """Drop-in replacement for `torch._grouped_mm(a, b, offs=offs)` across SM 8.0/9.0/12.0.
+
+    Registered via `torch.library.custom_op` (`gorgon::triton_grouped_mm`) so TorchDynamo
+    and TorchInductor trace MoE forward/backward without graph breaks."""
+    return torch.ops.gorgon.triton_grouped_mm(a, b, offs)
 
 
 def _probe_grouped_mm_callable(fn) -> bool:
@@ -353,19 +385,8 @@ def _probe_grouped_mm_callable(fn) -> bool:
 
 
 @_dynamo_disable
-def _grouped_mm_fn():
-    """Return native `torch._grouped_mm` (SM 9.0) or Triton `_triton_grouped_mm`
-    (SM 8.0 / SM 9.0 / SM 12.0 fallback) on CUDA, unless disabled via env var."""
+def _init_grouped_mm_fn():
     global _GROUPED_MM_FN
-    if os.environ.get("GORGON_DISABLE_GROUPED_MM", "").strip().lower() in ("1", "true", "yes"):
-        return None
-    force_triton = os.environ.get("GORGON_FORCE_TRITON_GROUPED_MM", "").strip().lower() in (
-        "1", "true", "yes"
-    )
-    if force_triton:
-        if torch.cuda.is_available() and _get_triton_gmm_kernels() is not None:
-            return _triton_grouped_mm
-        return None
     if _GROUPED_MM_FN is None:
         if torch.cuda.is_available():
             try:
@@ -384,7 +405,132 @@ def _grouped_mm_fn():
                 _GROUPED_MM_FN = False
         else:
             _GROUPED_MM_FN = False
-    return _GROUPED_MM_FN if _GROUPED_MM_FN else None
+    return _GROUPED_MM_FN
+
+
+def _grouped_mm_fn():
+    """Return native `torch._grouped_mm` (SM 9.0) or Triton `_triton_grouped_mm`
+    (SM 8.0 / SM 9.0 / SM 12.0 fallback) on CUDA, unless disabled via env var."""
+    if torch.compiler.is_compiling():
+        cached = _GROUPED_MM_FN
+        return cached if cached else None
+    if os.environ.get("GORGON_DISABLE_GROUPED_MM", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    force_triton = os.environ.get("GORGON_FORCE_TRITON_GROUPED_MM", "").strip().lower() in (
+        "1", "true", "yes"
+    )
+    if force_triton:
+        if torch.cuda.is_available() and _get_triton_gmm_kernels() is not None:
+            return _triton_grouped_mm
+        return None
+    cached = _GROUPED_MM_FN
+    if cached is None:
+        cached = _init_grouped_mm_fn()
+    return cached if cached else None
+
+
+_FP8_E4M3_MAX = 448.0
+
+
+def _quantize_fp8_e4m3_rowwise(x: Array) -> tuple[Array, Array]:
+    """Dynamic per-row E4M3 quantization along the last dim; returns `(q_e4m3, scale_f32)`."""
+    amax = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    scale = (amax / _FP8_E4M3_MAX).to(torch.float32)
+    q = (x.to(torch.float32) / scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    return q, scale.squeeze(-1)
+
+
+class _Fp8RowwiseGroupedMM(torch.autograd.Function):
+    """Hopper SM 9.0+ dynamic rowwise FP8 forward (`torch._scaled_grouped_mm`) with exact
+    BF16 grouped-GEMM backward for stable MoE weight-gradient accumulation."""
+
+    @staticmethod
+    def forward(ctx, a: Array, b: Array, offs: Array) -> Array:
+        a_c = a.contiguous()
+        b_c = b if b.dtype == a_c.dtype else b.to(a_c.dtype)
+        b_t = b_c.transpose(1, 2).contiguous()                    # (E, N, K)
+        a_q, scale_a = _quantize_fp8_e4m3_rowwise(a_c)            # (TotalM, K), (TotalM,)
+        b_q_t, scale_b = _quantize_fp8_e4m3_rowwise(b_t)          # (E, N, K), (E, N)
+        b_q = b_q_t.transpose(1, 2)                               # (E, K, N) col-major K-contig
+        offs_c = offs.to(torch.int32).contiguous()
+        y = torch._scaled_grouped_mm(
+            a_q, b_q, scale_a, scale_b, offs=offs_c, out_dtype=a_c.dtype,
+        )
+        ctx.save_for_backward(a_c, b_c, offs_c)
+        ctx.b_dtype = b.dtype
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: Array):
+        a_c, b_c, offs_c = ctx.saved_tensors
+        dy_c = dy.to(a_c.dtype).contiguous()
+        da = None
+        db = None
+        if ctx.needs_input_grad[0]:
+            da = torch._grouped_mm(dy_c, b_c.transpose(1, 2), offs=offs_c)
+        if ctx.needs_input_grad[1]:
+            db = torch._grouped_mm(a_c.transpose(0, 1), dy_c, offs=offs_c)
+            if db.dtype != ctx.b_dtype:
+                db = db.to(ctx.b_dtype)
+        return da, db, None
+
+
+def _fp8_rowwise_grouped_mm(a: Array, b: Array, *, offs: Array) -> Array:
+    """Drop-in Hopper FP8 grouped GEMM for `_Fused3DExperts` when `fp8_training=True`."""
+    return _Fp8RowwiseGroupedMM.apply(a, b, offs)
+
+
+def _probe_scaled_grouped_mm_callable() -> bool:
+    """Verify `torch._scaled_grouped_mm` forward + backward on jagged non-square groups."""
+    try:
+        a = torch.randn((19, 16), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        b = torch.randn((2, 16, 32), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        offs = torch.tensor([3, 19], device="cuda", dtype=torch.int32)
+        y = _fp8_rowwise_grouped_mm(a, b, offs=offs)
+        y.sum().backward()
+        return (
+            a.grad is not None
+            and b.grad is not None
+            and bool(torch.isfinite(y).all())
+            and bool(torch.isfinite(a.grad).all())
+            and bool(torch.isfinite(b.grad).all())
+        )
+    except Exception:
+        return False
+
+
+@_dynamo_disable
+def _init_scaled_grouped_mm_fn():
+    global _SCALED_GROUPED_MM_FN
+    if _SCALED_GROUPED_MM_FN is None:
+        if torch.cuda.is_available() and hasattr(torch, "_scaled_grouped_mm") and hasattr(torch, "_grouped_mm"):
+            try:
+                major, _ = torch.cuda.get_device_capability()
+            except Exception:
+                major = 0
+            if major >= 9 and _probe_scaled_grouped_mm_callable():
+                _SCALED_GROUPED_MM_FN = _fp8_rowwise_grouped_mm
+            else:
+                _SCALED_GROUPED_MM_FN = False
+        else:
+            _SCALED_GROUPED_MM_FN = False
+    return _SCALED_GROUPED_MM_FN
+
+
+def _scaled_grouped_mm_fn():
+    """Return Hopper FP8 `_fp8_rowwise_grouped_mm` if supported, else `None`."""
+    if torch.compiler.is_compiling():
+        cached = _SCALED_GROUPED_MM_FN
+        return cached if cached else None
+    if os.environ.get("GORGON_DISABLE_FP8_GROUPED_MM", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    cached = _SCALED_GROUPED_MM_FN
+    if cached is None:
+        cached = _init_scaled_grouped_mm_fn()
+    return cached if cached else None
+
+
+_CUDA_CAP_MAJOR: Optional[int] = None
 
 
 def _should_guard_empty_experts(total_tokens: int, n_experts: int, device) -> bool:
@@ -394,24 +540,51 @@ def _should_guard_empty_experts(total_tokens: int, n_experts: int, device) -> bo
     #172439 (Blackwell SM100/SM120 backward NaNs on zero-length groups) without adding
     a host sync on large Ampere/Hopper microbatches.
     """
-    env = os.environ.get("GORGON_GUARD_EMPTY_EXPERTS", "").strip().lower()
-    if env in ("0", "false", "no"):
-        return False
-    if env in ("1", "true", "yes"):
-        return True
+    global _CUDA_CAP_MAJOR
+    if not torch.compiler.is_compiling():
+        env = os.environ.get("GORGON_GUARD_EMPTY_EXPERTS", "").strip().lower()
+        if env in ("0", "false", "no"):
+            return False
+        if env in ("1", "true", "yes"):
+            return True
     if total_tokens < n_experts * 16:
         return True
-    if getattr(device, "type", None) == "cuda" and torch.cuda.is_available():
-        try:
-            major, _ = torch.cuda.get_device_capability(device)
-            if major >= 10:
-                return True
-        except Exception:
-            pass
+    if getattr(device, "type", None) == "cuda":
+        if _CUDA_CAP_MAJOR is None and not torch.compiler.is_compiling() and torch.cuda.is_available():
+            try:
+                _CUDA_CAP_MAJOR = int(torch.cuda.get_device_capability(device)[0])
+            except Exception:
+                _CUDA_CAP_MAJOR = 0
+        if (_CUDA_CAP_MAJOR or 0) >= 10:
+            return True
     return False
 
 
 @_dynamo_disable
+def _run_grouped_mm_3d_guarded(
+    gmm_fn,
+    sorted_x: Array,
+    counts: Array,
+    w_gate_up: Array,
+    w_down: Array,
+    cd,
+) -> Array:
+    """Empty-expert guarded path for native `torch._grouped_mm` (isolates data-dependent sync)."""
+    active = counts > 0
+    if not bool(active.all()):
+        if not bool(active.any()):
+            zero_tie = (w_gate_up.sum() + w_down.sum()).to(cd) * 0.0
+            return sorted_x.new_zeros((0, w_down.shape[-1]), dtype=cd) + zero_tie
+        counts = counts[active]
+        w_gate_up = w_gate_up[active]
+        w_down = w_down[active]
+    offs = counts.cumsum(dim=0, dtype=torch.int32)
+    gu = gmm_fn(sorted_x.to(cd), w_gate_up.to(cd), offs=offs)
+    g, u = gu.chunk(2, dim=-1)
+    h = _silu(g) * u
+    return gmm_fn(h, w_down.to(cd), offs=offs)
+
+
 def _run_grouped_mm_3d(
     gmm_fn,
     sorted_x: Array,
@@ -420,24 +593,41 @@ def _run_grouped_mm_3d(
     w_down: Array,
     cd,
 ) -> Array:
-    """Zero-copy fused SwiGLU expert execution on pre-stacked 3D expert weights."""
+    """Zero-copy fused SwiGLU expert execution on pre-stacked 3D expert weights.
+
+    Dynamo-traceable on the common path (no host sync when `gmm_fn` is `_triton_grouped_mm`
+    or Hopper/Ampere microbatches have `total_tokens >= E * 16`)."""
     n_experts = w_gate_up.shape[0]
     if gmm_fn is not _triton_grouped_mm and _should_guard_empty_experts(
         sorted_x.shape[0], n_experts, sorted_x.device
     ):
-        active = counts > 0
-        if not bool(active.all()):
-            if not bool(active.any()):
-                zero_tie = (w_gate_up.sum() + w_down.sum()).to(cd) * 0.0
-                return sorted_x.new_zeros((0, w_down.shape[-1]), dtype=cd) + zero_tie
-            counts = counts[active]
-            w_gate_up = w_gate_up[active]
-            w_down = w_down[active]
+        return _run_grouped_mm_3d_guarded(gmm_fn, sorted_x, counts, w_gate_up, w_down, cd)
     offs = counts.cumsum(dim=0, dtype=torch.int32)
     gu = gmm_fn(sorted_x.to(cd), w_gate_up.to(cd), offs=offs)
     g, u = gu.chunk(2, dim=-1)
     h = _silu(g) * u
     return gmm_fn(h, w_down.to(cd), offs=offs)
+
+
+@_dynamo_disable
+def _run_fused_3d_loop_fallback(
+    sorted_x: Array,
+    counts_t: Array,
+    w_gate_up: Array,
+    w_down: Array,
+    cd,
+) -> Array:
+    n_local = w_gate_up.shape[0]
+    counts = counts_t.tolist()
+    w_gu_list = w_gate_up.to(cd).unbind(0)
+    w_dn_list = w_down.to(cd).unbind(0)
+    sx_chunks = sorted_x.to(cd).split(counts, dim=0)
+    chunks = []
+    for i in range(n_local):
+        gu = sx_chunks[i] @ w_gu_list[i]
+        g, u = gu.chunk(2, dim=-1)
+        chunks.append((_silu(g) * u) @ w_dn_list[i])
+    return torch.cat(chunks, dim=0) if chunks else sorted_x.to(cd)[:0]
 
 
 class _Fused3DExperts(nn.Module):
@@ -449,10 +639,20 @@ class _Fused3DExperts(nn.Module):
     `experts.{gid}.{gate,up,down}.weight`.
     """
 
-    def __init__(self, n_local: int, d_in: int, d_ff: int, local_expert_ids: Sequence[int], device=None):
+    def __init__(
+        self,
+        n_local: int,
+        d_in: int,
+        d_ff: int,
+        local_expert_ids: Sequence[int],
+        device=None,
+        *,
+        fp8_training: bool = False,
+    ):
         super().__init__()
         self.d_in = int(d_in)
         self.d_ff = int(d_ff)
+        self.fp8_training = bool(fp8_training)
         self.local_expert_ids = [int(i) for i in local_expert_ids]
         self.w_gate_up = nn.Parameter(torch.empty(n_local, d_in, 2 * d_ff, device=device))
         self.w_down = nn.Parameter(torch.empty(n_local, d_ff, d_in, device=device))
@@ -482,6 +682,20 @@ class _Fused3DExperts(nn.Module):
         """
         n_local = self.w_gate_up.shape[0]
         if (
+            self.fp8_training
+            and cd == torch.bfloat16
+            and sorted_x.is_cuda
+            and sorted_x.shape[0] > 0
+            and n_local > 0
+            and (self.d_in % 16 == 0)
+            and (self.d_ff % 16 == 0)
+        ):
+            fp8_fn = _scaled_grouped_mm_fn()
+            if fp8_fn is not None:
+                return _run_grouped_mm_3d(
+                    fp8_fn, sorted_x, counts_t, self.w_gate_up, self.w_down, cd,
+                )
+        if (
             gmm_fn is not None
             and gmm_aligned
             and cd == torch.bfloat16
@@ -492,16 +706,7 @@ class _Fused3DExperts(nn.Module):
             return _run_grouped_mm_3d(
                 gmm_fn, sorted_x, counts_t, self.w_gate_up, self.w_down, cd,
             )
-        counts = counts_t.tolist()
-        w_gu_list = self.w_gate_up.to(cd).unbind(0)
-        w_dn_list = self.w_down.to(cd).unbind(0)
-        sx_chunks = sorted_x.to(cd).split(counts, dim=0)
-        chunks = []
-        for i in range(n_local):
-            gu = sx_chunks[i] @ w_gu_list[i]
-            g, u = gu.chunk(2, dim=-1)
-            chunks.append((_silu(g) * u) @ w_dn_list[i])
-        return torch.cat(chunks, dim=0) if chunks else sorted_x.to(cd)[:0]
+        return _run_fused_3d_loop_fallback(sorted_x, counts_t, self.w_gate_up, self.w_down, cd)
 
 
 def _invert_perm(perm: Array) -> Array:
@@ -890,10 +1095,9 @@ def _linear(layer: nn.Linear, x: Array, cd) -> Array:
     (fp16 @ fp32 would promote back to fp32, so BOTH operands must be cast)."""
     if cd == torch.float32:
         return layer(x)
-    # When `layer` is itself an FSDP2 unit (e.g. `latent_down`/`latent_up` under
-    # resident-EP sharding, #532), call `layer(...)` through module `__call__` under
-    # autocast so FSDP2's forward/backward unshard+reduce-scatter hooks fire.
-    if hasattr(layer, "unshard"):
+    # Route FSDP2-wrapped linears AND nn.Linear subclasses (e.g. torchao Float8Linear,
+    # TE Linear) through module `__call__` under autocast so hooks and FP8 cast paths fire.
+    if type(layer) is not nn.Linear or hasattr(layer, "unshard"):
         with torch.amp.autocast(device_type=x.device.type, dtype=cd):
             return layer(x.to(cd))
     y = x.to(cd) @ layer.weight.to(cd).t()
@@ -1057,17 +1261,22 @@ class SelectiveSSM(nn.Module):
             self.dt_proj.bias.copy_(dt + torch.log(-torch.expm1(-dt)))   # (H,)
 
     # --- shared projections --------------------------------------------------
-    def _project(self, x: Array):
+    def _project(self, x: Array, *, keep_bc_compute_dtype: bool = False):
         """x: (..., d_inner) -> delta (..., H), a (H,), B (..., N), C (..., N).
 
         `x_proj` is the heavy SSM GEMM (runs in compute dtype); its outputs upcast to
-        fp32 so the rest of the scan runs in fp32."""
+        fp32 so the rest of the scan runs in fp32, unless `keep_bc_compute_dtype=True`
+        (used by the fused CUDA BF16 scan to avoid a BF16->FP32->BF16 round-trip)."""
         cd = _DTYPES[self.config.precision]
         dt_rank, d_state = self.config.dt_rank_resolved, self.config.d_state
         proj = _linear(self.x_proj, x, cd)
         dt_pre = _f32(proj[..., :dt_rank])
-        B = _f32(proj[..., dt_rank:dt_rank + d_state])
-        C = _f32(proj[..., dt_rank + d_state:])
+        if keep_bc_compute_dtype and cd != torch.float32:
+            B = proj[..., dt_rank:dt_rank + d_state]
+            C = proj[..., dt_rank + d_state:]
+        else:
+            B = _f32(proj[..., dt_rank:dt_rank + d_state])
+            C = _f32(proj[..., dt_rank + d_state:])
         delta = _softplus(
             F.linear(dt_pre, _f32(self.dt_proj.weight), _f32(self.dt_proj.bias))
         )      # (..., H) per head, fp32
@@ -1093,12 +1302,14 @@ class SelectiveSSM(nn.Module):
         *,
         return_state: bool = False,
         initial_state: Optional[Array] = None,
+        z: Optional[Array] = None,
     ):
         """Dynamo-disabled fused mamba-ssm scan helper (keeps `_fn_params` frozenset out of Dynamo frames).
 
-        Passes compute-dtype `cd` for `X, B, C` so Hopper/Ampere BF16 Tensor Cores execute
-        the chunk GEMMs (`tl.dot`) while `delta`, `a`, `D`, and internal `dA_cumsum`/state
-        passing stay in FP32. On `precision="fp32"`, `cd == torch.float32` (bit-identical).
+        Passes compute-dtype `cd` for `X, B, C` (and optional `z` gate) so Hopper/Ampere
+        BF16 Tensor Cores execute the chunk GEMMs (`tl.dot`) while `delta`, `a`, `D`, and
+        internal `dA_cumsum`/state passing stay in FP32. On `precision="fp32"`,
+        `cd == torch.float32` (bit-identical).
         """
         fn = _fused_scan()
         if fn is None:
@@ -1116,6 +1327,10 @@ class SelectiveSSM(nn.Module):
         extra_kw: Dict[str, Any] = {}
         if initial_state is not None:
             extra_kw["initial_states"] = _f32(initial_state)
+        fused_z = False
+        if z is not None and "z" in fn_params:
+            extra_kw["z"] = _cast(z, cd).reshape(B_, L, H, P)
+            fused_z = True
         if return_state:
             Y, final = fn(
                 X, delta, a, B_in, C_in, Q,
@@ -1123,15 +1338,22 @@ class SelectiveSSM(nn.Module):
                 return_final_states=True, **extra_kw,
             )
             final = _f32(final).reshape(B_, H, P, self.config.d_state)
-            return _cast(Y.reshape(B_, L, d_inner), cd), final
+            y_out = _cast(Y.reshape(B_, L, d_inner), cd)
+            if z is not None and not fused_z:
+                y_out = y_out * _silu(z)
+            return y_out, final
         Y = fn(
             X, delta, a, B_in, C_in, Q,
             D=D_f32, seq_idx=si, dt_softplus=False, **extra_kw,
         )
-        return _cast(Y.reshape(B_, L, d_inner), cd)
+        y_out = _cast(Y.reshape(B_, L, d_inner), cd)
+        if z is not None and not fused_z:
+            y_out = y_out * _silu(z)
+        return y_out
 
     def parallel(self, x: Array, seg_ids: Array = None, *,
-                 return_state: bool = False, initial_state: Optional[Array] = None) -> Array | Tuple[Array, Array]:
+                 return_state: bool = False, initial_state: Optional[Array] = None,
+                 z: Optional[Array] = None) -> Array | Tuple[Array, Array]:
         """SSD chunked-matmul scan. x: (B, L, d_inner) -> (B, L, d_inner).
 
         Dispatches to `mamba_chunk_scan_combined` (#40) when the tensor is on CUDA and
@@ -1161,7 +1383,8 @@ class SelectiveSSM(nn.Module):
         H, P, N = self.config.n_heads, self.config.head_dim, self.config.d_state
         Q = self.config.chunk_size or 64
         cd = _DTYPES[self.config.precision]
-        delta, a, Bm, Cm = self._project(x)          # delta (B,L,H); Bm,Cm (B,L,N) — fp32
+        use_cuda_fused_bc = _is_cuda_tensor(x) and cd != torch.float32 and _fused_scan() is not None and _fla_mamba2_scan() is None
+        delta, a, Bm, Cm = self._project(x, keep_bc_compute_dtype=use_cuda_fused_bc)
 
         # --- optional FLA Mamba-2 Triton fast path (#531) -------------------------
         fla_m2 = _fla_mamba2_scan() if _is_cuda_tensor(x) else None
@@ -1211,21 +1434,30 @@ class SelectiveSSM(nn.Module):
                         if not has_d:
                             Y = Y + X * self.D[None, None, :, None]
                         final = _f32(final).reshape(B_, H, P, N)
-                        return _cast(Y.reshape(B_, L, d_inner), cd), final
+                        y_out = _cast(Y.reshape(B_, L, d_inner), cd)
+                        if z is not None:
+                            y_out = y_out * _silu(z)
+                        return y_out, final
                     Y = res[0] if isinstance(res, tuple) else res
                     Y = Y.reshape(B_, L, H, P)
                     if not has_d:
                         Y = Y + X * self.D[None, None, :, None]
-                    return _cast(Y.reshape(B_, L, d_inner), cd)
+                    y_out = _cast(Y.reshape(B_, L, d_inner), cd)
+                    if z is not None:
+                        y_out = y_out * _silu(z)
+                    return y_out
 
         # --- fused CUDA fast path (#40) -------------------------------------------
         if _is_cuda_tensor(x):
             fused_out = self._parallel_fused_cuda(
                 x, delta, a, Bm, Cm, seg_ids, Q, cd,
-                return_state=return_state, initial_state=initial_state,
+                return_state=return_state, initial_state=initial_state, z=z,
             )
             if fused_out is not None:
                 return fused_out
+        if Bm.dtype != torch.float32:
+            Bm = _f32(Bm)
+            Cm = _f32(Cm)
 
         # --- pure-PyTorch fallback ------------------------------------------------
         X = _f32(x).reshape(B_, L, H, P)             # whole scan runs in fp32
@@ -1286,6 +1518,8 @@ class SelectiveSSM(nn.Module):
         Y = (Ydiag + Yoff).reshape(B_, Lp, H, P)[:, :L]      # (B,L,H,P)
         Y = Y + X[:, :L] * self.D[None, None, :, None]       # skip
         Y = _cast(Y.reshape(B_, L, d_inner), cd)             # back to compute dtype
+        if z is not None:
+            Y = Y * _silu(z)
         if return_state:
             return Y, new_states[:, -1]                      # (B,H,P,N) fp32 carry-out
         return Y
@@ -1419,8 +1653,11 @@ class MambaBlock(nn.Module):
             xc = self._conv_seq(x_main, cd, fused_silu=True)[:, :L]
         else:
             xc = _silu(self._conv_seq_seg(x_main, cd, seg_ids))
-        y = self.ssm.parallel(xc, seg_ids)
-        y = y * _silu(z)
+        if _is_cuda_tensor(xc) and _fused_scan() is not None and _fla_mamba2_scan() is None:
+            y = self.ssm.parallel(xc, seg_ids, z=z)
+        else:
+            y = self.ssm.parallel(xc, seg_ids)
+            y = y * _silu(z)
         delta = _linear(self.out_proj, y, cd)
         return delta if return_delta else (x + delta)
 
@@ -2376,20 +2613,28 @@ class AttentionBlock(nn.Module):
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
-        k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
-        v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
         # SDPA (#144): fuses QKᵀ/softmax/AV and never materializes the (B,H,L,L) score
-        # tensor — the O(L²) memory hot spot at seq 8192. GEMMs run in the compute dtype
-        # (cd); softmax stays fp32-stable inside SDPA. In an fp32 config cd==fp32, so this
-        # matches the old eager path within reduction order (parity holds at ~1e-4); a
-        # bf16 run becomes FlashAttention-eligible.
-        q, k_attn, v_attn = q.to(cd), k_attn.to(cd), v_attn.to(cd)
+        # tensor — the O(L²) memory hot spot at seq 8192. Use native `enable_gqa=True`
+        # on `seg_ids is None` when `n_rep > 1` to avoid materializing duplicated KV heads.
+        q_cd, k_cd, v_cd = q.to(cd), k.to(cd), v.to(cd)
         scale = 1.0 / math.sqrt(self.Dh)
-        if self._track_qk_max and self.training:
-            self._record_qk_max(q, k_attn, scale, seg_ids=seg_ids)
         if seg_ids is None:
-            out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True, scale=scale)
+            if self._track_qk_max and self.training:
+                k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
+                self._record_qk_max(q_cd, k_max, scale, seg_ids=None)
+            if self.n_rep > 1:
+                out = F.scaled_dot_product_attention(
+                    q_cd, k_cd, v_cd, is_causal=True, scale=scale, enable_gqa=True,
+                )
+            else:
+                out = F.scaled_dot_product_attention(
+                    q_cd, k_cd, v_cd, is_causal=True, scale=scale,
+                )
         else:
+            k_attn = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
+            v_attn = v_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cd
+            if self._track_qk_max and self.training:
+                self._record_qk_max(q_cd, k_attn, scale, seg_ids=seg_ids)
             # Block-diagonal: a token only attends within its own document (#68). Exact for
             # arbitrary boundaries (attention needs no chunk-alignment, unlike the SSM scan).
             # The causal diagonal keeps each row's self-key, so no row is fully masked (no NaN).
@@ -2397,7 +2642,7 @@ class AttentionBlock(nn.Module):
             same = seg_ids[:, :, None] == seg_ids[:, None, :]        # (B,L,L)
             allow = causal[None] & same                             # (B,L,L)
             out = F.scaled_dot_product_attention(
-                q, k_attn, v_attn, attn_mask=allow[:, None], scale=scale)  # (B,H,L,Dh)
+                q_cd, k_attn, v_attn, attn_mask=allow[:, None], scale=scale)  # (B,H,L,Dh)
         out = out.permute(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
@@ -2649,7 +2894,8 @@ class MoEBlock(nn.Module):
         )
         if self._use_fused_3d:
             self.experts = _Fused3DExperts(
-                len(self._local_expert_ids), d_expert, d_ff, self._local_expert_ids, device=device
+                len(self._local_expert_ids), d_expert, d_ff, self._local_expert_ids,
+                device=device, fp8_training=bool(getattr(config, "fp8_training", False)),
             )
         else:
             self.experts = nn.ModuleDict(
@@ -2681,7 +2927,17 @@ class MoEBlock(nn.Module):
         # #217 routing diagnostics, torch mirror of mlx_backend.MoEBlock. `persistent=False`
         # for the same reason as `_load_counts`: absent from `state_dict()`, moved by `.to()`.
         self.register_buffer("_entropy_sum", torch.zeros(()), persistent=False)
-        self._n_routed = 0
+        self.register_buffer("_n_routed_t", torch.zeros((), dtype=torch.int64), persistent=False)
+        # Eagerly probe grouped-GEMM (and Hopper FP8 scaled grouped-GEMM) outside compiled frames.
+        if torch.cuda.is_available() and _GROUPED_MM_FN is None:
+            _init_grouped_mm_fn()
+        if (
+            getattr(config, "fp8_training", False)
+            and torch.cuda.is_available()
+            and _SCALED_GROUPED_MM_FN is None
+            and os.environ.get("GORGON_DISABLE_FP8_GROUPED_MM", "").strip().lower() not in ("1", "true", "yes")
+        ):
+            _init_scaled_grouped_mm_fn()
         # #488 Rollout Routing Replay (R3): record rollout topk_ids during prefill/step
         # and replay them during training forward while keeping router softmax grads live.
         self._record_routing: bool = False
@@ -2713,6 +2969,24 @@ class MoEBlock(nn.Module):
         self._load_counts.zero_()
         return [float(c) for c in counts.tolist()]
 
+    @property
+    def _n_routed(self) -> int:
+        return int(self._n_routed_t.item())
+
+    @_n_routed.setter
+    def _n_routed(self, val: int) -> None:
+        self._n_routed_t.fill_(int(val))
+
+    def pop_routing_stats_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Drain load, entropy, and token-count accumulators without a host sync."""
+        counts = self._load_counts.detach().clone()
+        self._load_counts.zero_()
+        ent = self._entropy_sum.detach().clone()
+        self._entropy_sum.zero_()
+        n_t = self._n_routed_t.detach().clone()
+        self._n_routed_t.zero_()
+        return counts, ent, n_t
+
     def pop_routing_stats(self) -> dict:
         """This block's routing diagnostics since the last pop, then reset. Torch mirror
         of `mlx_backend.MoEBlock.pop_routing_stats` — see there for the full contract.
@@ -2720,10 +2994,10 @@ class MoEBlock(nn.Module):
         DRAINS the load accumulator too (calls `pop_load()`), so a caller must use either
         this or `pop_load()` for a given step, never both (#217)."""
         load = self.pop_load()
-        n = self._n_routed
+        n = int(self._n_routed_t.item())
         total = float(self._entropy_sum.item()) if n else 0.0
         self._entropy_sum.zero_()
-        self._n_routed = 0
+        self._n_routed_t.zero_()
         return {"load": load, "entropy": (total / n) if n else None, "n_tokens": int(n)}
 
     def set_routing_record(self, flag: bool) -> None:
@@ -2827,7 +3101,11 @@ class MoEBlock(nn.Module):
             dispatch = flat_x.unsqueeze(1).expand(N, k, D).reshape(N * k, D)
             sorted_x = dispatch.index_select(0, perm)
 
-        counts_t = torch.bincount(sorted_expert, minlength=E)
+        # Static-shape (E,) expert counts via scatter_add_ (avoids unbacked SymInt from bincount).
+        counts_t = torch.zeros(E, dtype=torch.int64, device=sorted_expert.device)
+        counts_t.scatter_add_(
+            0, sorted_expert.to(torch.int64), torch.ones_like(sorted_expert, dtype=torch.int64),
+        )
         gmm_fn = _grouped_mm_fn()
         gmm_aligned = (D % 8 == 0) and (self.config.moe_d_ff_resolved % 8 == 0)
         if self._use_fused_3d:
@@ -2984,8 +3262,8 @@ class MoEBlock(nn.Module):
             # two entropies are compared at fp32 ~1e-4 in tests.
             with torch.no_grad():
                 ent = -(probs * torch.log(probs + _ROUTE_EPS)).sum(dim=-1)
-                self._entropy_sum += ent.sum()
-                self._n_routed += int(probs.numel() // E)
+                self._entropy_sum.add_(ent.sum())
+                self._n_routed_t.add_(probs.numel() // E)
 
         if k < E:                                             # keep EXACTLY top_k per token
             replaying = self._replay_topk_ids is not None
@@ -3034,13 +3312,13 @@ class MoEBlock(nn.Module):
             if self._count_loads:
                 # Per-expert load bookkeeping for the balancer (#213), detached from the
                 # graph (topk_ids already carries no grad) and accumulated; `pop_load()`
-                # reads + resets it. Counted only here (k < E): with k == E every expert
-                # takes every token and balancing is vacuous. Shared between dense/gather
-                # (both derive from the same topk_ids), so `pop_moe_load()` agrees exactly
-                # between impls.
-                counts = torch.bincount(
-                    topk_ids.reshape(-1), minlength=E).to(self._load_counts.dtype)
-                self._load_counts += counts
+                # reads + resets it. Uses static-shape scatter_add_ to stay Dynamo-friendly.
+                flat_topk = topk_ids.reshape(-1).to(torch.int64)
+                counts = torch.zeros(E, dtype=self._load_counts.dtype, device=flat_topk.device)
+                counts.scatter_add_(
+                    0, flat_topk, torch.ones(flat_topk.numel(), dtype=self._load_counts.dtype, device=flat_topk.device),
+                )
+                self._load_counts.add_(counts)
 
             if return_aux:
                 alpha = float(getattr(self.config, "moe_seq_aux_loss_alpha", 0.0))
@@ -3101,7 +3379,6 @@ class MoEBlock(nn.Module):
             return out, seq_aux
         return out
 
-    @_dynamo_disable
     def forward(self, x: Array, seg_ids: Array = None,
                 return_aux: bool = False, *, return_delta: bool = False) -> "Array | Tuple[Array, Array]":
         if return_aux:
@@ -3719,19 +3996,41 @@ class BlockAttnRes(nn.Module):
         self.key_norm = RMSNorm(config.d_model)
         self.queries = nn.ModuleList([_AttnResQuery(config.d_model) for _ in range(config.attn_res_n_reads)])
 
-    def read(self, read_idx: int, bank: List[Array], partial: Optional[Array], cd) -> Array:
+    def norm_entry(self, entry: Array, cd) -> Array:
+        """Normalize one residual entry for `bank_keys` caching."""
+        if cd != torch.float32 and entry.is_cuda:
+            return self.key_norm(_cast(entry, cd))
+        return _f32(self.key_norm(_f32(entry)))
+
+    def read(
+        self,
+        read_idx: int,
+        bank: List[Array],
+        partial: Optional[Array],
+        cd,
+        *,
+        bank_keys: Optional[List[Array]] = None,
+    ) -> Array:
         entries = bank if partial is None else [*bank, partial]
         if cd != torch.float32 and entries[0].is_cuda:
             # Keep V and key_norm in compute dtype (hits LigerRMSNorm, 2x less HBM traffic);
             # keep only the compact (M, B, L) logits and depth-wise softmax in fp32.
             V = torch.stack([_cast(e, cd) for e in entries], dim=0)     # (M, ..., d_model) cd
-            K = self.key_norm(V)                                        # (M, ..., d_model) cd
+            if bank_keys is not None and len(bank_keys) == len(bank):
+                k_list = bank_keys if partial is None else [*bank_keys, self.key_norm(_cast(partial, cd))]
+                K = torch.stack(k_list, dim=0)
+            else:
+                K = self.key_norm(V)                                    # (M, ..., d_model) cd
             w = _cast(self.queries[read_idx].weight, cd).unsqueeze(0)   # (1, d_model) cd
             logits = F.linear(K, w).squeeze(-1).float()                 # (M, ...) fp32
             alpha = F.softmax(logits, dim=0).to(cd)                     # (M, ...) cd
             return torch.sum(alpha.unsqueeze(-1) * V, dim=0)            # (..., d_model) cd
         V = torch.stack([_f32(e) for e in entries], dim=0)          # (M, ..., d_model) fp32
-        K = _f32(self.key_norm(V))                                  # (M, ..., d_model) fp32
+        if bank_keys is not None and len(bank_keys) == len(bank):
+            k_list = bank_keys if partial is None else [*bank_keys, _f32(self.key_norm(_f32(partial)))]
+            K = torch.stack(k_list, dim=0)
+        else:
+            K = _f32(self.key_norm(V))                              # (M, ..., d_model) fp32
         w = _f32(self.queries[read_idx].weight)                     # (d_model,) fp32
         logits = torch.sum(K * w, dim=-1)                           # (M, ...) fp32
         alpha = F.softmax(logits, dim=0)                            # (M, ...) fp32
@@ -4152,6 +4451,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             and torch.is_grad_enabled()
         )
         bank: List[Array] = [h]
+        bank_keys: List[Array] = [self.attn_res.norm_entry(h, self._cd)]
         partial: Optional[Array] = None
         block_size = self.config.attn_res_block_size
         engram_indices = self._engram_indices_seq(ids, seg) if self._use_engram else None
@@ -4160,7 +4460,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
 
         if self.config.attn_res_granularity == "sublayer":
             for i, layer in enumerate(self.layers):
-                h_mix = self.attn_res.read(2 * i, bank, partial, self._cd)
+                h_mix = self.attn_res.read(2 * i, bank, partial, self._cd, bank_keys=bank_keys)
                 e_delta = None
                 if engram_indices is not None:
                     e_idx = self._engram_layer_map.get(i)
@@ -4172,7 +4472,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     d_mix = e_delta + d_mix
                 partial = d_mix if partial is None else (partial + d_mix)
 
-                h_moe = self.attn_res.read(2 * i + 1, bank, partial, self._cd)
+                h_moe = self.attn_res.read(2 * i + 1, bank, partial, self._cd, bank_keys=bank_keys)
                 if want_aux:
                     d_moe, aux = self._layer_forward_delta_with_aux(layer.moe, h_moe, seg, layer_idx=i)
                     aux_losses.append(aux)
@@ -4182,13 +4482,14 @@ class CUDAMambaModel(ModelInterface, nn.Module):
 
                 if (i + 1) % block_size == 0:
                     bank.append(partial)
+                    bank_keys.append(self.attn_res.norm_entry(partial, self._cd))
                     partial = None
 
             self._last_seq_aux_loss = torch.stack(aux_losses).mean() if aux_losses else None
-            return self.attn_res.read(2 * n_layers, bank, partial, self._cd)
+            return self.attn_res.read(2 * n_layers, bank, partial, self._cd, bank_keys=bank_keys)
 
         for i, layer in enumerate(self.layers):
-            h_in = self.attn_res.read(i, bank, partial, self._cd)
+            h_in = self.attn_res.read(i, bank, partial, self._cd, bank_keys=bank_keys)
             e_delta = None
             if engram_indices is not None:
                 e_idx = self._engram_layer_map.get(i)
@@ -4205,10 +4506,11 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             partial = delta if partial is None else (partial + delta)
             if (i + 1) % block_size == 0:
                 bank.append(partial)
+                bank_keys.append(self.attn_res.norm_entry(partial, self._cd))
                 partial = None
 
         self._last_seq_aux_loss = torch.stack(aux_losses).mean() if aux_losses else None
-        return self.attn_res.read(n_layers, bank, partial, self._cd)
+        return self.attn_res.read(n_layers, bank, partial, self._cd, bank_keys=bank_keys)
 
     def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
         if self._use_block_attn_res:
@@ -4843,9 +5145,27 @@ class CUDAMambaModel(ModelInterface, nn.Module):
     def pop_moe_routing_stats(self) -> List[dict]:
         """Per-MoE-layer routing diagnostics since the last pop, in layer order (#217).
         Torch mirror of `MLXMambaModel.pop_moe_routing_stats` — see there for the
-        contract. This is the ONLY pop the train step performs; `pop_moe_load()` must
-        not also be called for the same step."""
-        return [block.pop_routing_stats() for block in self.moe_blocks()]
+        contract. Batches device->host transfers across all MoE layers (at most 2 syncs
+        total instead of 2 per layer)."""
+        blocks = self.moe_blocks()
+        if not blocks:
+            return []
+        raw = [block.pop_routing_stats_tensors() for block in blocks]
+        counts_list = torch.stack([r[0] for r in raw], dim=0).tolist()
+        meta_list = torch.stack(
+            [torch.stack([r[1].to(torch.float64), r[2].to(torch.float64)]) for r in raw],
+            dim=0,
+        ).tolist()
+        out: List[dict] = []
+        for idx, (ent_sum, n_f) in enumerate(meta_list):
+            n = int(round(n_f))
+            total = float(ent_sum) if n else 0.0
+            out.append({
+                "load": counts_list[idx],
+                "entropy": (total / n) if n else None,
+                "n_tokens": n,
+            })
+        return out
 
     def pop_moe_seq_aux_loss(self) -> Optional[Array]:
         """Return and clear the differentiable sequence-wise MoE balance loss from the

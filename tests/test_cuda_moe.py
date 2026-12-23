@@ -1050,5 +1050,274 @@ def test_fsdp2_reshard_after_backward_deferral_and_dp_mode_ddp(monkeypatch):
         assert torch.allclose(p.grad, torch.ones_like(p) * 3.0)
 
 
+def test_wave1_coarsened_fsdp2_wrapping_and_explicit_prefetch(monkeypatch):
+    """wrap_backbone collapses BF16 MoEBlock into 1 unit via ignored_params and registers
+    forward/backward prefetch on CUDA meshes."""
+    from src.model import cuda_distributed as cd_mod
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=2, block_mode="paired",
+        attn_layers=(1,), n_attn_heads=4, n_kv_heads=2,
+        n_experts=4, top_k=2, moe_d_ff=32, n_shared_experts=1,
+        precision="bf16", tie_embeddings=True,
+    )
+    model = CUDAMambaModel(cfg, device="cpu")
+
+    sharded = []
+    fwd_prefetches = []
+    bwd_prefetches = []
+
+    def _fake_fully_shard(mod, *, ignored_params=None, **kw):
+        if ignored_params is not None:
+            kw["ignored_params"] = ignored_params
+        sharded.append((mod, kw))
+        mod.set_modules_to_forward_prefetch = lambda mods, m=mod: fwd_prefetches.append((m, list(mods)))
+        mod.set_modules_to_backward_prefetch = lambda mods, m=mod: bwd_prefetches.append((m, list(mods)))
+
+    class _FakeCudaMesh:
+        device_type = "cuda"
+        def size(self): return 2
+        def get_group(self): return "fake_pg"
+
+    monkeypatch.setattr(cd_mod, "fully_shard", _fake_fully_shard)
+    cd_mod.wrap_backbone(model, _FakeCudaMesh(), reshard_after_forward=False)
+
+    # 2 mixers + 2 coarsened MoEBlocks + 1 embedding = 5 units (down from 9 without ignored_params)
+    assert len(sharded) == 5
+    moe_calls = [(m, kw) for m, kw in sharded if m is model.layers[0].moe or m is model.layers[1].moe]
+    assert len(moe_calls) == 2
+    for moe_mod, kw in moe_calls:
+        ignored = kw.get("ignored_params", set())
+        for p in moe_mod.router.parameters():
+            assert p in ignored
+        for p in moe_mod.norm.parameters():
+            assert p in ignored
+    # Forward prefetch starts at embedding and chains 2 units ahead
+    assert fwd_prefetches[0][0] is model.embedding
+    assert len(fwd_prefetches[0][1]) == 2
+    assert len(bwd_prefetches) == 4
+
+
+def test_wave1_batched_routing_stats_cached_attnres_gqa_and_foreach_muon():
+    """Verify Wave 1 optimizations preserve exact FP32 parity for batched routing stats,
+    cached BlockAttnRes key_norm, native SDPA GQA, foreach Muon, and foreach grad_norm."""
+    from src.model.cuda_backend import AttentionBlock, BlockAttnRes, CUDAMambaModel
+    from src.model.cuda_muon import Muon
+    from src.model.cuda_train_step import _global_grad_norm
+
+    torch.manual_seed(0)
+    # 1. Batched pop_moe_routing_stats matches per-block values and drains counters
+    cfg = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=2, block_mode="paired",
+        attn_layers=(1,), n_attn_heads=4, n_kv_heads=2,
+        n_experts=4, top_k=2, moe_d_ff=32, n_shared_experts=1,
+        use_block_attn_res=True, attn_res_block_size=1,
+        precision="fp32", tie_embeddings=True,
+    )
+    model = CUDAMambaModel(cfg, device="cpu")
+    for blk in model.moe_blocks():
+        blk._count_loads = True
+    ids = torch.randint(0, 64, (2, 16))
+    logits = model.forward(ids)
+    assert logits.shape == (2, 16, 64)
+    stats = model.pop_moe_routing_stats()
+    assert len(stats) == 2
+    for s in stats:
+        assert len(s["load"]) == 4
+        assert sum(s["load"]) == 2 * 16 * 2
+        assert s["n_tokens"] == 32
+        assert s["entropy"] is not None and s["entropy"] >= 0.0
+    # Second pop is drained
+    stats2 = model.pop_moe_routing_stats()
+    assert all(s["n_tokens"] == 0 and s["entropy"] is None for s in stats2)
+
+    # 2. Cached BlockAttnRes key_norm matches uncached read()
+    ar = BlockAttnRes(cfg)
+    bank = [torch.randn(2, 8, 32), torch.randn(2, 8, 32)]
+    partial = torch.randn(2, 8, 32)
+    bank_keys = [ar.norm_entry(b, torch.float32) for b in bank]
+    out_uncached = ar.read(1, bank, partial, torch.float32)
+    out_cached = ar.read(1, bank, partial, torch.float32, bank_keys=bank_keys)
+    assert torch.allclose(out_uncached, out_cached, atol=1e-6, rtol=1e-5)
+
+    # 3. Native SDPA GQA matches explicit repeat_interleave attention
+    attn = AttentionBlock(cfg)
+    x = torch.randn(2, 16, 32)
+    out_gqa = attn(x, seg_ids=None)
+    # Compare against seg_ids all-zero (which uses explicit repeat_interleave path)
+    out_rep = attn(x, seg_ids=torch.zeros(2, 16, dtype=torch.long))
+    assert torch.allclose(out_gqa, out_rep, atol=1e-5, rtol=1e-4)
+
+    # 4. Foreach _global_grad_norm and Muon.step match scalar L2 norm and update cleanly
+    p1 = torch.nn.Parameter(torch.randn(16, 16))
+    p2 = torch.nn.Parameter(torch.randn(16, 16))
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    expected_norm = torch.sqrt(p1.grad.pow(2).sum() + p2.grad.pow(2).sum())
+    got_norm = _global_grad_norm([p1, p2])
+    assert torch.allclose(got_norm, expected_norm, atol=1e-5, rtol=1e-5)
+
+    before = p1.detach().clone()
+    opt = Muon([p1, p2], lr=1e-2, lr_scale=1.0, weight_decay=0.1)
+    opt.step()
+    assert not torch.allclose(p1, before)
+    assert torch.isfinite(p1).all() and torch.isfinite(p2).all()
+
+    # 5. FP16 _global_grad_norm must accumulate in FP32 without overflowing > 65504
+    big_fp16 = torch.nn.Parameter(torch.zeros(1000, 1000, dtype=torch.float16))
+    big_fp16.grad = torch.full((1000, 1000), 100.0, dtype=torch.float16)
+    norm_fp16 = _global_grad_norm([big_fp16])
+    assert torch.isfinite(norm_fp16) and abs(float(norm_fp16) - 100000.0) < 500.0
+
+    # 6. SelectiveSSM.parallel(..., z=z) gates output on fallback path and keep_bc_compute_dtype keeps bf16
+    from src.model.cuda_backend import SelectiveSSM
+    cfg_bf16 = MambaConfig(vocab_size=64, d_model=32, n_layers=1, precision="bf16")
+    ssm = SelectiveSSM(cfg_bf16)
+    x_ssm = torch.randn(2, 8, cfg_bf16.d_inner)
+    z_ssm = torch.randn(2, 8, cfg_bf16.d_inner)
+    _, _, Bm_bf16, Cm_bf16 = ssm._project(x_ssm, keep_bc_compute_dtype=True)
+    assert Bm_bf16.dtype == torch.bfloat16 and Cm_bf16.dtype == torch.bfloat16
+    y_with_z = ssm.parallel(x_ssm, z=z_ssm)
+    y_manual = ssm.parallel(x_ssm) * torch.nn.functional.silu(z_ssm.to(torch.bfloat16))
+    assert torch.allclose(y_with_z.float(), y_manual.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_wave2_custom_op_triton_gmm_and_compiled_moe_block():
+    """Verify gorgon::triton_grouped_mm custom_op fake registration and compiled MoEBlock parity."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from src.model.cuda_backend import MoEBlock
+
+    assert hasattr(torch.ops.gorgon, "triton_grouped_mm")
+    assert hasattr(torch.ops.gorgon, "triton_grouped_mm_da")
+    assert hasattr(torch.ops.gorgon, "triton_grouped_mm_db")
+    with FakeTensorMode():
+        fa = torch.empty((16, 32), dtype=torch.bfloat16)
+        fb = torch.empty((4, 32, 64), dtype=torch.bfloat16)
+        fo = torch.empty((4,), dtype=torch.int32)
+        fy = torch.ops.gorgon.triton_grouped_mm(fa, fb, fo)
+        assert tuple(fy.shape) == (16, 64) and fy.dtype == torch.bfloat16
+        fda = torch.ops.gorgon.triton_grouped_mm_da(fy, fb, fo)
+        assert tuple(fda.shape) == (16, 32) and fda.dtype == torch.bfloat16
+        fdb = torch.ops.gorgon.triton_grouped_mm_db(fa, fy, fo)
+        assert tuple(fdb.shape) == (4, 32, 64) and fdb.dtype == torch.bfloat16
+
+    torch.manual_seed(7)
+    cfg = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=1, block_mode="paired",
+        n_experts=4, top_k=2, moe_d_ff=32, n_shared_experts=1,
+        moe_fused_3d=True, precision="fp32",
+    )
+    eager = MoEBlock(cfg, device="cpu")
+    eager._count_loads = True
+    compiled_mod = MoEBlock(cfg, device="cpu")
+    compiled_mod.load_state_dict(eager.state_dict())
+    compiled_mod._count_loads = True
+    compiled_fn = torch.compile(compiled_mod, backend="eager")
+
+    x_e = torch.randn(2, 8, 32, requires_grad=True)
+    x_c = x_e.detach().clone().requires_grad_(True)
+    y_e = eager(x_e)
+    y_e.sum().backward()
+    y_c = compiled_fn(x_c)
+    y_c.sum().backward()
+
+    assert torch.allclose(y_e, y_c, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x_e.grad, x_c.grad, atol=1e-5, rtol=1e-5)
+    s_e = eager.pop_routing_stats()
+    s_c = compiled_mod.pop_routing_stats()
+    assert s_e["load"] == s_c["load"]
+    assert s_e["n_tokens"] == s_c["n_tokens"] == 16
+    assert abs(s_e["entropy"] - s_c["entropy"]) < 1e-5
+
+    # Verify zero Dynamo graph breaks on the MoEBlock._moe + _run_grouped_mm_3d fast path
+    # using a pure-tensor grouped-mm stub (mirrors native torch._grouped_mm / custom_op).
+    from src.model import cuda_backend as cb
+
+    def _pure_tensor_gmm(a, b, *, offs):
+        return a @ b[0]  # shape-faithful pure-tensor stub for Dynamo graph-break check
+
+    exp_res = torch._dynamo.explain(
+        lambda x_in, cnt, wgu, wdn: cb._run_grouped_mm_3d(_pure_tensor_gmm, x_in, cnt, wgu, wdn, torch.float32)
+    )(
+        torch.randn(64, 32),
+        torch.tensor([16, 16, 16, 16], dtype=torch.int64),
+        torch.randn(4, 32, 64),
+        torch.randn(4, 32, 32),
+    )
+    assert exp_res.graph_break_count == 0
+
+
+def test_wave3_hopper_fp8_config_filter_and_fallback(monkeypatch):
+    """Verify fp8_training validation, precision-safe FP8 linear filter, and graceful fallback."""
+    import pytest
+    from src.model import cuda_backend as cb
+    from src.model import cuda_distributed as cd_mod
+    from src.model.cuda_backend import CUDAMambaModel
+
+    with pytest.raises(ValueError, match="precision='bf16'"):
+        MambaConfig(vocab_size=64, d_model=32, n_layers=1, precision="fp32", fp8_training=True)
+
+    cfg = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=2, block_mode="paired",
+        attn_layers=(1,), n_attn_heads=4, n_kv_heads=2,
+        n_experts=4, top_k=2, moe_d_ff=32, n_shared_experts=1,
+        moe_fused_3d=True, precision="bf16", fp8_training=True,
+    )
+    model = CUDAMambaModel(cfg, device="cpu")
+    assert model.layers[0].moe.experts.fp8_training is True
+
+    mamba_prefixes = tuple(
+        name for name, mod in model.named_modules() if isinstance(mod, cb.MambaBlock)
+    )
+    assert len(mamba_prefixes) == 1
+    assert not cd_mod.is_fp8_eligible_linear(
+        model.layers[0].mixer.in_proj, "layers.0.mixer.in_proj", excluded_prefixes=mamba_prefixes
+    )
+    assert not cd_mod.is_fp8_eligible_linear(
+        model.layers[0].moe.router, "layers.0.moe.router", excluded_prefixes=mamba_prefixes
+    )
+    assert not cd_mod.is_fp8_eligible_linear(
+        torch.nn.Linear(12, 32), "layers.1.mixer.q_proj", excluded_prefixes=mamba_prefixes
+    )
+    assert cd_mod.is_fp8_eligible_linear(
+        model.layers[1].mixer.qkv_proj, "layers.1.mixer.qkv_proj", excluded_prefixes=mamba_prefixes
+    )
+    assert cd_mod.is_fp8_eligible_linear(
+        model.layers[1].moe.shared_experts[0].gate,
+        "layers.1.moe.shared_experts.0.gate",
+        excluded_prefixes=mamba_prefixes,
+    )
+
+    # On CPU / without Hopper, apply_fp8_training gracefully returns 0
+    assert cd_mod.apply_fp8_training(model) == 0
+
+    # GORGON_DISABLE_FP8_GROUPED_MM=1 disables _scaled_grouped_mm_fn
+    monkeypatch.setenv("GORGON_DISABLE_FP8_GROUPED_MM", "1")
+    assert cb._scaled_grouped_mm_fn() is None
+
+    # Verify remaining excluded FQNs
+    lin32 = torch.nn.Linear(32, 32)
+    for bad_fqn in ("lm_head", "mtp_blocks.0.proj", "critic_heads.v.proj", "attn_res.queries.0"):
+        assert not cd_mod.is_fp8_eligible_linear(lin32, bad_fqn, excluded_prefixes=mamba_prefixes)
+
+    # Verify _linear dispatches nn.Linear subclasses (such as Float8Linear) through .forward() in BF16
+    class _SpyLinear(torch.nn.Linear):
+        called = False
+        def forward(self, inp):
+            self.called = True
+            return super().forward(inp.to(self.weight.dtype))
+
+    spy = _SpyLinear(16, 16, bias=False).to(torch.bfloat16)
+    out = cb._linear(spy, torch.randn(2, 16, dtype=torch.bfloat16), torch.bfloat16)
+    assert spy.called and out.shape == (2, 16)
+
+
+
+
+
+
+
+
 
 

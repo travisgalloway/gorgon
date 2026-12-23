@@ -80,6 +80,8 @@ def _parse_args() -> argparse.Namespace:
                     help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | none")
     ap.add_argument("--moe-fused-3d", action="store_true",
                     help="enable pre-stacked 3D MoE expert weights for zero-copy grouped_mm and zero-comm FSDP2 Muon")
+    ap.add_argument("--fp8", action="store_true",
+                    help="enable Hopper SM 9.0+ FP8 training (torchao Float8Linear + torch._scaled_grouped_mm)")
     ap.add_argument("--chunk-size", type=int, default=None,
                     help="override Mamba-2 SSD chunk_size (e.g. 64, 128, 256)")
     ap.add_argument("--compile-mode",
@@ -402,7 +404,7 @@ def main() -> None:
     from src.model.cuda_train_step import make_train_step
     from src.model.cuda_distributed import (
         init_distributed, shutdown, barrier, is_primary, get_rank, get_world_size,
-        build_mesh, wrap_backbone, ep_group, make_load_reduce_fn,
+        build_mesh, wrap_backbone, apply_fp8_training, ep_group, make_load_reduce_fn,
         gather_portable_state_dict, save_resume_dcp, load_resume_dcp, has_resume_dcp,
     )
     from src.data.loader import PackedLoader
@@ -451,6 +453,9 @@ def main() -> None:
             cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
         if args.moe_fused_3d:
             cfg.moe_fused_3d = True
+        if args.fp8:
+            cfg.fp8_training = True
+            cfg.validate()
         if args.chunk_size is not None:
             cfg.chunk_size = args.chunk_size
         if args.compile_mode is not None:
@@ -519,6 +524,10 @@ def main() -> None:
                     print(f"[init] loaded portable base weights from {args.init}")
 
         mesh = build_mesh(dp_size=pcfg.dp_size, ep_size=pcfg.ep_size)
+        if getattr(cfg, "fp8_training", False):
+            n_fp8 = apply_fp8_training(model, enable_fsdp_all_gather=(args.dp_mode == "fsdp2"))
+            if is_primary():
+                print(f"[fp8] converted {n_fp8} dense nn.Linear layers via torchao")
         wrap_backbone(
             model,
             mesh["dp"],
@@ -566,6 +575,13 @@ def main() -> None:
                 )
             return groups
 
+        def _make_adamw(groups, lr: float):
+            import inspect as _inspect
+            kw = {"lr": lr}
+            if torch.cuda.is_available() and "fused" in _inspect.signature(torch.optim.AdamW).parameters:
+                kw["fused"] = True
+            return torch.optim.AdamW(groups, **kw)
+
         if cfg.optimizer == "muon":
             from src.model.blocks import is_muon_param
             muon_params, adam_named = [], []
@@ -575,7 +591,7 @@ def main() -> None:
                 else:
                     adam_named.append((name, p))
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
-            adam = torch.optim.AdamW(_adamw_groups(adam_named), lr=base_lr) if adam_named else None
+            adam = _make_adamw(_adamw_groups(adam_named), base_lr) if adam_named else None
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
                          momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
                          weight_decay=cfg.muon_weight_decay,
@@ -584,7 +600,7 @@ def main() -> None:
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:
-            opt = torch.optim.AdamW(_adamw_groups(model.named_parameters()), lr=base_lr)
+            opt = _make_adamw(_adamw_groups(model.named_parameters()), base_lr)
 
         balancer = balancer_for_config(cfg)
         load_reduce = make_load_reduce_fn() if world_size > 1 else None
@@ -788,7 +804,7 @@ def main() -> None:
         final_step = int(result["step"])
         final_tokens_seen = int(result["tokens_seen"])
         stopped_early = bool(result.get("stopped_early"))
-        if not stopped_early and final_step % tcfg.ckpt_every != 0:
+        if not stopped_early and tcfg.ckpt_every > 0 and final_step % tcfg.ckpt_every != 0:
             on_checkpoint(final_step, result.get("data_state"))
         if is_primary():
             status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"

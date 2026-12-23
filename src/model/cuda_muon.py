@@ -164,19 +164,68 @@ class Muon(torch.optim.Optimizer):
             fused_3d_items: list[tuple[torch.Tensor, torch.Tensor]] = []
             fallback_items: list[tuple[torch.Tensor, torch.Tensor]] = []
 
+            # Group local parameter/buffer/grad shards by (device, dtype) for fused
+            # `_foreach_*` weight decay and momentum accumulation instead of per-param loops.
+            wd_groups: dict[tuple, list[torch.Tensor]] = {}
+            mom_groups: dict[tuple, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                if weight_decay > 0.0:
-                    p.mul_(1.0 - eff_lr * weight_decay)
+                p_is_dt = isinstance(p, DTensor)
+                p_loc = p.to_local() if p_is_dt else p
+                p_is_subclass = type(p_loc) is not torch.Tensor
                 state = self.state[p]
                 if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(p)
+                    if p_is_subclass:
+                        base_t = getattr(p_loc, "_tensor", p_loc)
+                        zeros_loc = torch.zeros(base_t.shape, dtype=base_t.dtype, device=base_t.device)
+                        state["momentum_buffer"] = (
+                            DTensor.from_local(zeros_loc, p.device_mesh, p.placements, run_check=False)
+                            if p_is_dt
+                            else zeros_loc
+                        )
+                    else:
+                        state["momentum_buffer"] = torch.zeros_like(p)
                 buf = state["momentum_buffer"]
-                buf.mul_(momentum).add_(p.grad)
+
+                b_is_dt = isinstance(buf, DTensor)
+                g_is_dt = isinstance(p.grad, DTensor)
+                if weight_decay > 0.0 and p_loc.numel() > 0:
+                    if p_is_subclass:
+                        p.mul_(1.0 - eff_lr * weight_decay)
+                    else:
+                        wd_groups.setdefault((p_loc.device, p_loc.dtype), []).append(p_loc)
+                same_dt_layout = (
+                    (not b_is_dt and not g_is_dt)
+                    or (
+                        b_is_dt and g_is_dt
+                        and buf.device_mesh == p.grad.device_mesh
+                        and buf.placements == p.grad.placements
+                    )
+                )
+                if same_dt_layout:
+                    b_loc = buf.to_local() if b_is_dt else buf
+                    g_loc = p.grad.to_local() if g_is_dt else p.grad
+                    if b_loc.numel() > 0 and g_loc.numel() > 0:
+                        if (
+                            type(b_loc) is torch.Tensor
+                            and type(g_loc) is torch.Tensor
+                            and b_loc.dtype == g_loc.dtype
+                            and b_loc.device == g_loc.device
+                        ):
+                            bs, gs = mom_groups.setdefault((b_loc.device, b_loc.dtype), ([], []))
+                            bs.append(b_loc)
+                            gs.append(g_loc)
+                        else:
+                            b_loc.mul_(momentum).add_(g_loc)
+                else:
+                    buf.mul_(momentum).add_(p.grad)
 
                 if p.ndim == 3:
                     fused_3d_items.append((p, buf))
+                elif p_is_subclass:
+                    fallback_items.append((p, buf))
                 elif isinstance(buf, DTensor):
                     mesh = buf.device_mesh
                     placements = buf.placements
@@ -196,6 +245,14 @@ class Muon(torch.optim.Optimizer):
                 else:
                     key = (tuple(p.shape), buf.dtype, str(buf.device))
                     plain_buckets.setdefault(key, []).append((p, buf))
+
+            if wd_groups:
+                wd_factor = 1.0 - eff_lr * weight_decay
+                for p_list in wd_groups.values():
+                    torch._foreach_mul_(p_list, wd_factor)
+            for b_list, g_list in mom_groups.values():
+                torch._foreach_mul_(b_list, momentum)
+                torch._foreach_add_(b_list, g_list)
 
             def _scale_for(shape: tuple[int, ...]) -> float:
                 if rms_scale:
@@ -255,8 +312,12 @@ class Muon(torch.optim.Optimizer):
                     chunk = items[start:start + chunk_size]
                     stacked = torch.stack([b for _, b in chunk], dim=0)
                     updates = _polar_express_batched(stacked, ns_steps, use_bf16=use_bf16)
-                    for idx, (p, _) in enumerate(chunk):
-                        p.add_(updates[idx], alpha=-eff_lr * scale)
+                    if chunk:
+                        torch._foreach_add_(
+                            [p for p, _ in chunk],
+                            list(updates.unbind(0)),
+                            alpha=-eff_lr * scale,
+                        )
 
             # 2. Batched + DP-sharded FSDP2 Shard(0) DTensor params via all_to_all_single
             for (shape, dtype, _), items in dt_buckets.items():
@@ -286,8 +347,12 @@ class Muon(torch.optim.Optimizer):
                     recv_back = torch.empty_like(send_back)
                     dist.all_to_all_single(recv_back, send_back, group=pg)
                     upd_local = recv_back.reshape(C_pad, m_s, n)
-                    for idx, (p, _) in enumerate(chunk):
-                        p.to_local().add_(upd_local[idx], alpha=-eff_lr * scale)
+                    if chunk:
+                        torch._foreach_add_(
+                            [p.to_local() for p, _ in chunk],
+                            list(upd_local[:C].unbind(0)),
+                            alpha=-eff_lr * scale,
+                        )
 
             # 3. Fallback for uneven shapes / non-Shard(0) / single-rank DTensors
             for p, buf in fallback_items:
