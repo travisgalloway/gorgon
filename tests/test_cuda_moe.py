@@ -981,5 +981,74 @@ def test_nccl_device_id_passed_to_init_process_group(monkeypatch):
     assert seen["device_id"] == torch.device("cuda:0")
 
 
+def test_fsdp2_reshard_after_backward_deferral_and_dp_mode_ddp(monkeypatch):
+    """_accumulate_and_step defers set_reshard_after_backward in ZeRO-2 (not ZeRO-3),
+    and wrap_backbone(dp_mode='ddp') skips fully_shard + buckets gradient all_reduce."""
+    import pytest
+    import torch.distributed as dist
+    from src.model import cuda_distributed as cd_mod
+    from src.model.cuda_train_step import _accumulate_and_step
+
+    class _FakeFSDPMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(4))
+            self.sync_calls = []
+            self.reshard_calls = []
+
+        def set_requires_gradient_sync(self, flag: bool):
+            self.sync_calls.append(bool(flag))
+
+        def set_reshard_after_backward(self, flag: bool):
+            self.reshard_calls.append(bool(flag))
+
+    for reshard_after_fwd, expected_reshard in (
+        (False, [False, False, True, True]),   # ZeRO-2: deferred + restored in finally
+        (True, []),                             # ZeRO-3: never disabled
+    ):
+        m = _FakeFSDPMod()
+        m._fsdp_reshard_after_forward = reshard_after_fwd
+        opt = torch.optim.SGD(m.parameters(), lr=1e-2)
+        _accumulate_and_step(
+            m, opt, list(m.parameters()),
+            lambda mb: (m.w * mb).sum(),
+            [1.0, 2.0, 3.0],
+            lr=1e-2, grad_clip=0.0, scaler=None,
+        )
+        assert m.sync_calls == [False, False, True, True]
+        assert m.reshard_calls == expected_reshard
+
+    # dp_mode validation + DDP wrapping + bucketed sync_unsharded_dp_grads
+    class _FakeMesh:
+        device_type = "cpu"
+        def size(self): return 2
+        def get_group(self): return "fake_pg"
+
+    tiny = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False), torch.nn.Linear(8, 4, bias=False))
+    with pytest.raises(ValueError, match="dp_mode"):
+        cd_mod.wrap_backbone(tiny, _FakeMesh(), dp_mode="invalid")
+
+    cd_mod.wrap_backbone(tiny, _FakeMesh(), dp_mode="ddp")
+    assert tiny._dp_mode == "ddp"
+    assert hasattr(tiny, "_unsharded_dp_sync")
+    _, dp_size, ddp_params = tiny._unsharded_dp_sync
+    assert dp_size == 2 and len(ddp_params) == 2
+
+    # Verify coalesced bucketed all_reduce averages grads across dp_size=2 in 1 call
+    ar_calls = []
+    def _fake_all_reduce(tensor, op=None, group=None):
+        ar_calls.append(tensor.numel())
+        tensor.mul_(2.0)  # simulate sum of two identical ranks
+
+    monkeypatch.setattr(cd_mod, "is_distributed", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", _fake_all_reduce)
+    for p in ddp_params:
+        p.grad = torch.ones_like(p) * 3.0
+    cd_mod.sync_unsharded_dp_grads(tiny, bucket_mb=64)
+    assert len(ar_calls) == 1  # both tiny params coalesced into 1 flat bucket
+    for p in ddp_params:
+        assert torch.allclose(p.grad, torch.ones_like(p) * 3.0)
+
+
 
 

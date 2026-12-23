@@ -70,6 +70,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-every", type=int, default=10)
     ap.add_argument("--ckpt-every-minutes", type=float, default=None,
                     help="optional wall-clock atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
+    ap.add_argument("--dp-mode", choices=("fsdp2", "ddp"), default="fsdp2",
+                    help="data-parallel strategy: fsdp2 (default, sharded) or ddp (replicated, zero all-gather)")
     ap.add_argument("--reshard-after-forward", action="store_true",
                     help="ZeRO-3-equivalent (default: ZeRO-2, keep params materialized "
                          "after forward — see cuda_distributed.wrap_backbone)")
@@ -142,6 +144,8 @@ def _parse_args() -> argparse.Namespace:
         ap.error(f"--chunk-size must be >= 1, got {args.chunk_size}")
     if args.profile_steps < 0:
         ap.error(f"--profile-steps must be >= 0, got {args.profile_steps}")
+    if args.dp_mode == "ddp" and args.reshard_after_forward:
+        ap.error("--reshard-after-forward is only valid with --dp-mode fsdp2")
     if args.max_budget_usd is not None:
         if not math.isfinite(args.max_budget_usd) or args.max_budget_usd <= 0.0:
             ap.error(f"--max-budget-usd must be finite and > 0, got {args.max_budget_usd}")
@@ -515,7 +519,12 @@ def main() -> None:
                     print(f"[init] loaded portable base weights from {args.init}")
 
         mesh = build_mesh(dp_size=pcfg.dp_size, ep_size=pcfg.ep_size)
-        wrap_backbone(model, mesh["dp"], reshard_after_forward=args.reshard_after_forward)
+        wrap_backbone(
+            model,
+            mesh["dp"],
+            reshard_after_forward=args.reshard_after_forward,
+            dp_mode=args.dp_mode,
+        )
         if pcfg.ep_size > 1:
             model.set_ep_group(ep_group(mesh))
 
@@ -681,6 +690,7 @@ def main() -> None:
                 "config": str(args.config),
                 "world_size": world_size,
                 "ep_size": pcfg.ep_size,
+                "dp_mode": args.dp_mode,
                 "seed": args.seed,
             },
         )
@@ -733,7 +743,7 @@ def main() -> None:
 
         if is_primary():
             print(f"[dist] world_size={world_size} dp_size={pcfg.dp_size} "
-                  f"ep_size={pcfg.ep_size} rank={rank} total_steps={total_steps} "
+                  f"ep_size={pcfg.ep_size} dp_mode={args.dp_mode} rank={rank} total_steps={total_steps} "
                   f"schedule={args.lr_schedule}({args.decay_shape})")
 
         if is_primary() and args.profile_steps > 0:

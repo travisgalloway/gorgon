@@ -185,6 +185,15 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     fsdp_mods = [
         m for m in model.modules() if hasattr(m, "set_requires_gradient_sync")
     ] if n > 1 else []
+    defer_reshard = (
+        bool(fsdp_mods)
+        and not getattr(model, "_fsdp_reshard_after_forward", True)
+    )
+    fsdp_reshard_mods = (
+        [m for m in fsdp_mods if hasattr(m, "set_reshard_after_backward")]
+        if defer_reshard
+        else []
+    )
     has_unsharded_dp = getattr(model, "_unsharded_dp_sync", None) is not None
     acc_loss_t: Optional[torch.Tensor] = None
     try:
@@ -195,6 +204,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
             if fsdp_mods:
                 for m in fsdp_mods:
                     m.set_requires_gradient_sync(is_last)
+            if fsdp_reshard_mods:
+                for m in fsdp_reshard_mods:
+                    m.set_reshard_after_backward(is_last)
             with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
                 loss = loss_fn(mb)
                 # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
@@ -209,6 +221,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         if fsdp_mods:
             for m in fsdp_mods:
                 m.set_requires_gradient_sync(True)
+        if fsdp_reshard_mods:
+            for m in fsdp_reshard_mods:
+                m.set_reshard_after_backward(True)
         if has_unsharded_dp:
             model._defer_unsharded_dp_sync = False
     loss = float(acc_loss_t.item()) / n if acc_loss_t is not None else 0.0

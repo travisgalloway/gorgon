@@ -116,6 +116,7 @@ def wrap_backbone(
     *,
     reshard_after_forward: bool = True,
     resident_ep_experts: bool = True,
+    dp_mode: str = "fsdp2",
 ) -> Any:
     """Wrap `model`'s layers + remaining top-level leaves with FSDP2 (`fully_shard`) —
     ZeRO-2 (`reshard_after_forward=False`, keep params materialized after forward, less
@@ -153,6 +154,38 @@ def wrap_backbone(
     nothing to save there.
     """
     from .cuda_backend import AttentionBlock, GDN2Block, MoEBlock, PairedBlock
+
+    if dp_mode not in ("fsdp2", "ddp"):
+        raise ValueError(f"dp_mode={dp_mode!r} must be one of 'fsdp2', 'ddp'")
+    model._dp_mode = dp_mode
+    model._fsdp_reshard_after_forward = bool(reshard_after_forward)
+
+    def _make_dp_avg_hook(group, size: int):
+        def _hook(param: torch.Tensor) -> None:
+            if getattr(model, "_defer_unsharded_dp_sync", False):
+                return
+            if param.grad is not None:
+                dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=group)
+                param.grad.div_(size)
+        return _hook
+
+    if dp_mode == "ddp":
+        # Replicated DDP mode: zero FSDP2 all-gathers; syncs all trainable params once
+        # per step via coalesced bucketed all_reduce (requires symmetric grad presence
+        # across DP ranks, guaranteed by CUDAMambaModel's zero-tied MoE experts).
+        if mesh.size() > 1:
+            dp_group = mesh.get_group()
+            dp_size = mesh.size()
+            seen_ids: set[int] = set()
+            ddp_params: List[torch.nn.Parameter] = []
+            for p in model.parameters():
+                if p.requires_grad and id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    ddp_params.append(p)
+                    p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
+            model._unsharded_dp_sync = (dp_group, dp_size, ddp_params)
+            model._defer_unsharded_dp_sync = False
+        return model
 
     use_bf16_mp = (
         getattr(getattr(model, "config", None), "precision", "fp32") == "bf16"
@@ -249,15 +282,6 @@ def wrap_backbone(
         dp_group = mesh.get_group()
         dp_size = mesh.size()
 
-        def _make_dp_avg_hook(group, size: int):
-            def _hook(param: torch.Tensor) -> None:
-                if getattr(model, "_defer_unsharded_dp_sync", False):
-                    return
-                if param.grad is not None:
-                    dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=group)
-                    param.grad.div_(size)
-            return _hook
-
         if hasattr(model, "norm_f") and model.norm_f is not None:
             unsharded_modules.append(model.norm_f)
         if getattr(model, "_use_block_attn_res", False) and hasattr(model, "attn_res"):
@@ -274,25 +298,59 @@ def wrap_backbone(
     return model
 
 
-def sync_unsharded_dp_grads(model) -> None:
-    """Async-coalesced DP gradient average for unsharded params after final microbatch."""
+def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
+    """Coalesced bucketed DP gradient average for unsharded/DDP params after final microbatch."""
     info = getattr(model, "_unsharded_dp_sync", None)
     if info is None or not is_distributed():
         return
     dp_group, dp_size, params = info
     if dp_size <= 1 or not params:
         return
-    works = []
-    synced = []
+    inv = 1.0 / dp_size
+    max_bytes = max(1, int(bucket_mb)) * 1024 * 1024
+
+    by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     for p in params:
         if p.grad is not None:
-            works.append(dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=dp_group, async_op=True))
-            synced.append(p)
-    for w in works:
-        w.wait()
-    inv = 1.0 / dp_size
-    for p in synced:
-        p.grad.mul_(inv)
+            g = p.grad
+            by_key.setdefault((g.device, g.dtype), []).append(g)
+
+    for grads in by_key.values():
+        bucket: list[torch.Tensor] = []
+        bucket_bytes = 0
+
+        def _flush(items: list[torch.Tensor]) -> None:
+            if not items:
+                return
+            if len(items) == 1:
+                g0 = items[0]
+                dist.all_reduce(g0, op=dist.ReduceOp.SUM, group=dp_group)
+                g0.mul_(inv)
+                return
+            flat = torch.cat([g.reshape(-1) for g in items])
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group)
+            flat.mul_(inv)
+            offset = 0
+            for g in items:
+                n = g.numel()
+                g.copy_(flat[offset:offset + n].view_as(g))
+                offset += n
+
+        for g in grads:
+            g_bytes = g.numel() * g.element_size()
+            if g_bytes >= max_bytes:
+                _flush(bucket)
+                bucket = []
+                bucket_bytes = 0
+                _flush([g])
+                continue
+            if bucket and bucket_bytes + g_bytes > max_bytes:
+                _flush(bucket)
+                bucket = []
+                bucket_bytes = 0
+            bucket.append(g)
+            bucket_bytes += g_bytes
+        _flush(bucket)
 
 
 # --------------------------------------------------------------------------- #
