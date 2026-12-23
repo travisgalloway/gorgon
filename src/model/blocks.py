@@ -250,6 +250,11 @@ class MambaConfig:
     # the reference oracle gather is checked against); "gather" forces the grouped-gather
     # kernel explicitly.
     moe_impl: str = "auto"
+    # Fused 3D routed expert parameter layout `(E, D, 2*d_ff)` + `(E, d_ff, D)` for
+    # zero-copy `torch._grouped_mm` and zero-comm FSDP2 Shard(0) Muon updates.
+    # Default False keeps existing ModuleDict parameter layout byte-identical; portable
+    # safetensors checkpoints emit/load identical `experts.{e}.{gate,up,down}.weight` keys.
+    moe_fused_3d: bool = False
     # fp8 expert GEMMs via NVIDIA Transformer Engine (#240), CUDA/Hopper-only. A separate
     # bool rather than a `precision` value: fp8 applies ONLY to the three expert linears
     # (gate/up/down), not the whole model — everything else stays at `precision`. A no-op
@@ -1123,6 +1128,8 @@ def is_muon_param(name: str, ndim: int) -> bool:
     sparse Engram tables (`engram_tables`). Everything else (1D norms/biases/A_log/D,
     3D conv weights, and the excluded 2D matrices) stays on AdamW.
     """
+    if ndim == 3 and (name.endswith(".experts.w_gate_up") or name.endswith(".experts.w_down")):
+        return True
     if ndim != 2:
         return False
     if name.startswith("attn_res.") or ".attn_res." in name:

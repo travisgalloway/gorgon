@@ -126,6 +126,45 @@ def _grouped_mm_fn():
 
 
 @_dynamo_disable
+def _run_grouped_mm_3d(
+    gmm_fn,
+    sorted_x: Array,
+    counts: Array,
+    w_gate_up: Array,
+    w_down: Array,
+    cd,
+) -> Array:
+    """Zero-copy fused SwiGLU expert execution on pre-stacked 3D expert weights."""
+    offs = counts.cumsum(dim=0, dtype=torch.int32)
+    gu = gmm_fn(sorted_x.to(cd), w_gate_up.to(cd), offs=offs)
+    g, u = gu.chunk(2, dim=-1)
+    h = _silu(g) * u
+    return gmm_fn(h, w_down.to(cd), offs=offs)
+
+
+class _Fused3DExperts(nn.Module):
+    """Pre-stacked 3D routed expert weights `(E_local, d_in, 2*d_ff)` and `(E_local, d_ff, d_in)`.
+
+    Eliminates per-layer `torch.stack`/`torch.cat` copies in `torch._grouped_mm` and
+    collapses `3 * E` separate `nn.Linear` parameters into 2 contiguous 3D parameters.
+    Portable `safetensors` save/load slices and packs these transparently to/from
+    `experts.{gid}.{gate,up,down}.weight`.
+    """
+
+    def __init__(self, n_local: int, d_in: int, d_ff: int, local_expert_ids: Sequence[int]):
+        super().__init__()
+        self.d_in = int(d_in)
+        self.d_ff = int(d_ff)
+        self.local_expert_ids = [int(i) for i in local_expert_ids]
+        self.w_gate_up = nn.Parameter(torch.empty(n_local, d_in, 2 * d_ff))
+        self.w_down = nn.Parameter(torch.empty(n_local, d_ff, d_in))
+        bound_in = 1.0 / math.sqrt(d_in)
+        bound_ff = 1.0 / math.sqrt(d_ff)
+        nn.init.uniform_(self.w_gate_up, -bound_in, bound_in)
+        nn.init.uniform_(self.w_down, -bound_ff, bound_ff)
+
+
+@_dynamo_disable
 def _run_grouped_mm_experts(
     gmm_fn,
     sorted_x: Array,
@@ -2167,18 +2206,6 @@ class MoEBlock(nn.Module):
         self.ep_rank = int(ep_rank)
         self.ep_group = None    # set post-construction by cuda_distributed once a PG exists
         self._local_expert_ids = expert_partition(config.n_experts, self.ep_size)[self.ep_rank]
-        self.experts = nn.ModuleDict(
-            {str(i): _Expert(d_expert, d_ff, config, device)
-             for i in self._local_expert_ids})
-        # Shared experts (#214, DeepSeek-V2/V3 form): every token goes through every
-        # shared expert unconditionally; combined ADDITIVELY in `_moe`, outside the
-        # router softmax/top-k renormalization. Empty ModuleList for n_shared_experts=0.
-        # NOT sharded by EP: every rank runs the full set on its own token shard, same
-        # as the pre-#271 behavior (dispatch is only for the top-k ROUTED experts).
-        self.shared_experts = nn.ModuleList(
-            [_Expert(config.d_model, d_ff, config, device)
-             for _ in range(config.n_shared_experts)])
-
         E = config.n_experts
         if self.ep_size > 1:
             if config.moe_impl == "dense":
@@ -2201,6 +2228,28 @@ class MoEBlock(nn.Module):
             self._use_gather = True
         else:                                          # "auto"
             self._use_gather = not (config.top_k >= E or E == 1)
+
+        self._use_fused_3d = (
+            bool(getattr(config, "moe_fused_3d", False))
+            and self._use_gather
+            and not (config.fp8_experts and fp8_status())
+        )
+        if self._use_fused_3d:
+            self.experts = _Fused3DExperts(
+                len(self._local_expert_ids), d_expert, d_ff, self._local_expert_ids
+            )
+        else:
+            self.experts = nn.ModuleDict(
+                {str(i): _Expert(d_expert, d_ff, config, device)
+                 for i in self._local_expert_ids})
+        # Shared experts (#214, DeepSeek-V2/V3 form): every token goes through every
+        # shared expert unconditionally; combined ADDITIVELY in `_moe`, outside the
+        # router softmax/top-k renormalization. Empty ModuleList for n_shared_experts=0.
+        # NOT sharded by EP: every rank runs the full set on its own token shard, same
+        # as the pre-#271 behavior (dispatch is only for the top-k ROUTED experts).
+        self.shared_experts = nn.ModuleList(
+            [_Expert(config.d_model, d_ff, config, device)
+             for _ in range(config.n_shared_experts)])
 
         # Loss-Free-Balancing (#213 D1), torch port. MLX excludes the bias/counts from
         # the parameter tree via a leading-underscore-attribute convention baked into
@@ -2365,7 +2414,32 @@ class MoEBlock(nn.Module):
 
         counts_t = torch.bincount(sorted_expert, minlength=E)
         gmm_fn = _grouped_mm_fn()
-        if (
+        if self._use_fused_3d:
+            if (
+                gmm_fn is not None
+                and cd == torch.bfloat16
+                and sorted_x.is_cuda
+                and sorted_x.shape[0] > 0
+            ):
+                out_sorted = _run_grouped_mm_3d(
+                    gmm_fn, sorted_x, counts_t,
+                    self.experts.w_gate_up, self.experts.w_down, cd,
+                )
+            else:
+                counts = counts_t.tolist()
+                w_gu = self.experts.w_gate_up.to(cd)
+                w_dn = self.experts.w_down.to(cd)
+                sx = sorted_x.to(cd)
+                chunks = []
+                offset = 0
+                for e in range(E):
+                    c = counts[e]
+                    gu = sx[offset:offset + c] @ w_gu[e]
+                    g, u = gu.chunk(2, dim=-1)
+                    chunks.append((_silu(g) * u) @ w_dn[e])
+                    offset += c
+                out_sorted = torch.cat(chunks, dim=0)
+        elif (
             gmm_fn is not None
             and cd == torch.bfloat16
             and sorted_x.is_cuda
@@ -2450,7 +2524,34 @@ class MoEBlock(nn.Module):
         local_counts = (torch.bincount(recv_expert_sorted - lo, minlength=n_local)
                         if recv_expert_sorted.numel() else torch.zeros(n_local, dtype=torch.long, device=recv_x_sorted.device))
         gmm_fn = _grouped_mm_fn()
-        if (
+        if self._use_fused_3d:
+            if (
+                gmm_fn is not None
+                and cd == torch.bfloat16
+                and recv_x_sorted.is_cuda
+                and recv_x_sorted.shape[0] > 0
+                and n_local > 0
+            ):
+                out_local_sorted = _run_grouped_mm_3d(
+                    gmm_fn, recv_x_sorted, local_counts,
+                    self.experts.w_gate_up, self.experts.w_down, cd,
+                )
+            else:
+                local_counts_list = local_counts.tolist()
+                w_gu = self.experts.w_gate_up.to(cd)
+                w_dn = self.experts.w_down.to(cd)
+                rx = recv_x_sorted.to(cd)
+                chunks = []
+                offset = 0
+                for i in range(n_local):
+                    c = local_counts_list[i]
+                    gu = rx[offset:offset + c] @ w_gu[i]
+                    g, u = gu.chunk(2, dim=-1)
+                    chunks.append((_silu(g) * u) @ w_dn[i])
+                    offset += c
+                out_local_sorted = (torch.cat(chunks, dim=0) if chunks
+                                    else recv_x_sorted.new_zeros((0, D)))
+        elif (
             gmm_fn is not None
             and cd == torch.bfloat16
             and recv_x_sorted.is_cuda
@@ -4494,11 +4595,30 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         # `nn.Parameter`s (the non-distributed / world_size==1 path) have no
         # `full_tensor` attribute and are untouched, so this is a strict no-op there.
         out = {}
+        fused_id_map: dict[str, tuple[list[int], int]] = {}
+        for i, layer in enumerate(self.layers):
+            if isinstance(layer, PairedBlock) and layer.moe._use_fused_3d:
+                fused_id_map[f"layers.{i}.moe"] = (layer.moe._local_expert_ids, layer.moe.experts.d_ff)
+            elif isinstance(layer, MoEBlock) and layer._use_fused_3d:
+                fused_id_map[f"layers.{i}"] = (layer._local_expert_ids, layer.experts.d_ff)
         for k, v in self.named_parameters():
             arr = v.detach()
             if hasattr(arr, "full_tensor"):
                 arr = arr.full_tensor()
             arr = arr.to("cpu")
+            if k.endswith(".experts.w_gate_up"):
+                prefix = k[: -len(".experts.w_gate_up")]
+                local_ids, d_ff = fused_id_map[prefix]
+                for idx, gid in enumerate(local_ids):
+                    out[f"{prefix}.experts.{gid}.gate.weight"] = arr[idx, :, :d_ff].t().contiguous().numpy()
+                    out[f"{prefix}.experts.{gid}.up.weight"] = arr[idx, :, d_ff:].t().contiguous().numpy()
+                continue
+            if k.endswith(".experts.w_down"):
+                prefix = k[: -len(".experts.w_down")]
+                local_ids, _ = fused_id_map[prefix]
+                for idx, gid in enumerate(local_ids):
+                    out[f"{prefix}.experts.{gid}.down.weight"] = arr[idx].t().contiguous().numpy()
+                continue
             if k.endswith(".conv.weight"):
                 arr = arr.transpose(1, 2)            # (out,1,k) -> (out,k,1)
             out[k] = arr.numpy()
@@ -4543,6 +4663,25 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             if k.endswith(".conv.weight"):
                 t = t.transpose(1, 2)                # (out,k,1) -> (out,1,k)
             tensors[k] = t
+        for i, layer in enumerate(self.layers):
+            moe_blk = layer.moe if isinstance(layer, PairedBlock) else layer
+            prefix = f"layers.{i}.moe" if isinstance(layer, PairedBlock) else f"layers.{i}"
+            if isinstance(moe_blk, MoEBlock) and moe_blk._use_fused_3d:
+                if f"{prefix}.experts.w_gate_up" not in tensors:
+                    gu_list, dn_list = [], []
+                    for gid in moe_blk._local_expert_ids:
+                        gk = f"{prefix}.experts.{gid}.gate.weight"
+                        uk = f"{prefix}.experts.{gid}.up.weight"
+                        dk = f"{prefix}.experts.{gid}.down.weight"
+                        if gk in tensors and uk in tensors and dk in tensors:
+                            g_w = tensors.pop(gk)
+                            u_w = tensors.pop(uk)
+                            d_w = tensors.pop(dk)
+                            gu_list.append(torch.cat([g_w, u_w], dim=0).t().contiguous())
+                            dn_list.append(d_w.t().contiguous())
+                    if len(gu_list) == len(moe_blk._local_expert_ids):
+                        tensors[f"{prefix}.experts.w_gate_up"] = torch.stack(gu_list, dim=0)
+                        tensors[f"{prefix}.experts.w_down"] = torch.stack(dn_list, dim=0)
         if self._ep_size > 1:
             # Expert parallel (#271): a merged checkpoint carries EVERY rank's experts,
             # but this rank's module only declares its own shard (see

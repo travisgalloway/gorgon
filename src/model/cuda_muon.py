@@ -89,12 +89,18 @@ def _polar_express(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     return X.to(G.dtype)
 
 
-def _polar_express_batched(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """Batched Polar Express orthogonalization over `(B, m, n)` 2D matrices via `torch.bmm`."""
+def _polar_express_batched(G: torch.Tensor, steps: int = 5, *, use_bf16: bool = False) -> torch.Tensor:
+    """Batched Polar Express orthogonalization over `(B, m, n)` 2D matrices via `torch.bmm`.
+
+    When `use_bf16=True` on CUDA, runs the minimax-optimal BF16-safe Polar Express
+    polynomial (Amsel et al., arXiv:2505.16932) in `bfloat16` for 2x Tensor Core throughput.
+    """
     assert G.ndim == 3
     X = G.float()
     norms = X.flatten(1).norm(dim=1).clamp_min(0.0)
     X = X / (norms[:, None, None] * 1.02 + 1e-7)
+    if use_bf16 and G.is_cuda:
+        X = X.to(torch.bfloat16)
     transposed = X.shape[1] > X.shape[2]
     if transposed:
         X = X.transpose(1, 2).contiguous()
@@ -123,7 +129,8 @@ class Muon(torch.optim.Optimizer):
 
     def __init__(self, params, lr: float, lr_scale: float,
                 momentum: float = 0.95, ns_steps: int = 5,
-                weight_decay: float = 0.0, rms_scale: bool = False):
+                weight_decay: float = 0.0, rms_scale: bool = False,
+                bf16_ns: bool = False):
         if weight_decay < 0.0:
             raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
         defaults = dict(
@@ -133,6 +140,7 @@ class Muon(torch.optim.Optimizer):
             ns_steps=ns_steps,
             weight_decay=weight_decay,
             rms_scale=rms_scale,
+            bf16_ns=bf16_ns,
         )
         super().__init__(params, defaults)
 
@@ -149,9 +157,11 @@ class Muon(torch.optim.Optimizer):
             ns_steps = group["ns_steps"]
             weight_decay = group.get("weight_decay", 0.0)
             rms_scale = group.get("rms_scale", False)
+            use_bf16 = bool(group.get("bf16_ns", False))
 
             plain_buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
             dt_buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+            fused_3d_items: list[tuple[torch.Tensor, torch.Tensor]] = []
             fallback_items: list[tuple[torch.Tensor, torch.Tensor]] = []
 
             for p in group["params"]:
@@ -165,7 +175,9 @@ class Muon(torch.optim.Optimizer):
                 buf = state["momentum_buffer"]
                 buf.mul_(momentum).add_(p.grad)
 
-                if isinstance(buf, DTensor):
+                if p.ndim == 3:
+                    fused_3d_items.append((p, buf))
+                elif isinstance(buf, DTensor):
                     mesh = buf.device_mesh
                     placements = buf.placements
                     if (
@@ -190,17 +202,43 @@ class Muon(torch.optim.Optimizer):
                     return 0.2 * (max(shape[0], shape[1]) ** 0.5)
                 return max(1.0, shape[0] / shape[1]) ** 0.5
 
+            # 0. Fused 3D MoE expert weights `(E, m, n)`: Shard(0) DTensor local shards already
+            # contain complete 2D expert matrices -> zero-comm local batched Polar Express!
+            for p, buf in fused_3d_items:
+                is_dt = isinstance(buf, DTensor)
+                if is_dt and not (
+                    buf.device_mesh.ndim == 1
+                    and isinstance(buf.placements[0], Shard)
+                    and buf.placements[0].dim == 0
+                ):
+                    full_b = buf.full_tensor()
+                    upd_full = _polar_express_batched(full_b, ns_steps, use_bf16=use_bf16)
+                    upd = distribute_tensor(upd_full, buf.device_mesh, buf.placements)
+                    scale = _scale_for((p.shape[1], p.shape[2]))
+                    p.add_(upd, alpha=-eff_lr * scale)
+                    continue
+                local_b = buf.to_local() if is_dt else buf
+                local_p = p.to_local() if is_dt else p
+                if local_b.shape[0] == 0:
+                    continue
+                upd = _polar_express_batched(local_b, ns_steps, use_bf16=use_bf16)
+                scale = _scale_for((local_b.shape[1], local_b.shape[2]))
+                local_p.add_(upd, alpha=-eff_lr * scale)
+
             # 1. Batched plain (non-DTensor) 2D params (single GPU or resident EP experts)
             for (shape, _, _), items in plain_buckets.items():
                 scale = _scale_for(shape)
                 if len(items) == 1:
                     p, buf = items[0]
-                    p.add_(_polar_express(buf, ns_steps), alpha=-eff_lr * scale)
+                    if use_bf16 and buf.is_cuda:
+                        p.add_(_polar_express_batched(buf.unsqueeze(0), ns_steps, use_bf16=True)[0], alpha=-eff_lr * scale)
+                    else:
+                        p.add_(_polar_express(buf, ns_steps), alpha=-eff_lr * scale)
                     continue
                 for start in range(0, len(items), chunk_size):
                     chunk = items[start:start + chunk_size]
                     stacked = torch.stack([b for _, b in chunk], dim=0)
-                    updates = _polar_express_batched(stacked, ns_steps)
+                    updates = _polar_express_batched(stacked, ns_steps, use_bf16=use_bf16)
                     for idx, (p, _) in enumerate(chunk):
                         p.add_(updates[idx], alpha=-eff_lr * scale)
 
@@ -227,7 +265,7 @@ class Muon(torch.optim.Optimizer):
                     dist.all_to_all_single(recv_buf, send_buf, group=pg)
                     # recv_buf[src_rank, j] is row-shard src_rank of matrix j owned by this rank
                     full_owned = recv_buf.permute(1, 0, 2, 3).reshape(c_per_rank, m, n).contiguous()
-                    upd_owned = _polar_express_batched(full_owned, ns_steps)
+                    upd_owned = _polar_express_batched(full_owned, ns_steps, use_bf16=use_bf16)
                     send_back = upd_owned.reshape(c_per_rank, S, m_s, n).permute(1, 0, 2, 3).contiguous()
                     recv_back = torch.empty_like(send_back)
                     dist.all_to_all_single(recv_back, send_back, group=pg)

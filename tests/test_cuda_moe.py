@@ -422,3 +422,70 @@ def test_grad_checkpoint_modes_gradient_parity(mode: str):
                 f"grad mismatch on {n1} for mode={mode}"
             )
 
+
+def test_moe_fused_3d_portable_roundtrip_parity_and_muon():
+    """Fused 3D expert weights round-trip identical portable safetensors keys, match ModuleDict
+    forward/backward parity, and step cleanly under Muon."""
+    import math
+    from src.model.blocks import MambaConfig, is_muon_param
+    from src.model.cuda_backend import CUDAMambaModel
+    from src.model.cuda_muon import HybridOptimizer, Muon
+    from src.model.cuda_train_step import make_train_step
+
+    base_kw = dict(
+        block_mode="paired",
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        head_dim=16,
+        attn_every=2,
+        n_attn_heads=2,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=24,
+        vocab_size=64,
+        seq_len=16,
+        precision="fp32",
+        torch_compile=False,
+    )
+    torch.manual_seed(11)
+    ref = CUDAMambaModel(MambaConfig(**base_kw, moe_fused_3d=False))
+    fused = CUDAMambaModel(MambaConfig(**base_kw, moe_fused_3d=True))
+
+    ref_sd = ref._portable_state_dict()
+    fused._load_portable(ref_sd)
+    fused_sd = fused._portable_state_dict()
+    assert set(fused_sd.keys()) == set(ref_sd.keys())
+    for k in ref_sd:
+        assert np.allclose(fused_sd[k], ref_sd[k], atol=1e-6), f"portable key mismatch: {k}"
+
+    x = torch.randint(0, 64, (2, 12))
+    y = torch.randint(0, 64, (2, 12))
+    logits_ref = ref.forward(x)
+    logits_fused = fused.forward(x)
+    assert torch.allclose(logits_fused, logits_ref, atol=1e-5, rtol=1e-4)
+
+    loss_ref = torch.nn.functional.cross_entropy(logits_ref.reshape(-1, 64), y.reshape(-1))
+    loss_ref.backward()
+    loss_fused = torch.nn.functional.cross_entropy(logits_fused.reshape(-1, 64), y.reshape(-1))
+    loss_fused.backward()
+    assert torch.allclose(fused.embedding.weight.grad, ref.embedding.weight.grad, atol=1e-5, rtol=1e-4)
+
+    # Verify Muon routes 3D fused expert weights and completes a train step cleanly
+    muon_p, adam_p = [], []
+    muon_names = []
+    for name, p in fused.named_parameters():
+        if is_muon_param(name, p.ndim):
+            muon_p.append(p)
+            muon_names.append(name)
+        else:
+            adam_p.append(p)
+    assert any(n.endswith(".experts.w_gate_up") for n in muon_names)
+    assert any(n.endswith(".experts.w_down") for n in muon_names)
+    opt = HybridOptimizer(torch.optim.AdamW(adam_p, lr=1e-3), Muon(muon_p, lr=1e-3, lr_scale=1.0, rms_scale=True))
+    step = make_train_step(fused, opt, grad_clip=1.0)
+    out = step(fused, [(x.numpy(), y.numpy())], 1e-3)
+    assert math.isfinite(out["loss"]) and math.isfinite(out["grad_norm"])
+
+

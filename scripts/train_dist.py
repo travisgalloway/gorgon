@@ -76,6 +76,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "none"),
                     default=None,
                     help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | none")
+    ap.add_argument("--moe-fused-3d", action="store_true",
+                    help="enable pre-stacked 3D MoE expert weights for zero-copy grouped_mm and zero-comm FSDP2 Muon")
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--init", type=Path, default=None,
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
@@ -363,6 +365,8 @@ def main() -> None:
             cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
             if args.grad_checkpoint_mode == "none":
                 cfg.grad_checkpoint = False
+        if args.moe_fused_3d:
+            cfg.moe_fused_3d = True
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
                               n_experts=cfg.n_experts if cfg.n_moe_layers else None)
         dp_rank = rank // pcfg.ep_size
@@ -482,7 +486,8 @@ def main() -> None:
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
                          momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
                          weight_decay=cfg.muon_weight_decay,
-                         rms_scale=cfg.muon_rms_scale)
+                         rms_scale=cfg.muon_rms_scale,
+                         bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()))
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:
