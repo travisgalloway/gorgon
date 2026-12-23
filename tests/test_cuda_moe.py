@@ -1313,6 +1313,59 @@ def test_wave3_hopper_fp8_config_filter_and_fallback(monkeypatch):
     assert spy.called and out.shape == (2, 16)
 
 
+def test_wave4_triton_moe_permute_fake_qk_max_gating_and_sac():
+    """Verify Wave 4: Triton MoE gather/weighted-unpermute fake ops, last-microbatch QK-max
+    gating, and grad_checkpoint_mode='sac' forward+backward."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from src.model import cuda_backend as cb
+    from src.model.cuda_train_step import _accumulate_and_step
+
+    # 1. Custom-op fake tensor shapes
+    with FakeTensorMode():
+        fx = torch.empty((16, 32), dtype=torch.bfloat16)
+        fp = torch.empty((32,), dtype=torch.int64)
+        fip = torch.empty((32,), dtype=torch.int64)
+        fg = torch.empty((16, 2), dtype=torch.float32)
+        fgath = torch.ops.gorgon.triton_moe_gather(fx, fp, fip, 2)
+        assert tuple(fgath.shape) == (32, 32) and fgath.dtype == torch.bfloat16
+        funp = torch.ops.gorgon.triton_moe_weighted_unpermute(fgath, fip, fg)
+        assert tuple(funp.shape) == (16, 32) and funp.dtype == torch.float32
+
+    # 2. Last-microbatch QK-max gating in _accumulate_and_step
+    class _TinyQKModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(4))
+            self._track_qk_max = True
+            self.seen_flags = []
+
+        def forward(self, mb):
+            self.seen_flags.append(getattr(self, "_track_qk_max_now", True))
+            return (self.w * mb).sum()
+
+    tm = _TinyQKModel()
+    opt = torch.optim.SGD(tm.parameters(), lr=1e-2)
+    _accumulate_and_step(tm, opt, list(tm.parameters()), lambda mb: tm(mb), [1.0, 2.0, 3.0], 1e-2, 0.0, None)
+    assert tm.seen_flags == [False, False, True]
+    assert tm._track_qk_max_now is True
+
+    # 3. grad_checkpoint_mode='sac' validates and runs forward+backward cleanly
+    cfg_sac = MambaConfig(
+        vocab_size=64, d_model=32, n_layers=2, block_mode="paired",
+        attn_layers=(1,), n_attn_heads=4, n_kv_heads=2,
+        n_experts=4, top_k=2, moe_d_ff=32, n_shared_experts=1,
+        grad_checkpoint=True, grad_checkpoint_mode="sac",
+        use_block_attn_res=True, attn_res_block_size=1,
+        precision="fp32", tie_embeddings=True,
+    )
+    model_sac = cb.CUDAMambaModel(cfg_sac, device="cpu")
+    ids = torch.randint(0, 64, (2, 16))
+    loss = model_sac.forward(ids).sum()
+    loss.backward()
+    assert torch.isfinite(loss)
+
+
+
 
 
 

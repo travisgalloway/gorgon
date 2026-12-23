@@ -202,6 +202,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         if defer_reshard
         else []
     )
+    qk_track_mods = [
+        m for m in model.modules() if getattr(m, "_track_qk_max", False)
+    ] if n > 1 else []
     has_unsharded_dp = getattr(model, "_unsharded_dp_sync", None) is not None
     acc_loss_t: Optional[torch.Tensor] = None
     try:
@@ -215,6 +218,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
             if fsdp_reshard_mods:
                 for m in fsdp_reshard_mods:
                     m.set_reshard_after_backward(is_last)
+            if qk_track_mods:
+                for m in qk_track_mods:
+                    m._track_qk_max_now = is_last
             with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
                 loss = loss_fn(mb)
                 # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
@@ -232,6 +238,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         if fsdp_reshard_mods:
             for m in fsdp_reshard_mods:
                 m.set_reshard_after_backward(True)
+        if qk_track_mods:
+            for m in qk_track_mods:
+                m._track_qk_max_now = True
         if has_unsharded_dp:
             model._defer_unsharded_dp_sync = False
     loss = float(acc_loss_t.item()) / n if acc_loss_t is not None else 0.0

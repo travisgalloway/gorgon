@@ -75,9 +75,9 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--reshard-after-forward", action="store_true",
                     help="ZeRO-3-equivalent (default: ZeRO-2, keep params materialized "
                          "after forward — see cuda_distributed.wrap_backbone)")
-    ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "none"),
+    ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "sac", "none"),
                     default=None,
-                    help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | none")
+                    help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | sac | none")
     ap.add_argument("--moe-fused-3d", action="store_true",
                     help="enable pre-stacked 3D MoE expert weights for zero-copy grouped_mm and zero-comm FSDP2 Muon")
     ap.add_argument("--fp8", action="store_true",

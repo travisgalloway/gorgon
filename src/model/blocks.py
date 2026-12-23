@@ -320,10 +320,10 @@ class MambaConfig:
     gdn_conv_width: int = 4                     # short causal depthwise conv on (q, k, v)
 
     def __post_init__(self):
-        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "none"):
+        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "sac", "none"):
             raise ValueError(
                 f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
-                "'full', 'every_2', 'moe_only', 'none'"
+                "'full', 'every_2', 'moe_only', 'sac', 'none'"
             )
         if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
             raise ValueError(
@@ -988,10 +988,10 @@ class MambaConfig:
                     f"{self.precision!r} (bf16 recommended: no loss-scaler conflict "
                     "with Transformer Engine's DelayedScaling)."
                 )
-        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "none"):
+        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "sac", "none"):
             raise ValueError(
                 f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
-                "'full', 'every_2', 'moe_only', 'none'"
+                "'full', 'every_2', 'moe_only', 'sac', 'none'"
             )
         if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
             raise ValueError(

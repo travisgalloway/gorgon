@@ -716,6 +716,355 @@ def _invert_perm(perm: Array) -> Array:
     return inv
 
 
+_TRITON_MOE_PERMUTE_KERNELS = None  # lazy tuple of 4 kernels or False
+
+
+def _get_triton_moe_permute_kernels():
+    """Lazily compile zero-atomic Triton MoE gather and fused weighted-unpermute kernels."""
+    global _TRITON_MOE_PERMUTE_KERNELS
+    if _TRITON_MOE_PERMUTE_KERNELS is not None:
+        return _TRITON_MOE_PERMUTE_KERNELS if _TRITON_MOE_PERMUTE_KERNELS else None
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _moe_gather_fwd_kernel(
+            x_ptr, perm_ptr, out_ptr,
+            N_slots, D, K_top,
+            stride_xn, stride_xd,
+            stride_on, stride_od,
+            BLOCK_D: tl.constexpr,
+        ):
+            slot = tl.program_id(0)
+            pid_d = tl.program_id(1)
+            offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+            mask = (slot < N_slots) & (offs_d < D)
+            src_slot = tl.load(perm_ptr + slot, mask=slot < N_slots, other=0).to(tl.int64)
+            tok = src_slot // K_top
+            val = tl.load(x_ptr + tok * stride_xn + offs_d * stride_xd, mask=mask, other=0.0)
+            tl.store(out_ptr + slot * stride_on + offs_d * stride_od, val, mask=mask)
+
+        @triton.jit
+        def _moe_gather_bwd_kernel(
+            dy_ptr, inv_perm_ptr, dx_ptr,
+            N_tok, D, K_top: tl.constexpr,
+            stride_yn, stride_yd,
+            stride_xn, stride_xd,
+            BLOCK_D: tl.constexpr,
+        ):
+            tok = tl.program_id(0)
+            pid_d = tl.program_id(1)
+            offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+            mask = (tok < N_tok) & (offs_d < D)
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            base = tok * K_top
+            for j in tl.static_range(K_top):
+                slot = tl.load(inv_perm_ptr + base + j, mask=tok < N_tok, other=0).to(tl.int64)
+                v = tl.load(dy_ptr + slot * stride_yn + offs_d * stride_yd, mask=mask, other=0.0).to(tl.float32)
+                acc += v
+            tl.store(dx_ptr + tok * stride_xn + offs_d * stride_xd, acc.to(dx_ptr.dtype.element_ty), mask=mask)
+
+        @triton.jit
+        def _moe_unperm_fwd_kernel(
+            y_sorted_ptr, inv_perm_ptr, gate_ptr, out_ptr,
+            N_tok, D, K_top: tl.constexpr,
+            stride_yn, stride_yd,
+            stride_gn, stride_gk,
+            stride_on, stride_od,
+            BLOCK_D: tl.constexpr,
+        ):
+            tok = tl.program_id(0)
+            pid_d = tl.program_id(1)
+            offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+            mask = (tok < N_tok) & (offs_d < D)
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            base = tok * K_top
+            for j in tl.static_range(K_top):
+                slot = tl.load(inv_perm_ptr + base + j, mask=tok < N_tok, other=0).to(tl.int64)
+                g = tl.load(gate_ptr + tok * stride_gn + j * stride_gk, mask=tok < N_tok, other=0.0).to(tl.float32)
+                v = tl.load(y_sorted_ptr + slot * stride_yn + offs_d * stride_yd, mask=mask, other=0.0).to(tl.float32)
+                acc += g * v
+            tl.store(out_ptr + tok * stride_on + offs_d * stride_od, acc, mask=mask)
+
+        @triton.jit
+        def _moe_unperm_bwd_dout_kernel(
+            dy_ptr, inv_perm_ptr, gate_ptr, dout_sorted_ptr,
+            N_tok, D, K_top: tl.constexpr,
+            stride_dyn, stride_dyd,
+            stride_gn, stride_gk,
+            stride_on, stride_od,
+            BLOCK_D: tl.constexpr,
+        ):
+            tok = tl.program_id(0)
+            pid_d = tl.program_id(1)
+            offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+            mask = (tok < N_tok) & (offs_d < D)
+            dy = tl.load(dy_ptr + tok * stride_dyn + offs_d * stride_dyd, mask=mask, other=0.0).to(tl.float32)
+            base = tok * K_top
+            for j in tl.static_range(K_top):
+                slot = tl.load(inv_perm_ptr + base + j, mask=tok < N_tok, other=0).to(tl.int64)
+                g = tl.load(gate_ptr + tok * stride_gn + j * stride_gk, mask=tok < N_tok, other=0.0).to(tl.float32)
+                val = (dy * g).to(dout_sorted_ptr.dtype.element_ty)
+                tl.store(dout_sorted_ptr + slot * stride_on + offs_d * stride_od, val, mask=mask)
+
+        @triton.jit
+        def _moe_unperm_bwd_dgate_kernel(
+            dy_ptr, y_sorted_ptr, inv_perm_ptr, dgate_ptr,
+            N_tok, D, K_top,
+            stride_dyn, stride_dyd,
+            stride_yn, stride_yd,
+            stride_dgn, stride_dgk,
+            BLOCK_D: tl.constexpr,
+        ):
+            tok = tl.program_id(0)
+            j = tl.program_id(1)
+            if tok >= N_tok or j >= K_top:
+                return
+            slot = tl.load(inv_perm_ptr + tok * K_top + j).to(tl.int64)
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for d_start in range(0, D, BLOCK_D):
+                offs_d = d_start + tl.arange(0, BLOCK_D)
+                m = offs_d < D
+                dy = tl.load(dy_ptr + tok * stride_dyn + offs_d * stride_dyd, mask=m, other=0.0).to(tl.float32)
+                yv = tl.load(y_sorted_ptr + slot * stride_yn + offs_d * stride_yd, mask=m, other=0.0).to(tl.float32)
+                acc += dy * yv
+            dot = tl.sum(acc, axis=0)
+            tl.store(dgate_ptr + tok * stride_dgn + j * stride_dgk, dot.to(dgate_ptr.dtype.element_ty))
+
+        _TRITON_MOE_PERMUTE_KERNELS = (
+            _moe_gather_fwd_kernel,
+            _moe_gather_bwd_kernel,
+            _moe_unperm_fwd_kernel,
+            _moe_unperm_bwd_dout_kernel,
+            _moe_unperm_bwd_dgate_kernel,
+        )
+    except Exception:
+        _TRITON_MOE_PERMUTE_KERNELS = False
+    return _TRITON_MOE_PERMUTE_KERNELS if _TRITON_MOE_PERMUTE_KERNELS else None
+
+
+def _triton_moe_permute_available() -> bool:
+    if torch.compiler.is_compiling():
+        return bool(_TRITON_MOE_PERMUTE_KERNELS)
+    if os.environ.get("GORGON_DISABLE_TRITON_MOE_PERMUTE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return torch.cuda.is_available() and (_get_triton_moe_permute_kernels() is not None)
+
+
+@torch.library.custom_op("gorgon::triton_moe_gather", mutates_args=())
+def _op_triton_moe_gather(flat_x: torch.Tensor, perm: torch.Tensor, inv_perm: torch.Tensor, k: int) -> torch.Tensor:
+    kernels = _get_triton_moe_permute_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton MoE permute kernels are unavailable")
+    fwd_k = kernels[0]
+    x_c = flat_x.contiguous()
+    p_c = perm.contiguous()
+    n_slots = p_c.numel()
+    d = x_c.shape[1]
+    out = torch.empty((n_slots, d), device=x_c.device, dtype=x_c.dtype)
+    if n_slots > 0 and d > 0:
+        block_d = 256
+        grid = (n_slots, (d + block_d - 1) // block_d)
+        fwd_k[grid](
+            x_c, p_c, out, n_slots, d, int(k),
+            x_c.stride(0), x_c.stride(1),
+            out.stride(0), out.stride(1),
+            BLOCK_D=block_d,
+        )
+    return out
+
+
+@_op_triton_moe_gather.register_fake
+def _op_triton_moe_gather_fake(flat_x: torch.Tensor, perm: torch.Tensor, inv_perm: torch.Tensor, k: int) -> torch.Tensor:
+    return flat_x.new_empty((perm.shape[0], flat_x.shape[1]))
+
+
+@torch.library.custom_op("gorgon::triton_moe_gather_bwd", mutates_args=())
+def _op_triton_moe_gather_bwd(dy: torch.Tensor, inv_perm: torch.Tensor, n_tok: int, k: int) -> torch.Tensor:
+    kernels = _get_triton_moe_permute_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton MoE permute kernels are unavailable")
+    bwd_k = kernels[1]
+    dy_c = dy.contiguous()
+    ip_c = inv_perm.contiguous()
+    d = dy_c.shape[1]
+    dx = torch.empty((n_tok, d), device=dy_c.device, dtype=dy_c.dtype)
+    if n_tok > 0 and d > 0:
+        block_d = 256
+        grid = (n_tok, (d + block_d - 1) // block_d)
+        bwd_k[grid](
+            dy_c, ip_c, dx, n_tok, d, int(k),
+            dy_c.stride(0), dy_c.stride(1),
+            dx.stride(0), dx.stride(1),
+            BLOCK_D=block_d,
+        )
+    return dx
+
+
+@_op_triton_moe_gather_bwd.register_fake
+def _op_triton_moe_gather_bwd_fake(dy: torch.Tensor, inv_perm: torch.Tensor, n_tok: int, k: int) -> torch.Tensor:
+    return dy.new_empty((n_tok, dy.shape[1]))
+
+
+def _triton_moe_gather_setup(ctx, inputs, output):
+    flat_x, _perm, inv_perm, k = inputs
+    ctx.save_for_backward(inv_perm)
+    ctx.n_tok = flat_x.shape[0]
+    ctx.k = int(k)
+    ctx.x_dtype = flat_x.dtype
+
+
+def _triton_moe_gather_bwd(ctx, dy):
+    (inv_perm,) = ctx.saved_tensors
+    dx = torch.ops.gorgon.triton_moe_gather_bwd(dy, inv_perm, ctx.n_tok, ctx.k)
+    if dx.dtype != ctx.x_dtype:
+        dx = dx.to(ctx.x_dtype)
+    return dx, None, None, None
+
+
+_op_triton_moe_gather.register_autograd(_triton_moe_gather_bwd, setup_context=_triton_moe_gather_setup)
+
+
+@torch.library.custom_op("gorgon::triton_moe_weighted_unpermute", mutates_args=())
+def _op_triton_moe_unperm(out_sorted: torch.Tensor, inv_perm: torch.Tensor, gate_kept: torch.Tensor) -> torch.Tensor:
+    kernels = _get_triton_moe_permute_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton MoE permute kernels are unavailable")
+    fwd_k = kernels[2]
+    ys_c = out_sorted.contiguous()
+    ip_c = inv_perm.contiguous()
+    g_c = gate_kept.contiguous()
+    n_tok, k = g_c.shape
+    d = ys_c.shape[1]
+    out = torch.empty((n_tok, d), device=ys_c.device, dtype=torch.float32)
+    if n_tok > 0 and d > 0:
+        block_d = 256
+        grid = (n_tok, (d + block_d - 1) // block_d)
+        fwd_k[grid](
+            ys_c, ip_c, g_c, out, n_tok, d, int(k),
+            ys_c.stride(0), ys_c.stride(1),
+            g_c.stride(0), g_c.stride(1),
+            out.stride(0), out.stride(1),
+            BLOCK_D=block_d,
+        )
+    return out
+
+
+@_op_triton_moe_unperm.register_fake
+def _op_triton_moe_unperm_fake(out_sorted: torch.Tensor, inv_perm: torch.Tensor, gate_kept: torch.Tensor) -> torch.Tensor:
+    return out_sorted.new_empty((gate_kept.shape[0], out_sorted.shape[1]), dtype=torch.float32)
+
+
+@torch.library.custom_op("gorgon::triton_moe_unperm_bwd_dout", mutates_args=())
+def _op_triton_moe_unperm_bwd_dout(
+    dy: torch.Tensor, inv_perm: torch.Tensor, gate_kept: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    kernels = _get_triton_moe_permute_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton MoE permute kernels are unavailable")
+    bwd_dout_k = kernels[3]
+    dy_c = dy.contiguous()
+    ip_c = inv_perm.contiguous()
+    g_c = gate_kept.contiguous()
+    n_tok, k = g_c.shape
+    d = dy_c.shape[1]
+    dout = torch.empty((n_tok * k, d), device=dy_c.device, dtype=out_dtype)
+    if n_tok > 0 and d > 0:
+        block_d = 256
+        grid = (n_tok, (d + block_d - 1) // block_d)
+        bwd_dout_k[grid](
+            dy_c, ip_c, g_c, dout, n_tok, d, int(k),
+            dy_c.stride(0), dy_c.stride(1),
+            g_c.stride(0), g_c.stride(1),
+            dout.stride(0), dout.stride(1),
+            BLOCK_D=block_d,
+        )
+    return dout
+
+
+@_op_triton_moe_unperm_bwd_dout.register_fake
+def _op_triton_moe_unperm_bwd_dout_fake(
+    dy: torch.Tensor, inv_perm: torch.Tensor, gate_kept: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    return dy.new_empty((gate_kept.shape[0] * gate_kept.shape[1], dy.shape[1]), dtype=out_dtype)
+
+
+@torch.library.custom_op("gorgon::triton_moe_unperm_bwd_dgate", mutates_args=())
+def _op_triton_moe_unperm_bwd_dgate(
+    dy: torch.Tensor, out_sorted: torch.Tensor, inv_perm: torch.Tensor, k: int, gate_dtype: torch.dtype
+) -> torch.Tensor:
+    kernels = _get_triton_moe_permute_kernels()
+    if kernels is None:
+        raise RuntimeError("Triton MoE permute kernels are unavailable")
+    bwd_dgate_k = kernels[4]
+    dy_c = dy.contiguous()
+    ys_c = out_sorted.contiguous()
+    ip_c = inv_perm.contiguous()
+    n_tok, d = dy_c.shape
+    dgate = torch.empty((n_tok, int(k)), device=dy_c.device, dtype=gate_dtype)
+    if n_tok > 0 and d > 0:
+        bwd_dgate_k[(n_tok, int(k))](
+            dy_c, ys_c, ip_c, dgate, n_tok, d, int(k),
+            dy_c.stride(0), dy_c.stride(1),
+            ys_c.stride(0), ys_c.stride(1),
+            dgate.stride(0), dgate.stride(1),
+            BLOCK_D=256,
+        )
+    return dgate
+
+
+@_op_triton_moe_unperm_bwd_dgate.register_fake
+def _op_triton_moe_unperm_bwd_dgate_fake(
+    dy: torch.Tensor, out_sorted: torch.Tensor, inv_perm: torch.Tensor, k: int, gate_dtype: torch.dtype
+) -> torch.Tensor:
+    return dy.new_empty((dy.shape[0], k), dtype=gate_dtype)
+
+
+def _triton_moe_unperm_setup(ctx, inputs, output):
+    out_sorted, inv_perm, gate_kept = inputs
+    ctx.save_for_backward(out_sorted, inv_perm, gate_kept)
+    ctx.out_dtype = out_sorted.dtype
+    ctx.gate_dtype = gate_kept.dtype
+    ctx.k = int(gate_kept.shape[1])
+
+
+def _triton_moe_unperm_bwd(ctx, dy):
+    out_sorted, inv_perm, gate_kept = ctx.saved_tensors
+    d_out = (
+        torch.ops.gorgon.triton_moe_unperm_bwd_dout(dy, inv_perm, gate_kept, ctx.out_dtype)
+        if ctx.needs_input_grad[0]
+        else None
+    )
+    d_gate = (
+        torch.ops.gorgon.triton_moe_unperm_bwd_dgate(dy, out_sorted, inv_perm, ctx.k, ctx.gate_dtype)
+        if ctx.needs_input_grad[2]
+        else None
+    )
+    return d_out, None, d_gate
+
+
+_op_triton_moe_unperm.register_autograd(_triton_moe_unperm_bwd, setup_context=_triton_moe_unperm_setup)
+
+
+def _sac_context_fn():
+    """Return a PyTorch op-level SAC `context_fn` saving heavy matmuls while recomputing
+    memory-heavy pointwise, norm, and gather/unpermute ops."""
+    import functools
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    save_ops = {
+        torch.ops.aten.mm.default,
+        torch.ops.aten.bmm.default,
+        torch.ops.aten.addmm.default,
+    }
+
+    def _policy(ctx, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if op in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    return functools.partial(create_selective_checkpoint_contexts, _policy)
+
+
 @_dynamo_disable
 def _run_grouped_mm_experts(
     gmm_fn,
@@ -2363,6 +2712,7 @@ class AttentionBlock(nn.Module):
         self._qk_max_logits = None
         return out
 
+    @_dynamo_disable
     @torch.no_grad()
     def _record_qk_max(self, q: Array, k: Array, scale: float,
                        seg_ids: Array = None, chunk_size: int = 1024) -> None:
@@ -2619,7 +2969,7 @@ class AttentionBlock(nn.Module):
         q_cd, k_cd, v_cd = q.to(cd), k.to(cd), v.to(cd)
         scale = 1.0 / math.sqrt(self.Dh)
         if seg_ids is None:
-            if self._track_qk_max and self.training:
+            if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
                 k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
                 self._record_qk_max(q_cd, k_max, scale, seg_ids=None)
             if self.n_rep > 1:
@@ -2633,7 +2983,7 @@ class AttentionBlock(nn.Module):
         else:
             k_attn = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
             v_attn = v_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cd
-            if self._track_qk_max and self.training:
+            if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
                 self._record_qk_max(q_cd, k_attn, scale, seg_ids=seg_ids)
             # Block-diagonal: a token only attends within its own document (#68). Exact for
             # arbitrary boundaries (attention needs no chunk-alignment, unlike the SSM scan).
@@ -2928,9 +3278,11 @@ class MoEBlock(nn.Module):
         # for the same reason as `_load_counts`: absent from `state_dict()`, moved by `.to()`.
         self.register_buffer("_entropy_sum", torch.zeros(()), persistent=False)
         self.register_buffer("_n_routed_t", torch.zeros((), dtype=torch.int64), persistent=False)
-        # Eagerly probe grouped-GEMM (and Hopper FP8 scaled grouped-GEMM) outside compiled frames.
+        # Eagerly probe grouped-GEMM, Hopper FP8, and Triton MoE permute outside compiled frames.
         if torch.cuda.is_available() and _GROUPED_MM_FN is None:
             _init_grouped_mm_fn()
+        if torch.cuda.is_available() and _TRITON_MOE_PERMUTE_KERNELS is None:
+            _get_triton_moe_permute_kernels()
         if (
             getattr(config, "fp8_training", False)
             and torch.cuda.is_available()
@@ -3093,7 +3445,17 @@ class MoEBlock(nn.Module):
 
         perm = torch.argsort(dispatch_expert, stable=True)  # group dispatch slots by expert
         sorted_expert = dispatch_expert[perm]
-        if self.training and cd == torch.bfloat16 and flat_x.is_cuda:
+        use_triton_perm = (
+            self.training
+            and cd == torch.bfloat16
+            and flat_x.is_cuda
+            and _triton_moe_permute_available()
+        )
+        inv_perm: Optional[Array] = None
+        if use_triton_perm:
+            inv_perm = _invert_perm(perm)
+            sorted_x = torch.ops.gorgon.triton_moe_gather(flat_x, perm, inv_perm, k)
+        elif self.training and cd == torch.bfloat16 and flat_x.is_cuda:
             # Skip materializing the (N*k, D) expand buffer on CUDA BF16 training.
             sorted_x = flat_x.index_select(0, torch.div(perm, k, rounding_mode="floor"))
         else:
@@ -3133,9 +3495,13 @@ class MoEBlock(nn.Module):
                 offset += c
             out_sorted = torch.cat(chunks, dim=0)                 # (N*k, D)
 
-        inv_perm = _invert_perm(perm)                         # O(N) permutation inverse
-        out_dispatch = out_sorted.index_select(0, inv_perm).reshape(N, k, D)
-        combined = torch.sum(_f32(out_dispatch) * flat_gate.unsqueeze(-1), dim=1)   # (N,D)
+        if inv_perm is None:
+            inv_perm = _invert_perm(perm)                     # O(N) permutation inverse
+        if use_triton_perm:
+            combined = torch.ops.gorgon.triton_moe_weighted_unpermute(out_sorted, inv_perm, flat_gate)
+        else:
+            out_dispatch = out_sorted.index_select(0, inv_perm).reshape(N, k, D)
+            combined = torch.sum(_f32(out_dispatch) * flat_gate.unsqueeze(-1), dim=1)   # (N,D)
         return combined.reshape(*lead_shape, D)
 
     @_dynamo_disable
@@ -4120,8 +4486,16 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             # Regional per-block compile (#576): compile each layer independently so repeated
             # blocks share compiled kernels and spot-instance JIT cold starts are ~10x faster.
             # Mutually exclusive with full-model `_forward_compute` compile.
+            moe_only_ckpt = (
+                bool(config.grad_checkpoint)
+                and getattr(config, "grad_checkpoint_mode", "full") == "moe_only"
+            )
             for layer in self.layers:
-                layer.compile(**compile_kw)
+                if moe_only_ckpt and isinstance(layer, PairedBlock):
+                    layer.mixer.compile(**compile_kw)
+                    layer.moe.compile(**compile_kw)
+                else:
+                    layer.compile(**compile_kw)
             self._compiled = True
             self._compiled_regional = True
         else:
@@ -4210,6 +4584,12 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             return (layer_idx % 2) == 0
         return True
 
+    def _ckpt_kwargs(self) -> dict[str, Any]:
+        kw: dict[str, Any] = {"use_reentrant": False}
+        if self._ckpt_mode() == "sac":
+            kw["context_fn"] = _sac_context_fn()
+        return kw
+
     def _layer_forward(self, layer: "MambaBlock | AttentionBlock | MoEBlock", h: Array,
                        seg_ids: Array = None, *, layer_idx: int = 0) -> Array:
         # Gradient checkpointing: recompute the layer's forward in backward instead of
@@ -4220,21 +4600,22 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         # reshard states per block during both forward and backward recomputation.
         if self._should_ckpt_layer(layer_idx):
             mode = self._ckpt_mode()
+            ck_kw = self._ckpt_kwargs()
             if mode == "moe_only" and isinstance(layer, PairedBlock):
                 h = layer.mixer(h) if seg_ids is None else layer.mixer(h, seg_ids)
                 if self.config.fp8_experts and fp8_status():
                     import transformer_engine.pytorch as te
                     with layer.moe._fp8_ctx():
                         return te.checkpoint(layer.moe, h) if seg_ids is None else te.checkpoint(layer.moe, h, seg_ids)
-                return _checkpoint(layer.moe, h, use_reentrant=False) if seg_ids is None else _checkpoint(layer.moe, h, seg_ids, use_reentrant=False)
+                return _checkpoint(layer.moe, h, **ck_kw) if seg_ids is None else _checkpoint(layer.moe, h, seg_ids, **ck_kw)
             if mode == "moe_only" and not isinstance(layer, MoEBlock):
                 return layer(h) if seg_ids is None else layer(h, seg_ids)
             if self.config.fp8_experts and fp8_status() and isinstance(layer, PairedBlock):
                 import transformer_engine.pytorch as te
                 if seg_ids is None:
-                    h = _checkpoint(layer.mixer, h, use_reentrant=False)
+                    h = _checkpoint(layer.mixer, h, **ck_kw)
                 else:
-                    h = _checkpoint(layer.mixer, h, seg_ids, use_reentrant=False)
+                    h = _checkpoint(layer.mixer, h, seg_ids, **ck_kw)
                 with layer.moe._fp8_ctx():
                     if seg_ids is None:
                         return te.checkpoint(layer.moe, h)
@@ -4246,8 +4627,8 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                         return te.checkpoint(layer, h)
                     return te.checkpoint(layer, h, seg_ids)
             if seg_ids is None:
-                return _checkpoint(layer, h, use_reentrant=False)
-            return _checkpoint(layer, h, seg_ids, use_reentrant=False)
+                return _checkpoint(layer, h, **ck_kw)
+            return _checkpoint(layer, h, seg_ids, **ck_kw)
         if seg_ids is None:
             return layer(h)
         return layer(h, seg_ids)
@@ -4398,8 +4779,8 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                         seg_ids,
                     )
             if seg_ids is None:
-                return _checkpoint(layer, h, use_reentrant=False, return_delta=True)
-            return _checkpoint(layer, h, seg_ids, use_reentrant=False, return_delta=True)
+                return _checkpoint(layer, h, return_delta=True, **self._ckpt_kwargs())
+            return _checkpoint(layer, h, seg_ids, return_delta=True, **self._ckpt_kwargs())
         if seg_ids is None:
             return layer(h, return_delta=True)
         return layer(h, seg_ids, return_delta=True)
@@ -4442,7 +4823,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                         h,
                         seg_ids,
                     )
-            return _checkpoint(layer, h, seg_ids, True, use_reentrant=False, return_delta=True)
+            return _checkpoint(layer, h, seg_ids, True, return_delta=True, **self._ckpt_kwargs())
         return layer(h, seg_ids, True, return_delta=True)
 
     def _run_layers_attn_res(self, ids: Array, h: Array, seg: Array = None) -> Array:
