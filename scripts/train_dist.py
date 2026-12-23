@@ -426,6 +426,18 @@ def main() -> None:
 
         base_lr = args.base_lr
 
+        from torch.distributed.tensor import DTensor
+
+        def _split_dtensor_groups(params_list, extra_opts):
+            dt_params = [p for p in params_list if isinstance(p, DTensor)]
+            plain_params = [p for p in params_list if not isinstance(p, DTensor)]
+            out_groups = []
+            if dt_params:
+                out_groups.append({"params": dt_params, **extra_opts})
+            if plain_params:
+                out_groups.append({"params": plain_params, **extra_opts})
+            return out_groups
+
         def _adamw_groups(named_params):
             regular, engram_params = [], []
             for name, p in named_params:
@@ -433,18 +445,21 @@ def main() -> None:
                     engram_params.append(p)
                 else:
                     regular.append(p)
-            if not engram_params:
-                return [{"params": regular, "lr": base_lr}]
-            lr_scale = float(getattr(cfg, "engram_lr_scale", 5.0))
             groups = []
             if regular:
-                groups.append({"params": regular, "lr": base_lr})
-            groups.append({
-                "params": engram_params,
-                "lr": base_lr * lr_scale,
-                "weight_decay": 0.0,
-                "engram_lr_scale": lr_scale,
-            })
+                groups.extend(_split_dtensor_groups(regular, {"lr": base_lr}))
+            if engram_params:
+                lr_scale = float(getattr(cfg, "engram_lr_scale", 5.0))
+                groups.extend(
+                    _split_dtensor_groups(
+                        engram_params,
+                        {
+                            "lr": base_lr * lr_scale,
+                            "weight_decay": 0.0,
+                            "engram_lr_scale": lr_scale,
+                        },
+                    )
+                )
             return groups
 
         if cfg.optimizer == "muon":

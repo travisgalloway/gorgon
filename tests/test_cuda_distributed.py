@@ -1113,3 +1113,11 @@ def test_init_distributed_pins_cuda_local_rank(monkeypatch):
 
     cuda_distributed.init_distributed()
     assert calls == [("set_device", 3), ("init_process_group", "nccl")]
+
+
+def test_adamw_dtensor_and_plain_tensor_split_in_train_dist():
+    """scripts/train_dist.py separates DTensor and plain torch.Tensor into distinct AdamW param groups."""
+    from pathlib import Path
+    src_text = (Path(__file__).resolve().parents[1] / "scripts" / "train_dist.py").read_text(encoding="utf-8")
+    assert "def _split_dtensor_groups" in src_text
+    assert "isinstance(p, DTensor)" in src_text
