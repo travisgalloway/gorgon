@@ -2249,6 +2249,7 @@ def test_stock_downselection_prices_and_launch_fallback(
     assert created_calls[0]["gpu_type_id"] == "NVIDIA A100-SXM4-80GB"
     assert created_calls[0]["gpu_count"] == 4
     assert created_calls[0]["env"]["GORGON_GPU_COUNT"] == "4"
+    assert created_calls[0]["env"]["GORGON_HOURLY_RATE_USD"] == "5.56"
 
     # 4. `launch --check-stock` fails fast without calling create_pod when nothing is in stock
     created_calls.clear()

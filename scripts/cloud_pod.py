@@ -2065,6 +2065,7 @@ def main() -> None:
                 "PUBLIC_KEY": pub_key,
                 "SSH_PUBLIC_KEY": pub_key,
                 "GORGON_GPU_COUNT": str(gpu_count),
+                "GORGON_HOURLY_RATE_USD": f"{estimated_hourly_rate:.2f}",
                 "R2_ACCESS_KEY_ID": env.get("R2_ACCESS_KEY_ID", ""),
                 "R2_SECRET_ACCESS_KEY": env.get("R2_SECRET_ACCESS_KEY", ""),
                 "R2_ENDPOINT_URL_S3": env.get("R2_ENDPOINT_URL_S3", ""),
