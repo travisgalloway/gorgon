@@ -334,6 +334,8 @@ def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
 
     optims = _real_optimizers(optimizer)
     model_sd, optim_sd = get_state_dict(model, optims)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     dcp.save({"model": model_sd, "optim": optim_sd}, checkpoint_id=str(path))
     if is_primary():
         meta = {"step": int(step), "world_size": int(world_size), "ep_size": int(ep_size)}

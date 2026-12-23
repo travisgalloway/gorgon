@@ -2322,10 +2322,11 @@ class MoEBlock(nn.Module):
         recv_x_sorted = recv_x.index_select(0, local_perm)
         local_counts = (torch.bincount(recv_expert_sorted - lo, minlength=n_local)
                         if recv_expert_sorted.numel() else torch.zeros(n_local, dtype=torch.long))
+        local_counts_list = local_counts.tolist()
         chunks = []
         offset = 0
         for i, gid in enumerate(local_ids):    # no `continue` on c==0 — see _moe_gather's note
-            c = int(local_counts[i])
+            c = local_counts_list[i]
             chunks.append(self.experts[str(gid)](recv_x_sorted[offset:offset + c], cd))
             offset += c
         out_local_sorted = (torch.cat(chunks, dim=0) if chunks
