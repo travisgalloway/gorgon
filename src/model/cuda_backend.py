@@ -99,8 +99,10 @@ def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None):
 _GROUPED_MM_FN = None          # sentinel: None = not yet probed; False = unavailable
 
 
+@_dynamo_disable
 def _grouped_mm_fn():
-    """Return `torch._grouped_mm` (or `F.grouped_mm`) on CUDA SM80+ unless disabled."""
+    """Return `torch._grouped_mm` (or `F.grouped_mm`) on CUDA when supported by the
+    active PyTorch build + GPU compute capability, unless disabled via env var."""
     global _GROUPED_MM_FN
     if os.environ.get("GORGON_DISABLE_GROUPED_MM", "").strip().lower() in ("1", "true", "yes"):
         return None
@@ -109,7 +111,17 @@ def _grouped_mm_fn():
         if fn is not None and torch.cuda.is_available():
             try:
                 major, _ = torch.cuda.get_device_capability()
-                _GROUPED_MM_FN = fn if major >= 8 else False
+                if major >= 8:
+                    # Probe once on a tiny BF16 tensor: PyTorch 2.8 restricts _grouped_mm
+                    # strictly to SM 9.0 (Hopper) and raises RuntimeError on SM 8.0 / SM 12.0.
+                    with torch.no_grad():
+                        a = torch.zeros((8, 8), device="cuda", dtype=torch.bfloat16)
+                        b = torch.zeros((1, 8, 8), device="cuda", dtype=torch.bfloat16)
+                        offs = torch.tensor([8], device="cuda", dtype=torch.int32)
+                        fn(a, b, offs=offs)
+                    _GROUPED_MM_FN = fn
+                else:
+                    _GROUPED_MM_FN = False
             except Exception:
                 _GROUPED_MM_FN = False
         else:
@@ -192,6 +204,44 @@ class _Fused3DExperts(nn.Module):
         bound_ff = 1.0 / math.sqrt(d_ff)
         nn.init.uniform_(self.w_gate_up, -bound_in, bound_in)
         nn.init.uniform_(self.w_down, -bound_ff, bound_ff)
+
+    def forward(
+        self,
+        sorted_x: Array,
+        counts_t: Array,
+        cd,
+        *,
+        gmm_fn=None,
+        gmm_aligned: bool = False,
+    ) -> Array:
+        """Execute routed experts via `torch._grouped_mm` (BF16 CUDA) or loop fallback.
+
+        Calling `self.experts(...)` as an `nn.Module` ensures FSDP2 pre/post-forward
+        hooks fire on `moe.experts` to unshard `w_gate_up`/`w_down` from DTensor to
+        local compute-dtype tensors before `_run_grouped_mm_3d`.
+        """
+        n_local = self.w_gate_up.shape[0]
+        if (
+            gmm_fn is not None
+            and gmm_aligned
+            and cd == torch.bfloat16
+            and sorted_x.is_cuda
+            and sorted_x.shape[0] > 0
+            and n_local > 0
+        ):
+            return _run_grouped_mm_3d(
+                gmm_fn, sorted_x, counts_t, self.w_gate_up, self.w_down, cd,
+            )
+        counts = counts_t.tolist()
+        w_gu_list = self.w_gate_up.to(cd).unbind(0)
+        w_dn_list = self.w_down.to(cd).unbind(0)
+        sx_chunks = sorted_x.to(cd).split(counts, dim=0)
+        chunks = []
+        for i in range(n_local):
+            gu = sx_chunks[i] @ w_gu_list[i]
+            g, u = gu.chunk(2, dim=-1)
+            chunks.append((_silu(g) * u) @ w_dn_list[i])
+        return torch.cat(chunks, dim=0) if chunks else sorted_x.to(cd)[:0]
 
 
 def _invert_perm(perm: Array) -> Array:
@@ -2519,31 +2569,9 @@ class MoEBlock(nn.Module):
         gmm_fn = _grouped_mm_fn()
         gmm_aligned = (D % 8 == 0) and (self.config.moe_d_ff_resolved % 8 == 0)
         if self._use_fused_3d:
-            if (
-                gmm_fn is not None
-                and gmm_aligned
-                and cd == torch.bfloat16
-                and sorted_x.is_cuda
-                and sorted_x.shape[0] > 0
-            ):
-                out_sorted = _run_grouped_mm_3d(
-                    gmm_fn, sorted_x, counts_t,
-                    self.experts.w_gate_up, self.experts.w_down, cd,
-                )
-            else:
-                counts = counts_t.tolist()
-                w_gu = self.experts.w_gate_up.to(cd)
-                w_dn = self.experts.w_down.to(cd)
-                sx = sorted_x.to(cd)
-                chunks = []
-                offset = 0
-                for e in range(E):
-                    c = counts[e]
-                    gu = sx[offset:offset + c] @ w_gu[e]
-                    g, u = gu.chunk(2, dim=-1)
-                    chunks.append((_silu(g) * u) @ w_dn[e])
-                    offset += c
-                out_sorted = torch.cat(chunks, dim=0)
+            out_sorted = self.experts(
+                sorted_x, counts_t, cd, gmm_fn=gmm_fn, gmm_aligned=gmm_aligned,
+            )
         elif (
             gmm_fn is not None
             and gmm_aligned
@@ -2635,33 +2663,9 @@ class MoEBlock(nn.Module):
         gmm_fn = _grouped_mm_fn()
         gmm_aligned = (D % 8 == 0) and (self.config.moe_d_ff_resolved % 8 == 0)
         if self._use_fused_3d:
-            if (
-                gmm_fn is not None
-                and gmm_aligned
-                and cd == torch.bfloat16
-                and recv_x_sorted.is_cuda
-                and recv_x_sorted.shape[0] > 0
-                and n_local > 0
-            ):
-                out_local_sorted = _run_grouped_mm_3d(
-                    gmm_fn, recv_x_sorted, local_counts,
-                    self.experts.w_gate_up, self.experts.w_down, cd,
-                )
-            else:
-                local_counts_list = local_counts.tolist()
-                w_gu = self.experts.w_gate_up.to(cd)
-                w_dn = self.experts.w_down.to(cd)
-                rx = recv_x_sorted.to(cd)
-                chunks = []
-                offset = 0
-                for i in range(n_local):
-                    c = local_counts_list[i]
-                    gu = rx[offset:offset + c] @ w_gu[i]
-                    g, u = gu.chunk(2, dim=-1)
-                    chunks.append((_silu(g) * u) @ w_dn[i])
-                    offset += c
-                out_local_sorted = (torch.cat(chunks, dim=0) if chunks
-                                    else recv_x_sorted.new_zeros((0, D)))
+            out_local_sorted = self.experts(
+                recv_x_sorted, local_counts, cd, gmm_fn=gmm_fn, gmm_aligned=gmm_aligned,
+            )
         elif (
             gmm_fn is not None
             and gmm_aligned
