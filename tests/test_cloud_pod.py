@@ -66,8 +66,8 @@ def test_pod_templates_registry() -> None:
         assert tmpl["name"] == key
         assert tmpl["gpu"]
         assert isinstance(tmpl["gpu_count"], int) and tmpl["gpu_count"] >= 1
-        assert "runpod/pytorch:" in tmpl["image"]
-        assert tmpl["cuda_version"] == "12.8.1"
+        assert "pytorch:" in tmpl["image"]
+        assert tmpl["cuda_version"] == "12.4"
         assert tmpl["disk_gb"] >= 50
         assert tmpl["volume_gb"] == 0  # Standalone pods default to volume 0
         assert tmpl["cloud_type"] in ("ALL", "COMMUNITY", "SECURE")

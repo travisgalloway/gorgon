@@ -33,8 +33,8 @@ PREBAKED_SPOT_IMAGE = os.environ.get(
     "ghcr.io/travisgalloway/gorgon-cuda:0.1.0",
 )
 
-DEFAULT_PYTORCH_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
-DEFAULT_CUDA_VERSION = "12.8.1"
+DEFAULT_PYTORCH_IMAGE = "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel"
+DEFAULT_CUDA_VERSION = "12.4"
 
 POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "rtx4090": {
