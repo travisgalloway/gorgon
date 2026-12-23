@@ -472,20 +472,55 @@ def test_moe_fused_3d_portable_roundtrip_parity_and_muon():
     loss_fused.backward()
     assert torch.allclose(fused.embedding.weight.grad, ref.embedding.weight.grad, atol=1e-5, rtol=1e-4)
 
-    # Verify Muon routes 3D fused expert weights and completes a train step cleanly
-    muon_p, adam_p = [], []
-    muon_names = []
-    for name, p in fused.named_parameters():
-        if is_muon_param(name, p.ndim):
-            muon_p.append(p)
-            muon_names.append(name)
-        else:
-            adam_p.append(p)
-    assert any(n.endswith(".experts.w_gate_up") for n in muon_names)
-    assert any(n.endswith(".experts.w_down") for n in muon_names)
-    opt = HybridOptimizer(torch.optim.AdamW(adam_p, lr=1e-3), Muon(muon_p, lr=1e-3, lr_scale=1.0, rms_scale=True))
-    step = make_train_step(fused, opt, grad_clip=1.0)
-    out = step(fused, [(x.numpy(), y.numpy())], 1e-3)
-    assert math.isfinite(out["loss"]) and math.isfinite(out["grad_norm"])
+    # Verify Muon routes 3D fused expert weights and matches ModuleDict post-step weights
+    for rms_scale in (False, True):
+        torch.manual_seed(21)
+        m_ref = CUDAMambaModel(MambaConfig(**base_kw, moe_fused_3d=False))
+        m_f3d = CUDAMambaModel(MambaConfig(**base_kw, moe_fused_3d=True))
+        m_f3d._load_portable(m_ref._portable_state_dict())
+
+        def _make_opt(m):
+            mp, ap = [], []
+            for name, p in m.named_parameters():
+                (mp if is_muon_param(name, p.ndim) else ap).append(p)
+            return HybridOptimizer(
+                torch.optim.AdamW(ap, lr=1e-3),
+                Muon(mp, lr=1e-3, lr_scale=1.0, rms_scale=rms_scale),
+            )
+
+        opt_ref = _make_opt(m_ref)
+        opt_f3d = _make_opt(m_f3d)
+        out_ref = make_train_step(m_ref, opt_ref, grad_clip=1.0)(m_ref, [(x.numpy(), y.numpy())], 1e-3)
+        out_f3d = make_train_step(m_f3d, opt_f3d, grad_clip=1.0)(m_f3d, [(x.numpy(), y.numpy())], 1e-3)
+        assert math.isfinite(out_f3d["loss"]) and math.isfinite(out_f3d["grad_norm"])
+        assert abs(out_f3d["loss"] - out_ref["loss"]) < 1e-4
+
+        sd_ref = m_ref._portable_state_dict()
+        sd_f3d = m_f3d._portable_state_dict()
+        for k in sd_ref:
+            assert np.allclose(sd_f3d[k], sd_ref[k], atol=1e-4, rtol=1e-3), (
+                f"post-Muon weight mismatch on {k} (rms_scale={rms_scale}): "
+                f"max_abs={np.max(np.abs(sd_f3d[k] - sd_ref[k])):.2e}"
+            )
+
+
+def test_attention_record_qk_max_fp16_no_overflow():
+    """AttentionBlock._record_qk_max stays finite on fp16 inputs whose raw dot product exceeds 65504."""
+    from src.model.blocks import MambaConfig
+    from src.model.cuda_backend import AttentionBlock
+
+    cfg = MambaConfig(
+        d_model=64, n_layers=1, d_state=8, head_dim=16, vocab_size=64,
+        seq_len=16, attn_every=1, n_attn_heads=2, precision="fp16", qk_clip_threshold=100.0,
+    )
+    blk = AttentionBlock(cfg)
+    # 32 dims * 50 * 50 = 80,000 > fp16 max (65504) if unscaled before matmul
+    q = torch.full((1, 2, 8, 32), 50.0, dtype=torch.float16)
+    k = torch.full((1, 2, 8, 32), 50.0, dtype=torch.float16)
+    blk._record_qk_max(q, k, scale=1.0 / (32.0 ** 0.5))
+    max_logits = blk.pop_qk_max_logits()
+    assert max_logits is not None
+    assert torch.isfinite(max_logits).all(), f"fp16 overflow in _record_qk_max: {max_logits}"
+
 
 

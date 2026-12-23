@@ -202,8 +202,26 @@ class Muon(torch.optim.Optimizer):
                     return 0.2 * (max(shape[0], shape[1]) ** 0.5)
                 return max(1.0, shape[0] / shape[1]) ** 0.5
 
-            # 0. Fused 3D MoE expert weights `(E, m, n)`: Shard(0) DTensor local shards already
-            # contain complete 2D expert matrices -> zero-comm local batched Polar Express!
+            # 0. Fused 3D MoE expert weights `(E, in, out)` (transposed relative to nn.Linear):
+            # Shard(0) DTensor local shards already contain complete 2D expert matrices ->
+            # zero-comm local batched Polar Express! For `w_gate_up` (`_muon_split_last_dim=2`),
+            # split gate & up so each `(D, d_ff)` matrix orthogonalizes and scales identically
+            # to separate `nn.Linear` experts.
+            def _ortho_3d(t3d: torch.Tensor, param: torch.Tensor) -> tuple[torch.Tensor, float]:
+                transposed_layout = bool(getattr(param, "_muon_transposed", False))
+                split_n = int(getattr(param, "_muon_split_last_dim", 1))
+                if split_n > 1 and t3d.shape[2] % split_n == 0:
+                    parts = list(torch.chunk(t3d, split_n, dim=2))
+                    batched = torch.cat(parts, dim=0)
+                    upd_batched = _polar_express_batched(batched, ns_steps, use_bf16=use_bf16)
+                    upd = torch.cat(torch.chunk(upd_batched, split_n, dim=0), dim=2)
+                    m_dim, n_dim = t3d.shape[1], t3d.shape[2] // split_n
+                else:
+                    upd = _polar_express_batched(t3d, ns_steps, use_bf16=use_bf16)
+                    m_dim, n_dim = t3d.shape[1], t3d.shape[2]
+                scale_shape = (n_dim, m_dim) if transposed_layout else (m_dim, n_dim)
+                return upd, _scale_for(scale_shape)
+
             for p, buf in fused_3d_items:
                 is_dt = isinstance(buf, DTensor)
                 if is_dt and not (
@@ -212,17 +230,15 @@ class Muon(torch.optim.Optimizer):
                     and buf.placements[0].dim == 0
                 ):
                     full_b = buf.full_tensor()
-                    upd_full = _polar_express_batched(full_b, ns_steps, use_bf16=use_bf16)
+                    upd_full, scale = _ortho_3d(full_b, p)
                     upd = distribute_tensor(upd_full, buf.device_mesh, buf.placements)
-                    scale = _scale_for((p.shape[1], p.shape[2]))
                     p.add_(upd, alpha=-eff_lr * scale)
                     continue
                 local_b = buf.to_local() if is_dt else buf
                 local_p = p.to_local() if is_dt else p
                 if local_b.shape[0] == 0:
                     continue
-                upd = _polar_express_batched(local_b, ns_steps, use_bf16=use_bf16)
-                scale = _scale_for((local_b.shape[1], local_b.shape[2]))
+                upd, scale = _ortho_3d(local_b, p)
                 local_p.add_(upd, alpha=-eff_lr * scale)
 
             # 1. Batched plain (non-DTensor) 2D params (single GPU or resident EP experts)

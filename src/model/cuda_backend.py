@@ -92,14 +92,6 @@ except Exception:
 
 
 @_dynamo_disable
-def _call_fused_scan(fn, X, delta, a, B_in, C_in, Q, *, D, seq_idx, dt_softplus, **extra_kw):
-    return fn(
-        X, delta, a, B_in, C_in, Q,
-        D=D, seq_idx=seq_idx, dt_softplus=dt_softplus, **extra_kw,
-    )
-
-
-@_dynamo_disable
 def _call_causal_conv1d(x_t, w, bias):
     return _CAUSAL_CONV1D(x_t, w, bias, activation=None)
 
@@ -151,17 +143,28 @@ class _Fused3DExperts(nn.Module):
     `experts.{gid}.{gate,up,down}.weight`.
     """
 
-    def __init__(self, n_local: int, d_in: int, d_ff: int, local_expert_ids: Sequence[int]):
+    def __init__(self, n_local: int, d_in: int, d_ff: int, local_expert_ids: Sequence[int], device=None):
         super().__init__()
         self.d_in = int(d_in)
         self.d_ff = int(d_ff)
         self.local_expert_ids = [int(i) for i in local_expert_ids]
-        self.w_gate_up = nn.Parameter(torch.empty(n_local, d_in, 2 * d_ff))
-        self.w_down = nn.Parameter(torch.empty(n_local, d_ff, d_in))
+        self.w_gate_up = nn.Parameter(torch.empty(n_local, d_in, 2 * d_ff, device=device))
+        self.w_down = nn.Parameter(torch.empty(n_local, d_ff, d_in, device=device))
+        # Mark transposed layout + gate/up split for Muon update-norm parity (#573).
+        self.w_gate_up._muon_transposed = True
+        self.w_gate_up._muon_split_last_dim = 2
+        self.w_down._muon_transposed = True
         bound_in = 1.0 / math.sqrt(d_in)
         bound_ff = 1.0 / math.sqrt(d_ff)
         nn.init.uniform_(self.w_gate_up, -bound_in, bound_in)
         nn.init.uniform_(self.w_down, -bound_ff, bound_ff)
+
+
+def _invert_perm(perm: Array) -> Array:
+    """Invert a 1D permutation tensor in O(N) via `scatter_` instead of O(N log N) `argsort`."""
+    inv = torch.empty_like(perm)
+    inv.scatter_(0, perm, torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype))
+    return inv
 
 
 @_dynamo_disable
@@ -680,13 +683,15 @@ class SelectiveSSM(nn.Module):
         dt_pre = _f32(proj[..., :dt_rank])
         B = _f32(proj[..., dt_rank:dt_rank + d_state])
         C = _f32(proj[..., dt_rank + d_state:])
-        delta = _softplus(self.dt_proj(dt_pre))      # (..., H) per head, fp32
+        delta = _softplus(
+            F.linear(dt_pre, _f32(self.dt_proj.weight), _f32(self.dt_proj.bias))
+        )      # (..., H) per head, fp32
         # Long-context extension (#54): mirror mlx_backend — divide the discretization
         # step so per-step decay moves toward 1, enlarging the receptive field at
         # inference. Guarded so factor 1.0 (default) leaves delta byte-identical.
         if self.config.long_ctx_factor != 1.0:
             delta = delta / self.config.long_ctx_factor
-        a = -torch.exp(self.A_log)                   # (H,) scalar decay, fp32
+        a = -torch.exp(_f32(self.A_log))             # (H,) scalar decay, fp32
         return delta, a, B, C
 
     @_dynamo_disable
@@ -704,7 +709,12 @@ class SelectiveSSM(nn.Module):
         return_state: bool = False,
         initial_state: Optional[Array] = None,
     ):
-        """Dynamo-disabled fused mamba-ssm scan helper (keeps `_fn_params` frozenset out of Dynamo frames)."""
+        """Dynamo-disabled fused mamba-ssm scan helper (keeps `_fn_params` frozenset out of Dynamo frames).
+
+        Passes compute-dtype `cd` for `X, B, C` so Hopper/Ampere BF16 Tensor Cores execute
+        the chunk GEMMs (`tl.dot`) while `delta`, `a`, `D`, and internal `dA_cumsum`/state
+        passing stay in FP32. On `precision="fp32"`, `cd == torch.float32` (bit-identical).
+        """
         fn = _fused_scan()
         if fn is None:
             return None
@@ -713,22 +723,25 @@ class SelectiveSSM(nn.Module):
             return None
         B_, L, d_inner = x.shape
         H, P, _ = self.config.n_heads, self.config.head_dim, self.config.d_state
-        X = _f32(x).reshape(B_, L, H, P)
+        X = _cast(x, cd).reshape(B_, L, H, P)
+        B_in = _cast(Bm, cd)[:, :, None, :]
+        C_in = _cast(Cm, cd)[:, :, None, :]
+        D_f32 = _f32(self.D)
         si = seg_ids.to(torch.int32) if seg_ids is not None else None
         extra_kw: Dict[str, Any] = {}
         if initial_state is not None:
             extra_kw["initial_states"] = _f32(initial_state)
         if return_state:
             Y, final = fn(
-                X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                D=self.D, seq_idx=si, dt_softplus=False,
+                X, delta, a, B_in, C_in, Q,
+                D=D_f32, seq_idx=si, dt_softplus=False,
                 return_final_states=True, **extra_kw,
             )
             final = _f32(final).reshape(B_, H, P, self.config.d_state)
             return _cast(Y.reshape(B_, L, d_inner), cd), final
         Y = fn(
-            X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-            D=self.D, seq_idx=si, dt_softplus=False, **extra_kw,
+            X, delta, a, B_in, C_in, Q,
+            D=D_f32, seq_idx=si, dt_softplus=False, **extra_kw,
         )
         return _cast(Y.reshape(B_, L, d_inner), cd)
 
@@ -1232,7 +1245,7 @@ class GDN2Block(nn.Module):
             and self.conv_width in (2, 3, 4)
         ):
             w = c.weight.to(cd).squeeze(1)
-            y = _CAUSAL_CONV1D(qkv.transpose(1, 2).to(cd), w, c.bias.to(cd), activation=None)
+            y = _call_causal_conv1d(qkv.transpose(1, 2).to(cd), w, c.bias.to(cd))
             return y.transpose(1, 2)
         y = F.conv1d(
             qkv.transpose(1, 2).to(cd),
@@ -1724,14 +1737,20 @@ class AttentionBlock(nn.Module):
                        seg_ids: Array = None, chunk_size: int = 1024) -> None:
         """Record per-head max pre-softmax causal attention logit without O(L^2) peak RAM."""
         L = q.shape[2]
-        q_f = q.detach()
-        k_f = k.detach()
+        # Upcast fp16 to fp32 (avoids >65504 dot-product overflow before scaling);
+        # pre-scale q before matmul so bf16/fp32 also stay well-conditioned.
+        if q.dtype == torch.float16:
+            q_f = q.detach().float() * scale
+            k_f = k.detach().float()
+        else:
+            q_f = q.detach() * scale
+            k_f = k.detach()
         head_max: Optional[torch.Tensor] = None
         for start in range(0, L, chunk_size):
             end = min(L, start + chunk_size)
             q_c = q_f[:, :, start:end, :]                            # (B, H, C, D)
             k_c = k_f[:, :, :end, :]                                 # (B, H, end, D)
-            scores = torch.matmul(q_c, k_c.transpose(-1, -2)) * scale  # (B, H, C, end)
+            scores = torch.matmul(q_c, k_c.transpose(-1, -2))        # (B, H, C, end)
             qi = torch.arange(start, end, device=q.device)[:, None]
             kj = torch.arange(0, end, device=q.device)[None, :]
             allow = kj <= qi                                         # (C, end)
@@ -2236,7 +2255,7 @@ class MoEBlock(nn.Module):
         )
         if self._use_fused_3d:
             self.experts = _Fused3DExperts(
-                len(self._local_expert_ids), d_expert, d_ff, self._local_expert_ids
+                len(self._local_expert_ids), d_expert, d_ff, self._local_expert_ids, device=device
             )
         else:
             self.experts = nn.ModuleDict(
@@ -2402,21 +2421,25 @@ class MoEBlock(nn.Module):
         flat_ids = topk_ids.reshape(N, k)
         flat_gate = gate_kept.reshape(N, k)
 
-        # (N,D) -> (N,k,D) -> (N*k,D): each token's row repeated once per chosen expert
-        # (its own dispatch copy), so the backward through this step is a deterministic
-        # sum over the k repeats — never an atomic scatter-add.
-        dispatch = flat_x.unsqueeze(1).expand(N, k, D).reshape(N * k, D)
         dispatch_expert = flat_ids.reshape(-1)              # (N*k,) expert id per slot
 
         perm = torch.argsort(dispatch_expert, stable=True)  # group dispatch slots by expert
         sorted_expert = dispatch_expert[perm]
-        sorted_x = dispatch.index_select(0, perm)            # deterministic gather
+        if self.training and cd == torch.bfloat16 and flat_x.is_cuda:
+            # Skip materializing the (N*k, D) expand buffer on CUDA BF16 training.
+            sorted_x = flat_x.index_select(0, torch.div(perm, k, rounding_mode="floor"))
+        else:
+            # (N,D) -> (N,k,D) -> (N*k,D): deterministic sum backward for fp32/CPU parity.
+            dispatch = flat_x.unsqueeze(1).expand(N, k, D).reshape(N * k, D)
+            sorted_x = dispatch.index_select(0, perm)
 
         counts_t = torch.bincount(sorted_expert, minlength=E)
         gmm_fn = _grouped_mm_fn()
+        gmm_aligned = (D % 8 == 0) and (self.config.moe_d_ff_resolved % 8 == 0)
         if self._use_fused_3d:
             if (
                 gmm_fn is not None
+                and gmm_aligned
                 and cd == torch.bfloat16
                 and sorted_x.is_cuda
                 and sorted_x.shape[0] > 0
@@ -2441,6 +2464,7 @@ class MoEBlock(nn.Module):
                 out_sorted = torch.cat(chunks, dim=0)
         elif (
             gmm_fn is not None
+            and gmm_aligned
             and cd == torch.bfloat16
             and sorted_x.is_cuda
             and sorted_x.shape[0] > 0
@@ -2459,7 +2483,7 @@ class MoEBlock(nn.Module):
                 offset += c
             out_sorted = torch.cat(chunks, dim=0)                 # (N*k, D)
 
-        inv_perm = torch.argsort(perm)                        # undo the grouping sort
+        inv_perm = _invert_perm(perm)                         # O(N) permutation inverse
         out_dispatch = out_sorted.index_select(0, inv_perm).reshape(N, k, D)
         combined = torch.sum(_f32(out_dispatch) * flat_gate.unsqueeze(-1), dim=1)   # (N,D)
         return combined.reshape(*lead_shape, D)
@@ -2524,9 +2548,11 @@ class MoEBlock(nn.Module):
         local_counts = (torch.bincount(recv_expert_sorted - lo, minlength=n_local)
                         if recv_expert_sorted.numel() else torch.zeros(n_local, dtype=torch.long, device=recv_x_sorted.device))
         gmm_fn = _grouped_mm_fn()
+        gmm_aligned = (D % 8 == 0) and (self.config.moe_d_ff_resolved % 8 == 0)
         if self._use_fused_3d:
             if (
                 gmm_fn is not None
+                and gmm_aligned
                 and cd == torch.bfloat16
                 and recv_x_sorted.is_cuda
                 and recv_x_sorted.shape[0] > 0
@@ -2553,6 +2579,7 @@ class MoEBlock(nn.Module):
                                     else recv_x_sorted.new_zeros((0, D)))
         elif (
             gmm_fn is not None
+            and gmm_aligned
             and cd == torch.bfloat16
             and recv_x_sorted.is_cuda
             and recv_x_sorted.shape[0] > 0
@@ -2573,12 +2600,12 @@ class MoEBlock(nn.Module):
             out_local_sorted = (torch.cat(chunks, dim=0) if chunks
                                 else recv_x_sorted.new_zeros((0, D)))
 
-        inv_local_perm = torch.argsort(local_perm)
+        inv_local_perm = _invert_perm(local_perm)
         out_recv_order = out_local_sorted.index_select(0, inv_local_perm)
 
         out_sorted = _AllToAllSingle.apply(out_recv_order, recv_list, send_list, self.ep_group)
 
-        inv_perm = torch.argsort(perm)
+        inv_perm = _invert_perm(perm)
         out_dispatch = out_sorted.index_select(0, inv_perm).reshape(N, k, D)
         combined = torch.sum(_f32(out_dispatch) * flat_gate.unsqueeze(-1), dim=1)
         return combined.reshape(*lead_shape, D)
@@ -2639,12 +2666,15 @@ class MoEBlock(nn.Module):
                 # softmax can collide two distinct fp32 logits into one prob, so the two
                 # tie-break differently; this must mirror `mlx_backend.py` literally.
                 sel = (logits + self._route_bias) if self._bias_active else probs
-                # `stable=True` is the WHOLE tie-break contract: verified to match MLX's
-                # `argsort(argsort(-x)) < k` double-argsort on every tested tie pattern.
-                # `torch.topk` is DISQUALIFIED — it diverges from that on ties (see the
-                # explicit negative test in tests/test_cuda_moe.py).
-                order = torch.argsort(-sel, dim=-1, stable=True)       # descending rank
-                topk_ids, _ = torch.sort(order[..., :k], dim=-1)       # ascending: dense-order sum
+                if self.training and cd == torch.bfloat16 and xn.is_cuda and not self._record_routing:
+                    # Fast warp-level top-k on CUDA BF16 training (fp32/eval keeps stable argsort).
+                    topk_ids = torch.topk(sel, k, dim=-1, sorted=False).indices
+                else:
+                    # `stable=True` is the WHOLE tie-break contract: verified to match MLX's
+                    # `argsort(argsort(-x)) < k` double-argsort on every tested tie pattern.
+                    # `torch.topk` is DISQUALIFIED on fp32 parity — it diverges on ties.
+                    order = torch.argsort(-sel, dim=-1, stable=True)       # descending rank
+                    topk_ids, _ = torch.sort(order[..., :k], dim=-1)       # ascending: dense-order sum
                 if self._record_routing:
                     self._recorded_routing.append(
                         topk_ids.detach().to(torch.int32).cpu().numpy()
@@ -3340,6 +3370,15 @@ class BlockAttnRes(nn.Module):
 
     def read(self, read_idx: int, bank: List[Array], partial: Optional[Array], cd) -> Array:
         entries = bank if partial is None else [*bank, partial]
+        if cd != torch.float32 and entries[0].is_cuda:
+            # Keep V and key_norm in compute dtype (hits LigerRMSNorm, 2x less HBM traffic);
+            # keep only the compact (M, B, L) logits and depth-wise softmax in fp32.
+            V = torch.stack([_cast(e, cd) for e in entries], dim=0)     # (M, ..., d_model) cd
+            K = self.key_norm(V)                                        # (M, ..., d_model) cd
+            w = _cast(self.queries[read_idx].weight, cd)                # (d_model,) cd
+            logits = torch.sum(_f32(K) * _f32(w), dim=-1)               # (M, ...) fp32
+            alpha = F.softmax(logits, dim=0).to(cd)                     # (M, ...) cd
+            return torch.sum(alpha.unsqueeze(-1) * V, dim=0)            # (..., d_model) cd
         V = torch.stack([_f32(e) for e in entries], dim=0)          # (M, ..., d_model) fp32
         K = _f32(self.key_norm(V))                                  # (M, ..., d_model) fp32
         w = _f32(self.queries[read_idx].weight)                     # (d_model,) fp32

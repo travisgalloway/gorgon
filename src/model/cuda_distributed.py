@@ -147,7 +147,7 @@ def wrap_backbone(
     `model.norm_f` (a handful of scalars) is deliberately left unsharded — there is
     nothing to save there.
     """
-    from .cuda_backend import MoEBlock, PairedBlock
+    from .cuda_backend import AttentionBlock, GDN2Block, MoEBlock, PairedBlock
 
     use_bf16_mp = (
         getattr(getattr(model, "config", None), "precision", "fp32") == "bf16"
@@ -158,53 +158,83 @@ def wrap_backbone(
         if use_bf16_mp
         else None
     )
-    fsdp_kw: dict[str, Any] = {"mesh": mesh, "reshard_after_forward": reshard_after_forward}
+    fsdp_fp32_kw: dict[str, Any] = {"mesh": mesh, "reshard_after_forward": reshard_after_forward}
+    fsdp_bf16_kw: dict[str, Any] = dict(fsdp_fp32_kw)
     if mp_policy is not None:
-        fsdp_kw["mp_policy"] = mp_policy
+        fsdp_bf16_kw["mp_policy"] = mp_policy
 
     unsharded_modules: List[Any] = []
 
     def _wrap_moe_block(moe: MoEBlock) -> None:
         if resident_ep_experts and getattr(moe, "ep_size", 1) > 1:
             # Keep sparse routed experts resident on their owning EP ranks (no FSDP2
-            # all-gather per microbatch). Shard only dense 2D submodules over `mesh`.
-            fully_shard(moe.router, **fsdp_kw)
+            # all-gather per microbatch). Keep router in FP32 (#488 guard); shard
+            # dense BF16 submodules over `mesh` with `mp_policy`.
+            fully_shard(moe.router, **fsdp_fp32_kw)
             for se in getattr(moe, "shared_experts", ()):
-                fully_shard(se, **fsdp_kw)
+                fully_shard(se, **fsdp_bf16_kw)
             latent_down = getattr(moe, "latent_down", None)
             if latent_down is not None:
-                fully_shard(latent_down, **fsdp_kw)
+                fully_shard(latent_down, **fsdp_bf16_kw)
             latent_up = getattr(moe, "latent_up", None)
             if latent_up is not None:
-                fully_shard(latent_up, **fsdp_kw)
+                fully_shard(latent_up, **fsdp_bf16_kw)
             unsharded_modules.append(moe.experts)
             unsharded_modules.append(moe.norm)
             latent_norm = getattr(moe, "latent_norm", None)
             if latent_norm is not None:
                 unsharded_modules.append(latent_norm)
+        elif mp_policy is not None:
+            # Keep router in FP32 (#488 guard) while sharding heavy expert weights in BF16.
+            fully_shard(moe.router, **fsdp_fp32_kw)
+            fully_shard(moe.experts, **fsdp_bf16_kw)
+            if getattr(moe, "_use_fused_3d", False):
+                moe.experts.w_gate_up._muon_transposed = True
+                moe.experts.w_gate_up._muon_split_last_dim = 2
+                moe.experts.w_down._muon_transposed = True
+            for se in getattr(moe, "shared_experts", ()):
+                fully_shard(se, **fsdp_bf16_kw)
+            latent_down = getattr(moe, "latent_down", None)
+            if latent_down is not None:
+                fully_shard(latent_down, **fsdp_bf16_kw)
+            latent_up = getattr(moe, "latent_up", None)
+            if latent_up is not None:
+                fully_shard(latent_up, **fsdp_bf16_kw)
+            unsharded_modules.append(moe.norm)
+            latent_norm = getattr(moe, "latent_norm", None)
+            if latent_norm is not None:
+                unsharded_modules.append(latent_norm)
         else:
-            fully_shard(moe, **fsdp_kw)
+            fully_shard(moe, **fsdp_fp32_kw)
+
+    def _wrap_mixer(mixer) -> None:
+        # Keep MambaBlock FP32-unsharded so SelectiveSSM (dt_proj, A_log, D) never truncates
+        # to BF16; AttentionBlock and GDN2Block safely use BF16 param_dtype.
+        if isinstance(mixer, (AttentionBlock, GDN2Block)):
+            fully_shard(mixer, **fsdp_bf16_kw)
+        else:
+            fully_shard(mixer, **fsdp_fp32_kw)
 
     for layer in model.layers:
         if isinstance(layer, PairedBlock):
-            fully_shard(layer.mixer, **fsdp_kw)
+            _wrap_mixer(layer.mixer)
             _wrap_moe_block(layer.moe)
         elif isinstance(layer, MoEBlock):
             _wrap_moe_block(layer)
         else:
-            fully_shard(layer, **fsdp_kw)
+            _wrap_mixer(layer)
     if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
         for block in model.engram_blocks:
-            fully_shard(block, **fsdp_kw)
+            fully_shard(block, **fsdp_bf16_kw)
     for block in getattr(model, "mtp_blocks", ()):
-        fully_shard(block, **fsdp_kw)
+        fully_shard(block, **fsdp_fp32_kw)
     critic_heads = getattr(model, "critic_heads", None)
     if critic_heads is not None:
         for head in critic_heads.values():
-            fully_shard(head, **fsdp_kw)
-    fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            fully_shard(head, **fsdp_fp32_kw)
+    fully_shard(model.embedding, **fsdp_fp32_kw)
     if not model._tie_embeddings:
-        fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        fully_shard(model.lm_head, **fsdp_fp32_kw)
     # `model.norm_f`, `model.attn_res` (#547), and resident EP expert/norm modules (#532)
     # are intentionally left unsharded. Register a post-accumulate grad hook so their
     # gradients are averaged across `mesh` (DP) on direct `.backward()` calls; during

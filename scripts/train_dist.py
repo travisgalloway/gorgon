@@ -363,8 +363,7 @@ def main() -> None:
         cfg = load_config(str(args.config))
         if args.grad_checkpoint_mode is not None:
             cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
-            if args.grad_checkpoint_mode == "none":
-                cfg.grad_checkpoint = False
+            cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
         if args.moe_fused_3d:
             cfg.moe_fused_3d = True
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,

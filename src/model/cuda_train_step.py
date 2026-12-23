@@ -354,7 +354,15 @@ def fused_linear_cross_entropy(
         if ignore_index != -100:
             from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore[import-not-found]
             kernel = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
-        return kernel(weight.float(), flat_h.float(), flat_t, bias=bias.float() if bias is not None else None)
+        # Run Liger FLCE in flat_h.dtype (BF16 on BF16 CUDA runs, FP32 on FP32 parity runs);
+        # Liger's online safe-softmax is natively stable in BF16 and avoids 2x HBM/compute tax.
+        ce_dt = flat_h.dtype if flat_h.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        return kernel(
+            weight.to(ce_dt),
+            flat_h.to(ce_dt),
+            flat_t,
+            bias=bias.to(ce_dt) if bias is not None else None,
+        )
     if kind == "cce" and kernel is not None and bias is None:
         return kernel(flat_h.float(), weight.float(), flat_t, ignore_index=ignore_index)
     if not _FUSED_CE_WARNED:
