@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
 
 
@@ -394,7 +395,12 @@ def main() -> None:
         barrier()
 
         torch.manual_seed(args.seed)   # identical seed on every rank: same init pre-shard
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = f"cuda:{local_rank}"
+        else:
+            device = "cpu"
         model = CUDAMambaModel(cfg, device=device, ep_size=pcfg.ep_size, ep_rank=rank % pcfg.ep_size)
 
         resuming = has_resume_dcp(resume_root)
