@@ -523,4 +523,359 @@ def test_attention_record_qk_max_fp16_no_overflow():
     assert torch.isfinite(max_logits).all(), f"fp16 overflow in _record_qk_max: {max_logits}"
 
 
+def test_rms_norm_skips_liger_when_compiling(monkeypatch):
+    """RMSNorm bypasses @_dynamo_disable Liger wrapper under torch.compile unless overridden,
+    retains Liger on eager CUDA, and keeps FP32 bit-identical."""
+    from src.model import cuda_backend as cb
+
+    norm = cb.RMSNorm(16)
+    calls = []
+
+    def _fake_liger(x, w, eps, offset, mode, in_place):
+        calls.append((x.dtype, w.dtype))
+        xf = x.to(torch.float32)
+        return (w.to(torch.float32) * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps))).to(x.dtype)
+
+    monkeypatch.setattr(cb, "_liger_rms_norm_fn", lambda: _fake_liger)
+
+    # Simulate a CUDA-like bf16 tensor by monkeypatching Tensor.is_cuda via a subclass isn't needed:
+    # test _is_dynamo_compiling + GORGON_LIGER_IN_COMPILE directly on a minimal proxy or monkeypatch.
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):  # type: ignore[override]
+            return True
+
+    x_bf16 = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    x_cuda_bf16 = x_bf16.as_subclass(_FakeCudaTensor)
+
+    # 1. Under torch.compile -> skips Liger (zero graph breaks)
+    monkeypatch.delenv("GORGON_LIGER_IN_COMPILE", raising=False)
+    monkeypatch.setattr(cb, "_is_dynamo_compiling", lambda: True)
+    y_compiled = norm(x_cuda_bf16)
+    assert calls == []
+    assert y_compiled.dtype == torch.bfloat16
+
+    # 2. Under torch.compile with GORGON_LIGER_IN_COMPILE=1 -> calls Liger
+    monkeypatch.setenv("GORGON_LIGER_IN_COMPILE", "1")
+    y_override = norm(x_cuda_bf16)
+    assert len(calls) == 1
+    assert torch.allclose(y_compiled.float(), y_override.float(), atol=1e-3, rtol=1e-2)
+
+    # 3. Eager CUDA -> calls Liger
+    calls.clear()
+    monkeypatch.delenv("GORGON_LIGER_IN_COMPILE", raising=False)
+    monkeypatch.setattr(cb, "_is_dynamo_compiling", lambda: False)
+    _ = norm(x_cuda_bf16)
+    assert len(calls) == 1
+
+    # 4. FP32 -> never calls Liger (bit-identical fp32 reference)
+    calls.clear()
+    x_f32 = torch.randn(2, 4, 16, dtype=torch.float32)
+    y_f32 = norm(x_f32.as_subclass(_FakeCudaTensor))
+    ref_f32 = norm.weight * (x_f32 * torch.rsqrt(torch.mean(x_f32 * x_f32, dim=-1, keepdim=True) + norm.eps))
+    assert calls == []
+    assert torch.equal(y_f32.as_subclass(torch.Tensor), ref_f32)
+
+
+def test_mamba_conv1d_silu_fused_and_seg_ids_isolation(monkeypatch):
+    """MambaBlock.forward passes activation='silu' to causal_conv1d_fn when seg_ids is None on CUDA,
+    matches the unfused reference, and preserves _conv_seq_seg + _silu when seg_ids is provided."""
+    from src.model.blocks import MambaConfig
+    from src.model import cuda_backend as cb
+
+    cfg = MambaConfig(
+        d_model=16, n_layers=1, d_state=8, head_dim=16, d_conv=4,
+        vocab_size=32, seq_len=8, precision="fp32", torch_compile=False,
+    )
+    torch.manual_seed(7)
+    blk = cb.MambaBlock(cfg)
+    x = torch.randn(2, 8, 16)
+
+    # Reference unfused output (CPU F.conv1d + _silu)
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D", None)
+    y_ref = blk(x)
+
+    # Mock CUDA causal_conv1d_fn and verify activation="silu" is passed when seg_ids is None
+    seen_activations = []
+
+    def _fake_causal_conv1d(x_t, w, bias, activation=None):
+        seen_activations.append(activation)
+        # x_t: (B, C, L), w: (C, K)
+        y = torch.nn.functional.conv1d(
+            x_t, w.unsqueeze(1), bias, padding=w.shape[-1] - 1, groups=w.shape[0]
+        )[..., :x_t.shape[-1]]
+        return torch.nn.functional.silu(y) if activation == "silu" else y
+
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D", _fake_causal_conv1d)
+
+    class _FakeCudaDeviceTensor(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return torch.device("cuda")
+
+    # Exercise the real production MambaBlock._conv_seq CUDA dispatch (no monkeypatch of _conv_seq)
+    x_main_ref = torch.randn(2, 8, cfg.d_inner)
+    x_main_cuda = x_main_ref.as_subclass(_FakeCudaDeviceTensor)
+    xc_fused = blk._conv_seq(x_main_cuda, torch.float32, fused_silu=True)
+    assert seen_activations == ["silu"]
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D", None)
+    xc_ref = blk._conv_seq(x_main_ref, torch.float32, fused_silu=True)
+    assert torch.allclose(xc_fused, xc_ref, atol=1e-5, rtol=1e-4)
+
+    # Verify d_conv=1 falls back to F.conv1d + _silu even on CUDA when _CAUSAL_CONV1D is present
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D", _fake_causal_conv1d)
+    seen_activations.clear()
+    cfg_d1 = MambaConfig(
+        d_model=16, n_layers=1, d_state=8, head_dim=16, d_conv=1,
+        vocab_size=32, seq_len=8, precision="fp32", torch_compile=False,
+    )
+    blk_d1 = cb.MambaBlock(cfg_d1)
+    y_d1 = blk_d1._conv_seq(x_main_cuda, torch.float32, fused_silu=True)
+    assert seen_activations == []
+    assert y_d1.shape == x_main_ref.shape
+
+    # With seg_ids != None, _conv_seq / causal_conv1d_fn MUST NOT be called, and doc boundaries stay isolated
+    seen_activations.clear()
+    seg_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1], [0, 0, 0, 0, 1, 1, 1, 1]])
+    y_seg = blk(x, seg_ids=seg_ids)
+    assert seen_activations == []
+    assert torch.allclose(y_seg[:, :4], blk(x[:, :4]), atol=1e-5, rtol=1e-4)
+    assert torch.allclose(y_seg[:, 4:], blk(x[:, 4:]), atol=1e-5, rtol=1e-4)
+
+    # forward == step and prefill == decode parity for both d_conv=4 and d_conv=1
+    for d_conv in (4, 1):
+        cfg_k = MambaConfig(
+            d_model=16, n_layers=1, d_state=8, head_dim=16, d_conv=d_conv,
+            vocab_size=32, seq_len=8, precision="fp32", torch_compile=False,
+        )
+        torch.manual_seed(11 + d_conv)
+        blk_k = cb.MambaBlock(cfg_k)
+        xk = torch.randn(2, 8, 16)
+        yk_fwd = blk_k(xk)
+        st = (
+            torch.zeros(2, d_conv - 1, cfg_k.d_inner),
+            torch.zeros(2, cfg_k.n_heads, cfg_k.head_dim, cfg_k.d_state),
+        )
+        step_outs = []
+        for t in range(8):
+            yt, st = blk_k.step(xk[:, t], st)
+            step_outs.append(yt)
+        assert torch.allclose(yk_fwd, torch.stack(step_outs, dim=1), atol=1e-5, rtol=1e-4)
+        y_pre, st_pre = blk_k.forward_prefill(xk[:, :5])
+        dec = [y_pre]
+        for t in range(5, 8):
+            yt, st_pre = blk_k.step(xk[:, t], st_pre)
+            dec.append(yt.unsqueeze(1))
+        assert torch.allclose(yk_fwd, torch.cat(dec, dim=1), atol=1e-5, rtol=1e-4)
+
+
+def test_grouped_mm_empty_expert_guard(monkeypatch):
+    """_run_grouped_mm_3d and _run_grouped_mm_experts filter zero-token experts out of offs
+    so gmm_fn never receives duplicate consecutive offsets (PyTorch #152668 / #172439)."""
+    from src.model import cuda_backend as cb
+
+    E, D, d_ff = 4, 16, 16
+    # Expert 1 and Expert 3 have 0 tokens
+    counts = torch.tensor([3, 0, 5, 0], dtype=torch.long)
+    sorted_x = torch.randn(8, D, dtype=torch.float32)
+
+    seen_offs = []
+
+    def _strict_gmm(a, b, *, offs):
+        # Assert strictly monotonic positive group lengths (no empty groups!)
+        prev = 0
+        out_chunks = []
+        assert offs.shape[0] == b.shape[0]
+        for idx, end in enumerate(offs.tolist()):
+            assert end > prev, f"zero-length group in offs={offs.tolist()}"
+            out_chunks.append(a[prev:end] @ b[idx])
+            prev = end
+        seen_offs.append(offs.tolist())
+        return torch.cat(out_chunks, dim=0)
+
+    torch.manual_seed(13)
+    f3d = cb._Fused3DExperts(E, D, d_ff, list(range(E)))
+    f3d_ref = cb._Fused3DExperts(E, D, d_ff, list(range(E)))
+    with torch.no_grad():
+        f3d_ref.w_gate_up.copy_(f3d.w_gate_up)
+        f3d_ref.w_down.copy_(f3d.w_down)
+    monkeypatch.setenv("GORGON_GUARD_EMPTY_EXPERTS", "1")
+
+    sx_3d = sorted_x.detach().clone().requires_grad_(True)
+    sx_ref = sorted_x.detach().clone().requires_grad_(True)
+    out_3d = cb._run_grouped_mm_3d(_strict_gmm, sx_3d, counts, f3d.w_gate_up, f3d.w_down, torch.float32)
+    assert seen_offs == [[3, 8], [3, 8]]
+    out_3d.sum().backward()
+
+    # Compare forward and backward grads against explicit loop reference
+    ref_chunks = []
+    off = 0
+    for e, c in enumerate(counts.tolist()):
+        gu = sx_ref[off:off + c] @ f3d_ref.w_gate_up[e]
+        g, u = gu.chunk(2, dim=-1)
+        ref_chunks.append((torch.nn.functional.silu(g) * u) @ f3d_ref.w_down[e])
+        off += c
+    ref = torch.cat(ref_chunks, dim=0)
+    ref.sum().backward()
+    assert torch.allclose(out_3d.detach(), ref.detach(), atol=1e-5, rtol=1e-4)
+    assert torch.allclose(sx_3d.grad, sx_ref.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(f3d.w_gate_up.grad, f3d_ref.w_gate_up.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(f3d.w_down.grad, f3d_ref.w_down.grad, atol=1e-5, rtol=1e-4)
+    assert (f3d.w_gate_up.grad[[1, 3]] == 0).all()
+    assert (f3d.w_down.grad[[1, 3]] == 0).all()
+
+    # Also test ModuleDict path (_run_grouped_mm_experts) with non-zero-based EP expert_ids=[4, 5, 6, 7]
+    from src.model.blocks import MambaConfig
+    cfg_e = MambaConfig(d_model=D, n_layers=1, moe_d_ff=d_ff, precision="fp32")
+    ep_ids = [4, 5, 6, 7]
+    experts = torch.nn.ModuleDict({
+        str(gid): cb._Expert(D, d_ff, cfg_e, torch.device("cpu")) for gid in ep_ids
+    })
+    with torch.no_grad():
+        for i, gid in enumerate(ep_ids):
+            g_w, u_w = f3d.w_gate_up[i].t().chunk(2, dim=0)
+            experts[str(gid)].gate.weight.copy_(g_w)
+            experts[str(gid)].up.weight.copy_(u_w)
+            experts[str(gid)].down.weight.copy_(f3d.w_down[i].t())
+    seen_offs.clear()
+    out_md = cb._run_grouped_mm_experts(_strict_gmm, sorted_x, counts, experts, ep_ids, torch.float32)
+    assert seen_offs == [[3, 8], [3, 8]]
+    assert torch.allclose(out_md.detach(), ref.detach(), atol=1e-5, rtol=1e-4)
+    out_md.sum().backward()
+    for gid in (ep_ids[1], ep_ids[3]):
+        ex = experts[str(gid)]
+        for p in (ex.gate.weight, ex.up.weight, ex.down.weight):
+            assert p.grad is not None, f"inactive expert {gid} missing zero grad"
+            assert (p.grad == 0).all()
+
+    # All-empty counts = [0, 0, 0, 0] -> returns (0, D) without calling gmm_fn, preserving autograd edges
+    seen_offs.clear()
+    f3d.zero_grad()
+    experts.zero_grad()
+    empty_counts = torch.zeros(E, dtype=torch.long)
+    empty_x = torch.empty(0, D, dtype=torch.float32)
+    out_3d_empty = cb._run_grouped_mm_3d(_strict_gmm, empty_x, empty_counts, f3d.w_gate_up, f3d.w_down, torch.float32)
+    out_md_empty = cb._run_grouped_mm_experts(_strict_gmm, empty_x, empty_counts, experts, ep_ids, torch.float32)
+    assert seen_offs == []
+    assert out_3d_empty.shape == (0, D) and out_md_empty.shape == (0, D)
+    out_3d_empty.sum().backward()
+    out_md_empty.sum().backward()
+    assert f3d.w_gate_up.grad is not None and (f3d.w_gate_up.grad == 0).all()
+    assert f3d.w_down.grad is not None and (f3d.w_down.grad == 0).all()
+    for gid in ep_ids:
+        ex = experts[str(gid)]
+        assert ex.gate.weight.grad is not None and (ex.gate.weight.grad == 0).all()
+
+    # Verify env precedence: unset auto-guards small batches, "1" forces on large, "0" disables on small
+    monkeypatch.delenv("GORGON_GUARD_EMPTY_EXPERTS", raising=False)
+    assert cb._should_guard_empty_experts(8, E, sorted_x.device) is True
+    assert cb._should_guard_empty_experts(E * 32, E, sorted_x.device) is False
+    monkeypatch.setenv("GORGON_GUARD_EMPTY_EXPERTS", "1")
+    assert cb._should_guard_empty_experts(E * 32, E, sorted_x.device) is True
+    monkeypatch.setenv("GORGON_GUARD_EMPTY_EXPERTS", "0")
+    assert cb._should_guard_empty_experts(8, E, sorted_x.device) is False
+
+
+def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
+    """MambaConfig validates torch_compile_mode, and train_dist.py parses --chunk-size,
+    --compile-mode, --profile-steps and exports a Chrome trace when profiling."""
+    import sys
+    import pytest
+    from src.model.blocks import MambaConfig
+    import scripts.train_dist as train_dist
+
+    with pytest.raises(ValueError, match="torch_compile_mode"):
+        MambaConfig(d_model=32, n_layers=1, torch_compile_mode="invalid-mode")
+    cfg = MambaConfig(d_model=32, n_layers=1, torch_compile_mode="max-autotune-no-cudagraphs")
+    assert cfg.torch_compile_mode == "max-autotune-no-cudagraphs"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_dist.py",
+            "--config", "config/gorgon-0.1.0.yaml",
+            "--data", str(tmp_path),
+            "--total-steps", "4",
+            "--chunk-size", "128",
+            "--compile-mode", "max-autotune-no-cudagraphs",
+            "--profile-steps", "2",
+        ],
+    )
+    args = train_dist._parse_args()
+    assert args.chunk_size == 128
+    assert args.compile_mode == "max-autotune-no-cudagraphs"
+    assert args.profile_steps == 2
+
+    # Invalid CLI values rejected
+    for bad_flag in (["--chunk-size", "0"], ["--profile-steps", "-1"]):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["train_dist.py", "--config", "config/gorgon-0.1.0.yaml", "--data", str(tmp_path), *bad_flag],
+        )
+        with pytest.raises(SystemExit):
+            train_dist._parse_args()
+
+    # Verify _wrap_profiled_train_step runs warmup + profiled steps and writes trace
+    called = []
+
+    def _dummy_step(model, micro_batches, lr):
+        x = torch.randn(4, 4) @ torch.randn(4, 4)
+        called.append(float(x.sum()))
+        return {"loss": 1.0, "grad_norm": 0.1}
+
+    wrapped = train_dist._wrap_profiled_train_step(
+        _dummy_step, profile_steps=1, total_steps=2, out_dir=tmp_path
+    )
+    wrapped(None, [], 1e-3)
+    assert not (tmp_path / "profiler_trace.json").exists()  # warmup step 0
+    wrapped(None, [], 1e-3)
+    assert (tmp_path / "profiler_trace.json").exists()      # profiled step 1
+    assert len(called) == 2
+
+    # total_steps=1 -> no warmup, captures immediately on step 0
+    out_single = tmp_path / "single"
+    wrapped_single = train_dist._wrap_profiled_train_step(
+        _dummy_step, profile_steps=2, total_steps=1, out_dir=out_single
+    )
+    wrapped_single(None, [], 1e-3)
+    assert (out_single / "profiler_trace.json").exists()
+
+    # Exception safety mid-profile -> prof.__exit__ runs cleanly and does not leak profiler state
+    out_err = tmp_path / "err"
+    err_calls = {"n": 0}
+
+    def _failing_step(model, micro_batches, lr):
+        err_calls["n"] += 1
+        if err_calls["n"] == 2:  # step 1 (first active profiled step of 2)
+            raise RuntimeError("boom mid-profile")
+        return {"loss": 1.0, "grad_norm": 0.1}
+
+    wrapped_err = train_dist._wrap_profiled_train_step(
+        _failing_step, profile_steps=2, total_steps=4, out_dir=out_err
+    )
+    wrapped_err(None, [], 1e-3)  # warmup step 0
+    with pytest.raises(RuntimeError, match="boom mid-profile"):
+        wrapped_err(None, [], 1e-3)  # step 1 raises mid-profile
+    assert not (out_err / "profiler_trace.json").exists()
+    # Confirm no leaked profiler context: a fresh torch.profiler.profile enters/exits cleanly
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]):
+        _ = torch.randn(2, 2) @ torch.randn(2, 2)
+
+    # Early-stop safety: close() finalizes and exports an open profiler context cleanly
+    out_early = tmp_path / "early"
+    wrapped_early = train_dist._wrap_profiled_train_step(
+        _dummy_step, profile_steps=2, total_steps=4, out_dir=out_early
+    )
+    wrapped_early(None, [], 1e-3)  # warmup step 0
+    wrapped_early(None, [], 1e-3)  # active step 1 (still open; expects step 2)
+    assert not (out_early / "profiler_trace.json").exists()
+    wrapped_early.close()
+    assert (out_early / "profiler_trace.json").exists()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]):
+        _ = torch.randn(2, 2) @ torch.randn(2, 2)
+
+
+
 

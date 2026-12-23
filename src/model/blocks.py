@@ -131,6 +131,9 @@ class MambaConfig:
     # unrolled forward graph so spot-instance JIT restarts reuse compiled layer kernels
     # (~10x faster cold start). Default False preserves existing configs byte-identically.
     torch_compile_regional: bool = False
+    # CUDA-only (#573): torch.compile mode ("default" | "reduce-overhead" |
+    # "max-autotune" | "max-autotune-no-cudagraphs"). Default preserves existing behavior.
+    torch_compile_mode: str = "default"
     # CUDA-only (#576): optional Fused Linear Cross-Entropy (Liger-Kernel or Cut Cross-Entropy)
     # computing loss/gradients directly from post-norm hidden states without materializing full
     # (B, L, V) logits; falls back gracefully to PyTorch reference CE when absent.
@@ -318,6 +321,11 @@ class MambaConfig:
             raise ValueError(
                 f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
                 "'full', 'every_2', 'moe_only', 'none'"
+            )
+        if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            raise ValueError(
+                f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
+                "'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'"
             )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
@@ -977,6 +985,11 @@ class MambaConfig:
             raise ValueError(
                 f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
                 "'full', 'every_2', 'moe_only', 'none'"
+            )
+        if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            raise ValueError(
+                f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
+                "'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'"
             )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")

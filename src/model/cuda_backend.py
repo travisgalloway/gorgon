@@ -92,8 +92,8 @@ except Exception:
 
 
 @_dynamo_disable
-def _call_causal_conv1d(x_t, w, bias):
-    return _CAUSAL_CONV1D(x_t, w, bias, activation=None)
+def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None):
+    return _CAUSAL_CONV1D(x_t, w, bias, activation=activation)
 
 
 _GROUPED_MM_FN = None          # sentinel: None = not yet probed; False = unavailable
@@ -117,6 +117,30 @@ def _grouped_mm_fn():
     return _GROUPED_MM_FN if _GROUPED_MM_FN else None
 
 
+def _should_guard_empty_experts(total_tokens: int, n_experts: int, device) -> bool:
+    """Return True when `torch._grouped_mm` should filter zero-count experts out of `offs`.
+
+    Guards against PyTorch #152668 (Hopper backward hang on zero-length groups) and
+    #172439 (Blackwell SM100/SM120 backward NaNs on zero-length groups) without adding
+    a host sync on large Ampere/Hopper microbatches.
+    """
+    env = os.environ.get("GORGON_GUARD_EMPTY_EXPERTS", "").strip().lower()
+    if env in ("0", "false", "no"):
+        return False
+    if env in ("1", "true", "yes"):
+        return True
+    if total_tokens < n_experts * 16:
+        return True
+    if getattr(device, "type", None) == "cuda" and torch.cuda.is_available():
+        try:
+            major, _ = torch.cuda.get_device_capability(device)
+            if major >= 10:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 @_dynamo_disable
 def _run_grouped_mm_3d(
     gmm_fn,
@@ -127,6 +151,16 @@ def _run_grouped_mm_3d(
     cd,
 ) -> Array:
     """Zero-copy fused SwiGLU expert execution on pre-stacked 3D expert weights."""
+    n_experts = w_gate_up.shape[0]
+    if _should_guard_empty_experts(sorted_x.shape[0], n_experts, sorted_x.device):
+        active = counts > 0
+        if not bool(active.all()):
+            if not bool(active.any()):
+                zero_tie = (w_gate_up.sum() + w_down.sum()).to(cd) * 0.0
+                return sorted_x.new_zeros((0, w_down.shape[-1]), dtype=cd) + zero_tie
+            counts = counts[active]
+            w_gate_up = w_gate_up[active]
+            w_down = w_down[active]
     offs = counts.cumsum(dim=0, dtype=torch.int32)
     gu = gmm_fn(sorted_x.to(cd), w_gate_up.to(cd), offs=offs)
     g, u = gu.chunk(2, dim=-1)
@@ -177,6 +211,25 @@ def _run_grouped_mm_experts(
     cd,
 ) -> Array:
     """Fused SwiGLU expert execution via `torch._grouped_mm` (2 grouped GEMMs, zero host sync)."""
+    n_experts = len(expert_ids)
+    inactive_ids: list[int] = []
+    if _should_guard_empty_experts(sorted_x.shape[0], n_experts, sorted_x.device):
+        active = counts > 0
+        if not bool(active.all()):
+            active_mask = active.tolist()
+            inactive_ids = [expert_ids[i] for i, is_act in enumerate(active_mask) if not is_act]
+            if not bool(active.any()):
+                d_out = next(iter(experts.values())).down.weight.shape[0]
+                zero_tie = sum(
+                    experts[str(gid)].gate.weight.sum()
+                    + experts[str(gid)].up.weight.sum()
+                    + experts[str(gid)].down.weight.sum()
+                    for gid in inactive_ids
+                ) * 0.0
+                return sorted_x.new_zeros((0, d_out), dtype=cd) + zero_tie.to(cd)
+            active_idx = [i for i, is_act in enumerate(active_mask) if is_act]
+            counts = counts[active]
+            expert_ids = [expert_ids[i] for i in active_idx]
     offs = counts.cumsum(dim=0, dtype=torch.int32)
     w_gu = torch.stack(
         [
@@ -194,7 +247,16 @@ def _run_grouped_mm_experts(
     gu = gmm_fn(sorted_x.to(cd), w_gu, offs=offs)
     g, u = gu.chunk(2, dim=-1)
     h = _silu(g) * u
-    return gmm_fn(h, w_down, offs=offs)
+    out = gmm_fn(h, w_down, offs=offs)
+    if inactive_ids:
+        zero_tie = sum(
+            experts[str(gid)].gate.weight.sum()
+            + experts[str(gid)].up.weight.sum()
+            + experts[str(gid)].down.weight.sum()
+            for gid in inactive_ids
+        ) * 0.0
+        out = out + zero_tie.to(cd)
+    return out
 
 
 _FAST_PATH_REPORTED = False
@@ -551,6 +613,13 @@ def _liger_rms_norm_fn():
     return _LIGER_RMS_NORM_FN if _LIGER_RMS_NORM_FN else None
 
 
+def _is_dynamo_compiling() -> bool:
+    """Return True when executing inside a `torch.compile` Dynamo trace."""
+    compiler_mod = getattr(torch, "compiler", None)
+    fn = getattr(compiler_mod, "is_compiling", None)
+    return bool(fn()) if callable(fn) else False
+
+
 @_dynamo_disable
 def _call_liger_rms_norm(fn, x: Array, weight: Array, eps: float) -> Array:
     return fn(x, weight, eps, 0.0, "llama", False)
@@ -567,10 +636,14 @@ class RMSNorm(nn.Module):
             norm = torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps)
             return self.weight * (x * norm)
         if x.is_cuda:
-            fn = _liger_rms_norm_fn()
-            if fn is not None:
-                return _call_liger_rms_norm(fn, x, self.weight.to(x.dtype), self.eps)
+            if not _is_dynamo_compiling() or os.environ.get("GORGON_LIGER_IN_COMPILE", "").strip().lower() in (
+                "1", "true", "yes"
+            ):
+                fn = _liger_rms_norm_fn()
+                if fn is not None:
+                    return _call_liger_rms_norm(fn, x, self.weight.to(x.dtype), self.eps)
         # Mixed precision: reduce in fp32 (weight is fp32), return in x's dtype.
+        # Under torch.compile, TorchInductor fuses this with adjacent residual adds/casts.
         xf = x.to(torch.float32)
         norm = torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + self.eps)
         return (self.weight * (xf * norm)).to(x.dtype)
@@ -970,19 +1043,29 @@ class MambaBlock(nn.Module):
         self.ssm = SelectiveSSM(config)
         self.out_proj = nn.Linear(d_inner, config.d_model, bias=False)
 
-    def _conv_seq(self, x_main: Array, cd) -> Array:
+    def _conv_seq(self, x_main: Array, cd, *, fused_silu: bool = False) -> Array:
         """Causal depthwise conv in `cd`. Uses causal_conv1d_fn (#40) on CUDA when
-        available; falls back to F.conv1d. The caller slices to the first L outputs."""
+        available; falls back to F.conv1d. When `fused_silu=True`, fuses SiLU into
+        `causal_conv1d_fn(..., activation='silu')` on CUDA (or applies `_silu` after
+        trimming to L in the fallback path)."""
         c = self.conv
-        if _CAUSAL_CONV1D is not None and x_main.device.type == "cuda":
+        if _CAUSAL_CONV1D is not None and x_main.device.type == "cuda" and 2 <= self.config.d_conv <= 4:
             # causal_conv1d_fn: (B, C, L) x (C, K) -> (B, C, L), no extra padding needed.
             # Our weight is (d_inner, 1, K) in torch Conv1d format; squeeze the group dim.
             w = c.weight.to(cd).squeeze(1)             # (d_inner, K)
-            y = _call_causal_conv1d(x_main.transpose(1, 2).to(cd), w, c.bias.to(cd))
+            y = _call_causal_conv1d(
+                x_main.transpose(1, 2).to(cd),
+                w,
+                c.bias.to(cd),
+                activation=("silu" if fused_silu else None),
+            )
             return y.transpose(1, 2)
         y = F.conv1d(x_main.transpose(1, 2).to(cd), c.weight.to(cd), c.bias.to(cd),
                      c.stride, c.padding, c.dilation, c.groups)
-        return y.transpose(1, 2)
+        y = y.transpose(1, 2)
+        if fused_silu:
+            return _silu(y[:, :x_main.shape[1]])
+        return y
 
     def _conv_seq_seg(self, x_main: Array, cd, seg: Array) -> Array:
         """Boundary-aware causal depthwise conv (#68) — torch port. Taps reaching into a
@@ -1021,10 +1104,9 @@ class MambaBlock(nn.Module):
         # Causal depthwise conv: pad both sides (d_conv-1), keep the first L outputs. With
         # seg_ids the conv is boundary-aware so its window can't cross a packed doc boundary.
         if seg_ids is None:
-            xc = self._conv_seq(x_main, cd)[:, :L]
+            xc = self._conv_seq(x_main, cd, fused_silu=True)[:, :L]
         else:
-            xc = self._conv_seq_seg(x_main, cd, seg_ids)
-        xc = _silu(xc)
+            xc = _silu(self._conv_seq_seg(x_main, cd, seg_ids))
         y = self.ssm.parallel(xc, seg_ids)
         y = y * _silu(z)
         delta = _linear(self.out_proj, y, cd)
@@ -3467,12 +3549,14 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         # CUDA graphs: DEFERRED (out of scope) — follow-up is to profile launch-overhead at
         # the small M12 rung and add mode="reduce-overhead" only if a stall shows.
         self._compiled_regional = False
+        compile_mode = getattr(config, "torch_compile_mode", "default") or "default"
+        compile_kw = {} if compile_mode == "default" else {"mode": compile_mode}
         if bool(getattr(config, "torch_compile_regional", False)) and config.torch_compile is not False and _torch_ge_21():
             # Regional per-block compile (#576): compile each layer independently so repeated
             # blocks share compiled kernels and spot-instance JIT cold starts are ~10x faster.
             # Mutually exclusive with full-model `_forward_compute` compile.
             for layer in self.layers:
-                layer.compile()
+                layer.compile(**compile_kw)
             self._compiled = True
             self._compiled_regional = True
         else:
@@ -3481,7 +3565,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             else:
                 self._compiled = bool(config.torch_compile)
             if self._compiled:
-                self._forward_compute = torch.compile(self._forward_compute)
+                self._forward_compute = torch.compile(self._forward_compute, **compile_kw)
 
     def _make_layer(self, i: int):
         """Attention -> MoE -> recurrent mixer precedence, mirroring `mlx_backend.MLXMambaModel.
