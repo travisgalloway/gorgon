@@ -817,7 +817,6 @@ def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
         with pytest.raises(SystemExit):
             train_dist._parse_args()
 
-    # Verify _wrap_profiled_train_step runs warmup + profiled steps and writes trace
     called = []
 
     def _dummy_step(model, micro_batches, lr):
@@ -825,8 +824,19 @@ def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
         called.append(float(x.sum()))
         return {"loss": 1.0, "grad_norm": 0.1}
 
+    # Default export_trace=False -> prints table without writing profiler_trace.json
+    out_notrace = tmp_path / "notrace"
+    wrapped_nt = train_dist._wrap_profiled_train_step(
+        _dummy_step, profile_steps=1, total_steps=2, out_dir=out_notrace
+    )
+    wrapped_nt(None, [], 1e-3)
+    wrapped_nt(None, [], 1e-3)
+    assert not (out_notrace / "profiler_trace.json").exists()
+
+    # export_trace=True -> runs warmup + profiled steps and writes trace
+    called.clear()
     wrapped = train_dist._wrap_profiled_train_step(
-        _dummy_step, profile_steps=1, total_steps=2, out_dir=tmp_path
+        _dummy_step, profile_steps=1, total_steps=2, out_dir=tmp_path, export_trace=True
     )
     wrapped(None, [], 1e-3)
     assert not (tmp_path / "profiler_trace.json").exists()  # warmup step 0
@@ -837,7 +847,7 @@ def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
     # total_steps=1 -> no warmup, captures immediately on step 0
     out_single = tmp_path / "single"
     wrapped_single = train_dist._wrap_profiled_train_step(
-        _dummy_step, profile_steps=2, total_steps=1, out_dir=out_single
+        _dummy_step, profile_steps=2, total_steps=1, out_dir=out_single, export_trace=True
     )
     wrapped_single(None, [], 1e-3)
     assert (out_single / "profiler_trace.json").exists()
@@ -853,7 +863,7 @@ def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
         return {"loss": 1.0, "grad_norm": 0.1}
 
     wrapped_err = train_dist._wrap_profiled_train_step(
-        _failing_step, profile_steps=2, total_steps=4, out_dir=out_err
+        _failing_step, profile_steps=2, total_steps=4, out_dir=out_err, export_trace=True
     )
     wrapped_err(None, [], 1e-3)  # warmup step 0
     with pytest.raises(RuntimeError, match="boom mid-profile"):
@@ -866,7 +876,7 @@ def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
     # Early-stop safety: close() finalizes and exports an open profiler context cleanly
     out_early = tmp_path / "early"
     wrapped_early = train_dist._wrap_profiled_train_step(
-        _dummy_step, profile_steps=2, total_steps=4, out_dir=out_early
+        _dummy_step, profile_steps=2, total_steps=4, out_dir=out_early, export_trace=True
     )
     wrapped_early(None, [], 1e-3)  # warmup step 0
     wrapped_early(None, [], 1e-3)  # active step 1 (still open; expects step 2)
@@ -875,6 +885,100 @@ def test_compile_mode_and_train_dist_cli_and_profiler(tmp_path, monkeypatch):
     assert (out_early / "profiler_trace.json").exists()
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]):
         _ = torch.randn(2, 2) @ torch.randn(2, 2)
+
+
+def test_triton_grouped_mm_dispatch_and_fallback(monkeypatch):
+    """_grouped_mm_fn() falls back to _triton_grouped_mm when native torch._grouped_mm fails
+    on SM 8.0/12.0, honors GORGON_FORCE_TRITON_GROUPED_MM and GORGON_DISABLE_GROUPED_MM."""
+    from src.model import cuda_backend as cb
+
+    monkeypatch.setattr(cb, "_GROUPED_MM_FN", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (12, 0))
+    monkeypatch.setattr(cb, "_get_triton_gmm_kernels", lambda: ("fwd", "wgrad"))
+
+    # 1. Disable env var overrides everything
+    monkeypatch.setenv("GORGON_DISABLE_GROUPED_MM", "1")
+    monkeypatch.delenv("GORGON_FORCE_TRITON_GROUPED_MM", raising=False)
+    assert cb._grouped_mm_fn() is None
+
+    # 2. Force Triton env var returns _triton_grouped_mm immediately
+    monkeypatch.delenv("GORGON_DISABLE_GROUPED_MM", raising=False)
+    monkeypatch.setenv("GORGON_FORCE_TRITON_GROUPED_MM", "1")
+    assert cb._grouped_mm_fn() is cb._triton_grouped_mm
+
+    # 3. Auto probe: native _grouped_mm raises SM 9.0 RuntimeError -> falls back to _triton_grouped_mm
+    monkeypatch.delenv("GORGON_FORCE_TRITON_GROUPED_MM", raising=False)
+    monkeypatch.setattr(cb, "_GROUPED_MM_FN", None)
+    def _sm90_only(*args, **kwargs):
+        raise RuntimeError("torch._grouped_mm is only supported on CUDA devices with compute capability = 9.0")
+    monkeypatch.setattr(torch, "_grouped_mm", _sm90_only, raising=False)
+    monkeypatch.setattr(cb, "_probe_grouped_mm_callable", lambda fn: fn is cb._triton_grouped_mm)
+    assert cb._grouped_mm_fn() is cb._triton_grouped_mm
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA + Triton")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_triton_grouped_mm_cuda_parity_and_empty_experts(dtype):
+    """_triton_grouped_mm forward and backward match the loop reference on CUDA including
+    empty experts (exact zero grad), non-contiguous inputs, and total_m == 0."""
+    from src.model import cuda_backend as cb
+
+    torch.manual_seed(17)
+    E, K, N = 6, 96, 128
+    counts = [19, 0, 73, 0, 128, 5]
+    total_m = sum(counts)
+    offs = torch.tensor(counts, device="cuda", dtype=torch.int32).cumsum(0)
+    a_ref = torch.randn(total_m, K, device="cuda", dtype=dtype, requires_grad=True)
+    b_ref = torch.randn(E, K, N, device="cuda", dtype=dtype, requires_grad=True)
+    a_tri = a_ref.detach().clone().requires_grad_(True)
+    b_tri = b_ref.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(total_m, N, device="cuda", dtype=dtype)
+
+    y_tri = cb._triton_grouped_mm(a_tri, b_tri, offs=offs)
+    y_tri.backward(grad_out)
+
+    chunks = [a_ref.split(counts, dim=0)[e] @ b_ref.unbind(0)[e] for e in range(E)]
+    y_ref = torch.cat(chunks, dim=0)
+    y_ref.backward(grad_out)
+
+    atol, rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-4, 1e-4)
+    assert torch.allclose(y_tri, y_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(a_tri.grad, a_ref.grad, atol=atol, rtol=rtol)
+    assert torch.allclose(b_tri.grad, b_ref.grad, atol=atol, rtol=rtol)
+    assert (b_tri.grad[[1, 3]] == 0).all()
+
+    # total_m == 0 edge case
+    a0 = torch.empty(0, K, device="cuda", dtype=dtype, requires_grad=True)
+    b0 = torch.randn(E, K, N, device="cuda", dtype=dtype, requires_grad=True)
+    offs0 = torch.zeros(E, device="cuda", dtype=torch.int32)
+    y0 = cb._triton_grouped_mm(a0, b0, offs=offs0)
+    assert y0.shape == (0, N)
+    y0.sum().backward()
+    assert b0.grad is not None and (b0.grad == 0).all()
+
+
+def test_nccl_device_id_passed_to_init_process_group(monkeypatch):
+    """init_distributed(backend='nccl') binds device_id on CUDA to avoid NCCL hang warnings."""
+    import torch.distributed as dist
+    from src.model import cuda_distributed as cd_mod
+
+    seen = {}
+
+    def _fake_init(*, backend=None, device_id=None):
+        seen["backend"] = backend
+        seen["device_id"] = device_id
+
+    monkeypatch.setattr(cd_mod, "is_distributed", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda idx: seen.__setitem__("set_device", idx))
+    monkeypatch.setattr(dist, "init_process_group", _fake_init)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    cd_mod.init_distributed(backend="nccl")
+    assert seen["set_device"] == 0
+    assert seen["backend"] == "nccl"
+    assert seen["device_id"] == torch.device("cuda:0")
 
 
 

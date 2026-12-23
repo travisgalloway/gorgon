@@ -935,7 +935,7 @@ torchrun --standalone --nproc_per_node=4 scripts/train_dist.py \
 **Low-cost PCIe / 8× GPU throughput & profiling flags (`scripts/train_dist.py`):**
 - Keep FSDP2 in default **ZeRO-2** mode (omit `--reshard-after-forward`) with `--ep-size 1`, `--moe-fused-3d`, and deferred `grad_accum` sync (`--grad-accum 4..8`) on PCIe 8× nodes (RTX 5090, RTX PRO 5000, RTX PRO 6000) so cross-GPU communication runs only once per optimizer step instead of per layer.
 - Sweep `--grad-checkpoint-mode {full,every_2,moe_only,none}`, `--chunk-size {64,128,256}`, and `--compile-mode {default,reduce-overhead,max-autotune,max-autotune-no-cudagraphs}` to fit VRAM and maximize `tok/s/$`.
-- Pass `--profile-steps 1` (with `--total-steps 2`) to print a rank-0 `torch.profiler` operator table and write `<out>/profiler_trace.json` after 1 warmup step.
+- Pass `--profile-steps 1` (with `--total-steps 2`) to print a rank-0 `torch.profiler` operator table after 1 warmup step (add `--profile-trace` to also export `<out>/profiler_trace.json`). On non-Hopper GPUs (SM 8.0 A100, SM 12.0 RTX 5090 / RTX PRO 5000 / RTX PRO 6000), `_grouped_mm_fn()` automatically falls back to the 1-launch persistent Triton grouped-GEMM kernel (force on Hopper via `GORGON_FORCE_TRITON_GROUPED_MM=1`).
 
 #### Legacy MVP 50B–70B orchestration (`config/code-large-v2.yaml`, `#430`–`#432`)
 

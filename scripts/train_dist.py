@@ -86,6 +86,8 @@ def _parse_args() -> argparse.Namespace:
                     help="override torch.compile mode (default: config torch_compile_mode)")
     ap.add_argument("--profile-steps", type=int, default=0,
                     help="rank-0 torch.profiler capture for N steps after 1 warmup step (0 = off)")
+    ap.add_argument("--profile-trace", action="store_true",
+                    help="also export Chrome trace JSON (<out>/profiler_trace.json) when --profile-steps > 0")
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--init", type=Path, default=None,
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
@@ -317,7 +319,14 @@ def _adapt_shared_data_state_for_dp_rank(
             target_loader.close()
 
 
-def _wrap_profiled_train_step(base_train_step, *, profile_steps: int, total_steps: int, out_dir: Path):
+def _wrap_profiled_train_step(
+    base_train_step,
+    *,
+    profile_steps: int,
+    total_steps: int,
+    out_dir: Path,
+    export_trace: bool = False,
+):
     """Wrap rank-0 `train_step` to capture `profile_steps` steps via `torch.profiler`."""
     import torch
 
@@ -341,10 +350,11 @@ def _wrap_profiled_train_step(base_train_step, *, profile_steps: int, total_step
                 f"[profiler] captured {captured} step(s) (warmup={warmup_calls}):\n"
                 + prof.key_averages().table(sort_by=sort_key, row_limit=25)
             )
-            out_dir.mkdir(parents=True, exist_ok=True)
-            trace_path = out_dir / "profiler_trace.json"
-            prof.export_chrome_trace(str(trace_path))
-            print(f"[profiler] wrote Chrome trace -> {trace_path}")
+            if export_trace:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                trace_path = out_dir / "profiler_trace.json"
+                prof.export_chrome_trace(str(trace_path))
+                print(f"[profiler] wrote Chrome trace -> {trace_path}")
 
     def _wrapped(model, micro_batches, lr):
         idx = state["calls"]
@@ -734,6 +744,7 @@ def main() -> None:
                     profile_steps=args.profile_steps,
                     total_steps=remaining_steps,
                     out_dir=out,
+                    export_trace=args.profile_trace,
                 )
 
         with PreemptionGuard(

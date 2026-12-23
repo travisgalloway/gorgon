@@ -46,10 +46,15 @@ def init_distributed(*, backend: Optional[str] = None) -> None:
         return
     if backend is None:
         backend = "nccl" if torch.cuda.is_available() else "gloo"
+    init_kw: dict[str, Any] = {"backend": backend}
     if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
         local_rank = int(os.environ["LOCAL_RANK"])
         torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend=backend)
+        if backend == "nccl":
+            import inspect
+            if "device_id" in inspect.signature(dist.init_process_group).parameters:
+                init_kw["device_id"] = torch.device(f"cuda:{local_rank}")
+    dist.init_process_group(**init_kw)
 
 
 def shutdown() -> None:

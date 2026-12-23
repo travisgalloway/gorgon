@@ -97,32 +97,290 @@ def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None):
 
 
 _GROUPED_MM_FN = None          # sentinel: None = not yet probed; False = unavailable
+_TRITON_GMM_KERNELS = None     # lazy (fwd_kernel, wgrad_kernel) tuple or False
+
+
+def _get_triton_gmm_kernels():
+    """Lazily define and cache the persistent Triton grouped-GEMM forward/dA and dB kernels."""
+    global _TRITON_GMM_KERNELS
+    if _TRITON_GMM_KERNELS is not None:
+        return _TRITON_GMM_KERNELS if _TRITON_GMM_KERNELS else None
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _triton_gmm_fwd_kernel(
+            a_ptr, b_ptr, y_ptr, offs_ptr,
+            E, K, N,
+            stride_am, stride_ak,
+            stride_be, stride_bk, stride_bn,
+            stride_ym, stride_yn,
+            NUM_CTAS: tl.constexpr,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+            INPUT_PRECISION: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            num_n_tiles = tl.cdiv(N, BLOCK_N)
+            tile_base = 0
+            tile_idx = pid
+            zero_i64 = tl.full((), 0, tl.int64)
+            for e in range(E):
+                end = tl.load(offs_ptr + e).to(tl.int32)
+                start = tl.load(offs_ptr + tl.maximum(e - 1, 0), mask=(e > 0), other=0).to(tl.int32)
+                m_e = end - start
+                if m_e > 0:
+                    num_m_tiles = tl.cdiv(m_e, BLOCK_M)
+                    num_tiles = num_m_tiles * num_n_tiles
+                    e_i64 = zero_i64 + e
+                    while tile_idx < tile_base + num_tiles:
+                        local_tile = tile_idx - tile_base
+                        pid_m = local_tile // num_n_tiles
+                        pid_n = local_tile % num_n_tiles
+                        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+                        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+                        offs_k = tl.arange(0, BLOCK_K)
+                        a_ptrs = (
+                            a_ptr
+                            + (start + offs_m[:, None]).to(tl.int64) * stride_am
+                            + offs_k[None, :].to(tl.int64) * stride_ak
+                        )
+                        b_ptrs = (
+                            b_ptr
+                            + e_i64 * stride_be
+                            + offs_k[:, None].to(tl.int64) * stride_bk
+                            + offs_n[None, :].to(tl.int64) * stride_bn
+                        )
+                        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                        for k0 in range(0, K, BLOCK_K):
+                            k_mask = (k0 + offs_k) < K
+                            a_tile = tl.load(
+                                a_ptrs,
+                                mask=(offs_m[:, None] < m_e) & k_mask[None, :],
+                                other=0.0,
+                            )
+                            b_tile = tl.load(
+                                b_ptrs,
+                                mask=k_mask[:, None] & (offs_n[None, :] < N),
+                                other=0.0,
+                            )
+                            acc = tl.dot(a_tile, b_tile, acc, input_precision=INPUT_PRECISION)
+                            a_ptrs += BLOCK_K * stride_ak
+                            b_ptrs += BLOCK_K * stride_bk
+                        y_ptrs = (
+                            y_ptr
+                            + (start + offs_m[:, None]).to(tl.int64) * stride_ym
+                            + offs_n[None, :].to(tl.int64) * stride_yn
+                        )
+                        tl.store(
+                            y_ptrs,
+                            acc.to(y_ptr.dtype.element_ty),
+                            mask=(offs_m[:, None] < m_e) & (offs_n[None, :] < N),
+                        )
+                        tile_idx += NUM_CTAS
+                    tile_base += num_tiles
+
+        @triton.jit
+        def _triton_gmm_wgrad_kernel(
+            a_ptr, dy_ptr, db_ptr, offs_ptr,
+            K, N,
+            stride_am, stride_ak,
+            stride_dym, stride_dyn,
+            stride_dbe, stride_dbk, stride_dbn,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+            INPUT_PRECISION: tl.constexpr,
+        ):
+            pid_kn = tl.program_id(0)
+            e = tl.program_id(1)
+            num_n_tiles = tl.cdiv(N, BLOCK_N)
+            pid_k = pid_kn // num_n_tiles
+            pid_n = pid_kn % num_n_tiles
+            offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            end = tl.load(offs_ptr + e).to(tl.int32)
+            start = tl.load(offs_ptr + tl.maximum(e - 1, 0), mask=(e > 0), other=0).to(tl.int32)
+            m_e = end - start
+            acc = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.float32)
+            if m_e > 0:
+                offs_m = tl.arange(0, BLOCK_M)
+                a_ptrs = (
+                    a_ptr
+                    + (start + offs_m[None, :]).to(tl.int64) * stride_am
+                    + offs_k[:, None].to(tl.int64) * stride_ak
+                )
+                dy_ptrs = (
+                    dy_ptr
+                    + (start + offs_m[:, None]).to(tl.int64) * stride_dym
+                    + offs_n[None, :].to(tl.int64) * stride_dyn
+                )
+                for m0 in range(0, m_e, BLOCK_M):
+                    m_mask = (m0 + offs_m) < m_e
+                    a_tile = tl.load(
+                        a_ptrs,
+                        mask=(offs_k[:, None] < K) & m_mask[None, :],
+                        other=0.0,
+                    )
+                    dy_tile = tl.load(
+                        dy_ptrs,
+                        mask=m_mask[:, None] & (offs_n[None, :] < N),
+                        other=0.0,
+                    )
+                    acc = tl.dot(a_tile, dy_tile, acc, input_precision=INPUT_PRECISION)
+                    a_ptrs += BLOCK_M * stride_am
+                    dy_ptrs += BLOCK_M * stride_dym
+            db_ptrs = (
+                db_ptr
+                + e.to(tl.int64) * stride_dbe
+                + offs_k[:, None].to(tl.int64) * stride_dbk
+                + offs_n[None, :].to(tl.int64) * stride_dbn
+            )
+            tl.store(
+                db_ptrs,
+                acc.to(db_ptr.dtype.element_ty),
+                mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
+            )
+
+        _TRITON_GMM_KERNELS = (_triton_gmm_fwd_kernel, _triton_gmm_wgrad_kernel)
+    except Exception:
+        _TRITON_GMM_KERNELS = False
+    return _TRITON_GMM_KERNELS if _TRITON_GMM_KERNELS else None
+
+
+class _TritonGroupedMM(torch.autograd.Function):
+    """Differentiable 1-launch persistent Triton grouped GEMM across SM 8.0, SM 9.0, and SM 12.0."""
+
+    @staticmethod
+    def forward(ctx, a: Array, b: Array, offs: Array) -> Array:
+        kernels = _get_triton_gmm_kernels()
+        if kernels is None:
+            raise RuntimeError("Triton grouped-GEMM kernels are unavailable")
+        fwd_kernel, _ = kernels
+        a_c = a.contiguous()
+        b_c = b.to(a_c.dtype).contiguous() if b.dtype != a_c.dtype else b.contiguous()
+        offs_c = offs.to(torch.int32).contiguous()
+        total_m, k_dim = a_c.shape
+        n_experts, b_k, n_dim = b_c.shape
+        if b_k != k_dim:
+            raise ValueError(f"_triton_grouped_mm K mismatch: a={a_c.shape}, b={b_c.shape}")
+        if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
+            y = torch.empty((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
+            num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
+            in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
+            fwd_kernel[(num_ctas,)](
+                a_c, b_c, y, offs_c,
+                n_experts, k_dim, n_dim,
+                a_c.stride(0), a_c.stride(1),
+                b_c.stride(0), b_c.stride(1), b_c.stride(2),
+                y.stride(0), y.stride(1),
+                NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+                INPUT_PRECISION=in_prec,
+                num_warps=4, num_stages=3,
+            )
+        else:
+            y = torch.zeros((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
+        ctx.save_for_backward(a_c, b_c, offs_c)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: Array):
+        a_c, b_c, offs_c = ctx.saved_tensors
+        kernels = _get_triton_gmm_kernels()
+        if kernels is None:
+            raise RuntimeError("Triton grouped-GEMM kernels are unavailable")
+        fwd_kernel, wgrad_kernel = kernels
+        dy_c = dy.to(a_c.dtype).contiguous()
+        total_m, k_dim = a_c.shape
+        n_experts, _, n_dim = b_c.shape
+        in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
+        da = None
+        db = None
+        if ctx.needs_input_grad[0]:
+            if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
+                da = torch.empty_like(a_c)
+                num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
+                # dA[e] = dY[e] @ B[e]^T -> reuse fwd_kernel with B strides swapped
+                fwd_kernel[(num_ctas,)](
+                    dy_c, b_c, da, offs_c,
+                    n_experts, n_dim, k_dim,
+                    dy_c.stride(0), dy_c.stride(1),
+                    b_c.stride(0), b_c.stride(2), b_c.stride(1),
+                    da.stride(0), da.stride(1),
+                    NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+                    INPUT_PRECISION=in_prec,
+                    num_warps=4, num_stages=3,
+                )
+            else:
+                da = torch.zeros_like(a_c)
+        if ctx.needs_input_grad[1]:
+            if n_experts > 0 and total_m > 0 and k_dim > 0 and n_dim > 0:
+                db = torch.empty_like(b_c)
+                grid_kn = ((k_dim + 63) // 64) * ((n_dim + 63) // 64)
+                wgrad_kernel[(grid_kn, n_experts)](
+                    a_c, dy_c, db, offs_c,
+                    k_dim, n_dim,
+                    a_c.stride(0), a_c.stride(1),
+                    dy_c.stride(0), dy_c.stride(1),
+                    db.stride(0), db.stride(1), db.stride(2),
+                    BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+                    INPUT_PRECISION=in_prec,
+                    num_warps=4, num_stages=3,
+                )
+            else:
+                db = torch.zeros_like(b_c)
+        return da, db, None
+
+
+def _triton_grouped_mm(a: Array, b: Array, *, offs: Array) -> Array:
+    """Drop-in replacement for `torch._grouped_mm(a, b, offs=offs)` across SM 8.0/9.0/12.0."""
+    return _TritonGroupedMM.apply(a, b, offs)
+
+
+def _probe_grouped_mm_callable(fn) -> bool:
+    """Verify `fn` executes on the active CUDA device with a tiny BF16 tensor."""
+    try:
+        with torch.no_grad():
+            a = torch.zeros((8, 8), device="cuda", dtype=torch.bfloat16)
+            b = torch.zeros((1, 8, 8), device="cuda", dtype=torch.bfloat16)
+            offs = torch.tensor([8], device="cuda", dtype=torch.int32)
+            fn(a, b, offs=offs)
+        return True
+    except Exception:
+        return False
 
 
 @_dynamo_disable
 def _grouped_mm_fn():
-    """Return `torch._grouped_mm` (or `F.grouped_mm`) on CUDA when supported by the
-    active PyTorch build + GPU compute capability, unless disabled via env var."""
+    """Return native `torch._grouped_mm` (SM 9.0) or Triton `_triton_grouped_mm`
+    (SM 8.0 / SM 9.0 / SM 12.0 fallback) on CUDA, unless disabled via env var."""
     global _GROUPED_MM_FN
     if os.environ.get("GORGON_DISABLE_GROUPED_MM", "").strip().lower() in ("1", "true", "yes"):
         return None
+    force_triton = os.environ.get("GORGON_FORCE_TRITON_GROUPED_MM", "").strip().lower() in (
+        "1", "true", "yes"
+    )
+    if force_triton:
+        if torch.cuda.is_available() and _get_triton_gmm_kernels() is not None:
+            return _triton_grouped_mm
+        return None
     if _GROUPED_MM_FN is None:
-        fn = getattr(torch, "_grouped_mm", None) or getattr(F, "grouped_mm", None)
-        if fn is not None and torch.cuda.is_available():
+        if torch.cuda.is_available():
             try:
                 major, _ = torch.cuda.get_device_capability()
-                if major >= 8:
-                    # Probe once on a tiny BF16 tensor: PyTorch 2.8 restricts _grouped_mm
-                    # strictly to SM 9.0 (Hopper) and raises RuntimeError on SM 8.0 / SM 12.0.
-                    with torch.no_grad():
-                        a = torch.zeros((8, 8), device="cuda", dtype=torch.bfloat16)
-                        b = torch.zeros((1, 8, 8), device="cuda", dtype=torch.bfloat16)
-                        offs = torch.tensor([8], device="cuda", dtype=torch.int32)
-                        fn(a, b, offs=offs)
+            except Exception:
+                major = 0
+            if major >= 8:
+                fn = getattr(torch, "_grouped_mm", None) or getattr(F, "grouped_mm", None)
+                if fn is not None and _probe_grouped_mm_callable(fn):
                     _GROUPED_MM_FN = fn
+                elif _get_triton_gmm_kernels() is not None and _probe_grouped_mm_callable(_triton_grouped_mm):
+                    _GROUPED_MM_FN = _triton_grouped_mm
                 else:
                     _GROUPED_MM_FN = False
-            except Exception:
+            else:
                 _GROUPED_MM_FN = False
         else:
             _GROUPED_MM_FN = False
@@ -164,7 +422,9 @@ def _run_grouped_mm_3d(
 ) -> Array:
     """Zero-copy fused SwiGLU expert execution on pre-stacked 3D expert weights."""
     n_experts = w_gate_up.shape[0]
-    if _should_guard_empty_experts(sorted_x.shape[0], n_experts, sorted_x.device):
+    if gmm_fn is not _triton_grouped_mm and _should_guard_empty_experts(
+        sorted_x.shape[0], n_experts, sorted_x.device
+    ):
         active = counts > 0
         if not bool(active.all()):
             if not bool(active.any()):
@@ -263,7 +523,9 @@ def _run_grouped_mm_experts(
     """Fused SwiGLU expert execution via `torch._grouped_mm` (2 grouped GEMMs, zero host sync)."""
     n_experts = len(expert_ids)
     inactive_ids: list[int] = []
-    if _should_guard_empty_experts(sorted_x.shape[0], n_experts, sorted_x.device):
+    if gmm_fn is not _triton_grouped_mm and _should_guard_empty_experts(
+        sorted_x.shape[0], n_experts, sorted_x.device
+    ):
         active = counts > 0
         if not bool(active.all()):
             active_mask = active.tolist()
