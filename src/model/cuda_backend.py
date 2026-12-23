@@ -2517,12 +2517,15 @@ class MoEBlock(nn.Module):
         flat_ids = topk_ids.reshape(N, k)
         flat_gate = gate_kept.reshape(N, k)
 
-        dispatch = flat_x.unsqueeze(1).expand(N, k, D).reshape(N * k, D)
         dispatch_expert = flat_ids.reshape(-1)
 
         perm = torch.argsort(dispatch_expert, stable=True)
         sorted_expert = dispatch_expert[perm]
-        sorted_x = dispatch.index_select(0, perm)
+        if self.training and cd == torch.bfloat16 and flat_x.is_cuda:
+            sorted_x = flat_x.index_select(0, torch.div(perm, k, rounding_mode="floor"))
+        else:
+            dispatch = flat_x.unsqueeze(1).expand(N, k, D).reshape(N * k, D)
+            sorted_x = dispatch.index_select(0, perm)
 
         # How many dispatch slots go to each EP rank (contiguous blocks of `per_rank`
         # experts per rank — see `src.train.parallel.expert_partition`).
@@ -3375,8 +3378,8 @@ class BlockAttnRes(nn.Module):
             # keep only the compact (M, B, L) logits and depth-wise softmax in fp32.
             V = torch.stack([_cast(e, cd) for e in entries], dim=0)     # (M, ..., d_model) cd
             K = self.key_norm(V)                                        # (M, ..., d_model) cd
-            w = _cast(self.queries[read_idx].weight, cd)                # (d_model,) cd
-            logits = torch.sum(_f32(K) * _f32(w), dim=-1)               # (M, ...) fp32
+            w = _cast(self.queries[read_idx].weight, cd).unsqueeze(0)   # (1, d_model) cd
+            logits = F.linear(K, w).squeeze(-1).float()                 # (M, ...) fp32
             alpha = F.softmax(logits, dim=0).to(cd)                     # (M, ...) cd
             return torch.sum(alpha.unsqueeze(-1) * V, dim=0)            # (..., d_model) cd
         V = torch.stack([_f32(e) for e in entries], dim=0)          # (M, ..., d_model) fp32

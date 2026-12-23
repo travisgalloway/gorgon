@@ -188,10 +188,6 @@ def wrap_backbone(
             # Keep router in FP32 (#488 guard) while sharding heavy expert weights in BF16.
             fully_shard(moe.router, **fsdp_fp32_kw)
             fully_shard(moe.experts, **fsdp_bf16_kw)
-            if getattr(moe, "_use_fused_3d", False):
-                moe.experts.w_gate_up._muon_transposed = True
-                moe.experts.w_gate_up._muon_split_last_dim = 2
-                moe.experts.w_down._muon_transposed = True
             for se in getattr(moe, "shared_experts", ()):
                 fully_shard(se, **fsdp_bf16_kw)
             latent_down = getattr(moe, "latent_down", None)
@@ -206,6 +202,10 @@ def wrap_backbone(
                 unsharded_modules.append(latent_norm)
         else:
             fully_shard(moe, **fsdp_fp32_kw)
+        if getattr(moe, "_use_fused_3d", False):
+            moe.experts.w_gate_up._muon_transposed = True
+            moe.experts.w_gate_up._muon_split_last_dim = 2
+            moe.experts.w_down._muon_transposed = True
 
     def _wrap_mixer(mixer) -> None:
         # Keep MambaBlock FP32-unsharded so SelectiveSSM (dt_proj, A_log, D) never truncates

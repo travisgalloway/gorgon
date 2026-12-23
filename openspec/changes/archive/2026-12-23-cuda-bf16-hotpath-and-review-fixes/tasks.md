@@ -1,0 +1,8 @@
+# Tasks
+
+- [x] 1. Fix FSDP2 `MixedPrecisionPolicy` scoping in `src/model/cuda_distributed.py` (keep `MambaBlock`, `MoEBlock.router`, `MTPBlock`, `embedding`, `lm_head` FP32; apply BF16 `mp_policy` to `moe.experts`, `shared_experts`, `AttentionBlock`, `GDN2Block`, `engram_blocks`) and add defensive `_f32(...)` casts in `SelectiveSSM._project`.
+- [x] 2. Fix `Muon.step()` 3D fused expert orthogonalization & transposed `(out, in)` scaling (`_muon_transposed`, `_muon_split_last_dim`) in `src/model/cuda_backend.py` and `src/model/cuda_muon.py`, and pass `device` into `_Fused3DExperts`.
+- [x] 3. Implement remaining code-review fixes: `fp16` safe `AttentionBlock._record_qk_max`, `% 8 == 0` alignment guard on `torch._grouped_mm`, `GDN2Block._conv_seq` `_call_causal_conv1d`, remove dead `_call_fused_scan`, and fix `--grad-checkpoint-mode` CLI override in `scripts/train_dist.py`.
+- [x] 4. Implement BF16 hot-path optimizations: BF16 `X, B, C` in `SelectiveSSM._parallel_fused_cuda`, compute-dtype `LigerFusedLinearCrossEntropyLoss` in `src/model/cuda_train_step.py`, `O(N)` `scatter_` permutation inversion + CUDA BF16 `topk`/`perm // k` dispatch in `MoEBlock`, and compute-dtype `V`/`key_norm` in `BlockAttnRes.read()`.
+- [x] 5. Add unit tests in `tests/test_cuda_moe.py` and `tests/test_cuda_muon.py` covering post-step Muon weight parity (`moe_fused_3d=True` vs `False`), `fp16` QK-max finiteness, and multi-microbatch `grad_accum` parity; verify with `.venv/bin/python -m pytest tests/test_cuda_moe.py tests/test_cuda_muon.py tests/test_cuda_distributed.py tests/test_cuda_train_step.py tests/test_import_guard.py -q`.
+- [x] 6. Run live `1× H200` Vast.ai perf test (with auto-destroy) to verify finite loss/grads and measure before/after `tok/s` and MFU.
