@@ -650,6 +650,49 @@ class SelectiveSSM(nn.Module):
         a = -torch.exp(self.A_log)                   # (H,) scalar decay, fp32
         return delta, a, B, C
 
+    @_dynamo_disable
+    def _parallel_fused_cuda(
+        self,
+        x: Array,
+        delta: Array,
+        a: Array,
+        Bm: Array,
+        Cm: Array,
+        seg_ids: Optional[Array],
+        Q: int,
+        cd,
+        *,
+        return_state: bool = False,
+        initial_state: Optional[Array] = None,
+    ):
+        """Dynamo-disabled fused mamba-ssm scan helper (keeps `_fn_params` frozenset out of Dynamo frames)."""
+        fn = _fused_scan()
+        if fn is None:
+            return None
+        fn_params = _fn_params(fn)
+        if initial_state is not None and "initial_states" not in fn_params:
+            return None
+        B_, L, d_inner = x.shape
+        H, P, _ = self.config.n_heads, self.config.head_dim, self.config.d_state
+        X = _f32(x).reshape(B_, L, H, P)
+        si = seg_ids.to(torch.int32) if seg_ids is not None else None
+        extra_kw: Dict[str, Any] = {}
+        if initial_state is not None:
+            extra_kw["initial_states"] = _f32(initial_state)
+        if return_state:
+            Y, final = fn(
+                X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
+                D=self.D, seq_idx=si, dt_softplus=False,
+                return_final_states=True, **extra_kw,
+            )
+            final = _f32(final).reshape(B_, H, P, self.config.d_state)
+            return _cast(Y.reshape(B_, L, d_inner), cd), final
+        Y = fn(
+            X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
+            D=self.D, seq_idx=si, dt_softplus=False, **extra_kw,
+        )
+        return _cast(Y.reshape(B_, L, d_inner), cd)
+
     def parallel(self, x: Array, seg_ids: Array = None, *,
                  return_state: bool = False, initial_state: Optional[Array] = None) -> Array | Tuple[Array, Array]:
         """SSD chunked-matmul scan. x: (B, L, d_inner) -> (B, L, d_inner).
@@ -739,39 +782,13 @@ class SelectiveSSM(nn.Module):
                     return _cast(Y.reshape(B_, L, d_inner), cd)
 
         # --- fused CUDA fast path (#40) -------------------------------------------
-        fn = _fused_scan()
-        if fn is not None and _is_cuda_tensor(x):
-            fn_params = _fn_params(fn)
-            if initial_state is None or "initial_states" in fn_params:
-                # mamba_chunk_scan_combined expects:
-                #   x    (B,L,H,P) fp32    — raw head-shaped input (kernel handles dt*x)
-                #   dt   (B,L,H)   fp32    — softplus(dt_proj(dt_pre)), already computed
-                #   A    (H,)      fp32    — negative scalar decay (-exp(A_log))
-                #   B    (B,L,G,N) fp32    — G=ngroups=1
-                #   C    (B,L,G,N) fp32
-                #   D    (H,)             — per-head skip (added inside kernel)
-                #   seq_idx (B,L) int32   — maps each position to its document id (#68)
-                X = _f32(x).reshape(B_, L, H, P)
-                si = (seg_ids.to(torch.int32) if seg_ids is not None else None)
-                extra_kw: Dict[str, Any] = {}
-                if initial_state is not None:
-                    extra_kw["initial_states"] = _f32(initial_state)
-                if return_state:
-                    # `return_final_states=True` makes the kernel return (out, final_states)
-                    # with final_states (B,H,P,N) — the same carry-out the fallback reads off
-                    # new_states[:, -1]. Kept off the no-state call so that shape is unchanged.
-                    Y, final = _call_fused_scan(
-                        fn, X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                        D=self.D, seq_idx=si, dt_softplus=False,
-                        return_final_states=True, **extra_kw,
-                    )
-                    final = _f32(final).reshape(B_, H, P, N)
-                    return _cast(Y.reshape(B_, L, d_inner), cd), final
-                Y = _call_fused_scan(
-                    fn, X, delta, a, Bm[:, :, None, :], Cm[:, :, None, :], Q,
-                    D=self.D, seq_idx=si, dt_softplus=False, **extra_kw,
-                )    # (B,L,H,P) fp32
-                return _cast(Y.reshape(B_, L, d_inner), cd)
+        if _is_cuda_tensor(x):
+            fused_out = self._parallel_fused_cuda(
+                x, delta, a, Bm, Cm, seg_ids, Q, cd,
+                return_state=return_state, initial_state=initial_state,
+            )
+            if fused_out is not None:
+                return fused_out
 
         # --- pure-PyTorch fallback ------------------------------------------------
         X = _f32(x).reshape(B_, L, H, P)             # whole scan runs in fp32
