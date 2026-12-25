@@ -174,7 +174,8 @@ class Muon(torch.optim.Optimizer):
                     continue
                 p_is_dt = isinstance(p, DTensor)
                 p_loc = p.to_local() if p_is_dt else p
-                p_is_subclass = type(p_loc) is not torch.Tensor
+                p_raw = p_loc.data if isinstance(p_loc, torch.nn.Parameter) else p_loc
+                p_is_subclass = type(p_raw) is not torch.Tensor
                 state = self.state[p]
                 if "momentum_buffer" not in state:
                     if p_is_subclass:

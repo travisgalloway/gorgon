@@ -2134,7 +2134,7 @@ def test_stock_downselection_prices_and_launch_fallback(
                 "communityPrice": 2.69,
                 "securePrice": 4.39,
                 "communityLowest": {"stockStatus": None, "uninterruptablePrice": None},
-                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 35.12},
+                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 4.39},
             },
             {
                 "id": "NVIDIA A100-SXM4-80GB",
@@ -2143,7 +2143,7 @@ def test_stock_downselection_prices_and_launch_fallback(
                 "communityPrice": 1.39,
                 "securePrice": 2.19,
                 "communityLowest": {"stockStatus": None, "uninterruptablePrice": None},
-                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 17.52},
+                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 2.19},
             },
         ],
         4: [
@@ -2154,7 +2154,7 @@ def test_stock_downselection_prices_and_launch_fallback(
                 "communityPrice": 2.69,
                 "securePrice": 4.39,
                 "communityLowest": {"stockStatus": None, "uninterruptablePrice": None},
-                "secureLowest": {"stockStatus": "Medium", "uninterruptablePrice": 17.56},
+                "secureLowest": {"stockStatus": "Medium", "uninterruptablePrice": 4.39},
             },
             {
                 "id": "NVIDIA A100-SXM4-80GB",
@@ -2162,8 +2162,8 @@ def test_stock_downselection_prices_and_launch_fallback(
                 "memoryInGb": 80,
                 "communityPrice": 1.39,
                 "securePrice": 2.19,
-                "communityLowest": {"stockStatus": "Low", "uninterruptablePrice": 5.56},
-                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 8.76},
+                "communityLowest": {"stockStatus": "Low", "uninterruptablePrice": 1.39},
+                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 2.19},
             },
         ],
     }

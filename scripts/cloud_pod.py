@@ -870,7 +870,10 @@ def select_in_stock_candidate(
                 matched_stock = None
                 lowest = None
 
-        live_rate = _parse_positive_float((lowest or {}).get("uninterruptablePrice")) if isinstance(lowest, dict) else None
+        # RunPod's `lowestPrice.uninterruptablePrice` is per-GPU even when gpuCount > 1;
+        # scale by `cnt` so `approx_hourly_cost` and `GORGON_HOURLY_RATE_USD` reflect total pod burn.
+        live_per_gpu_rate = _parse_positive_float((lowest or {}).get("uninterruptablePrice")) if isinstance(lowest, dict) else None
+        live_rate = round(live_per_gpu_rate * cnt, 4) if live_per_gpu_rate is not None else None
         entry = {
             "template": cand.get("template"),
             "gpu": gpu_id,

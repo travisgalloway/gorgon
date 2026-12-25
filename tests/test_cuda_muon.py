@@ -470,3 +470,27 @@ def test_polar_express_batched_matches_single():
             f"max_abs={(batched - single).abs().max().item():.2e}"
         )
 
+
+def test_muon_plain_parameters_use_batched_polar_express_path(monkeypatch):
+    """Plain 2D `nn.Parameter`s must route through `_polar_express_batched`, not `fallback_items`."""
+    import src.model.cuda_muon as cuda_muon
+
+    batched_calls: list[tuple[int, ...]] = []
+    orig_batched = cuda_muon._polar_express_batched
+
+    def spy_batched(G, *args, **kwargs):
+        batched_calls.append(tuple(G.shape))
+        return orig_batched(G, *args, **kwargs)
+
+    monkeypatch.setattr(cuda_muon, "_polar_express_batched", spy_batched)
+
+    torch.manual_seed(0)
+    p1 = torch.nn.Parameter(torch.randn(16, 8))
+    p2 = torch.nn.Parameter(torch.randn(16, 8))
+    opt = Muon([p1, p2], lr=1e-2, lr_scale=1.0, momentum=0.9, ns_steps=5, weight_decay=0.1)
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    opt.step()
+
+    assert batched_calls == [(2, 16, 8)]
+
