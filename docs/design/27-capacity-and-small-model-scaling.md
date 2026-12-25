@@ -2,15 +2,15 @@
 
 [← Index](README.md)
 
-**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`; gates `0.1.0` lean `30B` and `0.2.0` `65B+` cloud pretraining upgrades, plus Stage 4 post-training and Stage 6 serving multipliers).
+**Status:** Adopted research & pre-Stage 3 ablation plan (`#547`–`#553`, `#438`, `#604`, `#605`; gates `0.1.0` lean `30B`, `0.3.0` Round-2 post-training, `0.4.0` arch-frozen `65B+` continuation, and `0.5.0` from-scratch next-gen architecture).
 
-> **`0.1.0` Lean `30B` WSD & `0.2.0` Continuation Discipline (2026-12-21, `#573`, `#576`, `#577`):** Do not stack all four unablated `0.1.0+` capacity flags (`Block AttnRes`, `20% Engram`, `LatentMoE`, `Rho-1`) simultaneously on the initial **lean `30B`-token** `0.1.0` Spot RunPod run (matching the canonical `0.78 / 0.12 / 0.10` WSD fractions: `23.4B` `8k` + `3.6B` `32k` → snapshot `0.1.0-stable-27B` → `3.0B` `64k` anneal). Freeze `0.1.0` to the proven paired Mamba-2/MoE baseline plus at most 1–2 empirically verified low-risk flags (e.g., `Block AttnRes` + baseline `Engram`), deferring `LatentMoE` / `20%` Engram / `Rho-1` and zero-waste `27B → 65B+` WSD continuation to `0.2.0` (`#577`). For Stage 6 quantization (`#438`), if uniform `W4A16` exceeds `2%` BPB loss on `1.14B`-active `0.1.0`, fall back to `W8A16` on the Mamba-2/GQA trunk + `W4A16` on routed MoE experts.
+> **SemVer-Clean Release Discipline (`#573`, `#576`, `#577`, `#604`, `#605`):** Do not stack all four unablated `0.1.0+` capacity flags (`Block AttnRes`, `20% Engram`, `LatentMoE`, `Rho-1`) simultaneously on the initial **lean `30B`-token** `0.1.0` Spot RunPod run (matching the canonical `0.78 / 0.12 / 0.10` WSD fractions: `23.4B` `8k` + `3.6B` `32k` → snapshot `0.1.0-stable-27B` → `3.0B` `64k` anneal). Freeze `0.1.0` to the proven paired Mamba-2/MoE baseline plus at most 1–2 empirically verified low-risk flags (e.g., `Block AttnRes` + baseline `Engram`). Defer zero-GPU harness/serving/eval upgrades to `0.2.0` (`#596`–`#601`), Round-2 post-training + gated SSD ablation to `0.3.0` (`#589`–`#592`, `#602`, `#604`), arch-frozen `27B → 65B+` WSD continuation + `Rho-1`/`ESLM` + 2-bit anneal QAT to `0.4.0` (`#577`, `#588`, `#594`, `#578`), and architecture-breaking `LatentMoE` / `20%` Engram / Option C `GDN-2` / native `3D MoE` to from-scratch `0.5.0` (`#605`). For Stage 6 quantization (`#438`), if uniform `W4A16` exceeds `2%` BPB loss on `1.14B`-active `0.1.0`, fall back to `W8A16` on the Mamba-2/GQA trunk + `W4A16` on routed MoE experts.
 
-This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon `0.1.0` (`~1.14B` active / `~5.11B` total, lean `30B` WSD `0.1.0` → `65B+` `0.2.0`, Candle `gorgon-serve` M1 Pro `>= 80–120 tok/s` baseline / `>= 250 tok/s` `0.2.0` stretch target).
+This specification aggregates 2024–2026 literature and ecosystem findings (`Kimi K3` / `kimi-k3-in-c`, NVIDIA `LatentMoE`, Moonshot `Block AttnRes`, DeepSeek `Engram` & `mHC`, `Rho-1`, `S*`, `Absolute Zero Reasoner`, Apple `SSD`, `BitsMoE`/`PMQ`, and `REAP`) into a concrete adoption stack for Gorgon `0.1.0` (`~1.14B` active / `~5.11B` total, lean `30B` WSD `0.1.0` → `65B+` `0.4.0` → next-gen `0.5.0`, Candle `gorgon-serve` M1 Pro `>= 80–120 tok/s` baseline / `>= 250 tok/s` `0.4.0` target).
 
 ```mermaid
 flowchart LR
-    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 30B 0.1.0 -> 65B+ 0.2.0<br/>Frozen Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
+    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 30B 0.1.0 -> 65B+ 0.4.0<br/>Frozen Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
     S3 --> S4["Stage 4: Clean Post-Train<br/>SFT -> GSPO/R3 RLVR<br/>+ AZR Self-Play + SDPO"]
     S4 --> S6["Stage 6: Serving & Agent<br/>gorgon-serve (W4 + INT8 Engram)<br/>+ S* Selection + Critic BoN<br/>+ Optional 2b Cold / REAP"]
 ```
@@ -72,18 +72,22 @@ All Tier 1 upgrades live behind config flags in `src/model/blocks.py` / `src/tra
    - **Primary sources:** *Absolute Zero Reasoner* ([arXiv:2505.03335](https://arxiv.org/abs/2505.03335)); *RLVR Base-Model Coverage Limits* ([arXiv:2504.13837](https://arxiv.org/abs/2504.13837)).
    - **Design:** Always run multi-turn SFT before RLVR to expand base `pass@k` coverage and guard against small-model entropy collapse. Layer zero-external-data proposer–solver self-play (`AZR`) and token-level self-distillation (`SDPO`) onto Gorgon's containerized sandbox (`src/runtime/sandbox.py`) and `AsyncVerifierQueue` (`#533`), preserving the strict clean-license / zero-Claude boundary.
    - **Implementation (`#551`):** Implemented durable `stage_meta` provenance in `<weights>.config.json` (`src/train/checkpoint.py`, `scripts/sft.py`), mandatory post-SFT ordering guard (`src/train/post_sft_guard.py`, `scripts/rlvr.py --enforce-post-sft`, `MVPRLVRPlan.enforce_post_sft`), portable clean-license AZR proposer–solver self-play (`src/train/azr.py`: deduction/abduction/induction in Python & TypeScript, learnability-shaped proposer reward, disjoint `/tests:ro` sandbox mounts, lazy execution-gated RLVR-only `src/lsp/` oracle, `AsyncVerifierQueue`, and GSPO/R3/DAPO), portable + dual-backend MLX/CUDA `make_sdpo_train_step` (`src/train/sdpo.py`, `src/model/{mlx_train_step,cuda_train_step,backend}.py`) with fp32 `<= 1e-4` parity and `pass@k` + entropy-collapse telemetry, and the `scripts/azr_sdpo.py` Stage 4 driver.
-3. **Post-Stage 3 Compression & Edge-Tier Toolkit (Optional):**
+3. **Config-Gated Single-Round Multi-Domain Simple Self-Distillation (`SSD`, `#604`, `0.3.0` Ablation):**
+   - **Primary source:** Apple *Embarrassingly Simple Self-Distillation Improves Code Generation* ([arXiv:2604.01193](https://arxiv.org/abs/2604.01193), Apr 2026).
+   - **Design:** Sample `N=1` raw completions with `temperature -> top_k -> top_p` truncation (exact match to `src/serve/sampling.py`) across a balanced multi-domain prompt mix (Python, TypeScript, shell/CLI, and multi-turn tool-use — never Python-only, mitigating Table 5 4B/8B shell/AIME format collapse), apply minimal degeneracy filtering, and run 1 round of low-LR (`5e-6 -> 1e-6`) standard SFT reusing `#595`'s portable rollout collector.
+   - **Gate:** Evaluated in `0.3.0` alongside `#592` (pre-RLVR and/or isolated post-RLVR A/B arm); promote to `0.4.0` Stage 4 only if `pass@1` and `pass@5` improve over best-tuned `T_eval` control with tool-call JSON validity `>= 98%`, OOD/shell/HumanEval-TS regressions `<= 2pp`, and bounded 32k context state norms.
+4. **Post-Stage 3 Compression & Edge-Tier Toolkit (Optional):**
    - **Mixed-Precision Cold Experts (`BitsMoE` [arXiv:2606.00079](https://arxiv.org/abs/2606.00079), `PMQ` [arXiv:2510.10962](https://arxiv.org/abs/2510.10962)):** Keep Mamba-2/GQA trunk + shared experts protected (W4+KLT/Smooth-Fused or FP16/INT8); compress cold routed experts to **aligned 2-bit blocks** (never unaligned 3-bit on Metal).
    - **REAP Expert Pruning ([arXiv:2510.13999](https://arxiv.org/abs/2510.13999), ICLR 2026):** If a smaller edge footprint is needed post-training, prune 25%–50% of experts via router-weighted activation pruning (`96%–100%` coding retention) instead of expert merging.
 
 ---
 
-## 4. Tier 3 — Deferred to v2.1 / v3
+## 4. Tier 3 — Deferred to `0.5.0+` / Research Horizon
 
-- **Over-Encoding ([arXiv:2501.16975](https://arxiv.org/abs/2501.16975)):** Layer-0 hashed $n$-gram embeddings; evaluate only after testing overlap with expanded Engram.
+- **Over-Encoding ([arXiv:2501.16975](https://arxiv.org/abs/2501.16975)):** Layer-0 hashed $n$-gram embeddings; evaluate only after testing overlap with expanded `20%` Engram (`0.5.0`, `#605`).
 - **BlockFFN ([arXiv:2507.08771](https://arxiv.org/abs/2507.08771)):** Chunk-level activation sparsity; revisit if speculative-decoding expert-union growth exceeds `MoE-Spec` budgets in `gorgon-serve`.
 - **Selective MXFP4 QAT (`0.53125 B/weight`, routed experts only):** Optional final-5% annealing pass; only `~5.9%` smaller than W4A16 `g64` and lacks native FP4 Tensor Cores on A100/H100/M1.
-- **Looped Depth (`Ouro` [arXiv:2510.25741](https://arxiv.org/abs/2510.25741), `Huginn` [arXiv:2502.05171](https://arxiv.org/abs/2502.05171)) & UltraMemV2 ([arXiv:2508.18756](https://arxiv.org/abs/2508.18756)):** Deferred to v3; looped depth slows baseline decode `2–4×` and requires per-pass Mamba-2 states.
+- **Looped Depth (`Ouro` [arXiv:2510.25741](https://arxiv.org/abs/2510.25741), `Huginn` [arXiv:2502.05171](https://arxiv.org/abs/2502.05171)) & UltraMemV2 ([arXiv:2508.18756](https://arxiv.org/abs/2508.18756)):** Deferred to the post-`0.5.0` research horizon; looped depth slows baseline decode `2–4×` and requires per-pass Mamba-2 states.
 
 ---
 

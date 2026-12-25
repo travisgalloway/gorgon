@@ -85,17 +85,17 @@ Validation rules in `MambaConfig.__post_init__`:
 
 ---
 
-## 4. Parameter & Bandwidth Sizing (`0.1.0` Baseline & `0.2.0` `20%` Target)
+## 4. Parameter & Bandwidth Sizing (`0.1.0` Baseline & `0.5.0` `20%` Target)
 
-> **`0.2.0` scaling target ([27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md)):** On `config/code-large-v2.yaml` (`engram_layers: [2, 14]`), `engram_table_size: 262139` yields `2 × 2 × 8 × 262,139 × 32 = 268.4M` table params (`271.6M` incl. `W_K`/`W_V`/conv/norms), which is only `6.0%` of the sparse parameter budget vs. DeepSeek's optimal `20–25%` U-shaped allocation (`arXiv:2601.07372`). Scaling `engram_table_size` toward `~1,048,573` prime (`~1.07B` inactive params, `~1.07 GB` INT8 host-RAM/`mmap`-prefetched in `gorgon-serve`) is deferred to `0.2.0` (`#577`) while keeping per-token reads fixed at `16` rows/layer (`1,024` elements = **`1.0 KB/token` INT8**, `2.0 KB/token` BF16).
+> **`0.5.0` scaling target ([27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md)):** On `config/code-large-v2.yaml` (`engram_layers: [2, 14]`), `engram_table_size: 262139` yields `2 × 2 × 8 × 262,139 × 32 = 268.4M` table params (`271.6M` incl. `W_K`/`W_V`/conv/norms), which is only `6.0%` of the sparse parameter budget vs. DeepSeek's optimal `20–25%` U-shaped allocation (`arXiv:2601.07372`). Scaling `engram_table_size` toward `~1,048,573` prime (`~1.07B` inactive params, `~1.07 GB` INT8 host-RAM/`mmap`-prefetched in `gorgon-serve`) is deferred to from-scratch `0.5.0` (`#605`) while keeping per-token reads fixed at `16` rows/layer (`1,024` elements = **`1.0 KB/token` INT8**, `2.0 KB/token` BF16).
 
 | Config | `engram_layers` | `orders × heads × dim` | `table_size` | Table Params (Total incl. proj) | Active Read / Token (BF16 / INT8) |
 |---|---|---|---|---:|---:|
 | `config/code-small-dense.yaml` (~232M base) | `[1, 13]` (2 layers) | `2 × 4 × 32` (`d_engram=256`) | `131,071` | **~67.1M** (~67.9M) | 1.0 KB / **0.5 KB** |
 | `config/code-large-v2.yaml` (~4.84B backbone) | `[2, 14]` (2 layers) | `2 × 8 × 32` (`d_engram=512`) | `262,139` | **~268.4M** (~271.6M) | 2.0 KB / **1.0 KB** |
-| `0.2.0` `20%` target ([design/27](27-capacity-and-small-model-scaling.md)) | `[2, 14]` (2 layers) | `2 × 8 × 32` (`d_engram=512`) | `1,048,573` | **~1.074B** (~1.077B) | 2.0 KB / **1.0 KB** |
+| `0.5.0` `20%` target ([design/27](27-capacity-and-small-model-scaling.md), `#605`) | `[2, 14]` (2 layers) | `2 × 8 × 32` (`d_engram=512`) | `1,048,573` | **~1.074B** (~1.077B) | 2.0 KB / **1.0 KB** |
 
-- **Inference memory:** At `0.1.0` baseline scale, `268.4M` Engram table parameters occupy `~0.54 GB` in BF16 or **`~0.27 GB` in INT8** (and `~1.07 GB` in INT8 at the `0.2.0` `20%` target). Because access is deterministic sparse index gathering (`1,024` elements/token total across 2 layers), tables can be quantized to INT8 and pinned in host CPU RAM / `mmap` with asynchronous prefetching at `< 3%` decode latency impact.
+- **Inference memory:** At `0.1.0` baseline scale, `268.4M` Engram table parameters occupy `~0.54 GB` in BF16 or **`~0.27 GB` in INT8** (and `~1.07 GB` in INT8 at the `0.5.0` `20%` target). Because access is deterministic sparse index gathering (`1,024` elements/token total across 2 layers), tables can be quantized to INT8 and pinned in host CPU RAM / `mmap` with asynchronous prefetching at `< 3%` decode latency impact.
 - **Active FLOPs:** Two `512 × 1536` matvecs + RMSNorm + width-4 depthwise conv per Engram layer (`3.17M` active projection params across 2 layers) adds **< 0.2%** active FLOPs to the `1.14B` active v2 backbone.
 
 ---

@@ -153,8 +153,8 @@ On a 200 GB/s M1 Pro, W4A16 single-token (`M=1`) MoE Metal decode saturates arou
 
 1. **True Batched `verify_block` (`M = K+1`):** Verify `K` draft tokens in one `(1, K+1)` forward pass (never `K` serial `step()` calls), lifting Metal MoE bandwidth utilization from ~39% (`M=1`) toward ~60–70% (`M=4`).
 2. **ReplaySSM Input-Buffer Rollback (`arXiv:2610.13778`):** Cache only the `K` projected Mamba-2 inputs (`~0.58 MiB` in fp16 for `K=4`, vs `74–147 MiB` for `K` full SSM snapshots) in a ring buffer. Run output-only chunked verification from a single pre-round state checkpoint, advancing Mamba-2 and Engram conv states strictly over the `m+1` accepted tokens.
-3. **Cascaded Drafter (`SuffixDecoding` → `Soft-MTP`):**
-   - **Tier 1 — SuffixDecoding (`arXiv:2411.04975`):** Zero-GPU-weight suffix tree over the active prompt/file context + agent turn history; drafts `K = 4..8` on verbatim code edits, diffs, imports, and tool schemas (target: `300–450+ tok/s` on agentic edits).
+3. **Cascaded Drafter (`SuffixDecoding` / Prompt Lookup Decoding → `Soft-MTP`):**
+   - **Tier 1 — SuffixDecoding / Prompt Lookup Decoding (`#598`, `arXiv:2411.04975`):** Zero-GPU-weight n-gram / suffix-tree proposer over the active prompt/file context + agent turn history; drafts `K = 4..16` on verbatim code edits, diffs, imports, and tool schemas through `SpeculativeDecoder` + `ReplaySSM` rollback with exact greedy output equivalence (target: `300–450+ tok/s` on agentic edits).
    - **Tier 2 — Sequential Soft-MTP (`#463`, `arXiv:2610.38331`):** Fallback on greenfield code at tight `K = 2..3` to prevent MoE expert-union explosion (target: `1.5×–1.8×` → `~225–330 tok/s`).
 4. **MoE-Spec Budgeting (`arXiv:2602.16052`) + Cascade Dynamic `K` (`arXiv:2506.20675`):** Cap unique verified routed experts per layer to `B = 8..10` for `K >= 3` (always keeping the shared expert) and dynamically back off `K = 3 → 2 → 1` when rolling acceptance falls below breakeven.
 

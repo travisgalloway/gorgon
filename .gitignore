@@ -248,3 +248,6 @@ results/*.jsonl
 eval_sets/ts_error_injection/lsp_scratch_*
 eval_sets/ts_error_injection/lsp_exec_*
 eval_sets/ts_error_injection/tmp*
+
+# SpannerCG local index state (keep spannercg.json tracked)
+.spannercg/
