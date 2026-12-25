@@ -2,14 +2,16 @@
 
 [← Index](README.md)
 
-> **0.1.0 Literature Alignment (2026-12-21, `#574`).** For Gorgon `0.1.0`, Stage 4 runs strictly as
+> **0.1.0 / 0.1.1 Literature Alignment (2026-12-21 / 2026-12-25, `#574`, `#589`–`#592`).** For Gorgon `0.1.0`, Stage 4 runs strictly as
 > **`SFT → optional lightweight DPO (tone/abstention) → 3-tier staged GSPO + R3 + AZR/SDPO RLVR`**.
 > Offline DPO MUST NOT run *after* RLVR (2025–2026 reasoning/coding studies show Bradley-Terry
 > preference loss after verifiable-reward RL degrades coding `pass@1` and self-correction chains).
 > At `1.14B` active parameters, RLVR follows a 3-tier difficulty curriculum: (1) fast unit-test
 > code/math + `AZR` warm-up → (2) procedural single-file/CLI tasks (`SWE-smith` procedural,
 > `UltraTerminal`) → (3) multi-file Docker repositories (`SWE-rebench-V2`, `Multi-SWE-RL`,
-> `SWE-Gym`, `Commit0`).
+> `SWE-Gym`, `Commit0`). Round-2 `0.1.1` (`#589`–`#592`) branches strictly from frozen `0.1.0-base`
+> to add OSI-permissive open-model synthetic traces, minimal-edit pre-RLVR DPO repairs, and
+> text-privileged OPSD/SDPO + LUFFY + ThinkPrune RLVR.
 
 > **Status note (2026-07-19).** This is a design record; the base model it post-trains does not
 > exist yet under either plan. It was written against the M10 distillation program (issue #65,
@@ -337,6 +339,23 @@ All new logic lives strictly above Gorgon's single hardware seam (`src/model/int
 .venv/bin/python scripts/mvp_dpo.py verify --stub-model --byte-fallback --strict
 .venv/bin/python scripts/mvp_dpo.py verify --stub-model --byte-fallback --real-python-exec --strict
 ```
+
+## Round-2 Open-Model-Augmented Post-Training (`0.1.1`, `#589`–`#592`)
+
+Following the `0.1.0` Round-1 post-training baseline (`#574`), Round-2 (`0.1.1`) uses strictly OSI-permissive open models (Apache-2.0 / unmodified MIT via OpenRouter with `provider.enforce_distillable_text: true`) to target Round-1 failure modes without cross-tokenizer logit distillation or proprietary-teacher contamination:
+
+- **Hard Invariant (Branch from Frozen `0.1.0-base`):** Round-2 (`#592`) MUST initialize from frozen `0.1.0-base` (`s3://gorgon-training/checkpoints/0.1.0-base/`) and execute `SFT → optional lightweight minimal-edit DPO → 3-tier RLVR` cleanly—never stacking Round-2 SFT on top of `0.1.0`'s RLVR weights and never running offline DPO after RLVR.
+- **OpenRouter Teacher Pipeline Upgrades (`#589`, `src/data/synthetic_sft.py`):**
+  - Expand `ALLOWED_OPENROUTER_MODELS` with verified OSI-permissive teachers (`qwen/qwen3.5-35b-a3b` Apache-2.0, `z-ai/glm-4.5-air` unmodified MIT) while explicitly blocking Modified-MIT / commercial-cap models (`mistralai/devstral-2512`, `moonshotai/kimi-k2*`, `minimax/minimax-m2*`) and all Claude/proprietary models.
+  - Apply anti-learnability-gap controls (`arXiv:2502.12143`, `Mix-Large` + `Mix-Long`) via difficulty-scaled `reasoning: {effort, max_tokens}`, deterministic `session_id` prompt-cache affinity with `cached_tokens` telemetry, and Round-1 (`0.1.0`) eval failure-seed ingestion (tool-schema errors, abstention misses, multi-turn loops), preserving structurally valid diverse traces for SFT (`OpenCodeReasoning`, `arXiv:2504.01943`) while keeping strict execution gating for RFT/RLVR.
+- **Minimal-Edit Pre-RLVR DPO & RLVR Task/Rubric Augmentation (`#590`):**
+  - **On-policy minimal-edit DPO (`DPO-F+` `arXiv:2511.01043` / `SimPO`):** Pair Round-1 failed rollouts (`rejected`) with sandbox/schema-verified minimal-diff repairs (`chosen`) from allowlisted open teachers, tracking diff-ratio and length parity to avoid verbosity bias.
+  - **Synthetic RLVR tasks & rubrics:** Generate Fail-to-Pass bug injections and adversarial unit tests (`SWE-smith` `arXiv:2504.21798` / `AceCoder` `arXiv:2502.01718`) verified in `src/runtime/sandbox.py` with read-only test mounts, plus instance-specific binary checklist rubrics (`RaR` `arXiv:2507.17746`) for tool selection, abstention, anti-looping, and multi-turn recovery.
+- **On-Policy Privileged Hints, Mixed-Policy GSPO & Length Regularization (`#591`):**
+  - **Text-privileged OPSD / SDPO (`arXiv:2601.18734`, `arXiv:2601.20802`):** Gorgon acts as its own `m12` 49k-vocab logit-aligned teacher conditioned on compiler/LSP/test diagnostics plus optional open-model hints/critiques, optimizing exact reverse-KL over on-policy student rollouts.
+  - **LUFFY mixed-policy GSPO (`arXiv:2504.14945`):** Config-gated regularized importance sampling (`luffy_off_policy_ratio`) injects verified text-only teacher traces on zero-reward hard prompts while preserving GSPO (`3e-4`–`4e-4`) clipping and Rollout Routing Replay (`R3`).
+  - **ThinkPrune (`arXiv:2504.01296`):** Config-gated iterative `<think>` token-budget penalties compress redundant reasoning chains (~40–50% token reduction at `<= 2%` accuracy drop) to speed up Mamba-2 SSM decode and bound recurrent state pressure.
+- **Execution & A/B Release Gate (`#592`):** Controlled A/B against `0.1.0` verifying gains on Round-1 failure categories with bounded `<think>` length, followed by atomic R2 publication to `s3://gorgon-training/checkpoints/0.1.1/` and lockstep version bump to `0.1.1`.
 
 ## Shared with production
 

@@ -15,13 +15,15 @@ Status is one of `Planned`, `In progress`, `Shipped`, `Deprecated` — nothing e
 meaning *partially done*; that state lives in the per-layer columns. A capability reaches
 `Shipped` only when its full definition of done passes.
 
-Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-19 for Rust harness/tokenizer retirements (`#467`, `#468`), `gorgon-serve` (`design/26`), and `0.1.0+` scaling plan (`design/27`).
+Last audited 2026-09-23 (`/audit`, whole repo); updated 2026-12-25 for Rust harness/tokenizer retirements (`#467`, `#468`), `gorgon-serve` (`#552`, `design/26`), `0.1.0+` scaling plan (`design/27`), Wave 0 (`#576`), and the active `0.1.0` → `0.1.1` → `0.2.0` release queue in [`docs/roadmap.md`](roadmap.md). Note: the `Swift` column is retained for historical M13 parity; `swift/engine/` is superseded by `HARNESS-5` (`gorgon-serve`).
 
 **‡ Code-complete / simulated verification only (not yet hardware-verified on cloud GPUs).**
-Rows marked `‡` (including POC/MVP pipeline runs `#421`–`#423`) have verified code paths and
+Rows marked `‡` (including POC/MVP pipeline runs `#421`–`#423`, `#430`–`#435`) have verified code paths and
 local/simulated test coverage, but have **not** yet completed real multi-billion-token CUDA GPU
-training runs (`#430`–`#432`). They remain `In progress` or explicitly flagged with `‡` until
-real hardware checkpoints and eval artifacts are recorded.
+training/post-training runs (`0.1.0` `#573`/`#574`; `0.1.1` `#592`; `0.2.0` `#577`). They remain
+`In progress` or explicitly flagged with `‡` until real hardware checkpoints and eval artifacts are
+recorded. See [`docs/roadmap.md`](roadmap.md) for the prioritized table of all open issues (`#587`,
+`#593`, `#595`, `#573`–`#575`, `#436`–`#438`, `#589`–`#592`, `#588`, `#594`, `#577`–`#578`, `#536`).
 
 ## Data pipeline
 

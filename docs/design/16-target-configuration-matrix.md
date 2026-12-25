@@ -2,6 +2,16 @@
 
 [← Index](README.md)
 
+> **Historical / Superseded (2026-12-25):** This early sizing matrix predates the frozen paired
+> `[Mixer + MoE]` `0.1.0` backbone ([`config/code-large-v2.yaml`](../../config/code-large-v2.yaml)
+> / [`config/gorgon-0.1.0.yaml`](../../config/gorgon-0.1.0.yaml): `1536d/28L`, `attn_every: 7`,
+> `32 top-4 + 1 shared`, `d_state=128`, `1.14B` active / `5.11B` total with Engram) and the
+> retirement of the Swift tokenizer/packer (`#468`, replaced by Rust `gorgon-tok` + HF
+> `tokenizer.json` `#543`). For current `0.1.0` / `0.2.0` sizing, memory budgets, and the `W8A16`
+> trunk / `W4A16` expert fallback, see [24-architecture-research-review.md](24-architecture-research-review.md),
+> [26-local-candle-serving-harness.md](26-local-candle-serving-harness.md), and
+> [27-capacity-and-small-model-scaling.md](27-capacity-and-small-model-scaling.md).
+
 This specification defines the authoritative target matrix for the Gorgon code model project across development, scale verification, and production tiers, standardizing on two deployment precision regimes: **Native FP16 / BF16** and **Mixed Precision W4 + KV8**.
 
 ---

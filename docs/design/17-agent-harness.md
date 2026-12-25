@@ -61,9 +61,10 @@ Tool invocations are normalized to canonical byte sequences via `canonical_call_
 Counters reset whenever the tool name or arguments change, or when a failing call succeeds.
 
 Escalation proceeds in two stages:
-- **Redirection Reminder (5 repeats)**: When either counter reaches 5 consecutive repeats, the runtime injects a corrective notice into the observation context:
-  `[CIRCUIT BREAKER REDIRECTION] Detected 5 consecutive identical tool calls for '<tool>'. Stop repeating identical calls. Adjust arguments, use a different tool, or provide your final answer.`
-- **Early Termination (8 repeats)**: When either counter reaches 8 consecutive repeats, execution terminates immediately. The run status is set to `circuit_breaker_tripped`, and a dedicated failure reason is recorded (e.g. `anti_spin_circuit_breaker: 8 consecutive identical failures for tool '<tool>'`). The agent halts without exhausting the remaining turn budget.
+- **Redirection Reminder (5 repeats; tightened to 3 identical `(tool, args, result)` repeats in `gorgon-agent` `#593`)**: When either counter reaches the warning threshold, the runtime injects a corrective notice into the observation context:
+  `[CIRCUIT BREAKER REDIRECTION] Detected consecutive identical tool calls for '<tool>'. Stop repeating identical calls. Adjust arguments, use a different tool, or provide your final answer.`
+- **Early Termination / Forced Wrap-Up (8 repeats; tightened to 5 identical `(tool, args, result)` repeats with a forced final-answer wrap-up turn in `gorgon-agent` `#593`)**: Execution stops further tool calls and forces a final-answer wrap-up (or terminates with `circuit_breaker_tripped`), preventing turn-budget exhaustion.
+- **Effort Passthrough & Thinking-Loop Defense (`#593`):** `gorgon-agent` exposes `--effort` / `/effort` (`none|low|medium|high|xhigh`) forwarded to `gorgon-serve`, pairing tool-level anti-spin detection with `gorgon-serve`'s effort-scaled `<think>` budget wrap-up and streaming token-level thinking-loop circuit breaker.
 
 ## 3. Trajectory Telemetry and Logging (`TrajectoryTelemetry`, #349, #368)
 

@@ -2,9 +2,9 @@
 
 A from-scratch, **SSM / Transformer Mixture-of-Experts (MoE) hybrid** code model
 architected behind **one hardware seam** supporting both **CUDA** and **MLX** backends, paired
-with a cross-platform **Rust agent harness & BPE tokenizer** (`harness/`). The current program (**M12 / v2**) uses a paired `[Mixer + MoE]` Mamba-2 backbone with 4 Gated GQA attention layers (`14.3%`) for cross-file recall, sparse `32 top-4 + 1 shared` MoE FFNs, and `Engram` conditional $N$-gram memory (`config/code-large-v2.yaml`: **`1.14B` active / `4.84B` backbone / `5.11B` total** trained from scratch on a clean-license multilingual Essential-Web + Stack-v2 corpus with AST-FIM and its own 49,152-vocab BPE). A **secondary axis** uses language-server / static-analysis diagnostics strictly as RLVR reward signals during post-training. See [`docs/design/24-architecture-research-review.md`](docs/design/24-architecture-research-review.md), [`docs/design/27-capacity-and-small-model-scaling.md`](docs/design/27-capacity-and-small-model-scaling.md), and [issue #198](https://github.com/travisgalloway/gorgon/issues/198).
+with a cross-platform **Rust agent harness & BPE tokenizer** (`harness/`). The `0.1.0` release program uses a paired `[Mixer + MoE]` Mamba-2 backbone with 4 Gated GQA attention layers (`14.3%`) for cross-file recall, sparse `32 top-4 + 1 shared` MoE FFNs, and `Engram` conditional $N$-gram memory (`config/gorgon-0.1.0.yaml` / `config/code-large-v2.yaml`: **`1.14B` active / `4.84B` backbone / `5.11B` total** trained from scratch on a clean-license multilingual Essential-Web + Stack-v2 corpus with AST-FIM and its own 49,152-vocab BPE). A **secondary axis** uses language-server / static-analysis diagnostics strictly as RLVR reward signals during post-training. See [`docs/design/24-architecture-research-review.md`](docs/design/24-architecture-research-review.md), [`docs/design/27-capacity-and-small-model-scaling.md`](docs/design/27-capacity-and-small-model-scaling.md), and [issue #198](https://github.com/travisgalloway/gorgon/issues/198).
 
-> The earlier **M10 distillation program** (distil a ~1B student from a frozen
+> The earlier **distillation reserve program** (distil a ~1B student from a frozen
 > `Qwen/Qwen3-4B-Thinking-2507` teacher) was dropped 2026-07-19; its code was removed from the tree
 > (#189) and its design record is kept under [`docs/reserve/`](docs/reserve/10-distillation.md). The from-scratch
 > OLMo pretrain path is complete and stays in reserve.
@@ -20,9 +20,9 @@ pipeline on object storage + rented GPUs (R2 + RunPod).
 > (Essential-Web, Stack-v2, Wikipedia, etc.). Anthropic's Usage Policy restricts training a model
 > on *Claude's own* inputs/outputs — a different thing than using Claude Code as a coding
 > assistant to build this pipeline, which is what happens here. No Claude-generated text enters the
-> training corpus (this must hold for any M12 SSI reward / SFT data too). See [`AGENTS.md`](AGENTS.md)
+> training corpus (this must hold for all SSI reward / SFT / RLVR data too). See [`AGENTS.md`](AGENTS.md)
 > ("Hard Boundaries") and [`docs/reserve/10-distillation.md`](docs/reserve/10-distillation.md) for the
-> standing guardrail and reserve M10 teacher-license record.
+> standing guardrail and reserve teacher-license record.
 
 ---
 
@@ -39,7 +39,7 @@ _few_ attention layers (roughly one in eight) to recover precise lookup where it
 and code.
 
 **How it's built.** Gorgon is a **code model trained from scratch**. To get strong capability
-per parameter it uses a **Mixture-of-Experts (MoE)** (`32` routed experts `top-4` + `1` shared expert) paired with **Engram** $O(1)$ conditional $N$-gram memory. It is **multilingual across programming languages**, trained with **Tree-sitter AST fill-in-the-middle** on a 3-stage WSD curriculum (`config/code-large-v2.yaml`: `1.14B` active / `5.11B` total; small rungs are used for local Stage 2 ablations before the 50B–70B cloud run).
+per parameter it uses a **Mixture-of-Experts (MoE)** (`32` routed experts `top-4` + `1` shared expert) paired with **Engram** $O(1)$ conditional $N$-gram memory. It is **multilingual across programming languages**, trained with **Tree-sitter AST fill-in-the-middle** on a 3-stage WSD curriculum (`config/gorgon-0.1.0.yaml`: `1.14B` active / `5.11B` total; small rungs are used for local Stage 2 ablations before the lean `30B` `0.1.0` and `65B+` `0.2.0` cloud runs).
 
 **The intended process, in order:**
 
@@ -48,7 +48,7 @@ per parameter it uses a **Mixture-of-Experts (MoE)** (`32` routed experts `top-4
    native Rust tokenizer packs cleaned Parquet shards directly into `uint16` binary shards.
 2. **Build the MoE architecture & harness** — Loss-Free/ID Balancing router, the CUDA and MLX backends,
    AST fill-in-the-middle, a 3-stage WSD length curriculum, and the evals (bits-per-byte is the primary metric).
-3. **Sweep small designs, then run** — cheaply ablate architecture and `0.1.0+` capacity upgrades (`Block AttnRes`, `Engram 6% → 20%`, `Stable LatentMoE`, `Rho-1`) on small rungs, then train the frozen `0.1.0` backbone (`config/code-large-v2.yaml`) from scratch on cloud GPUs.
+3. **Sweep small designs, then run** — cheaply ablate architecture and `0.1.0+` capacity upgrades (`Block AttnRes`, `Engram 6% → 20%`, `Stable LatentMoE`, `Rho-1`) on small rungs, then train the frozen `0.1.0` backbone (`config/gorgon-0.1.0.yaml`) from scratch on cloud GPUs.
 4. **Run it anywhere** — serve it over the stateful HTTP/SSE seam (`CUDA` or `MLX` backends)
    with the cross-platform Rust harness, where constant-memory SSM state pays off.
 
@@ -78,6 +78,9 @@ enforces this.
 
 ```
 config/                    model dims + run params (single source of truth)
+  gorgon-0.1.0.yaml                          frozen Stage 3 0.1.0 lean 30B WSD production run config
+  code-large-v2.yaml                         base 1.14B-active / 5.11B-total paired [Mixer + MoE] architecture template
+  code-small-dense.yaml code-small-moe.yaml  local ablation rungs
   toy.yaml toy-hybrid.yaml toy-moe.yaml toy-muon.yaml   tiny smoke/correctness configs
   small.yaml                                 ~2.6M byte-vocab, fast local iteration
   poc.yaml  poc-small.yaml                   ~127M / ~97M from-scratch POC rungs (OLMo vocab, fp16)
@@ -103,32 +106,35 @@ docs/usage.md              usage guide   docs/infrastructure.md  cloud runbook  
 
 ## Status
 
-The POC core (M1–M9), CUDA and MLX backends, native tokenizer, and agent/sandbox pipelines are
+The POC core, CUDA and MLX backends, native tokenizer, and agent/sandbox pipelines are
 **code-complete and CI-verified**, with local hardware benchmarks confirming the long-context
 SSM-hybrid win (`docs/benchmarks.md`). **Current priorities (see [`docs/roadmap.md`](docs/roadmap.md)):**
 
-1. **Shipped Pre-Cloud Foundations (`#440`–`#491`, `#531`–`#535`):** Pre-cloud durability/security fixes, `config/code-large-v2.yaml` paired `[Mixer + MoE]` backbone (`1536d/28L`, Gated GQA, Engram, Soft-MTP, Polar Express MuonClip, ID Balancing, GSPO/SAPO/R3 + async verifier queue, FLA Triton + MLX GDN/SwitchGLU kernels, Trackio + SkyPilot) are code-complete and CI-verified ([`design/24`](docs/design/24-architecture-research-review.md), [`design/25`](docs/design/25-training-and-serving-frameworks-audit.md)).
-2. **Stage 2 `0.1.0+` Capacity & Efficiency Ablation Gates ([`docs/design/27`](docs/design/27-capacity-and-small-model-scaling.md)):** Small-rung A/B checks for `Block AttnRes`, scaled `Engram` (`6% → ~20%` INT8), `Stable LatentMoE` (`64 top-8` at `d/2`), and `Rho-1`/`ESLM` selective token loss before launching Stage 3 cloud runs.
-3. **Cross-Platform Rust Harness & Local Serving ([`docs/design/20`](docs/design/20-cross-platform-harness.md), [`docs/design/26`](docs/design/26-local-candle-serving-harness.md)):** Single native Rust workspace (`harness/`) for **Linux, Windows, and macOS** (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-tok` — Phases 1–4 shipped, `#465`–`#468`) talking to pluggable stateful model servers over streaming HTTP/SSE + $O(1)$ SSM `snapshot`/`rewind`, plus the specified headless Candle local model server (`gorgon-serve`) for Antigravity/Gemini CLI, Claude Code, and OpenAI clients. **`src/lsp/` stays strictly in Python RLVR training** (never shipped in the user-facing harness).
-4. **Frozen HF Tokenizer, 50B–70B Cloud Pretraining & Post-Training (`#543`–`#546`, `#424`–`#438`):** Standard HF `tokenizer.json` + Option A pretokenizer (`#543`) and stream-partitioned stage extraction, bounded AST-FIM packing, official-docs ingestion, and atomic manifest-last R2 publication (`#544`) shipped; freeze vocab & pack the 50B–70B R2 corpus (`#545`–`#546`), run real multi-GPU CUDA pretraining, SFT + GSPO/AZR RLVR + DPO, and full-model E2E verification.
+1. **Shipped Pre-Cloud Foundations (`#440`–`#491`, `#531`–`#535`, `#543`–`#553`, `#570`–`#572`, `#576`):** Pre-cloud durability/security fixes, `config/code-large-v2.yaml` + frozen `config/gorgon-0.1.0.yaml` (`30B` WSD + `Block AttnRes`), frozen `49,152`-vocab HF tokenizer & `62.93B`-token R2 corpus + SFT/DPO/RLVR deltas, CUDA throughput Waves 1–4, `S*` TTS, and Wave 0 spot readiness are code-complete and CI-verified ([`design/24`](docs/design/24-architecture-research-review.md), [`design/25`](docs/design/25-training-and-serving-frameworks-audit.md), [`design/27`](docs/design/27-capacity-and-small-model-scaling.md)).
+2. **Cross-Platform Rust Harness & Local Serving ([`docs/design/20`](docs/design/20-cross-platform-harness.md), [`docs/design/26`](docs/design/26-local-candle-serving-harness.md)):** Single 6-crate native Rust workspace (`harness/`) for **Linux, Windows, and macOS** (`gorgon-agent`, `gorgon-tools`, `gorgon-client`, `gorgon-cli`, `gorgon-tok`, `gorgon-serve` — shipped `#465`–`#468`, `#552`) exposing Antigravity/Gemini CLI, Claude Code, and OpenAI protocols with turn-boundary prefix caching and ReplaySSM speculative decoding (`#593` adds `reasoning_effort` budgets, `</think>` wrap-up, loop breaker, and `--mtp-max-ctx`). **`src/lsp/` stays strictly in Python RLVR training**.
+3. **Active Release Queue (`0.1.0` → `0.1.1` → `0.2.0`, see [`docs/roadmap.md`](docs/roadmap.md)):**
+   - **`0.1.0`:** Local prep (`#587` RunPod REST v2, `#593` serving/harness controls, `#595` MTP self-distillation code) → Spot CUDA `30B` pretrain (`#573`) → post-train (`#574`) → Stage 6 quant/eval/release (`#595`, `#438`, `#437`, `#436`, `#575`).
+   - **`0.1.1`:** Round-2 OSI open-model-augmented post-training branched strictly from frozen `0.1.0-base` (`#589`–`#592`).
+   - **`0.2.0`:** Corpus/packing upgrades (`#588`), annealing 2-bit MoE QAT (`#594`), `0.1.0-stable-27B → 65B+` continuation (`#577`), fused `>= 250 tok/s` Metal/CUDA kernels (`#578`), and vLLM/GGUF evaluation (`#536`).
 
-| Milestone | State |
+| Release / Track | State |
 |---|---|
-| 1–9 Core POC, CUDA/MLX & Post-Training | **code-complete & CI-verified** (benchmarks recorded in `docs/benchmarks.md`) |
-| 10 Distillation | **dropped 2026-07-19** (code removed `#189`; reserve record in `docs/reserve/10-distillation.md`) |
-| 12 MHM Code Model & Upgrades | **active** — P0/P1 upgrades ahead of real 50B–70B cloud CUDA runs (`#430`–`#436`) |
-| 13 Cross-Platform Rust Harness | **code-complete & CI-verified** — stateful server seam + 5-crate Rust `harness/` (`gorgon-tools`, `gorgon-client`, `gorgon-agent`, `gorgon-cli`, `gorgon-tok`) across `Linux`/`Windows`/`macOS`, retiring `swift/Sources/GorgonLSP/`, `swift/Sources/GorgonTokenizer/`, and Python `src/agent/` |
+| Core POC, CUDA/MLX & Post-Training Foundations | **code-complete & CI-verified** (benchmarks recorded in `docs/benchmarks.md`) |
+| Rust Harness & Candle Server (`harness/`) | **code-complete & CI-verified** — stateful server seam + 6-crate Rust `harness/` (`gorgon-tools`, `gorgon-client`, `gorgon-agent`, `gorgon-cli`, `gorgon-tok`, `gorgon-serve`) across `Linux`/`Windows`/`macOS`, retiring `swift/Sources/GorgonLSP/`, `swift/Sources/GorgonTokenizer/`, `swift/engine/`, and Python `src/agent/` |
+| **`0.1.0`** (First Hardware-Verified E2E Release) | **active** — pre-cloud foundations shipped (`#576`); next: local prep (`#587`, `#593`, `#595`) & Spot CUDA `30B` pretrain/post-train/eval (`#573`–`#575`, `#436`–`#438`) |
+| **`0.1.1`** (Round-2 Open-Model Post-Training) | **ready for local prep** (`#589`–`#591`) → cloud run from frozen `0.1.0-base` (`#592`) |
+| **`0.2.0`** (`65B+` Continuation & Kernels) | **deferred / local prep** (`#588`, `#594`) → `0.1.0-stable-27B → 65B+` (`#577`), `>= 250 tok/s` kernels (`#578`), vLLM/GGUF (`#536`) |
 
-**Reserve — M10 distillation (dropped 2026-07-19; code removed #189).** The frozen-teacher
+**Reserve — Distillation (dropped 2026-07-19; code removed #189).** The frozen-teacher
 machinery (teacher/student-init/staged-loss modules, manifest parser, sweep table,
 `scripts/distill.py`) was **removed from the tree** (#189, recoverable via git history); the
 design record and run playbook are kept under [`docs/reserve/`](docs/reserve/path-b-run.md).
 
-**Two training paths (both reserve now).** The original **from-scratch pretrain** path
+**Reserve training paths.** The original **from-scratch OLMo pretrain** path
 (`scripts/train.py`, OLMo tokenizer, uint16) is complete and validated — the POC's foundation and
 production-reserve route ([#75](https://github.com/travisgalloway/gorgon/issues/75)). The
-**distillation** path (Qwen3 tokenizer, uint32, `config/student-1b.yaml`) is reserve. M12 trains a
-new code model from scratch on its own BPE.
+**distillation** path (Qwen3 tokenizer, uint32, `config/student-1b.yaml`) is reserve. Gorgon `0.1.0`
+trains a code model from scratch on its own 49,152-vocab BPE.
 
 ## Hybrid architecture
 
@@ -139,7 +145,7 @@ fraction of layers are **causal attention** instead of Mamba, config-gated by `a
 Optional **sparse MoE** FFN layers are likewise gated by `moe_every` / `n_experts` / `top_k`.
 Both are off by default (pure Mamba) and live behind the seam. Sizing and the attention-fraction
 sweep are in [`docs/design/09-hybrid-architectures.md`](docs/design/09-hybrid-architectures.md);
-the M12 MoE code-model plan is in
+the MoE code-model plan is in
 [`docs/design/13-code-model-moe.md`](docs/design/13-code-model-moe.md), and the reserve
 distillation rationale in [`docs/reserve/10-distillation.md`](docs/reserve/10-distillation.md).
 
@@ -197,10 +203,10 @@ offline command — and for the small local-training configs (`config/small.yaml
 [`docs/local-development.md`](docs/local-development.md):
 
 ```bash
-scripts/local_validate.sh      # data → smoke gate → small.yaml train  (M10 distill/teacher stages removed with #189)
+scripts/local_validate.sh      # data → smoke gate → small.yaml train  (distill/teacher stages removed with #189)
 ```
 
-Run the smoke gate (the M4 gate) to confirm the backend, training loop, and exact-resume all
+Run the smoke gate to confirm the backend, training loop, and exact-resume all
 pass before scaling:
 
 ```bash
@@ -228,13 +234,13 @@ stable `grad_norm` — not a benchmark score.
 
 ### Distillation (reserve — dropped 2026-07-19, code removed #189)
 
-The M10 distillation program is no longer active and its code (distillation corpus, teacher
+The reserve distillation program is no longer active and its code (distillation corpus, teacher
 loader, student init, staged loss, manifest parser, sweep table) was **removed from the tree**
 (#189). The design record and run playbook are preserved under
 [`docs/reserve/10-distillation.md`](docs/reserve/10-distillation.md); the code is recoverable from
 git history if the program is ever revived.
 
-### Post-training (M9)
+### Post-training
 
 Once a base exists, instruction-tune, preference-align, and RL-polish it:
 
@@ -244,7 +250,7 @@ python scripts/dpo.py  --config config/poc.yaml --data data/dpo  --init runs/sft
 python scripts/rlvr.py --config config/poc.yaml --init runs/sft/weights.safetensors --problems math.jsonl --out runs/rlvr
 ```
 
-### Serve & chat (M7)
+### Serve & chat
 
 [`scripts/generate.py`](scripts/generate.py) is the CLI front-end over the trained weights —
 completion and an instruction-template chat REPL:
@@ -270,7 +276,7 @@ testing, and integrating the foundation Rust harness crates (`harness/`: `gorgon
 [`docs/runbooks/formal-verification.md`](docs/runbooks/formal-verification.md) for running Quint/Apalache
 stateful-protocol verification, Python ITF trace replay, and bounded `cargo kani` Rust proofs.
 
-### Eval (M6, Tier-2)
+### Eval (Tier-2)
 
 [`scripts/eval_olmes.py`](scripts/eval_olmes.py) runs the lm-evaluation-harness
 (`pip install -e ".[eval]"`) over loglikelihood and generative tasks:
