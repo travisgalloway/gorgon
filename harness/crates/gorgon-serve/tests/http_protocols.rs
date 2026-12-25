@@ -690,3 +690,195 @@ async fn protocol_edge_cases_malformed_json_anthropic_ordering_openai_non_stream
         "OK_AFTER_DISCONNECT"
     );
 }
+
+#[tokio::test]
+async fn protocol_shims_validate_and_honor_reasoning_effort_and_thinking_budget() {
+    let engine = ScriptedEngine::new("<think>Short thought.</think>Done.")
+        .with_script("BUDGET_TEST", "<think>123456789012345678901234567890")
+        .with_script(
+            "LOOP_TEST",
+            "<think>Repeat line here!\nRepeat line here!\nRepeat line here!\nRepeat line here!\n",
+        );
+    let app = scripted_router(engine);
+
+    // Invalid reasoning_effort -> 400 across all 3 protocols.
+    let (st, _) = send_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gorgon-v2-test",
+            "reasoning_effort": "invalid_tier",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gorgon-v2-test",
+            "reasoning_effort": "invalid_tier",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &app,
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "generationConfig": { "reasoningEffort": "invalid_tier" }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid reasoning_effort & explicit thinking_budget accepted across OpenAI, Anthropic, GenAI.
+    let (st, raw) = send_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gorgon-v2-test",
+            "stream": false,
+            "reasoning_effort": "low",
+            "thinking_budget": 6,
+            "messages": [{ "role": "user", "content": "BUDGET_TEST" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let oai: Value = serde_json::from_str(&raw).unwrap();
+    let reasoning = oai["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reasoning.len() <= 8,
+        "expected truncated thought before forced </think>, got {reasoning:?}"
+    );
+
+    let (st, raw) = send_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gorgon-v2-test",
+            "stream": false,
+            "thinking": { "type": "enabled", "budget_tokens": 6 },
+            "messages": [{ "role": "user", "content": "BUDGET_TEST" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let anth: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(anth["role"], "assistant");
+
+    let (st, raw) = send_json(
+        &app,
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "LOOP_TEST" }] }],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": "high" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let genai: Value = serde_json::from_str(&raw).unwrap();
+    assert!(genai["candidates"][0]["content"]["parts"].is_array());
+
+    // Zero-budget (`none` / `disabled` / `thinkingBudget: 0`) masks `<think>` entry across all 3 protocols.
+    let (st, raw) = send_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gorgon-v2-test",
+            "stream": false,
+            "reasoning_effort": "none",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let oai_none: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        oai_none["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none(),
+        "expected no reasoning_content when reasoning_effort=none, got {oai_none}"
+    );
+
+    let (st, raw) = send_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gorgon-v2-test",
+            "stream": false,
+            "thinking": { "type": "disabled" },
+            "reasoning_effort": "high",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let anth_disabled: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        !anth_disabled["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["type"] == "thinking"),
+        "expected no thinking block when thinking.type=disabled, got {anth_disabled}"
+    );
+
+    let (st, raw) = send_json(
+        &app,
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "generationConfig": {
+                "reasoningEffort": "high",
+                "thinkingConfig": { "thinkingBudget": 0 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let genai_zero: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        !genai_zero["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.get("thought").and_then(Value::as_bool) == Some(true)),
+        "expected no thought part when thinkingBudget=0, got {genai_zero}"
+    );
+
+    // GenAI explicit `thinkingBudget: -1` overrides `reasoningEffort: "low"` to unbounded.
+    let (st, raw) = send_json(
+        &app,
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "BUDGET_TEST" }] }],
+            "generationConfig": {
+                "reasoningEffort": "low",
+                "thinkingConfig": { "thinkingBudget": -1 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let genai_unbounded: Value = serde_json::from_str(&raw).unwrap();
+    let thought_text = genai_unbounded["candidates"][0]["content"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        thought_text.contains("123456789012345678901234567890"),
+        "expected unbounded thought when thinkingBudget=-1, got {thought_text:?}"
+    );
+}

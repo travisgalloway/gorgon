@@ -9,8 +9,8 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use gorgon_agent::{
     run_benchmark, AgentConfig, AgentError, AgentModelBackend, AgentRuntime, BenchmarkOptions,
-    BenchmarkStage, CriticScorer, HttpCriticScorer, OpenAiBackend, PlanningPolicy, RunStatus,
-    ScriptedBackend, StatefulBackend, TtsConfig, TtsOrchestrator,
+    BenchmarkStage, CriticScorer, HttpCriticScorer, OpenAiBackend, PlanningPolicy, ReasoningEffort,
+    RunStatus, ScriptedBackend, StatefulBackend, TtsConfig, TtsOrchestrator,
 };
 use gorgon_client::ClientTimeouts;
 use gorgon_tools::{LocalProcessCommandExecutor, WorkspaceRoot};
@@ -150,6 +150,10 @@ enum Commands {
         #[arg(long, default_value = "adaptive")]
         planning: String,
 
+        /// Reasoning effort forwarded to `gorgon-serve`: none | low | medium | high | xhigh.
+        #[arg(long)]
+        effort: Option<String>,
+
         /// Optional JSONL trajectory transcript output path.
         #[arg(long)]
         transcript: Option<PathBuf>,
@@ -178,6 +182,10 @@ enum Commands {
         /// Planning policy: adaptive | sub_frontier | frontier | none.
         #[arg(long, default_value = "adaptive")]
         planning: String,
+
+        /// Reasoning effort forwarded to `gorgon-serve`: none | low | medium | high | xhigh.
+        #[arg(long)]
+        effort: Option<String>,
     },
 
     /// Run headless POC stress validation and/or MVP coding benchmark suites.
@@ -213,6 +221,17 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         max_turns: usize,
     },
+}
+
+fn parse_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffort>, AgentError> {
+    match raw {
+        None => Ok(None),
+        Some(s) => ReasoningEffort::parse(s).map(Some).ok_or_else(|| {
+            AgentError::InvalidConfig(format!(
+                "invalid --effort '{s}': expected one of none, low, medium, high, xhigh"
+            ))
+        }),
+    }
 }
 
 fn build_backend(args: &BackendArgs) -> Result<Box<dyn AgentModelBackend>, AgentError> {
@@ -264,6 +283,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             backend,
             max_turns,
             planning,
+            effort,
             transcript,
             no_rewind,
             tts,
@@ -275,6 +295,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             }
             let ws = WorkspaceRoot::new(&workspace)?;
             let policy = PlanningPolicy::parse(&planning)?;
+            let reasoning_effort = parse_effort_arg(effort.as_deref())?;
             let turn_timeout = backend.turn_timeout()?;
             let run_timeout = backend.run_timeout()?;
 
@@ -308,6 +329,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             let agent_cfg = AgentConfig {
                 max_turns,
                 planning_policy: policy,
+                reasoning_effort,
                 model_name: Some(backend.model.clone()),
                 transcript_path: if tts.tts_candidates == 1 {
                     transcript
@@ -369,6 +391,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             backend,
             max_turns,
             planning,
+            effort,
         } => {
             if max_turns == 0 {
                 return Err(AgentError::InvalidConfig(
@@ -377,12 +400,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             }
             let ws = WorkspaceRoot::new(&workspace)?;
             let policy = PlanningPolicy::parse(&planning)?;
+            let reasoning_effort = parse_effort_arg(effort.as_deref())?;
             let turn_timeout = backend.turn_timeout()?;
             let run_timeout = backend.run_timeout()?;
             let mut model_backend = build_backend(&backend)?;
-            let runtime = AgentRuntime::new(AgentConfig {
+            let mut runtime = AgentRuntime::new(AgentConfig {
                 max_turns,
                 planning_policy: policy,
+                reasoning_effort,
                 model_name: Some(backend.model.clone()),
                 turn_timeout,
                 run_timeout,
@@ -393,8 +418,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             let mut stdout = io::stdout();
             writeln!(
                 stdout,
-                "Gorgon interactive REPL (backend={}, type 'exit' or 'quit' to leave)",
-                model_backend.backend_name()
+                "Gorgon interactive REPL (backend={}, effort={}, type '/effort <level>' or 'exit')",
+                model_backend.backend_name(),
+                runtime
+                    .config()
+                    .reasoning_effort
+                    .map_or("default", ReasoningEffort::as_str)
             )?;
             let mut repl_err: Option<AgentError> = None;
             for line in stdin.lock().lines() {
@@ -411,6 +440,35 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
                 }
                 if matches!(trimmed, "exit" | "quit" | ":q") {
                     break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("/effort") {
+                    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                        let arg = rest.trim();
+                        let msg = if arg.is_empty() {
+                            format!(
+                                "reasoning_effort = {}",
+                                runtime
+                                    .config()
+                                    .reasoning_effort
+                                    .map_or("default", ReasoningEffort::as_str)
+                            )
+                        } else if arg.eq_ignore_ascii_case("default") {
+                            runtime.set_reasoning_effort(None);
+                            "reasoning_effort set to default".to_string()
+                        } else if let Some(level) = ReasoningEffort::parse(arg) {
+                            runtime.set_reasoning_effort(Some(level));
+                            format!("reasoning_effort set to {}", level.as_str())
+                        } else {
+                            format!(
+                                "invalid effort '{arg}': expected one of none, low, medium, high, xhigh, default"
+                            )
+                        };
+                        if let Err(err) = writeln!(stdout, "{msg}").and_then(|_| stdout.flush()) {
+                            repl_err = Some(err.into());
+                            break;
+                        }
+                        continue;
+                    }
                 }
                 match runtime
                     .run(trimmed, ws.clone(), model_backend.as_mut())

@@ -688,3 +688,145 @@ async fn cli_run_with_serve_url_and_tts_candidates_2_succeeds_e2e() {
         "from-serve-tts\n"
     );
 }
+
+#[tokio::test]
+async fn cli_run_and_repl_forward_effort_and_handle_slash_effort() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_gorgon");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_efforts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_efforts);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let val: Value =
+                            serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                        let effort = val
+                            .get("reasoning_effort")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        seen.lock().unwrap().push(effort);
+
+                        let sse = concat!(
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Ok::<_, Infallible>(sse_resp(sse.to_string()))
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let ws_dir = TempDir::new().unwrap();
+    let ws_arg = ws_dir.path().to_str().unwrap().to_string();
+    let serve_url = format!("http://{addr}");
+
+    // 1. `gorgon run --effort low` forwards `"reasoning_effort": "low"`.
+    let ws_run = ws_arg.clone();
+    let url_run = serve_url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--prompt",
+                "Say OK",
+                "--workspace",
+                &ws_run,
+                "--serve-url",
+                &url_run,
+                "--planning",
+                "none",
+                "--effort",
+                "low",
+            ])
+            .output()
+            .expect("spawn gorgon run --effort low")
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success());
+
+    // 2. `gorgon repl` supports `/effort high` mid-session.
+    let ws_repl = ws_arg.clone();
+    let url_repl = serve_url.clone();
+    let repl_out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(bin)
+            .args([
+                "repl",
+                "--workspace",
+                &ws_repl,
+                "--serve-url",
+                &url_repl,
+                "--planning",
+                "none",
+                "--effort",
+                "none",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gorgon repl");
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "/effort").unwrap();
+            writeln!(stdin, "/effort bogus").unwrap();
+            writeln!(stdin, "/effort high").unwrap();
+            writeln!(stdin, "Say OK").unwrap();
+            writeln!(stdin, "exit").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    handle.abort();
+
+    assert!(repl_out.status.success());
+    let repl_stdout = String::from_utf8_lossy(&repl_out.stdout);
+    assert!(repl_stdout.contains("reasoning_effort = none"));
+    assert!(repl_stdout.contains("invalid effort 'bogus'"));
+    assert!(repl_stdout.contains("reasoning_effort set to high"));
+
+    // 3. Invalid `--effort` on `gorgon run` exits non-zero cleanly.
+    let bad_out = Command::new(bin)
+        .args([
+            "run",
+            "--prompt",
+            "hi",
+            "--workspace",
+            &ws_arg,
+            "--effort",
+            "turbo",
+        ])
+        .output()
+        .expect("spawn gorgon run --effort turbo");
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("invalid --effort"));
+
+    let recorded = seen_efforts.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![Some("low".to_string()), Some("high".to_string())]
+    );
+}

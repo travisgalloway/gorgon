@@ -288,8 +288,8 @@ pub async fn run_poc_stress_checks() -> Result<Vec<PocCheckResult>, AgentError> 
         });
         let run = runtime.run("Trigger anti-spin", ws, &mut backend).await?;
         let passed = run.status == RunStatus::CircuitBreakerTerminated
-            && run.turns.len() == 8
-            && run.telemetry.redirection_warnings >= 1;
+            && run.turns.len() == 6
+            && run.telemetry.redirection_warnings >= 2;
         results.push(PocCheckResult {
             name: "anti_spin_circuit_breaker".to_string(),
             passed,

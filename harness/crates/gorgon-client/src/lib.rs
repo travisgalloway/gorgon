@@ -12,7 +12,7 @@ pub mod tool_call;
 pub use error::{ClientError, ClientTimeouts};
 pub use openai::{
     ChatMessage, OpenAiCompatClient, OpenAiFunctionDelta, OpenAiStreamChunk, OpenAiToolCallDelta,
-    OpenAiTurnResult, OpenAiUsage,
+    OpenAiTurnResult, OpenAiUsage, ReasoningEffort,
 };
 pub use protocol::{
     CreateSessionRequest, CreateSessionResponse, DeleteSessionResponse, ModelInfo, RewindTarget,

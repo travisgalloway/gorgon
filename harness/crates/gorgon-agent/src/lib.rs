@@ -32,6 +32,7 @@ pub use compaction::{
     TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN,
 };
 pub use error::AgentError;
+pub use gorgon_client::ReasoningEffort;
 pub use planning::{
     parse_plan_markdown, resolve_planning_policy, PlanItem, PlanManager, PlanningPolicy,
 };
@@ -39,7 +40,8 @@ pub use runtime::{
     agent_tool_descriptors, agent_tool_descriptors_with_command, canonical_call_bytes, AgentConfig,
     AgentRunResult, AgentRuntime, AgentTurn, AntiSpinCircuitBreaker, CircuitBreakerAction,
     JsonlTrajectoryLogger, RunStatus, ToolObservation, TrajectoryTelemetry,
-    WorkspaceToolDispatcher, DEFAULT_MAX_GEN_TOKENS, DEFAULT_MAX_TURNS,
+    WorkspaceToolDispatcher, DEFAULT_IDENTICAL_RESULT_WARN_THRESHOLD,
+    DEFAULT_IDENTICAL_RESULT_WRAPUP_THRESHOLD, DEFAULT_MAX_GEN_TOKENS, DEFAULT_MAX_TURNS,
     DEFAULT_OSCILLATION_REDIRECT_CYCLES, DEFAULT_OSCILLATION_TERMINATE_CYCLES,
     DEFAULT_REDIRECTION_THRESHOLD, DEFAULT_SYSTEM_PROMPT, DEFAULT_TERMINATION_THRESHOLD,
 };

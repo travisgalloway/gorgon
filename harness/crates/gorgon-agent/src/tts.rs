@@ -736,6 +736,7 @@ impl TtsOrchestrator {
                         GenerationOptions {
                             max_new_tokens: 256,
                             temperature: Some(0.0),
+                            ..Default::default()
                         },
                     ),
                 )
@@ -1032,6 +1033,7 @@ impl TtsOrchestrator {
                             GenerationOptions {
                                 max_new_tokens: 256,
                                 temperature: Some(0.0),
+                                ..Default::default()
                             },
                         ),
                     )

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gorgon_client::{
-    validate_call_against_tools, ChatMessage, ClientError, RewindTree, ToolCall, ToolSchema,
+    validate_call_against_tools, ChatMessage, ClientError, ReasoningEffort, RewindTree, ToolCall,
+    ToolSchema,
 };
 use gorgon_tools::{
     edit_file, glob_files, grep_files, native_tool_descriptors, read_file,
@@ -41,6 +42,10 @@ pub const DEFAULT_MAX_GEN_TOKENS: usize = 512;
 pub const DEFAULT_REDIRECTION_THRESHOLD: usize = 5;
 /// Default consecutive identical calls/failures before terminating early.
 pub const DEFAULT_TERMINATION_THRESHOLD: usize = 8;
+/// Default consecutive identical `(tool, args, result)` tuples before injecting a warning.
+pub const DEFAULT_IDENTICAL_RESULT_WARN_THRESHOLD: usize = 3;
+/// Default consecutive identical `(tool, args, result)` tuples before forcing a final-answer wrap-up turn.
+pub const DEFAULT_IDENTICAL_RESULT_WRAPUP_THRESHOLD: usize = 5;
 /// Default number of repeated oscillation cycles (e.g. `A -> B -> A -> B`) before debounce redirection.
 pub const DEFAULT_OSCILLATION_REDIRECT_CYCLES: usize = 2;
 /// Default number of repeated oscillation cycles before early termination.
@@ -136,29 +141,36 @@ pub fn canonical_call_bytes(name: &str, arguments: &Value) -> Vec<u8> {
     out
 }
 
-/// Action returned by [`AntiSpinCircuitBreaker::record_call`].
+/// Action returned by [`AntiSpinCircuitBreaker::record_call`] or
+/// [`AntiSpinCircuitBreaker::record_call_with_result`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CircuitBreakerAction {
     /// Normal execution continues.
     Continue,
     /// Inject a corrective redirection warning into the observation.
     Redirect(String),
+    /// Stop executing further tool calls and force a single final-answer wrap-up turn.
+    ForceWrapUp(String),
     /// Terminate the loop immediately with a dedicated failure reason.
     Terminate(String),
 }
 
-/// Monitors consecutive identical tool calls and periodic multi-step oscillations
-/// (2-cycle `A -> B -> A -> B` and 3-cycle `A -> B -> C -> A -> B -> C`) to prevent
-/// infinite spin loops and apply debounce/settling redirection warnings.
+/// Monitors consecutive identical tool calls, identical `(tool, args, result)` tuples,
+/// and periodic multi-step oscillations (2-cycle `A -> B -> A -> B` and 3-cycle
+/// `A -> B -> C -> A -> B -> C`) to prevent infinite spin loops.
 #[derive(Debug, Clone)]
 pub struct AntiSpinCircuitBreaker {
     pub redirection_threshold: usize,
     pub termination_threshold: usize,
+    pub identical_result_warn_threshold: usize,
+    pub identical_result_wrapup_threshold: usize,
     pub oscillation_redirect_cycles: usize,
     pub oscillation_terminate_cycles: usize,
     last_call: Option<Vec<u8>>,
     consecutive_identical: usize,
     consecutive_identical_failures: usize,
+    last_call_and_result: Option<Vec<u8>>,
+    consecutive_identical_results: usize,
     recent_calls: VecDeque<Vec<u8>>,
     last_was_oscillation: bool,
 }
@@ -170,7 +182,8 @@ impl Default for AntiSpinCircuitBreaker {
 }
 
 impl AntiSpinCircuitBreaker {
-    /// Creates a circuit breaker with the given consecutive redirection/termination thresholds
+    /// Creates a circuit breaker with the given consecutive redirection/termination thresholds,
+    /// identical `(tool, args, result)` thresholds (`3` warn / `5` forced wrap-up),
     /// and default oscillation cycle thresholds (redirect at 2 cycles, terminate at 3 cycles).
     pub fn new(redirection_threshold: usize, termination_threshold: usize) -> Self {
         let redir = redirection_threshold.max(1);
@@ -178,14 +191,30 @@ impl AntiSpinCircuitBreaker {
         Self {
             redirection_threshold: redir,
             termination_threshold: term,
+            identical_result_warn_threshold: DEFAULT_IDENTICAL_RESULT_WARN_THRESHOLD,
+            identical_result_wrapup_threshold: DEFAULT_IDENTICAL_RESULT_WRAPUP_THRESHOLD,
             oscillation_redirect_cycles: DEFAULT_OSCILLATION_REDIRECT_CYCLES,
             oscillation_terminate_cycles: DEFAULT_OSCILLATION_TERMINATE_CYCLES,
             last_call: None,
             consecutive_identical: 0,
             consecutive_identical_failures: 0,
+            last_call_and_result: None,
+            consecutive_identical_results: 0,
             recent_calls: VecDeque::with_capacity(OSCILLATION_WINDOW_CAP),
             last_was_oscillation: false,
         }
+    }
+
+    /// Configures consecutive identical `(tool, args, result)` warn and forced wrap-up thresholds.
+    pub fn with_identical_result_thresholds(
+        mut self,
+        warn_threshold: usize,
+        wrapup_threshold: usize,
+    ) -> Self {
+        let warn = warn_threshold.max(1);
+        self.identical_result_warn_threshold = warn;
+        self.identical_result_wrapup_threshold = wrapup_threshold.max(warn + 1);
+        self
     }
 
     /// Configures periodic oscillation cycle thresholds (set `redirect_cycles = 0` to disable).
@@ -328,6 +357,51 @@ impl AntiSpinCircuitBreaker {
         CircuitBreakerAction::Continue
     }
 
+    /// Records a tool call together with its canonicalized result payload, enforcing tightened
+    /// identical `(tool, args, result)` thresholds (`3` warn / `5` forced final-answer wrap-up)
+    /// alongside consecutive-call and oscillation checks.
+    pub fn record_call_with_result(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        result: &Value,
+        is_error: bool,
+    ) -> CircuitBreakerAction {
+        let mut tuple_sig = canonical_call_bytes(name, arguments);
+        tuple_sig.push(b'|');
+        let canonical_res = canonicalize_json(result);
+        let res_bytes = serde_json::to_vec(&canonical_res).unwrap_or_else(|_| b"{}".to_vec());
+        tuple_sig.extend_from_slice(&res_bytes);
+
+        if self.last_call_and_result.as_deref() == Some(tuple_sig.as_slice()) {
+            self.consecutive_identical_results += 1;
+        } else {
+            self.last_call_and_result = Some(tuple_sig);
+            self.consecutive_identical_results = 1;
+        }
+
+        let base_action = self.record_call(name, arguments, is_error);
+        if matches!(base_action, CircuitBreakerAction::Terminate(_)) {
+            return base_action;
+        }
+        if self.consecutive_identical_results >= self.identical_result_wrapup_threshold {
+            return CircuitBreakerAction::ForceWrapUp(format!(
+                "anti-spin circuit breaker forced final-answer wrap-up after {} consecutive identical (tool, args, result) invocations of `{name}`",
+                self.consecutive_identical_results
+            ));
+        }
+        if matches!(base_action, CircuitBreakerAction::Redirect(_)) {
+            return base_action;
+        }
+        if self.consecutive_identical_results >= self.identical_result_warn_threshold {
+            return CircuitBreakerAction::Redirect(format!(
+                "[ANTI-SPIN WARNING] `{name}` returned the identical result {} consecutive times with identical arguments. Change strategy or synthesize your final answer.",
+                self.consecutive_identical_results
+            ));
+        }
+        CircuitBreakerAction::Continue
+    }
+
     /// Returns the current consecutive identical call count.
     pub fn consecutive_identical(&self) -> usize {
         self.consecutive_identical
@@ -338,6 +412,8 @@ impl AntiSpinCircuitBreaker {
         self.last_call = None;
         self.consecutive_identical = 0;
         self.consecutive_identical_failures = 0;
+        self.last_call_and_result = None;
+        self.consecutive_identical_results = 0;
         self.recent_calls.clear();
         self.last_was_oscillation = false;
     }
@@ -349,8 +425,11 @@ pub struct AgentConfig {
     pub max_turns: usize,
     pub max_gen_tokens: usize,
     pub temperature: Option<f64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub redirection_threshold: usize,
     pub termination_threshold: usize,
+    pub identical_result_warn_threshold: usize,
+    pub identical_result_wrapup_threshold: usize,
     pub rewind_on_failure: bool,
     pub max_rewinds: usize,
     pub system_prompt: String,
@@ -378,8 +457,17 @@ impl fmt::Debug for AgentConfig {
             .field("max_turns", &self.max_turns)
             .field("max_gen_tokens", &self.max_gen_tokens)
             .field("temperature", &self.temperature)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("redirection_threshold", &self.redirection_threshold)
             .field("termination_threshold", &self.termination_threshold)
+            .field(
+                "identical_result_warn_threshold",
+                &self.identical_result_warn_threshold,
+            )
+            .field(
+                "identical_result_wrapup_threshold",
+                &self.identical_result_wrapup_threshold,
+            )
             .field("rewind_on_failure", &self.rewind_on_failure)
             .field("max_rewinds", &self.max_rewinds)
             .field("planning_policy", &self.planning_policy)
@@ -398,8 +486,11 @@ impl Default for AgentConfig {
             max_turns: DEFAULT_MAX_TURNS,
             max_gen_tokens: DEFAULT_MAX_GEN_TOKENS,
             temperature: Some(0.0),
+            reasoning_effort: None,
             redirection_threshold: DEFAULT_REDIRECTION_THRESHOLD,
             termination_threshold: DEFAULT_TERMINATION_THRESHOLD,
+            identical_result_warn_threshold: DEFAULT_IDENTICAL_RESULT_WARN_THRESHOLD,
+            identical_result_wrapup_threshold: DEFAULT_IDENTICAL_RESULT_WRAPUP_THRESHOLD,
             rewind_on_failure: true,
             max_rewinds: 2,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
@@ -1185,6 +1276,11 @@ impl AgentRuntime {
         &self.config
     }
 
+    /// Updates the active reasoning effort forwarded to the model backend.
+    pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.config.reasoning_effort = effort;
+    }
+
     /// Executes a full autonomous ReAct coding session against `backend` inside `workspace`.
     pub async fn run(
         &self,
@@ -1210,6 +1306,10 @@ impl AgentRuntime {
         let mut breaker = AntiSpinCircuitBreaker::new(
             self.config.redirection_threshold,
             self.config.termination_threshold,
+        )
+        .with_identical_result_thresholds(
+            self.config.identical_result_warn_threshold,
+            self.config.identical_result_wrapup_threshold,
         );
         let mut rewind_tree: RewindTree<TurnCheckpoint> =
             RewindTree::new(self.config.max_turns.max(4))?;
@@ -1330,6 +1430,7 @@ impl AgentRuntime {
                 GenerationOptions {
                     max_new_tokens: self.config.max_gen_tokens,
                     temperature: self.config.temperature,
+                    reasoning_effort: self.config.reasoning_effort,
                 },
             );
             let gen_outcome = match effective_turn_timeout {
@@ -1429,7 +1530,8 @@ impl AgentRuntime {
                             );
                             obs.redirection_warning = Some(warning);
                         }
-                        CircuitBreakerAction::Terminate(reason) => {
+                        CircuitBreakerAction::ForceWrapUp(reason)
+                        | CircuitBreakerAction::Terminate(reason) => {
                             if breaker.last_action_was_oscillation() {
                                 record_failure(
                                     &mut telemetry,
@@ -1600,6 +1702,7 @@ impl AgentRuntime {
             let tool_start = Instant::now();
             let mut observations = Vec::with_capacity(model_out.tool_calls.len());
             let mut terminated_reason: Option<String> = None;
+            let mut force_wrapup_reason: Option<String> = None;
             let mut timed_out_in_tool = false;
             let mut had_tool_error = false;
 
@@ -1657,7 +1760,12 @@ impl AgentRuntime {
                         .to_string();
                     record_failure(&mut telemetry, mode, turn_idx, Some(&call.name), &detail);
                 }
-                match breaker.record_call(&call.name, &call.arguments, obs.is_error) {
+                match breaker.record_call_with_result(
+                    &call.name,
+                    &call.arguments,
+                    &obs.output,
+                    obs.is_error,
+                ) {
                     CircuitBreakerAction::Continue => {}
                     CircuitBreakerAction::Redirect(warning) => {
                         telemetry.redirection_warnings += 1;
@@ -1668,6 +1776,16 @@ impl AgentRuntime {
                         };
                         record_failure(&mut telemetry, mode, turn_idx, Some(&call.name), &warning);
                         obs.redirection_warning = Some(warning);
+                    }
+                    CircuitBreakerAction::ForceWrapUp(reason) => {
+                        record_failure(
+                            &mut telemetry,
+                            FailureMode::SpinLoopTerminated,
+                            turn_idx,
+                            Some(&call.name),
+                            &reason,
+                        );
+                        force_wrapup_reason = Some(reason);
                     }
                     CircuitBreakerAction::Terminate(reason) => {
                         if breaker.last_action_was_oscillation() {
@@ -1690,7 +1808,7 @@ impl AgentRuntime {
                     }
                 }
                 observations.push(obs);
-                if terminated_reason.is_some() {
+                if terminated_reason.is_some() || force_wrapup_reason.is_some() {
                     break;
                 }
             }
@@ -1721,6 +1839,7 @@ impl AgentRuntime {
             // 7. Turn-boundary rewind-on-failure when enabled and within rewind budget
             let mut rewound = false;
             if terminated_reason.is_none()
+                && force_wrapup_reason.is_none()
                 && had_tool_error
                 && self.config.rewind_on_failure
                 && telemetry.rewind_count < self.config.max_rewinds
@@ -1771,6 +1890,159 @@ impl AgentRuntime {
                 log.log_record(&turn)?;
             }
             turns.push(turn);
+
+            if let Some(reason) = force_wrapup_reason {
+                let remaining_wrapup_budget = match self.config.run_timeout {
+                    Some(limit) => match limit.checked_sub(run_start.elapsed()) {
+                        Some(rem) if !rem.is_zero() => Some(rem),
+                        _ => {
+                            let msg = format!(
+                                "run exceeded wall-clock run_timeout of {limit:?} before forced wrap-up turn"
+                            );
+                            record_failure(
+                                &mut telemetry,
+                                FailureMode::StallTimeout,
+                                turn_idx + 1,
+                                None,
+                                &msg,
+                            );
+                            status = RunStatus::TimedOut;
+                            failure_reason = Some(msg);
+                            if self.config.close_backend_on_timeout {
+                                let _ = backend.close().await;
+                            }
+                            break;
+                        }
+                    },
+                    None => None,
+                };
+                let wrapup_timeout = match (self.config.turn_timeout, remaining_wrapup_budget) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+
+                let wrapup_directive = format!(
+                    "[ANTI-SPIN WRAP-UP] {reason}. Do NOT call any further tools. Provide your best final answer now based on the observations already gathered."
+                );
+                if let Some(last_msg) = messages.last_mut().filter(|m| m.role == "user") {
+                    if last_msg.content.trim().is_empty() {
+                        last_msg.content = wrapup_directive.clone();
+                    } else {
+                        last_msg.content.push_str("\n\n");
+                        last_msg.content.push_str(&wrapup_directive);
+                    }
+                } else {
+                    messages.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: wrapup_directive.clone(),
+                    });
+                }
+                let wrapup_delta = if pending_delta.trim().is_empty() {
+                    wrapup_directive.clone()
+                } else {
+                    format!("{}\n\n{wrapup_directive}", pending_delta.trim())
+                };
+                let conditioned_wrapup = dispatcher.plan_manager().inject_plan(&messages);
+                let wrapup_start = Instant::now();
+                let wrapup_fut = backend.generate_turn(
+                    &conditioned_wrapup,
+                    &wrapup_delta,
+                    GenerationOptions {
+                        max_new_tokens: self.config.max_gen_tokens,
+                        temperature: self.config.temperature,
+                        reasoning_effort: self.config.reasoning_effort,
+                    },
+                );
+                let wrapup_outcome = match wrapup_timeout {
+                    Some(limit) => match tokio::time::timeout(limit, wrapup_fut).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            telemetry.total_generation_wall_s +=
+                                wrapup_start.elapsed().as_secs_f64();
+                            let msg = format!("forced wrap-up turn exceeded timeout of {limit:?}");
+                            record_failure(
+                                &mut telemetry,
+                                FailureMode::StallTimeout,
+                                turn_idx + 1,
+                                None,
+                                &msg,
+                            );
+                            status = RunStatus::TimedOut;
+                            failure_reason = Some(msg);
+                            if self.config.close_backend_on_timeout {
+                                let _ = backend.close().await;
+                            }
+                            break;
+                        }
+                    },
+                    None => wrapup_fut.await,
+                };
+                match wrapup_outcome {
+                    Ok(wrap_out) => {
+                        let wrap_wall_s = wrapup_start.elapsed().as_secs_f64();
+                        telemetry.total_prompt_tokens += wrap_out.prompt_tokens;
+                        telemetry.total_completion_tokens += wrap_out.completion_tokens;
+                        telemetry.total_tokens +=
+                            wrap_out.prompt_tokens + wrap_out.completion_tokens;
+                        telemetry.total_generation_wall_s += wrap_wall_s;
+
+                        let plain = wrap_out.plain_text.trim().to_string();
+                        let wrap_turn = AgentTurn {
+                            turn_index: turn_idx + 1,
+                            thought: wrap_out.plain_text,
+                            raw_output: wrap_out.raw_text,
+                            tool_calls: Vec::new(),
+                            tool_observations: Vec::new(),
+                            prompt_tokens: wrap_out.prompt_tokens,
+                            completion_tokens: wrap_out.completion_tokens,
+                            generation_wall_s: wrap_wall_s,
+                            tool_wall_s: 0.0,
+                            turn_wall_s: wrap_wall_s,
+                            snapshot_id: None,
+                            rewound: false,
+                        };
+                        if let Some(log) = &logger {
+                            log.log_record(&wrap_turn)?;
+                        }
+                        turns.push(wrap_turn);
+
+                        if !plain.is_empty() {
+                            final_response = plain;
+                            status = RunStatus::Completed;
+                            failure_reason = None;
+                        } else {
+                            status = RunStatus::CircuitBreakerTerminated;
+                            failure_reason = Some(reason);
+                        }
+                    }
+                    Err(AgentError::Client(
+                        ClientError::StreamTimeout(msg)
+                        | ClientError::ConnectTimeout(msg)
+                        | ClientError::RequestTimeout(msg),
+                    )) => {
+                        telemetry.total_generation_wall_s += wrapup_start.elapsed().as_secs_f64();
+                        record_failure(
+                            &mut telemetry,
+                            FailureMode::StreamTimeout,
+                            turn_idx + 1,
+                            None,
+                            &msg,
+                        );
+                        status = RunStatus::TimedOut;
+                        failure_reason = Some(msg);
+                        if self.config.close_backend_on_timeout {
+                            let _ = backend.close().await;
+                        }
+                    }
+                    Err(_) => {
+                        status = RunStatus::CircuitBreakerTerminated;
+                        failure_reason = Some(reason);
+                    }
+                }
+                break;
+            }
 
             if let Some(reason) = terminated_reason {
                 status = RunStatus::CircuitBreakerTerminated;
@@ -1934,9 +2206,175 @@ mod tests {
         });
         let res = runtime.run("Edit math.py", ws, &mut backend).await.unwrap();
         assert_eq!(res.status, RunStatus::CircuitBreakerTerminated);
-        assert_eq!(res.turns.len(), 8);
-        assert_eq!(res.telemetry.redirection_warnings, 3); // turns 5, 6, 7
+        assert_eq!(res.turns.len(), 6); // 5 identical-result turns + 1 forced wrap-up turn
+        assert_eq!(res.telemetry.redirection_warnings, 2); // turns 3, 4
         assert!(res.failure_reason.unwrap().contains("anti-spin"));
+    }
+
+    #[tokio::test]
+    async fn identical_tool_result_loop_warns_at_3_and_forces_final_answer_wrapup_at_5() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("notes.txt"), "hello world\n").unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let mut scripted: Vec<String> = (0..5)
+            .map(|_| {
+                r#"<tool_call>{"name":"read","arguments":{"path":"notes.txt"}}</tool_call>"#
+                    .to_string()
+            })
+            .collect();
+        // Turn 6 is the forced final-answer wrap-up turn (even if a tool_call were appended, it must not execute).
+        scripted.push("Final synthesized answer after anti-spin wrap-up.".to_string());
+        let mut backend = ScriptedBackend::new(scripted);
+
+        let runtime = AgentRuntime::new(AgentConfig {
+            max_turns: 20,
+            rewind_on_failure: false,
+            planning_policy: PlanningPolicy::None,
+            ..Default::default()
+        });
+        let res = runtime
+            .run("Read notes.txt", ws, &mut backend)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            res.final_response,
+            "Final synthesized answer after anti-spin wrap-up."
+        );
+        assert_eq!(res.turns.len(), 6);
+        assert_eq!(res.telemetry.redirection_warnings, 2); // turns 3 and 4
+        assert!(res.turns[2].tool_observations[0]
+            .redirection_warning
+            .is_some());
+        assert!(res.turns[5].tool_calls.is_empty());
+        assert!(res.turns[5].tool_observations.is_empty());
+
+        // Case 2: Forced wrap-up returns plain text ALONGSIDE a `<tool_call>` -> returns Completed
+        // with the plain text and NEVER executes the `<tool_call>` (target file must NOT be created).
+        let mut scripted_mixed: Vec<String> = (0..5)
+            .map(|_| {
+                r#"<tool_call>{"name":"read","arguments":{"path":"notes.txt"}}</tool_call>"#
+                    .to_string()
+            })
+            .collect();
+        scripted_mixed.push(
+            r#"Here is the final answer. <tool_call>{"name":"write","arguments":{"path":"forbidden.txt","content":"must not exist"}}</tool_call>"#.to_string(),
+        );
+        let mut backend_mixed = ScriptedBackend::new(scripted_mixed);
+        let ws2 = WorkspaceRoot::new(dir.path()).unwrap();
+        let res_mixed = runtime
+            .run("Read notes.txt", ws2, &mut backend_mixed)
+            .await
+            .unwrap();
+        assert_eq!(res_mixed.status, RunStatus::Completed);
+        assert_eq!(res_mixed.final_response, "Here is the final answer.");
+        assert!(res_mixed.turns[5].tool_calls.is_empty());
+        assert!(!dir.path().join("forbidden.txt").exists());
+
+        // Case 3: Forced wrap-up returns ONLY a `<tool_call>` -> CircuitBreakerTerminated, NEVER executes tool.
+        let mut scripted_only_tool: Vec<String> = (0..5)
+            .map(|_| {
+                r#"<tool_call>{"name":"read","arguments":{"path":"notes.txt"}}</tool_call>"#
+                    .to_string()
+            })
+            .collect();
+        scripted_only_tool.push(
+            r#"<tool_call>{"name":"write","arguments":{"path":"forbidden2.txt","content":"nope"}}</tool_call>"#.to_string(),
+        );
+        let mut backend_only_tool = ScriptedBackend::new(scripted_only_tool);
+        let ws3 = WorkspaceRoot::new(dir.path()).unwrap();
+        let res_only_tool = runtime
+            .run("Read notes.txt", ws3, &mut backend_only_tool)
+            .await
+            .unwrap();
+        assert_eq!(res_only_tool.status, RunStatus::CircuitBreakerTerminated);
+        assert!(!dir.path().join("forbidden2.txt").exists());
+
+        // Case 4: Tight `run_timeout` during forced wrap-up -> TimedOut with StallTimeout telemetry.
+        struct SlowWrapUpBackend {
+            calls: usize,
+            closed: bool,
+        }
+        impl AgentModelBackend for SlowWrapUpBackend {
+            fn generate_turn<'a>(
+                &'a mut self,
+                _messages: &'a [ChatMessage],
+                _delta_prompt: &'a str,
+                _opts: GenerationOptions,
+            ) -> crate::backend::BoxFuture<'a, Result<crate::backend::ModelTurnOutput, AgentError>>
+            {
+                self.calls += 1;
+                let call_idx = self.calls;
+                Box::pin(async move {
+                    if call_idx >= 6 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    let raw = if call_idx <= 5 {
+                        r#"<tool_call>{"name":"read","arguments":{"path":"notes.txt"}}</tool_call>"#
+                            .to_string()
+                    } else {
+                        "Too late".to_string()
+                    };
+                    let (plain_text, tool_calls) = gorgon_client::parse_tool_calls(&raw)?;
+                    Ok(crate::backend::ModelTurnOutput {
+                        raw_text: raw,
+                        plain_text,
+                        tool_calls,
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        finish_reason: Some("stop".to_string()),
+                    })
+                })
+            }
+            fn snapshot<'a>(
+                &'a mut self,
+            ) -> crate::backend::BoxFuture<'a, Result<u64, AgentError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn rewind<'a>(
+                &'a mut self,
+                _snapshot_id: u64,
+            ) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn supports_rewind(&self) -> bool {
+                false
+            }
+            fn backend_name(&self) -> &str {
+                "slow-wrapup"
+            }
+            fn close<'a>(&'a mut self) -> crate::backend::BoxFuture<'a, Result<(), AgentError>> {
+                self.closed = true;
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mut slow_backend = SlowWrapUpBackend {
+            calls: 0,
+            closed: false,
+        };
+        let timeout_runtime = AgentRuntime::new(AgentConfig {
+            max_turns: 20,
+            rewind_on_failure: false,
+            planning_policy: PlanningPolicy::None,
+            run_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        });
+        let ws4 = WorkspaceRoot::new(dir.path()).unwrap();
+        let res_timeout = timeout_runtime
+            .run("Read notes.txt", ws4, &mut slow_backend)
+            .await
+            .unwrap();
+        assert_eq!(res_timeout.status, RunStatus::TimedOut);
+        assert!(
+            res_timeout
+                .telemetry
+                .failure_counts
+                .count(FailureMode::StallTimeout)
+                >= 1
+        );
+        assert!(slow_backend.closed);
     }
 
     #[tokio::test]

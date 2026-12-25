@@ -24,6 +24,10 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from src.data.dual_mode_sft import (
     DUAL_MODE_SOURCES,
     build_dual_mode_sft,
@@ -39,6 +43,17 @@ from src.train.mvp_sft import (
     apply_sft_config_overrides,
     evaluate_chatml_and_tool_battery,
     evaluate_multifile_context_retention,
+)
+
+#: Canonical Stage 4.1 SFT source blend for `0.1.0` (#574, #603), including `nl2sh_alfa`.
+STAGE4_SFT_BLEND_SOURCES: tuple[str, ...] = (
+    "mvp_repo",
+    "handauthored",
+    "opencodeinstruct",
+    "nl2sh_alfa",
+    "mot",
+    "openthoughts3",
+    "tool",
 )
 
 

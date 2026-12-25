@@ -72,6 +72,11 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     moe_spec_budget: usize,
 
+    /// Maximum prompt+context length (in tokens) where Soft-MTP drafting remains active
+    /// (zero-weight SuffixDecoding remains active above this threshold).
+    #[arg(long, default_value_t = 32768)]
+    mtp_max_ctx: usize,
+
     /// Run cross-language Python -> Rust fp32 parity verification against a fixture directory and exit.
     #[arg(long)]
     parity_fixture: Option<PathBuf>,
@@ -144,6 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         speculative: SpeculativeConfig {
             max_k: cli.spec_max_k,
             moe_spec_budget: Some(cli.moe_spec_budget),
+            mtp_max_ctx: cli.mtp_max_ctx,
             ..Default::default()
         },
     };

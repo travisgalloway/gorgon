@@ -313,6 +313,38 @@ HARD_EXCLUDED_DATASETS: Mapping[str, Tuple[str, str]] = {
         "eval_only",
         "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)",
     ),
+    "westenfelder/nl2sh-alfa:test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "westenfelder/nl2sh-alfa/test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "nl2sh-alfa:test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "nl2sh-alfa/test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "nl2sh_alfa:test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "nl2sh_alfa/test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "nl2sh_alfa_test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
+    "nl2sh-alfa-test": (
+        "eval_only",
+        "held-out 600-row NL2SH-ALFA CLI evaluation test split (train split only for Stage 4.1 SFT)",
+    ),
     # Commercial-model-distilled corpora
     "anthropic/hh-rlhf": (
         "commercial_distilled",
@@ -358,7 +390,15 @@ AGENTIC_EVAL_ONLY_DATASETS: Tuple[str, ...] = (
     "benchflow/skillsbench",
     "benchflow/skillsbench-data",
     "firecrawl/scrape-content-dataset-v1",
+    "westenfelder/NL2SH-ALFA:test",
 )
+
+#: Datasets whose train split is approved for training, while specific eval splits are hard-excluded.
+HELD_OUT_EVAL_SPLITS: Mapping[str, Tuple[str, ...]] = {
+    "westenfelder/nl2sh-alfa": ("test",),
+    "nl2sh-alfa": ("test",),
+    "nl2sh_alfa": ("test",),
+}
 
 #: Substring markers that always indicate a forbidden dataset.
 _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
@@ -384,11 +424,32 @@ _FORBIDDEN_SUBSTRINGS: Tuple[Tuple[str, str, str], ...] = (
     ("scrape-content-dataset-v1", "eval_only", "held-out Firecrawl scrape-content-v1 evaluation benchmark"),
     ("multi-swe-bench", "eval_only", "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)"),
     ("multi_swe_bench", "eval_only", "held-out Multi-SWE-bench evaluation benchmark (use Multi-SWE-RL for training)"),
+    ("nl2sh-alfa:test", "eval_only", "held-out 600-row NL2SH-ALFA CLI evaluation test split"),
+    ("nl2sh-alfa/test", "eval_only", "held-out 600-row NL2SH-ALFA CLI evaluation test split"),
+    ("nl2sh_alfa:test", "eval_only", "held-out 600-row NL2SH-ALFA CLI evaluation test split"),
+    ("nl2sh_alfa/test", "eval_only", "held-out 600-row NL2SH-ALFA CLI evaluation test split"),
+    ("nl2sh_alfa_test", "eval_only", "held-out 600-row NL2SH-ALFA CLI evaluation test split"),
+    ("nl2sh-alfa-test", "eval_only", "held-out 600-row NL2SH-ALFA CLI evaluation test split"),
     ("ultrachat_200k", "commercial_distilled", "distilled from commercial models (GPT-3.5-Turbo)"),
     ("glaive-function-calling-v2", "commercial_distilled", "distilled from commercial models"),
     ("hh-rlhf", "commercial_distilled", "contains Anthropic commercial-model responses despite MIT license"),
     ("hh_rlhf", "commercial_distilled", "contains Anthropic commercial-model responses despite MIT license"),
 )
+
+
+def _check_held_out_split(norm_ds: str, norm_split: str) -> Tuple[str, str] | None:
+    """Return `(category, reason)` if `norm_split` references a held-out eval split for `norm_ds`."""
+    blocked_splits = HELD_OUT_EVAL_SPLITS.get(norm_ds, ())
+    if not blocked_splits or not norm_split:
+        return None
+    tokens = re.findall(r"[a-z0-9]+", norm_split)
+    for b in blocked_splits:
+        if norm_split == b or b in tokens:
+            return (
+                "eval_only",
+                f"split {b!r} is reserved for held-out evaluation",
+            )
+    return None
 
 
 def check_dataset_exclusion(dataset_id: str) -> Tuple[str, str] | None:
@@ -401,6 +462,11 @@ def check_dataset_exclusion(dataset_id: str) -> Tuple[str, str] | None:
     for needle, category, reason in _FORBIDDEN_SUBSTRINGS:
         if needle in norm:
             return (category, reason)
+    if ":" in norm:
+        ds_part, split_part = norm.split(":", 1)
+        hit = _check_held_out_split(ds_part.strip(), split_part.strip())
+        if hit is not None:
+            return hit
     return None
 
 
@@ -411,6 +477,26 @@ def assert_dataset_allowed(dataset_id: str) -> None:
         category, reason = hit
         raise ValueError(
             f"Dataset {dataset_id!r} is hard-excluded ({category}): {reason}"
+        )
+
+
+def assert_dataset_split_allowed(dataset_id: str, split: str | None = None) -> None:
+    """Raise `ValueError` if `dataset_id` or its requested `split` is hard-excluded."""
+    assert_dataset_allowed(dataset_id)
+    if split is None:
+        return
+    if not isinstance(split, str):
+        raise ValueError(f"Dataset {dataset_id!r} split must be a string, got {type(split).__name__}")
+    norm_ds = (dataset_id or "").strip().lower()
+    norm_split = split.strip().lower()
+    if not norm_split:
+        return
+    assert_dataset_allowed(f"{norm_ds}:{norm_split}")
+    hit = _check_held_out_split(norm_ds, norm_split)
+    if hit is not None:
+        category, reason = hit
+        raise ValueError(
+            f"Dataset {dataset_id!r} split {split!r} is hard-excluded ({category}): {reason}"
         )
 
 
@@ -704,10 +790,29 @@ UPSTREAM_OFFICIAL_DOCS_LICENSES: Dict[str, str] = {
 }
 
 
+#: Approved Stage 4.1 SFT clean-license dataset specifications (#603).
+NL2SH_ALFA_TRAIN_SPEC = SourceSpec(
+    name="nl2sh_alfa",
+    dataset="westenfelder/NL2SH-ALFA",
+    license="mit",
+    domain="sft_cli",
+    slice_name="stage4_sft_cli",
+    weight=1.0,
+    split="train",
+    is_code=True,
+)
+
+STAGE4_APPROVED_SFT_SPECS: Tuple[SourceSpec, ...] = (
+    NL2SH_ALFA_TRAIN_SPEC,
+)
+
+
 def validate_blend_specs(specs: Sequence[SourceSpec]) -> None:
     """Validate that every source in a blend passes hard-exclusion and weights sum to ~1.0."""
     for spec in specs:
-        assert_dataset_allowed(spec.dataset)
+        assert_dataset_split_allowed(spec.dataset, spec.split)
+        for sp in spec.splits or ():
+            assert_dataset_split_allowed(spec.dataset, sp)
         if spec.weight <= 0:
             raise ValueError(f"Blend source {spec.name!r} has non-positive weight {spec.weight}")
     total = sum(s.weight for s in specs)

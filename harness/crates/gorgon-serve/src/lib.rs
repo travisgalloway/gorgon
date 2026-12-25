@@ -14,6 +14,7 @@ pub mod prefix_cache;
 pub mod scheduler;
 pub mod speculative;
 pub mod stream_fsm;
+pub mod think_guard;
 pub mod tokenizer;
 
 pub use chat_template::{render_chatml, CanonicalRequest, ChatRole, ChatTurn, ToolSpec};
@@ -28,4 +29,8 @@ pub use scheduler::{
 };
 pub use speculative::{SpeculativeConfig, SpeculativeDecoder, SuffixDecoder};
 pub use stream_fsm::{StreamFsmEvent, StreamTagFsm};
+pub use think_guard::{
+    ReasoningEffort, ServeTelemetryEvent, ThinkLoopGuard, ThinkLoopReason, THINK_BUDGET_HIGH,
+    THINK_BUDGET_LOW, THINK_BUDGET_MEDIUM, THINK_BUDGET_NONE,
+};
 pub use tokenizer::ServeTokenizer;

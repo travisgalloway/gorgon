@@ -26,6 +26,7 @@ use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, Tool
 use crate::http::AppState;
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
+use crate::think_guard::ReasoningEffort;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct StreamQuery {
@@ -101,6 +102,15 @@ struct GenAiFunctionDecl {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+struct GenAiThinkingConfig {
+    #[serde(default)]
+    thinking_budget: Option<i64>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct GenAiGenerationConfig {
     #[serde(default)]
     max_output_tokens: Option<usize>,
@@ -114,6 +124,10 @@ struct GenAiGenerationConfig {
     response_mime_type: Option<String>,
     #[serde(default)]
     response_schema: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_config: Option<GenAiThinkingConfig>,
 }
 
 fn genai_error(status: StatusCode, status_str: &str, message: impl Into<String>) -> Response {
@@ -291,7 +305,7 @@ fn build_turns_and_tools(req: &GenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>, O
     (turns, tools, last_thought_sig)
 }
 
-fn sampling_from_genai(cfg: Option<&GenAiGenerationConfig>) -> SamplingParams {
+fn sampling_from_genai(cfg: Option<&GenAiGenerationConfig>) -> Result<SamplingParams, String> {
     let mut sp = SamplingParams::default();
     if let Some(c) = cfg {
         if let Some(m) = c.max_output_tokens {
@@ -313,8 +327,45 @@ fn sampling_from_genai(cfg: Option<&GenAiGenerationConfig>) -> SamplingParams {
             sp.json_mode = true;
             sp.json_schema = c.response_schema.clone();
         }
+        let parsed_level = match c
+            .thinking_config
+            .as_ref()
+            .and_then(|tc| tc.thinking_level.as_deref())
+        {
+            Some(raw) => Some(ReasoningEffort::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid thinkingLevel '{raw}': expected one of none, low, medium, high, xhigh"
+                )
+            })?),
+            None => None,
+        };
+        let parsed_effort = match c.reasoning_effort.as_deref() {
+            Some(raw) => Some(ReasoningEffort::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid reasoningEffort '{raw}': expected one of none, low, medium, high, xhigh"
+                )
+            })?),
+            None => None,
+        };
+        sp.reasoning_effort = parsed_effort.or(parsed_level);
+        if let Some(ref tc) = c.thinking_config {
+            if let Some(budget) = tc.thinking_budget {
+                if budget < -1 {
+                    return Err(format!(
+                        "invalid thinkingBudget {budget}: expected >= 0 or -1 for unbounded"
+                    ));
+                }
+                if budget == -1 {
+                    // Explicit unbounded thinkingBudget overrides any reasoning_effort default.
+                    sp.thinking_budget = None;
+                    sp.reasoning_effort = None;
+                } else {
+                    sp.thinking_budget = Some(budget as usize);
+                }
+            }
+        }
     }
-    sp
+    Ok(sp)
 }
 
 fn handle_count_tokens(state: &AppState, req: GenAiRequest) -> Response {
@@ -349,7 +400,10 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
             return genai_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string());
         }
     };
-    let sampling = sampling_from_genai(req.generation_config.as_ref());
+    let sampling = match sampling_from_genai(req.generation_config.as_ref()) {
+        Ok(sp) => sp,
+        Err(msg) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg),
+    };
 
     let mut rx = match state.scheduler.submit(GenerationRequest {
         prompt_tokens,
@@ -390,6 +444,7 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
                 prompt_cnt = pt;
                 completion_cnt = ct;
             }
+            GenerationEvent::Telemetry(_) => {}
             GenerationEvent::Error(e) => {
                 return genai_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e);
             }
@@ -462,7 +517,10 @@ async fn handle_stream_generate_content(state: &AppState, req: GenAiRequest) -> 
             return genai_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string());
         }
     };
-    let sampling = sampling_from_genai(req.generation_config.as_ref());
+    let sampling = match sampling_from_genai(req.generation_config.as_ref()) {
+        Ok(sp) => sp,
+        Err(msg) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg),
+    };
 
     let rx = match state.scheduler.submit(GenerationRequest {
         prompt_tokens,
@@ -528,6 +586,7 @@ async fn handle_stream_generate_content(state: &AppState, req: GenAiRequest) -> 
                         .send(Ok(Event::default().data(final_chunk.to_string())))
                         .await;
                 }
+                GenerationEvent::Telemetry(_) => {}
                 GenerationEvent::Error(msg) => {
                     let err_chunk = json!({ "error": { "code": 500, "message": msg } });
                     let _ = sse_tx

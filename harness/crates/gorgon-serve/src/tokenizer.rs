@@ -5,6 +5,16 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Result, ServeError};
 
+/// Precomputed token-ID lookup table for O(matches) `<think>` logit masking.
+#[derive(Debug, Default)]
+pub struct ThinkMaskTable {
+    /// Token IDs whose decoded piece contains `"<think>"` (or the dedicated special token).
+    pub contains_think: Vec<usize>,
+    /// For each proper prefix length `len` in `1..=6` of `"<think>"`, index `len - 1` holds
+    /// token IDs whose piece starts with the remaining suffix `"<think>"[len..]`.
+    pub suffix_starters: [Vec<usize>; 6],
+}
+
 /// Unified tokenizer interface supporting both Gorgon's `gorgon-tok` format
 /// and any standard HuggingFace `tokenizer.json`, plus a lightweight byte-level
 /// fallback tokenizer for synthetic unit tests.
@@ -15,12 +25,18 @@ pub enum ServeTokenizer {
         vocab_size: usize,
         eos_token_id: u32,
         chat_eos_token_id: Option<u32>,
+        think_open_token_id: Option<u32>,
+        think_close_token_id: Option<u32>,
+        tool_open_token_id: Option<u32>,
+        tool_close_token_id: Option<u32>,
         piece_cache: Arc<OnceLock<Arc<Vec<String>>>>,
+        think_mask_cache: Arc<OnceLock<Arc<ThinkMaskTable>>>,
     },
     ByteFallback {
         vocab_size: usize,
         eos_token_id: u32,
         piece_cache: Arc<OnceLock<Arc<Vec<String>>>>,
+        think_mask_cache: Arc<OnceLock<Arc<ThinkMaskTable>>>,
     },
 }
 
@@ -37,6 +53,10 @@ impl ServeTokenizer {
         })?;
         let vocab_size = inner.get_vocab_size(true);
         let chat_eos_token_id = inner.token_to_id("<|im_end|>");
+        let think_open_token_id = inner.token_to_id("<think>");
+        let think_close_token_id = inner.token_to_id("</think>");
+        let tool_open_token_id = inner.token_to_id("<tool_call>");
+        let tool_close_token_id = inner.token_to_id("</tool_call>");
         let eos_token_id = chat_eos_token_id
             .or_else(|| inner.token_to_id("<|endoftext|>"))
             .or_else(|| inner.token_to_id("</s>"))
@@ -46,7 +66,12 @@ impl ServeTokenizer {
             vocab_size,
             eos_token_id,
             chat_eos_token_id,
+            think_open_token_id,
+            think_close_token_id,
+            tool_open_token_id,
+            tool_close_token_id,
             piece_cache: Arc::new(OnceLock::new()),
+            think_mask_cache: Arc::new(OnceLock::new()),
         })
     }
 
@@ -56,6 +81,7 @@ impl ServeTokenizer {
             vocab_size: vocab_size.max(256),
             eos_token_id: 0,
             piece_cache: Arc::new(OnceLock::new()),
+            think_mask_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -79,6 +105,53 @@ impl ServeTokenizer {
                 chat_eos_token_id, ..
             } => *chat_eos_token_id,
             Self::ByteFallback { eos_token_id, .. } => Some(*eos_token_id),
+        }
+    }
+
+    pub fn think_open_token_id(&self) -> Option<u32> {
+        match self {
+            Self::Hf {
+                think_open_token_id,
+                ..
+            } => *think_open_token_id,
+            Self::ByteFallback { .. } => None,
+        }
+    }
+
+    pub fn think_close_token_id(&self) -> Option<u32> {
+        match self {
+            Self::Hf {
+                think_close_token_id,
+                ..
+            } => *think_close_token_id,
+            Self::ByteFallback { .. } => None,
+        }
+    }
+
+    /// Return the literal tag text if `tok` is a dedicated special token for a structural tag
+    /// (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`) that `decode(..., true)` would skip.
+    pub fn structural_tag_for_token(&self, tok: u32) -> Option<&'static str> {
+        match self {
+            Self::Hf {
+                think_open_token_id,
+                think_close_token_id,
+                tool_open_token_id,
+                tool_close_token_id,
+                ..
+            } => {
+                if *think_open_token_id == Some(tok) {
+                    Some("<think>")
+                } else if *think_close_token_id == Some(tok) {
+                    Some("</think>")
+                } else if *tool_open_token_id == Some(tok) {
+                    Some("<tool_call>")
+                } else if *tool_close_token_id == Some(tok) {
+                    Some("</tool_call>")
+                } else {
+                    None
+                }
+            }
+            Self::ByteFallback { .. } => None,
         }
     }
 
@@ -148,6 +221,34 @@ impl ServeTokenizer {
                 pieces.push(self.id_to_piece(id as u32));
             }
             Arc::new(pieces)
+        }))
+    }
+
+    /// Return a lazily-built, shared lookup table of token IDs relevant to `<think>` masking.
+    pub fn think_mask_table(&self) -> Arc<ThinkMaskTable> {
+        let cell = match self {
+            Self::Hf {
+                think_mask_cache, ..
+            }
+            | Self::ByteFallback {
+                think_mask_cache, ..
+            } => think_mask_cache,
+        };
+        Arc::clone(cell.get_or_init(|| {
+            let pieces = self.vocab_pieces();
+            let mut table = ThinkMaskTable::default();
+            for (idx, piece) in pieces.iter().enumerate() {
+                if piece.contains("<think>") {
+                    table.contains_think.push(idx);
+                }
+                for prefix_len in 1.."<think>".len() {
+                    let rem = &"<think>"[prefix_len..];
+                    if piece.starts_with(rem) {
+                        table.suffix_starters[prefix_len - 1].push(idx);
+                    }
+                }
+            }
+            Arc::new(table)
         }))
     }
 }
