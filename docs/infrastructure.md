@@ -829,14 +829,21 @@ shard-cursor persistence in `MicroBatchStream`, automatic startup checkpoint res
 (`--r2-ckpt-uri`), and rank-0 Trackio snapshotting:
 
 ```bash
-# 1. Validate the SkyPilot Managed Jobs YAML locally without provisioning GPUs:
-sky jobs launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml
-# (or for a single-cluster dry run: sky launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml)
+# 0. Check live RunPod Community Cloud vs. Secure Cloud GPU pricing & stock (RunPod retired Spot pods;
+#    Community Cloud via `scripts/cloud_pod.py launch --cloud-type COMMUNITY` is ~30-60% cheaper than Secure):
+.venv/bin/python scripts/cloud_pod.py prices --filter H100 --gpu-count 8
+.venv/bin/python scripts/cloud_pod.py prices --gpu-count 4 --cloud-type COMMUNITY --in-stock
+# Or launch with automatic stock down-selection across ordered fallback templates:
+#   .venv/bin/python scripts/cloud_pod.py launch --template 8x-h100-sxm \
+#       --fallback-templates 8x-a100-sxm4,4x-a100-sxm4 --cloud-type COMMUNITY --name gorgon-010-stage1
+
+# 1. Validate the SkyPilot YAML locally without provisioning GPUs (SkyPilot 0.15+: `sky launch --dryrun`):
+sky launch --dryrun deploy/skypilot/gorgon-spot-pretrain.yaml
 
 # 2. Load R2 / HF / RunPod credentials from your local .env (never hardcode secrets in YAML):
 set -a; . ./.env; set +a
 
-# 3. Launch a Managed Spot Job with automatic FAILOVER recovery:
+# 3. Launch a Managed Job with automatic FAILOVER recovery (defaults to `use_spot: false` on RunPod):
 sky jobs launch -n gorgon-010-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
     --env R2_ACCESS_KEY_ID \
     --env R2_SECRET_ACCESS_KEY \
@@ -845,8 +852,8 @@ sky jobs launch -n gorgon-010-spot deploy/skypilot/gorgon-spot-pretrain.yaml \
     --env RUNPOD_API_KEY
 
 # Optional GPU/cloud overrides at launch time:
-#   --gpus H100:8          (or H100:4; elastic 8x <-> 4x cursor resume across restarts)
-#   --cloud any            (allow multi-cloud failover across RunPod/Lambda/GCP/AWS)
+#   --gpus H100:8               (or H100:4; elastic 8x <-> 4x cursor resume across restarts)
+#   --cloud any --use-spot      (enable multi-cloud spot failover on spot-capable clouds: AWS/GCP/Lambda)
 
 # 4. Monitor logs, inspect managed job queue, or cancel:
 sky jobs queue
@@ -856,7 +863,7 @@ sky jobs cancel -n gorgon-010-spot
 
 When a spot instance is preempted, `PreemptionGuard` traps `SIGTERM`, commits a final checkpoint slot + frozen `metrics_snapshot/`, and flushes `BackgroundCheckpointSync` to `--r2-ckpt-uri`. SkyPilot's `FAILOVER` controller provisions a fresh spot host and re-runs `scripts/train_dist.py` against the same `--r2-ckpt-uri` and `--data-uri`, restoring weights, optimizer state, and exact elastic shard cursor position (preserving `_pending_cursor` so consecutive/double checkpoints without intermediate batch consumption remain exact) with zero duplicated or skipped batches. The checked-in YAML's `torchrun` flags are also validated directly against `scripts/train_dist.py`'s CLI parser in `tests/test_logging.py`.
 
-For the pre-Stage-3 Wave 2 CUDA MoE / SM90 FP8 / Fused-CE Go/No-Go gate (`#532`), use the companion Spot H100 SXM SkyPilot benchmark recipe `deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml` (dry-run: `sky jobs launch --dryrun deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml`; runs `scripts/bench_cuda_moe_fp8.py --strict-gates`); see [`docs/benchmarks.md`](benchmarks.md#cuda-moe-sm90-fp8-fused-ce--wave-2-gono-go-gate-532) for gate thresholds and the `l40s` SFT/DPO profile.
+For the pre-Stage-3 Wave 2 CUDA MoE / SM90 FP8 / Fused-CE Go/No-Go gate (`#532`), use the companion H100 SXM SkyPilot benchmark recipe `deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml` (dry-run: `sky launch --dryrun deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml`; runs `scripts/bench_cuda_moe_fp8.py --strict-gates`); see [`docs/benchmarks.md`](benchmarks.md#cuda-moe-sm90-fp8-fused-ce--wave-2-gono-go-gate-532) for gate thresholds and the `l40s` SFT/DPO profile.
 
 ---
 

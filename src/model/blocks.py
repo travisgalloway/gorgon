@@ -109,6 +109,12 @@ class MambaConfig:
     # memory cut — required at poc scale (without it the 24-layer backward exceeds
     # 32GB and swaps). Off for toy/smoke (tiny; keep exact-resume cheap).
     grad_checkpoint: bool = False
+    # Selective Activation Checkpointing (SAC) policy when `grad_checkpoint=True`:
+    #   "full"     (default, byte-identical): checkpoint every layer.
+    #   "every_2"  checkpoint even-indexed layers only (~50% lower recompute tax).
+    #   "moe_only" checkpoint MoE sublayers only (keep Mamba-2/GQA mixer activations).
+    #   "none"     disable checkpointing regardless of `grad_checkpoint`.
+    grad_checkpoint_mode: str = "full"
 
     # CUDA-only (#145, #239): compile the student forward with torch.compile (inductor) to
     # fuse the SSD scan + hybrid forward's many small ops (~1.3-2x on GPU). Tri-state:
@@ -125,6 +131,9 @@ class MambaConfig:
     # unrolled forward graph so spot-instance JIT restarts reuse compiled layer kernels
     # (~10x faster cold start). Default False preserves existing configs byte-identically.
     torch_compile_regional: bool = False
+    # CUDA-only (#573): torch.compile mode ("default" | "reduce-overhead" |
+    # "max-autotune" | "max-autotune-no-cudagraphs"). Default preserves existing behavior.
+    torch_compile_mode: str = "default"
     # CUDA-only (#576): optional Fused Linear Cross-Entropy (Liger-Kernel or Cut Cross-Entropy)
     # computing loss/gradients directly from post-norm hidden states without materializing full
     # (B, L, V) logits; falls back gracefully to PyTorch reference CE when absent.
@@ -244,6 +253,11 @@ class MambaConfig:
     # the reference oracle gather is checked against); "gather" forces the grouped-gather
     # kernel explicitly.
     moe_impl: str = "auto"
+    # Fused 3D routed expert parameter layout `(E, D, 2*d_ff)` + `(E, d_ff, D)` for
+    # zero-copy `torch._grouped_mm` and zero-comm FSDP2 Shard(0) Muon updates.
+    # Default False keeps existing ModuleDict parameter layout byte-identical; portable
+    # safetensors checkpoints emit/load identical `experts.{e}.{gate,up,down}.weight` keys.
+    moe_fused_3d: bool = False
     # fp8 expert GEMMs via NVIDIA Transformer Engine (#240), CUDA/Hopper-only. A separate
     # bool rather than a `precision` value: fp8 applies ONLY to the three expert linears
     # (gate/up/down), not the whole model — everything else stays at `precision`. A no-op
@@ -258,6 +272,9 @@ class MambaConfig:
     # un-skipped but gated on the `_hopper` fixture (sm_90+), so they have never executed —
     # #240 stays open until they run green on a Hopper pod.
     fp8_experts: bool = False
+    # Opt-in Hopper SM 9.0+ FP8 training (`torchao` Float8Linear + `torch._scaled_grouped_mm`).
+    # Requires `precision == "bf16"`; excludes MambaBlock SSM, MoE router, norms, and embeddings.
+    fp8_training: bool = False
 
     # --- training-free long-context extension (#54) ---
     # INFERENCE-TIME receptive-field enlargement (LongMamba). Divides the SSM
@@ -303,6 +320,20 @@ class MambaConfig:
     gdn_conv_width: int = 4                     # short causal depthwise conv on (q, k, v)
 
     def __post_init__(self):
+        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "sac", "none"):
+            raise ValueError(
+                f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
+                "'full', 'every_2', 'moe_only', 'sac', 'none'"
+            )
+        if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            raise ValueError(
+                f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
+                "'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'"
+            )
+        if self.fp8_training and self.precision != "bf16":
+            raise ValueError(
+                f"fp8_training=True requires precision='bf16'; got precision={self.precision!r}"
+            )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
         if not isinstance(self.mtp_loss_weight, (int, float)) or isinstance(self.mtp_loss_weight, bool) or self.mtp_loss_weight < 0.0:
@@ -957,6 +988,20 @@ class MambaConfig:
                     f"{self.precision!r} (bf16 recommended: no loss-scaler conflict "
                     "with Transformer Engine's DelayedScaling)."
                 )
+        if self.grad_checkpoint_mode not in ("full", "every_2", "moe_only", "sac", "none"):
+            raise ValueError(
+                f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
+                "'full', 'every_2', 'moe_only', 'sac', 'none'"
+            )
+        if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            raise ValueError(
+                f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
+                "'default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'"
+            )
+        if self.fp8_training and self.precision != "bf16":
+            raise ValueError(
+                f"fp8_training=True requires precision='bf16'; got precision={self.precision!r}"
+            )
         if not isinstance(self.mtp_depth, int) or isinstance(self.mtp_depth, bool) or self.mtp_depth < 0:
             raise ValueError(f"mtp_depth={self.mtp_depth} must be a non-negative integer")
         if not isinstance(self.mtp_loss_weight, (int, float)) or isinstance(self.mtp_loss_weight, bool) or self.mtp_loss_weight < 0.0:
@@ -1107,6 +1152,8 @@ def is_muon_param(name: str, ndim: int) -> bool:
     sparse Engram tables (`engram_tables`). Everything else (1D norms/biases/A_log/D,
     3D conv weights, and the excluded 2D matrices) stays on AdamW.
     """
+    if ndim == 3 and (name.endswith(".experts.w_gate_up") or name.endswith(".experts.w_down")):
+        return True
     if ndim != 2:
         return False
     if name.startswith("attn_res.") or ".attn_res." in name:

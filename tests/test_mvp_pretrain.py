@@ -1048,3 +1048,68 @@ def test_gorgon_010_30b_plan_validates_and_wires_wsd_curriculum(capsys) -> None:
         validate_plan(MVPPretrainPlan(config_path=cfg_010, total_tokens=20_000_000_000))
     with pytest.raises(ValueError, match="30B"):
         validate_plan(MVPPretrainPlan(config_path=PROD_CONFIG, total_tokens=30_000_000_000))
+
+
+def test_mvp_pretrain_cloud_type_forwarding_and_validation(capsys: pytest.CaptureFixture[str]) -> None:
+    """#573: MVPPretrainPlan validates cloud_type and forwards --cloud-type to cloud_pod.py launch."""
+    cfg_010 = str(REPO_ROOT / "config" / "gorgon-0.1.0.yaml")
+    validated = validate_plan(
+        MVPPretrainPlan(
+            config_path=cfg_010,
+            hardware_template="8x-h100-sxm",
+            ep_size=8,
+            total_tokens=30_000_000_000,
+            cloud_type="COMMUNITY",
+            hourly_rate_usd=21.52,
+            max_budget_usd=350.0,
+        )
+    )
+    pod_cmd = build_cloud_pod_command(validated)
+    assert "--cloud-type" in pod_cmd
+    assert pod_cmd[pod_cmd.index("--cloud-type") + 1] == "COMMUNITY"
+
+    rc = cli_main([
+        "plan",
+        "--config", cfg_010,
+        "--template", "8x-h100-sxm",
+        "--ep-size", "8",
+        "--total-tokens", "30000000000",
+        "--cloud-type", "COMMUNITY",
+        "--hourly-rate-usd", "21.52",
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "--cloud-type COMMUNITY" in payload["cloud_pod_command"]
+    assert payload["projections"]["hourly_rate_usd"] == pytest.approx(21.52)
+
+    with pytest.raises(ValueError, match="cloud_type"):
+        validate_plan(MVPPretrainPlan(config_path=cfg_010, total_tokens=30_000_000_000, cloud_type="SPOT"))
+
+    # Default cloud_type=None omits --cloud-type flag completely
+    default_validated = validate_plan(
+        MVPPretrainPlan(
+            config_path=cfg_010,
+            hardware_template="8x-h100-sxm",
+            ep_size=8,
+            total_tokens=30_000_000_000,
+        )
+    )
+    assert "--cloud-type" not in build_cloud_pod_command(default_validated)
+
+    # Adversarial invalid cloud_type values are rejected strictly
+    for bad_cloud_type in ("community", " COMMUNITY ", "", "   ", "SPOT"):
+        with pytest.raises(ValueError, match="cloud_type"):
+            validate_plan(
+                MVPPretrainPlan(
+                    config_path=cfg_010,
+                    total_tokens=30_000_000_000,
+                    cloud_type=bad_cloud_type,
+                )
+            )
+
+    # CLI rejects invalid --cloud-type values
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["plan", "--config", cfg_010, "--total-tokens", "30000000000", "--cloud-type", "community"])
+    assert exc_info.value.code == 2
+

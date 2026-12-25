@@ -89,6 +89,31 @@ def _polar_express(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     return X.to(G.dtype)
 
 
+def _polar_express_batched(G: torch.Tensor, steps: int = 5, *, use_bf16: bool = False) -> torch.Tensor:
+    """Batched Polar Express orthogonalization over `(B, m, n)` 2D matrices via `torch.bmm`.
+
+    When `use_bf16=True` on CUDA, runs the minimax-optimal BF16-safe Polar Express
+    polynomial (Amsel et al., arXiv:2505.16932) in `bfloat16` for 2x Tensor Core throughput.
+    """
+    assert G.ndim == 3
+    X = G.float()
+    norms = X.flatten(1).norm(dim=1).clamp_min(0.0)
+    X = X / (norms[:, None, None] * 1.02 + 1e-7)
+    if use_bf16 and G.is_cuda:
+        X = X.to(torch.bfloat16)
+    transposed = X.shape[1] > X.shape[2]
+    if transposed:
+        X = X.transpose(1, 2).contiguous()
+    for i in range(steps):
+        a, b, c = _POLAR_EXPRESS_COEFFS[min(i, len(_POLAR_EXPRESS_COEFFS) - 1)]
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(1, 2).contiguous()
+    return X.to(G.dtype)
+
+
 def _newton_schulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     """Backward-compatible alias delegating to Polar Express orthogonalization (#457)."""
     return _polar_express(G, steps=steps)
@@ -104,7 +129,8 @@ class Muon(torch.optim.Optimizer):
 
     def __init__(self, params, lr: float, lr_scale: float,
                 momentum: float = 0.95, ns_steps: int = 5,
-                weight_decay: float = 0.0, rms_scale: bool = False):
+                weight_decay: float = 0.0, rms_scale: bool = False,
+                bf16_ns: bool = False):
         if weight_decay < 0.0:
             raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
         defaults = dict(
@@ -114,44 +140,229 @@ class Muon(torch.optim.Optimizer):
             ns_steps=ns_steps,
             weight_decay=weight_decay,
             rms_scale=rms_scale,
+            bf16_ns=bf16_ns,
         )
         super().__init__(params, defaults)
 
     @torch.no_grad()
     def step(self, closure=None):
+        import torch.distributed as dist
+        from torch.distributed.tensor import Shard
+
         loss = closure() if closure is not None else None
+        chunk_size = 64
         for group in self.param_groups:
             eff_lr = group["lr"] * group["lr_scale"]
             momentum = group["momentum"]
             ns_steps = group["ns_steps"]
             weight_decay = group.get("weight_decay", 0.0)
             rms_scale = group.get("rms_scale", False)
+            use_bf16 = bool(group.get("bf16_ns", False))
+
+            plain_buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+            dt_buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+            fused_3d_items: list[tuple[torch.Tensor, torch.Tensor]] = []
+            fallback_items: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+            # Group local parameter/buffer/grad shards by (device, dtype) for fused
+            # `_foreach_*` weight decay and momentum accumulation instead of per-param loops.
+            wd_groups: dict[tuple, list[torch.Tensor]] = {}
+            mom_groups: dict[tuple, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                if weight_decay > 0.0:
-                    p.mul_(1.0 - eff_lr * weight_decay)
+                p_is_dt = isinstance(p, DTensor)
+                p_loc = p.to_local() if p_is_dt else p
+                p_raw = p_loc.data if isinstance(p_loc, torch.nn.Parameter) else p_loc
+                p_is_subclass = type(p_raw) is not torch.Tensor
                 state = self.state[p]
                 if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(p)
+                    if p_is_subclass:
+                        base_t = getattr(p_loc, "_tensor", p_loc)
+                        zeros_loc = torch.zeros(base_t.shape, dtype=base_t.dtype, device=base_t.device)
+                        state["momentum_buffer"] = (
+                            DTensor.from_local(zeros_loc, p.device_mesh, p.placements, run_check=False)
+                            if p_is_dt
+                            else zeros_loc
+                        )
+                    else:
+                        state["momentum_buffer"] = torch.zeros_like(p)
                 buf = state["momentum_buffer"]
-                buf.mul_(momentum).add_(p.grad)
+
+                b_is_dt = isinstance(buf, DTensor)
+                g_is_dt = isinstance(p.grad, DTensor)
+                if weight_decay > 0.0 and p_loc.numel() > 0:
+                    if p_is_subclass:
+                        p.mul_(1.0 - eff_lr * weight_decay)
+                    else:
+                        wd_groups.setdefault((p_loc.device, p_loc.dtype), []).append(p_loc)
+                same_dt_layout = (
+                    (not b_is_dt and not g_is_dt)
+                    or (
+                        b_is_dt and g_is_dt
+                        and buf.device_mesh == p.grad.device_mesh
+                        and buf.placements == p.grad.placements
+                    )
+                )
+                if same_dt_layout:
+                    b_loc = buf.to_local() if b_is_dt else buf
+                    g_loc = p.grad.to_local() if g_is_dt else p.grad
+                    if b_loc.numel() > 0 and g_loc.numel() > 0:
+                        if (
+                            type(b_loc) is torch.Tensor
+                            and type(g_loc) is torch.Tensor
+                            and b_loc.dtype == g_loc.dtype
+                            and b_loc.device == g_loc.device
+                        ):
+                            bs, gs = mom_groups.setdefault((b_loc.device, b_loc.dtype), ([], []))
+                            bs.append(b_loc)
+                            gs.append(g_loc)
+                        else:
+                            b_loc.mul_(momentum).add_(g_loc)
+                else:
+                    buf.mul_(momentum).add_(p.grad)
+
+                if p.ndim == 3:
+                    fused_3d_items.append((p, buf))
+                elif p_is_subclass:
+                    fallback_items.append((p, buf))
+                elif isinstance(buf, DTensor):
+                    mesh = buf.device_mesh
+                    placements = buf.placements
+                    if (
+                        mesh.ndim == 1
+                        and isinstance(placements[0], Shard)
+                        and placements[0].dim == 0
+                        and mesh.size() > 1
+                        and p.shape[0] % mesh.size() == 0
+                        and tuple(buf.to_local().shape) == (p.shape[0] // mesh.size(), p.shape[1])
+                        and tuple(p.to_local().shape) == (p.shape[0] // mesh.size(), p.shape[1])
+                    ):
+                        key = (tuple(p.shape), buf.dtype, id(mesh))
+                        dt_buckets.setdefault(key, []).append((p, buf))
+                    else:
+                        fallback_items.append((p, buf))
+                else:
+                    key = (tuple(p.shape), buf.dtype, str(buf.device))
+                    plain_buckets.setdefault(key, []).append((p, buf))
+
+            if wd_groups:
+                wd_factor = 1.0 - eff_lr * weight_decay
+                for p_list in wd_groups.values():
+                    torch._foreach_mul_(p_list, wd_factor)
+            for b_list, g_list in mom_groups.values():
+                torch._foreach_mul_(b_list, momentum)
+                torch._foreach_add_(b_list, g_list)
+
+            def _scale_for(shape: tuple[int, ...]) -> float:
+                if rms_scale:
+                    return 0.2 * (max(shape[0], shape[1]) ** 0.5)
+                return max(1.0, shape[0] / shape[1]) ** 0.5
+
+            # 0. Fused 3D MoE expert weights `(E, in, out)` (transposed relative to nn.Linear):
+            # Shard(0) DTensor local shards already contain complete 2D expert matrices ->
+            # zero-comm local batched Polar Express! For `w_gate_up` (`_muon_split_last_dim=2`),
+            # split gate & up so each `(D, d_ff)` matrix orthogonalizes and scales identically
+            # to separate `nn.Linear` experts.
+            def _ortho_3d(t3d: torch.Tensor, param: torch.Tensor) -> tuple[torch.Tensor, float]:
+                transposed_layout = bool(getattr(param, "_muon_transposed", False))
+                split_n = int(getattr(param, "_muon_split_last_dim", 1))
+                if split_n > 1 and t3d.shape[2] % split_n == 0:
+                    parts = list(torch.chunk(t3d, split_n, dim=2))
+                    batched = torch.cat(parts, dim=0)
+                    upd_batched = _polar_express_batched(batched, ns_steps, use_bf16=use_bf16)
+                    upd = torch.cat(torch.chunk(upd_batched, split_n, dim=0), dim=2)
+                    m_dim, n_dim = t3d.shape[1], t3d.shape[2] // split_n
+                else:
+                    upd = _polar_express_batched(t3d, ns_steps, use_bf16=use_bf16)
+                    m_dim, n_dim = t3d.shape[1], t3d.shape[2]
+                scale_shape = (n_dim, m_dim) if transposed_layout else (m_dim, n_dim)
+                return upd, _scale_for(scale_shape)
+
+            for p, buf in fused_3d_items:
+                is_dt = isinstance(buf, DTensor)
+                if is_dt and not (
+                    buf.device_mesh.ndim == 1
+                    and isinstance(buf.placements[0], Shard)
+                    and buf.placements[0].dim == 0
+                ):
+                    full_b = buf.full_tensor()
+                    upd_full, scale = _ortho_3d(full_b, p)
+                    upd = distribute_tensor(upd_full, buf.device_mesh, buf.placements)
+                    p.add_(upd, alpha=-eff_lr * scale)
+                    continue
+                local_b = buf.to_local() if is_dt else buf
+                local_p = p.to_local() if is_dt else p
+                if local_b.shape[0] == 0:
+                    continue
+                upd, scale = _ortho_3d(local_b, p)
+                local_p.add_(upd, alpha=-eff_lr * scale)
+
+            # 1. Batched plain (non-DTensor) 2D params (single GPU or resident EP experts)
+            for (shape, _, _), items in plain_buckets.items():
+                scale = _scale_for(shape)
+                if len(items) == 1:
+                    p, buf = items[0]
+                    if use_bf16 and buf.is_cuda:
+                        p.add_(_polar_express_batched(buf.unsqueeze(0), ns_steps, use_bf16=True)[0], alpha=-eff_lr * scale)
+                    else:
+                        p.add_(_polar_express(buf, ns_steps), alpha=-eff_lr * scale)
+                    continue
+                for start in range(0, len(items), chunk_size):
+                    chunk = items[start:start + chunk_size]
+                    stacked = torch.stack([b for _, b in chunk], dim=0)
+                    updates = _polar_express_batched(stacked, ns_steps, use_bf16=use_bf16)
+                    if chunk:
+                        torch._foreach_add_(
+                            [p for p, _ in chunk],
+                            list(updates.unbind(0)),
+                            alpha=-eff_lr * scale,
+                        )
+
+            # 2. Batched + DP-sharded FSDP2 Shard(0) DTensor params via all_to_all_single
+            for (shape, dtype, _), items in dt_buckets.items():
+                scale = _scale_for(shape)
+                mesh = items[0][1].device_mesh
+                S = mesh.size()
+                pg = mesh.get_group()
+                m, n = shape
+                m_s = m // S
+                for start in range(0, len(items), chunk_size):
+                    chunk = items[start:start + chunk_size]
+                    C = len(chunk)
+                    c_per_rank = (C + S - 1) // S
+                    C_pad = c_per_rank * S
+                    locals_list = [b.to_local() for _, b in chunk]
+                    if C_pad > C:
+                        pad_t = locals_list[0].new_zeros((m_s, n))
+                        locals_list.extend([pad_t] * (C_pad - C))
+                    # (S, c_per_rank, m_s, n) -> rank r owns matrices [r*c_per_rank:(r+1)*c_per_rank]
+                    send_buf = torch.stack(locals_list, dim=0).reshape(S, c_per_rank, m_s, n).contiguous()
+                    recv_buf = torch.empty_like(send_buf)
+                    dist.all_to_all_single(recv_buf, send_buf, group=pg)
+                    # recv_buf[src_rank, j] is row-shard src_rank of matrix j owned by this rank
+                    full_owned = recv_buf.permute(1, 0, 2, 3).reshape(c_per_rank, m, n).contiguous()
+                    upd_owned = _polar_express_batched(full_owned, ns_steps, use_bf16=use_bf16)
+                    send_back = upd_owned.reshape(c_per_rank, S, m_s, n).permute(1, 0, 2, 3).contiguous()
+                    recv_back = torch.empty_like(send_back)
+                    dist.all_to_all_single(recv_back, send_back, group=pg)
+                    upd_local = recv_back.reshape(C_pad, m_s, n)
+                    if chunk:
+                        torch._foreach_add_(
+                            [p.to_local() for p, _ in chunk],
+                            list(upd_local[:C].unbind(0)),
+                            alpha=-eff_lr * scale,
+                        )
+
+            # 3. Fallback for uneven shapes / non-Shard(0) / single-rank DTensors
+            for p, buf in fallback_items:
                 if isinstance(buf, DTensor):
-                    # One EXPLICIT gather (see the module docstring's FSDP2 hazard note),
-                    # not ~10 implicit ones: orthogonalize the FULL matrix in fp32 —
-                    # bit-identical math to the non-distributed path — then reshard the
-                    # result back onto buf's mesh/placement before applying.
                     full_update = _polar_express(buf.full_tensor(), ns_steps)
                     update = distribute_tensor(full_update, buf.device_mesh, buf.placements)
                 else:
                     update = _polar_express(buf, ns_steps)
-                # Update-norm scaling: Moonlight RMS scaling (0.2 * sqrt(max(m, n)),
-                # arXiv:2502.16982) gives ~0.2 RMS update norm across all 2D shapes;
-                # default preserves standard Muon sqrt(max(1, m / n)) scaling.
-                if rms_scale:
-                    scale = 0.2 * (max(p.shape[0], p.shape[1]) ** 0.5)
-                else:
-                    scale = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
+                scale = _scale_for(tuple(p.shape))
                 p.add_(update, alpha=-eff_lr * scale)
         return loss
 

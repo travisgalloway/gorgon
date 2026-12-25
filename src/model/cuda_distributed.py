@@ -22,7 +22,7 @@ from typing import Any, Callable, List, Optional
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
 
 # --------------------------------------------------------------------------- #
@@ -46,7 +46,15 @@ def init_distributed(*, backend: Optional[str] = None) -> None:
         return
     if backend is None:
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-    dist.init_process_group(backend=backend)
+    init_kw: dict[str, Any] = {"backend": backend}
+    if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        if backend == "nccl":
+            import inspect
+            if "device_id" in inspect.signature(dist.init_process_group).parameters:
+                init_kw["device_id"] = torch.device(f"cuda:{local_rank}")
+    dist.init_process_group(**init_kw)
 
 
 def shutdown() -> None:
@@ -100,6 +108,84 @@ def dp_mesh(mesh: DeviceMesh) -> DeviceMesh:
 
 
 # --------------------------------------------------------------------------- #
+# Hopper SM 9.0+ FP8 dense-linear conversion (`torchao`, Wave 3)
+# --------------------------------------------------------------------------- #
+_FP8_EXCLUDED_SEGMENTS = frozenset({
+    "embedding", "lm_head", "router", "mtp_blocks", "critic_heads", "attn_res",
+})
+
+
+def is_fp8_eligible_linear(
+    mod: torch.nn.Module,
+    fqn: str,
+    *,
+    excluded_prefixes: tuple[str, ...] = (),
+) -> bool:
+    """Return True if `mod` at `fqn` is safe for Hopper FP8 Float8Linear conversion.
+
+    Enforces 16-byte TMA alignment (`in_features % 16 == 0` and `out_features % 16 == 0`)
+    and excludes numerically sensitive modules (`MambaBlock`, `MoEBlock.router`,
+    `embedding`, `lm_head`, `mtp_blocks`, `critic_heads`, `attn_res`)."""
+    if not isinstance(mod, torch.nn.Linear):
+        return False
+    if (mod.in_features % 16 != 0) or (mod.out_features % 16 != 0):
+        return False
+    parts = fqn.split(".")
+    if any(p in _FP8_EXCLUDED_SEGMENTS for p in parts):
+        return False
+    for pref in excluded_prefixes:
+        if fqn == pref or fqn.startswith(pref + "."):
+            return False
+    return True
+
+
+def apply_fp8_training(
+    model: torch.nn.Module,
+    *,
+    enable_fsdp_all_gather: bool = True,
+) -> int:
+    """Convert eligible dense `nn.Linear` layers to `torchao` Float8Linear on SM 9.0+ CUDA.
+
+    Must be called BEFORE `wrap_backbone` and `torch.compile`. Gracefully returns 0
+    without raising when `torchao` is not installed or CUDA compute capability < 9.0."""
+    if not torch.cuda.is_available():
+        return 0
+    try:
+        major, _ = torch.cuda.get_device_capability()
+    except Exception:
+        return 0
+    if major < 9:
+        return 0
+    try:
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+    except Exception:
+        if is_primary():
+            print("[fp8] torchao not installed; skipping dense Float8Linear conversion (pip install torchao)")
+        return 0
+
+    from .cuda_backend import MambaBlock
+
+    mamba_prefixes = tuple(
+        name for name, mod in model.named_modules() if isinstance(mod, MambaBlock)
+    )
+    converted = [0]
+
+    def _filter(mod: torch.nn.Module, fqn: str) -> bool:
+        ok = is_fp8_eligible_linear(mod, fqn, excluded_prefixes=mamba_prefixes)
+        if ok:
+            converted[0] += 1
+        return ok
+
+    import inspect as _inspect
+    cfg_kw: dict[str, Any] = {}
+    if "enable_fsdp_float8_all_gather" in _inspect.signature(Float8LinearConfig).parameters:
+        cfg_kw["enable_fsdp_float8_all_gather"] = bool(enable_fsdp_all_gather)
+    fp8_cfg = Float8LinearConfig(**cfg_kw)
+    convert_to_float8_training(model, config=fp8_cfg, module_filter_fn=_filter)
+    return converted[0]
+
+
+# --------------------------------------------------------------------------- #
 # FSDP2 wrapping
 # --------------------------------------------------------------------------- #
 def wrap_backbone(
@@ -108,6 +194,7 @@ def wrap_backbone(
     *,
     reshard_after_forward: bool = True,
     resident_ep_experts: bool = True,
+    dp_mode: str = "fsdp2",
 ) -> Any:
     """Wrap `model`'s layers + remaining top-level leaves with FSDP2 (`fully_shard`) —
     ZeRO-2 (`reshard_after_forward=False`, keep params materialized after forward, less
@@ -144,76 +231,255 @@ def wrap_backbone(
     `model.norm_f` (a handful of scalars) is deliberately left unsharded — there is
     nothing to save there.
     """
-    from .cuda_backend import MoEBlock, PairedBlock
+    from .cuda_backend import AttentionBlock, GDN2Block, MoEBlock, PairedBlock
+
+    if dp_mode not in ("fsdp2", "ddp"):
+        raise ValueError(f"dp_mode={dp_mode!r} must be one of 'fsdp2', 'ddp'")
+    model._dp_mode = dp_mode
+    model._fsdp_reshard_after_forward = bool(reshard_after_forward)
+
+    def _make_dp_avg_hook(group, size: int):
+        def _hook(param: torch.Tensor) -> None:
+            if getattr(model, "_defer_unsharded_dp_sync", False):
+                return
+            if param.grad is not None:
+                dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=group)
+                param.grad.div_(size)
+        return _hook
+
+    if dp_mode == "ddp":
+        # Replicated DDP mode: zero FSDP2 all-gathers; syncs all trainable params once
+        # per step via coalesced bucketed all_reduce (requires symmetric grad presence
+        # across DP ranks, guaranteed by CUDAMambaModel's zero-tied MoE experts).
+        if mesh.size() > 1:
+            dp_group = mesh.get_group()
+            dp_size = mesh.size()
+            seen_ids: set[int] = set()
+            ddp_params: List[torch.nn.Parameter] = []
+            for p in model.parameters():
+                if p.requires_grad and id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    ddp_params.append(p)
+                    p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
+            model._unsharded_dp_sync = (dp_group, dp_size, ddp_params)
+            model._defer_unsharded_dp_sync = False
+        return model
+
+    use_bf16_mp = (
+        getattr(getattr(model, "config", None), "precision", "fp32") == "bf16"
+        and mesh.device_type == "cuda"
+    )
+    mp_policy = (
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        if use_bf16_mp
+        else None
+    )
+    fsdp_fp32_kw: dict[str, Any] = {"mesh": mesh, "reshard_after_forward": reshard_after_forward}
+    fsdp_bf16_kw: dict[str, Any] = dict(fsdp_fp32_kw)
+    if mp_policy is not None:
+        fsdp_bf16_kw["mp_policy"] = mp_policy
 
     unsharded_modules: List[Any] = []
+    fsdp_exec_order: List[Any] = []
+    import inspect as _inspect
+    _has_ignored_params = "ignored_params" in _inspect.signature(fully_shard).parameters
+
+    def _shard(mod, *, track_prefetch: bool = True, **kw) -> None:
+        fully_shard(mod, **kw)
+        if track_prefetch:
+            fsdp_exec_order.append(mod)
 
     def _wrap_moe_block(moe: MoEBlock) -> None:
         if resident_ep_experts and getattr(moe, "ep_size", 1) > 1:
             # Keep sparse routed experts resident on their owning EP ranks (no FSDP2
-            # all-gather per microbatch). Shard only dense 2D submodules over `mesh`.
-            fully_shard(moe.router, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            # all-gather per microbatch). Keep router in FP32 (#488 guard); shard
+            # dense BF16 submodules over `mesh` with `mp_policy`.
+            _shard(moe.router, **fsdp_fp32_kw)
             for se in getattr(moe, "shared_experts", ()):
-                fully_shard(se, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                _shard(se, **fsdp_bf16_kw)
             latent_down = getattr(moe, "latent_down", None)
             if latent_down is not None:
-                fully_shard(latent_down, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                _shard(latent_down, **fsdp_bf16_kw)
             latent_up = getattr(moe, "latent_up", None)
             if latent_up is not None:
-                fully_shard(latent_up, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                _shard(latent_up, **fsdp_bf16_kw)
             unsharded_modules.append(moe.experts)
             unsharded_modules.append(moe.norm)
             latent_norm = getattr(moe, "latent_norm", None)
             if latent_norm is not None:
                 unsharded_modules.append(latent_norm)
+        elif mp_policy is not None:
+            # Keep router and norms in FP32 (#488 guard) while sharding heavy expert +
+            # shared-expert weights in a single coarsened BF16 FSDP2 unit when
+            # `ignored_params` is available (cuts FSDP2 hooks/all-gathers by ~3x).
+            latent_norm = getattr(moe, "latent_norm", None)
+            if _has_ignored_params:
+                ignored: set[torch.nn.Parameter] = set(moe.router.parameters()) | set(moe.norm.parameters())
+                if latent_norm is not None:
+                    ignored |= set(latent_norm.parameters())
+                _shard(moe, ignored_params=ignored, **fsdp_bf16_kw)
+                unsharded_modules.append(moe.router)
+                unsharded_modules.append(moe.norm)
+                if latent_norm is not None:
+                    unsharded_modules.append(latent_norm)
+            else:
+                _shard(moe.router, **fsdp_fp32_kw)
+                _shard(moe.experts, **fsdp_bf16_kw)
+                for se in getattr(moe, "shared_experts", ()):
+                    _shard(se, **fsdp_bf16_kw)
+                latent_down = getattr(moe, "latent_down", None)
+                if latent_down is not None:
+                    _shard(latent_down, **fsdp_bf16_kw)
+                latent_up = getattr(moe, "latent_up", None)
+                if latent_up is not None:
+                    _shard(latent_up, **fsdp_bf16_kw)
+                unsharded_modules.append(moe.norm)
+                if latent_norm is not None:
+                    unsharded_modules.append(latent_norm)
         else:
-            fully_shard(moe, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            _shard(moe, **fsdp_fp32_kw)
+        if getattr(moe, "_use_fused_3d", False):
+            moe.experts.w_gate_up._muon_transposed = True
+            moe.experts.w_gate_up._muon_split_last_dim = 2
+            moe.experts.w_down._muon_transposed = True
 
-    for layer in model.layers:
+    def _wrap_mixer(mixer) -> None:
+        # Keep MambaBlock FP32-unsharded so SelectiveSSM (dt_proj, A_log, D) never truncates
+        # to BF16; AttentionBlock and GDN2Block safely use BF16 param_dtype.
+        if isinstance(mixer, (AttentionBlock, GDN2Block)):
+            _shard(mixer, **fsdp_bf16_kw)
+        else:
+            _shard(mixer, **fsdp_fp32_kw)
+
+    _shard(model.embedding, **fsdp_fp32_kw)
+    engram_layer_map = getattr(model, "_engram_layer_map", {}) if getattr(model, "_use_engram", False) else {}
+    engram_blocks = getattr(model, "engram_blocks", ()) if getattr(model, "_use_engram", False) else ()
+    sharded_engrams: set[int] = set()
+    for i, layer in enumerate(model.layers):
+        e_idx = engram_layer_map.get(i)
+        if e_idx is not None and e_idx < len(engram_blocks) and e_idx not in sharded_engrams:
+            _shard(engram_blocks[e_idx], **fsdp_bf16_kw)
+            sharded_engrams.add(e_idx)
         if isinstance(layer, PairedBlock):
-            fully_shard(layer.mixer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            _wrap_mixer(layer.mixer)
             _wrap_moe_block(layer.moe)
         elif isinstance(layer, MoEBlock):
             _wrap_moe_block(layer)
         else:
-            fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
-    if getattr(model, "_use_engram", False) and hasattr(model, "engram_blocks"):
-        for block in model.engram_blocks:
-            fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            _wrap_mixer(layer)
+    for e_idx, block in enumerate(engram_blocks):
+        if e_idx not in sharded_engrams:
+            _shard(block, track_prefetch=False, **fsdp_bf16_kw)
     for block in getattr(model, "mtp_blocks", ()):
-        fully_shard(block, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        _shard(block, track_prefetch=False, **fsdp_fp32_kw)
     critic_heads = getattr(model, "critic_heads", None)
     if critic_heads is not None:
         for head in critic_heads.values():
-            fully_shard(head, mesh=mesh, reshard_after_forward=reshard_after_forward)
-    fully_shard(model.embedding, mesh=mesh, reshard_after_forward=reshard_after_forward)
+            _shard(head, track_prefetch=False, **fsdp_fp32_kw)
     if not model._tie_embeddings:
-        fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        _shard(model.lm_head, **fsdp_fp32_kw)
+
+    # Explicit FSDP2 prefetching (2 units ahead in forward & backward) on multi-rank CUDA
+    # along the unconditional forward spine: embedding -> interleaved engram/layers -> lm_head.
+    # Because `CUDAMambaModel` has no root `fully_shard(model)` (ABC layout constraint),
+    # each module is an independent FSDP2 root whose `FSDPCommContext` must be lazily
+    # initialized before another module prefetches it.
+    if mesh.device_type == "cuda" and mesh.size() > 1 and len(fsdp_exec_order) > 1:
+        try:
+            from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
+        except Exception:
+            _get_module_fsdp_state = None
+        if _get_module_fsdp_state is not None:
+            for mod in fsdp_exec_order:
+                st = _get_module_fsdp_state(mod)
+                if st is not None and hasattr(st, "_lazy_init"):
+                    st._lazy_init()
+            n_fsdp = len(fsdp_exec_order)
+            for i, mod in enumerate(fsdp_exec_order):
+                fwd_fn = getattr(mod, "set_modules_to_forward_prefetch", None)
+                if fwd_fn is not None and i + 1 < n_fsdp:
+                    fwd_fn(fsdp_exec_order[i + 1 : min(n_fsdp, i + 3)])
+                bwd_fn = getattr(mod, "set_modules_to_backward_prefetch", None)
+                if bwd_fn is not None and i > 0:
+                    bwd_fn(list(reversed(fsdp_exec_order[max(0, i - 2) : i])))
     # `model.norm_f`, `model.attn_res` (#547), and resident EP expert/norm modules (#532)
     # are intentionally left unsharded. Register a post-accumulate grad hook so their
-    # gradients are averaged across `mesh` (DP) on every backward pass — using
-    # SUM + div_(dp_size) for universal Gloo + NCCL support (#480).
+    # gradients are averaged across `mesh` (DP) on direct `.backward()` calls; during
+    # multi-microbatch `_accumulate_and_step`, `_defer_unsharded_dp_sync` defers the
+    # reduction to a single async wave via `sync_unsharded_dp_grads(model)`.
     if mesh.size() > 1:
         dp_group = mesh.get_group()
         dp_size = mesh.size()
-
-        def _make_dp_avg_hook(group, size: int):
-            def _hook(param: torch.Tensor) -> None:
-                if param.grad is not None:
-                    dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=group)
-                    param.grad.div_(size)
-            return _hook
 
         if hasattr(model, "norm_f") and model.norm_f is not None:
             unsharded_modules.append(model.norm_f)
         if getattr(model, "_use_block_attn_res", False) and hasattr(model, "attn_res"):
             unsharded_modules.append(model.attn_res)
 
+        unsharded_params: List[torch.nn.Parameter] = []
         for mod in unsharded_modules:
             for p in mod.parameters():
                 if p.requires_grad:
+                    unsharded_params.append(p)
                     p.register_post_accumulate_grad_hook(_make_dp_avg_hook(dp_group, dp_size))
+        model._unsharded_dp_sync = (dp_group, dp_size, unsharded_params)
+        model._defer_unsharded_dp_sync = False
     return model
+
+
+def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
+    """Coalesced bucketed DP gradient average for unsharded/DDP params after final microbatch."""
+    info = getattr(model, "_unsharded_dp_sync", None)
+    if info is None or not is_distributed():
+        return
+    dp_group, dp_size, params = info
+    if dp_size <= 1 or not params:
+        return
+    inv = 1.0 / dp_size
+    max_bytes = max(1, int(bucket_mb)) * 1024 * 1024
+
+    by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    for p in params:
+        if p.grad is not None:
+            g = p.grad
+            by_key.setdefault((g.device, g.dtype), []).append(g)
+
+    for grads in by_key.values():
+        bucket: list[torch.Tensor] = []
+        bucket_bytes = 0
+
+        def _flush(items: list[torch.Tensor]) -> None:
+            if not items:
+                return
+            if len(items) == 1:
+                g0 = items[0]
+                dist.all_reduce(g0, op=dist.ReduceOp.SUM, group=dp_group)
+                g0.mul_(inv)
+                return
+            flat = torch.cat([g.reshape(-1) for g in items])
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group)
+            flat.mul_(inv)
+            offset = 0
+            for g in items:
+                n = g.numel()
+                g.copy_(flat[offset:offset + n].view_as(g))
+                offset += n
+
+        for g in grads:
+            g_bytes = g.numel() * g.element_size()
+            if g_bytes >= max_bytes:
+                _flush(bucket)
+                bucket = []
+                bucket_bytes = 0
+                _flush([g])
+                continue
+            if bucket and bucket_bytes + g_bytes > max_bytes:
+                _flush(bucket)
+                bucket = []
+                bucket_bytes = 0
+            bucket.append(g)
+            bucket_bytes += g_bytes
+        _flush(bucket)
 
 
 # --------------------------------------------------------------------------- #
@@ -331,6 +597,8 @@ def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
 
     optims = _real_optimizers(optimizer)
     model_sd, optim_sd = get_state_dict(model, optims)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     dcp.save({"model": model_sd, "optim": optim_sd}, checkpoint_id=str(path))
     if is_primary():
         meta = {"step": int(step), "world_size": int(world_size), "ep_size": int(ep_size)}

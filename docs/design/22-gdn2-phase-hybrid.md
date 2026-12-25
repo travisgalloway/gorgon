@@ -2,9 +2,11 @@
 
 [← Index](README.md)
 
-**Status:** Research / future backbone ablation candidate (gated behind a small-rung A/B test on `config/code-small-dense.yaml` against Mamba-2; does not block M12 P0/P1 delivery).
+**Status:** Research / `0.5.0` (`#605`) from-scratch backbone ablation candidate (gated behind small-rung A/B and extended recall verification `#599` from `0.2.0` against Mamba-2; does not block `0.1.0`–`0.4.0` delivery).
 
-This specification defines **Option C** — a unified recurrent token mixer that uses **Gated DeltaNet-2 (GDN-2)** as the single recurrent backbone and incorporates **Mamba-3's** two highest-leverage mathematical upgrades (**complex/RoPE phase rotation** and **trapezoidal input discretization**) while keeping Gorgon's architecture to **two** token-mixer primitives (`GDN-2` + sparse `MLA` attention) instead of maintaining three separate recurrent/attention stacks.
+> **0.1.0+ Attention Alignment (`24-architecture-research-review.md`):** Gorgon's locked sparse attention companion is **Gated GQA** (`16 Q / 4 KV`, `head_dim=96`, QK-Norm + SDPA Output Gate) rather than legacy `MLA` referenced in early sections below. On the `28L` `d_model=1536` paired backbone, moving from `6:1` (`4` GQA layers in `0.1.0`) to `3:1` (`7` GQA layers in Option C) scales the 131K KV cache from `0.805 GB → 1.409 GB` FP16 (`0.403 GB → 0.705 GB` KV8).
+
+This specification defines **Option C** — a unified recurrent token mixer that uses **Gated DeltaNet-2 (GDN-2)** as the single recurrent backbone and incorporates **Mamba-3's** two highest-leverage mathematical upgrades (**complex/RoPE phase rotation** and **trapezoidal input discretization**) while keeping Gorgon's architecture to **two** token-mixer primitives (`GDN-2` + sparse `Gated GQA` / `MLA` attention) instead of maintaining three separate recurrent/attention stacks.
 
 ---
 

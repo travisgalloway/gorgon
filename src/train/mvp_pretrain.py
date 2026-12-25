@@ -98,6 +98,7 @@ class MVPPretrainPlan:
     r2_cache_dir: str = DEFAULT_R2_CACHE_DIR
     verify_manifest: bool = True
     network_volume_id: Optional[str] = None
+    cloud_type: Optional[str] = None
     # #431/#576 preemption/checkpoint-sync hooks (15-20 min wall-clock + step cadence)
     r2_ckpt_uri: Optional[str] = DEFAULT_R2_CKPT_URI
     ckpt_every_minutes: Optional[float] = DEFAULT_CKPT_EVERY_MINUTES
@@ -168,6 +169,10 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
         raise ValueError("data_uri must be a non-empty fsspec/R2 URI")
     if plan.lr_schedule not in ("cosine", "wsd"):
         raise ValueError(f"lr_schedule must be 'cosine' or 'wsd', got {plan.lr_schedule!r}")
+    if plan.cloud_type is not None and plan.cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
+        raise ValueError(
+            f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {plan.cloud_type!r}"
+        )
     if plan.decay_shape not in ("sqrt", "cosine", "linear"):
         raise ValueError(f"decay_shape must be 'sqrt', 'cosine', or 'linear', got {plan.decay_shape!r}")
     if not (0.0 <= plan.decay_frac <= 1.0) or not math.isfinite(plan.decay_frac):
@@ -302,6 +307,8 @@ def build_cloud_pod_command(validated: ValidatedPlan) -> list[str]:
         "--name",
         p.pod_name,
     ]
+    if p.cloud_type:
+        cmd.extend(["--cloud-type", p.cloud_type])
     if p.network_volume_id:
         cmd.extend(["--network-volume-id", p.network_volume_id])
     if p.max_budget_usd is not None:

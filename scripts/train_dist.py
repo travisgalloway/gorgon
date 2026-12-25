@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
 
 
@@ -69,9 +70,28 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-every", type=int, default=10)
     ap.add_argument("--ckpt-every-minutes", type=float, default=None,
                     help="optional wall-clock atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
+    ap.add_argument("--dp-mode", choices=("fsdp2", "ddp"), default="fsdp2",
+                    help="data-parallel strategy: fsdp2 (default, sharded) or ddp (replicated, zero all-gather)")
     ap.add_argument("--reshard-after-forward", action="store_true",
                     help="ZeRO-3-equivalent (default: ZeRO-2, keep params materialized "
                          "after forward — see cuda_distributed.wrap_backbone)")
+    ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "sac", "none"),
+                    default=None,
+                    help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | sac | none")
+    ap.add_argument("--moe-fused-3d", action="store_true",
+                    help="enable pre-stacked 3D MoE expert weights for zero-copy grouped_mm and zero-comm FSDP2 Muon")
+    ap.add_argument("--fp8", action="store_true",
+                    help="enable Hopper SM 9.0+ FP8 training (torchao Float8Linear + torch._scaled_grouped_mm)")
+    ap.add_argument("--chunk-size", type=int, default=None,
+                    help="override Mamba-2 SSD chunk_size (e.g. 64, 128, 256)")
+    ap.add_argument("--compile-mode",
+                    choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
+                    default=None,
+                    help="override torch.compile mode (default: config torch_compile_mode)")
+    ap.add_argument("--profile-steps", type=int, default=0,
+                    help="rank-0 torch.profiler capture for N steps after 1 warmup step (0 = off)")
+    ap.add_argument("--profile-trace", action="store_true",
+                    help="also export Chrome trace JSON (<out>/profiler_trace.json) when --profile-steps > 0")
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--init", type=Path, default=None,
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
@@ -122,6 +142,12 @@ def _parse_args() -> argparse.Namespace:
             ap.error(f"--max-runtime-seconds must be finite and > 0, got {args.max_runtime_seconds}")
     if not math.isfinite(args.hourly_rate_usd) or args.hourly_rate_usd < 0.0:
         ap.error(f"--hourly-rate-usd must be finite and >= 0, got {args.hourly_rate_usd}")
+    if args.chunk_size is not None and args.chunk_size < 1:
+        ap.error(f"--chunk-size must be >= 1, got {args.chunk_size}")
+    if args.profile_steps < 0:
+        ap.error(f"--profile-steps must be >= 0, got {args.profile_steps}")
+    if args.dp_mode == "ddp" and args.reshard_after_forward:
+        ap.error("--reshard-after-forward is only valid with --dp-mode fsdp2")
     if args.max_budget_usd is not None:
         if not math.isfinite(args.max_budget_usd) or args.max_budget_usd <= 0.0:
             ap.error(f"--max-budget-usd must be finite and > 0, got {args.max_budget_usd}")
@@ -299,6 +325,73 @@ def _adapt_shared_data_state_for_dp_rank(
             target_loader.close()
 
 
+def _wrap_profiled_train_step(
+    base_train_step,
+    *,
+    profile_steps: int,
+    total_steps: int,
+    out_dir: Path,
+    export_trace: bool = False,
+):
+    """Wrap rank-0 `train_step` to capture `profile_steps` steps via `torch.profiler`."""
+    import torch
+
+    warmup_calls = 0 if total_steps <= 1 else 1
+    active_calls = max(1, min(int(profile_steps), max(1, total_steps - warmup_calls)))
+    state = {"calls": 0, "prof": None, "done": False}
+    use_cuda = torch.cuda.is_available()
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if use_cuda:
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+
+    def _finalize() -> None:
+        if state["prof"] is not None:
+            prof = state["prof"]
+            state["prof"] = None
+            state["done"] = True
+            prof.__exit__(None, None, None)
+            captured = max(1, state["calls"] - warmup_calls)
+            sort_key = "cuda_time_total" if use_cuda else "cpu_time_total"
+            print(
+                f"[profiler] captured {captured} step(s) (warmup={warmup_calls}):\n"
+                + prof.key_averages().table(sort_by=sort_key, row_limit=25)
+            )
+            if export_trace:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                trace_path = out_dir / "profiler_trace.json"
+                prof.export_chrome_trace(str(trace_path))
+                print(f"[profiler] wrote Chrome trace -> {trace_path}")
+
+    def _wrapped(model, micro_batches, lr):
+        idx = state["calls"]
+        state["calls"] = idx + 1
+        if state["done"] or idx < warmup_calls:
+            return base_train_step(model, micro_batches, lr)
+        if state["prof"] is None:
+            prof = torch.profiler.profile(
+                activities=activities,
+                record_shapes=True,
+                profile_memory=True,
+            )
+            prof.__enter__()
+            state["prof"] = prof
+        try:
+            out = base_train_step(model, micro_batches, lr)
+        except BaseException as exc:
+            if state["prof"] is not None:
+                prof = state["prof"]
+                state["prof"] = None
+                state["done"] = True
+                prof.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        if idx + 1 >= warmup_calls + active_calls:
+            _finalize()
+        return out
+
+    _wrapped.close = _finalize
+    return _wrapped
+
+
 def main() -> None:
     args = _parse_args()
 
@@ -311,7 +404,7 @@ def main() -> None:
     from src.model.cuda_train_step import make_train_step
     from src.model.cuda_distributed import (
         init_distributed, shutdown, barrier, is_primary, get_rank, get_world_size,
-        build_mesh, wrap_backbone, ep_group, make_load_reduce_fn,
+        build_mesh, wrap_backbone, apply_fp8_training, ep_group, make_load_reduce_fn,
         gather_portable_state_dict, save_resume_dcp, load_resume_dcp, has_resume_dcp,
     )
     from src.data.loader import PackedLoader
@@ -355,6 +448,18 @@ def main() -> None:
 
     try:
         cfg = load_config(str(args.config))
+        if args.grad_checkpoint_mode is not None:
+            cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
+            cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
+        if args.moe_fused_3d:
+            cfg.moe_fused_3d = True
+        if args.fp8:
+            cfg.fp8_training = True
+            cfg.validate()
+        if args.chunk_size is not None:
+            cfg.chunk_size = args.chunk_size
+        if args.compile_mode is not None:
+            cfg.torch_compile_mode = args.compile_mode
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
                               n_experts=cfg.n_experts if cfg.n_moe_layers else None)
         dp_rank = rank // pcfg.ep_size
@@ -394,7 +499,12 @@ def main() -> None:
         barrier()
 
         torch.manual_seed(args.seed)   # identical seed on every rank: same init pre-shard
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = f"cuda:{local_rank}"
+        else:
+            device = "cpu"
         model = CUDAMambaModel(cfg, device=device, ep_size=pcfg.ep_size, ep_rank=rank % pcfg.ep_size)
 
         resuming = has_resume_dcp(resume_root)
@@ -414,11 +524,32 @@ def main() -> None:
                     print(f"[init] loaded portable base weights from {args.init}")
 
         mesh = build_mesh(dp_size=pcfg.dp_size, ep_size=pcfg.ep_size)
-        wrap_backbone(model, mesh["dp"], reshard_after_forward=args.reshard_after_forward)
+        if getattr(cfg, "fp8_training", False):
+            n_fp8 = apply_fp8_training(model, enable_fsdp_all_gather=(args.dp_mode == "fsdp2"))
+            if is_primary():
+                print(f"[fp8] converted {n_fp8} dense nn.Linear layers via torchao")
+        wrap_backbone(
+            model,
+            mesh["dp"],
+            reshard_after_forward=args.reshard_after_forward,
+            dp_mode=args.dp_mode,
+        )
         if pcfg.ep_size > 1:
             model.set_ep_group(ep_group(mesh))
 
         base_lr = args.base_lr
+
+        from torch.distributed.tensor import DTensor
+
+        def _split_dtensor_groups(params_list, extra_opts):
+            dt_params = [p for p in params_list if isinstance(p, DTensor)]
+            plain_params = [p for p in params_list if not isinstance(p, DTensor)]
+            out_groups = []
+            if dt_params:
+                out_groups.append({"params": dt_params, **extra_opts})
+            if plain_params:
+                out_groups.append({"params": plain_params, **extra_opts})
+            return out_groups
 
         def _adamw_groups(named_params):
             regular, engram_params = [], []
@@ -427,19 +558,29 @@ def main() -> None:
                     engram_params.append(p)
                 else:
                     regular.append(p)
-            if not engram_params:
-                return [{"params": regular, "lr": base_lr}]
-            lr_scale = float(getattr(cfg, "engram_lr_scale", 5.0))
             groups = []
             if regular:
-                groups.append({"params": regular, "lr": base_lr})
-            groups.append({
-                "params": engram_params,
-                "lr": base_lr * lr_scale,
-                "weight_decay": 0.0,
-                "engram_lr_scale": lr_scale,
-            })
+                groups.extend(_split_dtensor_groups(regular, {"lr": base_lr}))
+            if engram_params:
+                lr_scale = float(getattr(cfg, "engram_lr_scale", 5.0))
+                groups.extend(
+                    _split_dtensor_groups(
+                        engram_params,
+                        {
+                            "lr": base_lr * lr_scale,
+                            "weight_decay": 0.0,
+                            "engram_lr_scale": lr_scale,
+                        },
+                    )
+                )
             return groups
+
+        def _make_adamw(groups, lr: float):
+            import inspect as _inspect
+            kw = {"lr": lr}
+            if torch.cuda.is_available() and "fused" in _inspect.signature(torch.optim.AdamW).parameters:
+                kw["fused"] = True
+            return torch.optim.AdamW(groups, **kw)
 
         if cfg.optimizer == "muon":
             from src.model.blocks import is_muon_param
@@ -450,15 +591,16 @@ def main() -> None:
                 else:
                     adam_named.append((name, p))
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
-            adam = torch.optim.AdamW(_adamw_groups(adam_named), lr=base_lr) if adam_named else None
+            adam = _make_adamw(_adamw_groups(adam_named), base_lr) if adam_named else None
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
                          momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
                          weight_decay=cfg.muon_weight_decay,
-                         rms_scale=cfg.muon_rms_scale)
+                         rms_scale=cfg.muon_rms_scale,
+                         bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()))
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:
-            opt = torch.optim.AdamW(_adamw_groups(model.named_parameters()), lr=base_lr)
+            opt = _make_adamw(_adamw_groups(model.named_parameters()), base_lr)
 
         balancer = balancer_for_config(cfg)
         load_reduce = make_load_reduce_fn() if world_size > 1 else None
@@ -564,6 +706,7 @@ def main() -> None:
                 "config": str(args.config),
                 "world_size": world_size,
                 "ep_size": pcfg.ep_size,
+                "dp_mode": args.dp_mode,
                 "seed": args.seed,
             },
         )
@@ -616,8 +759,19 @@ def main() -> None:
 
         if is_primary():
             print(f"[dist] world_size={world_size} dp_size={pcfg.dp_size} "
-                  f"ep_size={pcfg.ep_size} rank={rank} total_steps={total_steps} "
+                  f"ep_size={pcfg.ep_size} dp_mode={args.dp_mode} rank={rank} total_steps={total_steps} "
                   f"schedule={args.lr_schedule}({args.decay_shape})")
+
+        if is_primary() and args.profile_steps > 0:
+            remaining_steps = max(0, total_steps - start_step)
+            if remaining_steps > 0:
+                train_step = _wrap_profiled_train_step(
+                    train_step,
+                    profile_steps=args.profile_steps,
+                    total_steps=remaining_steps,
+                    out_dir=out,
+                    export_trace=args.profile_trace,
+                )
 
         with PreemptionGuard(
             heartbeat_path=hb_path,
@@ -630,22 +784,27 @@ def main() -> None:
             distributed_reduce=_dist_flag_any,
         ) as guard:
             stop_guard = guard
-            result = train(
-                model, train_loader, tcfg, train_step, val_eval=val_eval,
-                logger=logger, on_checkpoint=on_checkpoint, start_step=start_step,
-                curriculum=curriculum,
-                loader_factory=loader_factory if curriculum is not None else None,
-                replay_loader_factory=replay_loader_factory,
-                start_data_state=start_data_state,
-                ignore_data_state=args.ignore_data_state,
-                balancer=balancer,
-                stop_guard=guard,
-            )
+            try:
+                result = train(
+                    model, train_loader, tcfg, train_step, val_eval=val_eval,
+                    logger=logger, on_checkpoint=on_checkpoint, start_step=start_step,
+                    curriculum=curriculum,
+                    loader_factory=loader_factory if curriculum is not None else None,
+                    replay_loader_factory=replay_loader_factory,
+                    start_data_state=start_data_state,
+                    ignore_data_state=args.ignore_data_state,
+                    balancer=balancer,
+                    stop_guard=guard,
+                )
+            finally:
+                close_prof = getattr(train_step, "close", None)
+                if callable(close_prof):
+                    close_prof()
 
         final_step = int(result["step"])
         final_tokens_seen = int(result["tokens_seen"])
         stopped_early = bool(result.get("stopped_early"))
-        if not stopped_early and final_step % tcfg.ckpt_every != 0:
+        if not stopped_early and tcfg.ckpt_every > 0 and final_step % tcfg.ckpt_every != 0:
             on_checkpoint(final_step, result.get("data_state"))
         if is_primary():
             status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"

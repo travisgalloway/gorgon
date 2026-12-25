@@ -10,12 +10,14 @@ Supports:
     python scripts/cloud_pod.py stop <pod_id>
     python scripts/cloud_pod.py terminate <pod_id>
     python scripts/cloud_pod.py templates
+    python scripts/cloud_pod.py prices [--filter H100] [--json]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -31,13 +33,16 @@ PREBAKED_SPOT_IMAGE = os.environ.get(
     "ghcr.io/travisgalloway/gorgon-cuda:0.1.0",
 )
 
+DEFAULT_PYTORCH_IMAGE = "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel"
+DEFAULT_CUDA_VERSION = "12.4"
+
 POD_TEMPLATES: dict[str, dict[str, Any]] = {
     "rtx4090": {
         "name": "rtx4090",
         "gpu": "NVIDIA GeForce RTX 4090",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 50,
         "volume_gb": 0,
         "cloud_type": "ALL",
@@ -48,8 +53,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "a40",
         "gpu": "NVIDIA A40",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 50,
         "volume_gb": 0,
         "cloud_type": "COMMUNITY",
@@ -60,8 +65,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "l40s",
         "gpu": "NVIDIA L40S",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "ALL",
@@ -72,8 +77,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "a100-pcie",
         "gpu": "NVIDIA A100-PCIE-80GB",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -84,8 +89,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -96,8 +101,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
         "gpu_count": 1,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 100,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -108,8 +113,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "4x-a40",
         "gpu": "NVIDIA A40",
         "gpu_count": 4,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 150,
         "volume_gb": 0,
         "cloud_type": "COMMUNITY",
@@ -120,8 +125,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "4x-a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
         "gpu_count": 4,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 200,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -132,8 +137,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "8x-a100-sxm4",
         "gpu": "NVIDIA A100-SXM4-80GB",
         "gpu_count": 8,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 400,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -144,8 +149,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "4x-h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
         "gpu_count": 4,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 200,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -156,8 +161,8 @@ POD_TEMPLATES: dict[str, dict[str, Any]] = {
         "name": "8x-h100-sxm",
         "gpu": "NVIDIA H100 80GB HBM3",
         "gpu_count": 8,
-        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-        "cuda_version": "12.4.1",
+        "image": DEFAULT_PYTORCH_IMAGE,
+        "cuda_version": DEFAULT_CUDA_VERSION,
         "disk_gb": 400,
         "volume_gb": 0,
         "cloud_type": "SECURE",
@@ -357,6 +362,27 @@ def evaluate_limits(
     return False, None, None
 
 
+def _parse_positive_float(val: Any) -> float | None:
+    """Return a finite positive float, or None for null/zero/negative/non-numeric values."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
+
+
+def _format_vram_gb(val: Any) -> str:
+    """Format GPU VRAM in GB safely for display."""
+    num = _parse_positive_float(val)
+    if num is None:
+        return "-"
+    return f"{int(num)}GB"
+
+
 class RunPodClient:
     """Client for RunPod GraphQL and REST APIs."""
 
@@ -380,7 +406,12 @@ class RunPodClient:
         if self.transport is not None:
             res = self.transport("graphql", query=query, variables=variables)
         else:
-            url = f"{self.api_url}/graphql"
+            gql_base = (
+                "https://api.runpod.io"
+                if self.api_url == "https://rest.runpod.io"
+                else self.api_url
+            )
+            url = f"{gql_base}/graphql"
             headers = {
                 "Content-Type": "application/json",
                 "User-Agent": "gorgon-cloud-pod/1.0",
@@ -689,6 +720,179 @@ class RunPodClient:
         res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
 
+    def get_gpu_prices(
+        self,
+        gpu_filter: str | None = None,
+        *,
+        gpu_count: int = 1,
+        cloud_type: str = "ALL",
+        in_stock_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query live RunPod GPU pricing and stock status (Community Cloud vs. Secure Cloud).
+
+        RunPod's `gpuTypes` pricing catalog is served over GraphQL; `rest` and `sdk`
+        modes fall back to `execute_graphql` automatically.
+        """
+        if isinstance(gpu_count, bool) or int(gpu_count) < 1:
+            raise ValueError(f"gpu_count must be >= 1, got {gpu_count}")
+        gpu_count = int(gpu_count)
+        if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
+            raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
+
+        query = """
+        query GpuTypes($gpuCount: Int!) {
+            gpuTypes {
+                id
+                displayName
+                memoryInGb
+                communityPrice
+                securePrice
+                communitySpotPrice
+                secureSpotPrice
+                communityLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: false}) {
+                    stockStatus
+                    uninterruptablePrice
+                }
+                secureLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: true}) {
+                    stockStatus
+                    uninterruptablePrice
+                }
+            }
+        }
+        """
+        res = self.execute_graphql(query, variables={"gpuCount": gpu_count})
+        raw_gpus = (res.get("data") or {}).get("gpuTypes") or []
+        gpus = [g for g in raw_gpus if isinstance(g, dict)]
+        if gpu_filter is not None:
+            needle = gpu_filter.strip().lower()
+            if needle:
+                gpus = [
+                    g
+                    for g in gpus
+                    if needle in str(g.get("displayName") or "").lower()
+                    or needle in str(g.get("id") or "").lower()
+                ]
+        if in_stock_only:
+            gpus = [g for g in gpus if is_gpu_in_stock(g, cloud_type=cloud_type)]
+
+        def _sort_key(g: dict[str, Any]) -> tuple[float, str]:
+            comm = _parse_positive_float(g.get("communityPrice"))
+            sec = _parse_positive_float(g.get("securePrice"))
+            if cloud_type == "SECURE":
+                price = sec if sec is not None else (comm if comm is not None else float("inf"))
+            else:
+                price = comm if comm is not None else (sec if sec is not None else float("inf"))
+            return (price, str(g.get("displayName") or ""))
+
+        return sorted(gpus, key=_sort_key)
+
+
+_UNAVAILABLE_STOCK_LABELS = frozenset({"", "none", "null", "out of stock", "out_of_stock", "unavailable"})
+
+
+def _stock_status_label(lowest: Any) -> str | None:
+    """Extract normalized RunPod stockStatus label ('Low', 'Medium', 'High') or None if unavailable."""
+    if not isinstance(lowest, dict):
+        return None
+    raw = lowest.get("stockStatus")
+    if raw is None:
+        return None
+    label = str(raw).strip()
+    if label.lower() in _UNAVAILABLE_STOCK_LABELS:
+        return None
+    return label
+
+
+def is_gpu_in_stock(gpu_row: dict[str, Any], *, cloud_type: str = "ALL") -> bool:
+    """Return True if a RunPod `gpuTypes` row has live stock for `cloud_type`."""
+    comm_stock = _stock_status_label(gpu_row.get("communityLowest"))
+    sec_stock = _stock_status_label(gpu_row.get("secureLowest"))
+    if cloud_type == "COMMUNITY":
+        return comm_stock is not None
+    if cloud_type == "SECURE":
+        return sec_stock is not None
+    return (comm_stock is not None) or (sec_stock is not None)
+
+
+def select_in_stock_candidate(
+    client: RunPodClient,
+    candidates: list[dict[str, Any]],
+    *,
+    cloud_type: str = "ALL",
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Down-select the first in-stock `(gpu, gpu_count)` candidate from `candidates`.
+
+    Queries RunPod's live catalog once per unique `gpu_count` and evaluates candidates
+    in preference order. Returns `(selected_candidate, checked_log)` where `selected_candidate`
+    is augmented with `stock_status` and live `hourly_rate_usd` when available, or `None` if
+    no candidate is in stock.
+    """
+    if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
+        raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
+
+    catalog_by_count: dict[int, dict[str, dict[str, Any]]] = {}
+    checked: list[dict[str, Any]] = []
+
+    for cand in candidates:
+        cnt = int(cand["gpu_count"])
+        gpu_id = str(cand["gpu"])
+        cand_cloud = str(cand.get("cloud_type") or cloud_type)
+        if cnt not in catalog_by_count:
+            rows = client.get_gpu_prices(gpu_count=cnt, cloud_type=cand_cloud, in_stock_only=False)
+            by_id: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                rid = str(row.get("id") or "").strip()
+                if rid:
+                    by_id[rid.lower()] = row
+                dn = str(row.get("displayName") or "").strip()
+                if dn:
+                    by_id.setdefault(dn.lower(), row)
+            catalog_by_count[cnt] = by_id
+
+        row = catalog_by_count[cnt].get(gpu_id.lower())
+        comm_stock = _stock_status_label((row or {}).get("communityLowest")) if row else None
+        sec_stock = _stock_status_label((row or {}).get("secureLowest")) if row else None
+
+        if cand_cloud == "COMMUNITY":
+            matched_stock = comm_stock
+            lowest = (row or {}).get("communityLowest") if row else None
+        elif cand_cloud == "SECURE":
+            matched_stock = sec_stock
+            lowest = (row or {}).get("secureLowest") if row else None
+        else:
+            if comm_stock is not None:
+                matched_stock = comm_stock
+                lowest = (row or {}).get("communityLowest")
+            elif sec_stock is not None:
+                matched_stock = sec_stock
+                lowest = (row or {}).get("secureLowest")
+            else:
+                matched_stock = None
+                lowest = None
+
+        # RunPod's `lowestPrice.uninterruptablePrice` is per-GPU even when gpuCount > 1;
+        # scale by `cnt` so `approx_hourly_cost` and `GORGON_HOURLY_RATE_USD` reflect total pod burn.
+        live_per_gpu_rate = _parse_positive_float((lowest or {}).get("uninterruptablePrice")) if isinstance(lowest, dict) else None
+        live_rate = round(live_per_gpu_rate * cnt, 4) if live_per_gpu_rate is not None else None
+        entry = {
+            "template": cand.get("template"),
+            "gpu": gpu_id,
+            "gpu_count": cnt,
+            "cloud_type": cand_cloud,
+            "in_stock": matched_stock is not None,
+            "stock_status": matched_stock,
+            "live_hourly_rate_usd": live_rate,
+        }
+        checked.append(entry)
+        if matched_stock is not None:
+            selected = dict(cand)
+            selected["stock_status"] = matched_stock
+            if live_rate is not None:
+                selected["approx_hourly_cost"] = live_rate
+            return selected, checked
+
+    return None, checked
+
 
 _INACTIVE_POD_STATUSES = frozenset({"TERMINATED", "EXITED", "STOPPED"})
 
@@ -786,7 +990,7 @@ def build_self_terminating_command(
         "  fi",
         "  _gorgon_ctl_ok=0",
         "  if command -v runpodctl >/dev/null 2>&1; then",
-        '    if runpodctl remove pod "$RUNPOD_POD_ID"; then _gorgon_ctl_ok=1; fi',
+        '    if runpodctl pod delete "$RUNPOD_POD_ID" || runpodctl remove pod "$RUNPOD_POD_ID"; then _gorgon_ctl_ok=1; fi',
         "  fi",
         '  if [ -n "${RUNPOD_API_KEY:-}" ]; then',
         '    GORGON_CTL_OK="${_gorgon_ctl_ok}" python3 - <<\'PYEOF\' || true',
@@ -1405,6 +1609,17 @@ def main() -> None:
     p_launch.add_argument("--volume-gb", type=int, help="Volume size in GB (0 = standalone, default 0)")
     p_launch.add_argument("--disk-gb", type=int, help="Container disk in GB (default from template or 50)")
     p_launch.add_argument("--cloud-type", choices=("ALL", "COMMUNITY", "SECURE"), help="Cloud type")
+    p_launch.add_argument(
+        "--check-stock",
+        action="store_true",
+        default=False,
+        help="Verify live RunPod stock before calling create_pod() (fail fast if out of stock)",
+    )
+    p_launch.add_argument(
+        "--fallback-templates",
+        default=None,
+        help="Comma-separated hardware template keys to try in order if the primary template/GPU is out of stock (e.g. '8x-a100-sxm4,4x-a100-sxm4')",
+    )
     p_launch.add_argument("--max-runtime-hours", type=float, help="Max runtime in hours before auto stop/terminate")
     p_launch.add_argument(
         "--max-runtime-seconds",
@@ -1497,6 +1712,24 @@ def main() -> None:
     p_tmpl = sub.add_parser("templates", help="List formalized hardware templates")
     p_tmpl.add_argument("--json", action="store_true", help="Output JSON")
 
+    # Prices
+    p_prices = sub.add_parser("prices", help="Query live RunPod Community vs. Secure GPU pricing and stock")
+    p_prices.add_argument("--filter", dest="gpu_filter", help="Case-insensitive substring filter on GPU name or ID")
+    p_prices.add_argument("--gpu-count", type=int, default=1, help="GPU count for stock and multi-GPU rate check (default: 1)")
+    p_prices.add_argument(
+        "--cloud-type",
+        choices=("ALL", "COMMUNITY", "SECURE"),
+        default="ALL",
+        help="Cloud tier for stock filtering and sorting (default: ALL)",
+    )
+    p_prices.add_argument(
+        "--in-stock",
+        action="store_true",
+        default=False,
+        help="Down-select to only GPUs currently in stock for --gpu-count and --cloud-type",
+    )
+    p_prices.add_argument("--json", action="store_true", help="Output raw JSON")
+
     args = ap.parse_args()
 
     # Templates command requires no API credentials
@@ -1535,6 +1768,58 @@ def main() -> None:
     api_mode = env.get("RUNPOD_API_MODE", "graphql")
     api_url = env.get("RUNPOD_API_BASE_URL", "https://api.runpod.io")
     client = RunPodClient(api_key=api_key, api_url=api_url, api_mode=api_mode)
+
+    if args.command == "prices":
+        if args.gpu_count < 1:
+            ap.error(f"--gpu-count must be >= 1, got {args.gpu_count}")
+        gpus = client.get_gpu_prices(
+            gpu_filter=args.gpu_filter,
+            gpu_count=args.gpu_count,
+            cloud_type=args.cloud_type,
+            in_stock_only=args.in_stock,
+        )
+        if args.json:
+            print(json.dumps(gpus, indent=2))
+            return
+        if not gpus:
+            stock_note = f" in stock ({args.gpu_count}x, {args.cloud_type})" if args.in_stock else ""
+            if args.gpu_filter and args.gpu_filter.strip():
+                print(f"No GPUs{stock_note} matched filter {args.gpu_filter!r}.")
+            elif args.in_stock:
+                print(f"No GPUs currently in stock for {args.gpu_count}x ({args.cloud_type}).")
+            else:
+                print("No GPU types returned by RunPod.")
+            return
+        cnt_label = f"{args.gpu_count}x Comm/hr"
+        print(
+            f"{'GPU':<18} {'RunPod ID':<32} {'VRAM':<7} {'Comm/hr':<9} {'CommStk':<9} "
+            f"{'Sec/hr':<9} {'SecStk':<9} {cnt_label}"
+        )
+        print("-" * 108)
+        spot_count = 0
+        for g in gpus:
+            comm = _parse_positive_float(g.get("communityPrice"))
+            sec = _parse_positive_float(g.get("securePrice"))
+            if (
+                _parse_positive_float(g.get("communitySpotPrice")) is not None
+                or _parse_positive_float(g.get("secureSpotPrice")) is not None
+            ):
+                spot_count += 1
+            comm_str = f"${comm:.2f}" if comm is not None else "-"
+            sec_str = f"${sec:.2f}" if sec is not None else "-"
+            comm_stock = _stock_status_label(g.get("communityLowest")) or "-"
+            sec_stock = _stock_status_label(g.get("secureLowest")) or "-"
+            comm_nx = f"${comm * args.gpu_count:.2f}" if comm is not None else "-"
+            vram_str = _format_vram_gb(g.get("memoryInGb"))
+            print(
+                f"{str(g.get('displayName') or ''):<18} "
+                f"{str(g.get('id') or ''):<32} "
+                f"{vram_str:<7} {comm_str:<9} {comm_stock:<9} "
+                f"{sec_str:<9} {sec_stock:<9} {comm_nx}"
+            )
+        if spot_count == 0:
+            print("\nNote: RunPod currently exposes 0 GPUs with spot pricing; use --cloud-type COMMUNITY for lowest rates.")
+        return
 
     if args.command == "list":
         pods = client.get_pods()
@@ -1650,7 +1935,7 @@ def main() -> None:
             or (PREBAKED_SPOT_IMAGE if getattr(args, "prebaked_image", False) else None)
             or env.get("RUNPOD_IMAGE_NAME")
             or tmpl.get("image")
-            or "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
+            or DEFAULT_PYTORCH_IMAGE
         )
         volume_gb = (
             args.volume_gb
@@ -1709,9 +1994,81 @@ def main() -> None:
                 "Pass --force-new to provision a duplicate pod."
             )
         else:
+            raw_fallbacks = getattr(args, "fallback_templates", None) or ""
+            fallback_keys = [k.strip() for k in raw_fallbacks.split(",") if k.strip()]
+            for fk in fallback_keys:
+                if fk not in POD_TEMPLATES:
+                    valid = ", ".join(sorted(POD_TEMPLATES))
+                    ap.error(f"Unknown template {fk!r} in --fallback-templates; expected one of: {valid}")
+
+            if getattr(args, "check_stock", False) or fallback_keys:
+                candidates: list[dict[str, Any]] = [
+                    {
+                        "template": tmpl_key,
+                        "gpu": gpu,
+                        "gpu_count": gpu_count,
+                        "cloud_type": cloud_type,
+                        "disk_gb": disk_gb,
+                        "volume_gb": volume_gb,
+                        "image": image,
+                        "approx_hourly_cost": estimated_hourly_rate,
+                    }
+                ]
+                for fk in fallback_keys:
+                    ft = POD_TEMPLATES[fk]
+                    candidates.append(
+                        {
+                            "template": fk,
+                            "gpu": ft["gpu"],
+                            "gpu_count": int(ft.get("gpu_count", 1)),
+                            "cloud_type": cloud_type,
+                            "disk_gb": args.disk_gb if args.disk_gb is not None else int(ft.get("disk_gb", 50)),
+                            "volume_gb": args.volume_gb if args.volume_gb is not None else int(ft.get("volume_gb", 0)),
+                            "image": (
+                                args.image
+                                or (PREBAKED_SPOT_IMAGE if getattr(args, "prebaked_image", False) else None)
+                                or env.get("RUNPOD_IMAGE_NAME")
+                                or ft.get("image")
+                                or image
+                            ),
+                            "approx_hourly_cost": float(ft.get("approx_hourly_cost", estimated_hourly_rate)),
+                        }
+                    )
+                selected, checked_log = select_in_stock_candidate(client, candidates, cloud_type=cloud_type)
+                for chk in checked_log:
+                    label = chk["template"] or chk["gpu"]
+                    if not chk["in_stock"]:
+                        print(
+                            f"Skipping out-of-stock candidate '{label}' "
+                            f"({chk['gpu_count']}x {chk['gpu']}, cloud={chk['cloud_type']})."
+                        )
+                if selected is None:
+                    summary = ", ".join(
+                        f"{c['template'] or c['gpu']} ({c['gpu_count']}x {c['cloud_type']})"
+                        for c in checked_log
+                    )
+                    sys.exit(
+                        f"No requested GPU candidates are currently in stock: {summary}. "
+                        f"Run `python scripts/cloud_pod.py prices --in-stock --cloud-type {cloud_type}` to see available GPUs."
+                    )
+                tmpl_key = selected.get("template")
+                gpu = str(selected["gpu"])
+                gpu_count = int(selected["gpu_count"])
+                disk_gb = int(selected["disk_gb"])
+                volume_gb = int(selected["volume_gb"])
+                image = str(selected["image"])
+                estimated_hourly_rate = float(selected["approx_hourly_cost"])
+                print(
+                    f"Selected in-stock candidate '{tmpl_key or gpu}': {gpu_count}x {gpu} "
+                    f"(cloud={cloud_type}, stock={selected.get('stock_status')}, est=${estimated_hourly_rate:.2f}/hr)."
+                )
+
             pub_key = get_ssh_key()
             pod_env = {
                 "PUBLIC_KEY": pub_key,
+                "SSH_PUBLIC_KEY": pub_key,
+                "GORGON_GPU_COUNT": str(gpu_count),
+                "GORGON_HOURLY_RATE_USD": f"{estimated_hourly_rate:.2f}",
                 "R2_ACCESS_KEY_ID": env.get("R2_ACCESS_KEY_ID", ""),
                 "R2_SECRET_ACCESS_KEY": env.get("R2_SECRET_ACCESS_KEY", ""),
                 "R2_ENDPOINT_URL_S3": env.get("R2_ENDPOINT_URL_S3", ""),

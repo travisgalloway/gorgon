@@ -340,7 +340,7 @@ def train(
             and hasattr(stop_guard, "should_checkpoint_now")
             and stop_guard.should_checkpoint_now()
         )
-        if on_checkpoint and (step % cfg.ckpt_every == 0 or time_ckpt_due):
+        if on_checkpoint and ((cfg.ckpt_every > 0 and step % cfg.ckpt_every == 0) or time_ckpt_due):
             # Fired after the increment, when the stream has consumed exactly
             # step*grad_accum micro-batches — i.e. it is positioned at the START of
             # step `step`, matching the `step` written into the same bundle.

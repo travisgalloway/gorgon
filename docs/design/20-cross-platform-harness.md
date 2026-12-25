@@ -131,3 +131,36 @@ The Rust `gorgon-tools` and `gorgon-agent` crates MUST stay aligned with the por
    - `gorgon-tools` mirrors `SearchProvider` (`search(query, count) -> SearchResult` with optional `summary`), supporting `BraveSearchClient` (`brave`) and `GeminiAgentSearchClient` / `VertexAISearchClient` (`gemini_agent` / `vertex_ai`) selected via `GORGON_SEARCH_PROVIDER` (`create_search_provider`).
    - Vertex AI Search targets Discovery Engine v1 REST (`global` or `{location}-discoveryengine.googleapis.com`) with `dataStores/{data_store_id}` or `engines/{engine_id}`, authenticating via injectable token provider, `GOOGLE_CLOUD_ACCESS_TOKEN` / `VERTEX_AI_SEARCH_ACCESS_TOKEN`, `VERTEX_AI_SEARCH_API_KEY`, or ADC, and injecting cleanly into `WorkspaceToolExecutor`, `AgentRuntime`, and `run_agent_loop`.
 
+---
+
+## 7. `0.2.0` Retrieval & Edit Harness Upgrades (`#596`, `#597`)
+
+Gorgon's 6:1 Mamba-2 + 4 Gated GQA hybrid (`14.3%` global attention) trades raw long-context verbatim copying for compact $O(1)$ recurrent state and a `0.805 GB` FP16 (`0.403 GB` KV8) 131K KV cache. Two harness-layer upgrades target both halves of that trade-off without relaxing the zero-LSP boundary:
+
+1. **Hashline Content-Addressed Line Anchors & Pruned Fuzzy Fallback (`#596`):**
+   - `read_file` normalizes each line (BOM/CRLF/trailing-whitespace stripped) and emits deterministic `{line_number}:{hash}| {text}` anchors (including blank lines) using `sha2` (already in `gorgon-tools/Cargo.toml`).
+   - `edit_file` adds atomic bottom-up multi-hunk batch edits (`replace_range`, `insert_after`, `delete_range`) keyed by `(line_number, hash)`—eliminating verbatim multi-line `old_text` copying and rejecting stale or shifted anchors before disk mutation.
+   - To prevent cross-call anchor staleness, `edit_file` returns a fresh compact anchored window around the target/modified lines on both success and hash mismatch.
+   - Legacy `old_text`/`new_text` mode remains supported with a pruned 4-tier strictly unique (`count == 1`) fallback cascade (`Exact -> CRLF -> LineTrimmed -> IndentationFlexible`, plus closest-window diagnostics on `EditNotFound`), omitting loose whitespace-collapsing or broad fuzzy matchers that risk silent corruption.
+2. **Backend-Agnostic Code-Graph `explore` Read PoC (`#597`):**
+   - Registers an opt-in `explore { query, max_files }` tool in `gorgon-agent` backed by a bounded `spannercg explore` subprocess PoC (active when `spannercg.json` or `.spannercg/` is present), collapsing multi-turn `glob -> grep -> read` loops into a single token-capped subgraph read (verbatim symbol bodies, call paths, blast-radius callers) directly preceding generation.
+   - When Hashline mode is enabled, returned source blocks can carry `{line}:{hash}|` prefixes so the agent reads in 1 turn and edits by anchor in the next.
+   - Keeping the schema backend-agnostic allows swapping to an embedded Rust graph crate (`tree-sitter-tags` + optional `scip` Protobuf reader + `petgraph` + `rusqlite`) in `0.4.0+` without changing prompts or SFT/RLVR trajectories.
+
+---
+
+## 8. Frontier-to-Gorgon Plan Delegation & Anti-Tampering Contract (`#600`, `#601`, `#602`)
+
+When a frontier planner (e.g., Gemini Neon/Helium) delegates implementation steps to Gorgon `0.1.0+` (`1.14B` active / `5.11B` total), direct model swapping inside a parent transcript (`customModels`) inherits multi-turn noise and loses Gorgon's native Hashline/explore/`S*` loop. Autonomous delegation therefore uses a **step-executor boundary** (`gorgon run --step-file <path.json> --json-result` or a thin `mcp__gorgon__execute_step` wrapper) with four deterministic guardrails:
+
+1. **Atomic Step Granularity Ceiling:** Delegate **1 target file (max 2)** and **`<= 20–40` net LOC** per step, with the frontier planner owning cross-file localization via `explore` (`#597`). Multi-file refactors (`> 3` files) are decomposed into sequential 1-file verified steps or retained by the planner.
+2. **Locked External Plan State (`PlanningPolicy::ExternalLocked`, `#600`):** Pre-seeds `gorgon-agent::PlanManager` from `--step-file` / `--plan-file` (skipping Turn-1 plan generation), keeps out-of-history `{PLAN}` injection and the completion exit-gate enabled so Mamba-2 scalar decay cannot wash out the checklist, and rejects `update_plan({ "plan" | "steps" })` overwrites—permitting only step check-offs on existing indices.
+3. **3-Tier Deterministic Scope & Anti-Tampering Guard (`gorgon-agent::safety`, `#600`):**
+   - **Production `target_files`:** Full read/write within workspace containment + SHA-256 read-before-write.
+   - **Unlisted existing test files:** Strictly read-only (`BLOCKED_SCOPE_DENIED`).
+   - **Listed test files (adding new tests):** Enforces a **per-file non-destructive diff ratchet** before disk commit that blocks deletion/modification of existing test bodies, net per-file assertion decreases, and skip/bypass markers (`#[ignore]`, `@pytest.mark.skip`, `@pytest.mark.xfail`, `.skip(`, `.only(`, `assert True`, bare `except: pass`, `exit(0)`) unless `allow_test_modification: true` is explicitly set by the planner.
+   - Emits a structured `--json-result` terminal envelope (`DONE`, `BLOCKED_TEST_FAIL`, `BLOCKED_SCOPE_DENIED`, `BLOCKED_SPEC_MISMATCH`, `MAX_TURNS`, `TIMEOUT`) with `plan_progress`, `touched_files`, `git_diff`, and `verify_stderr_tail`.
+4. **Adaptive `S*` Escalation (`#601`, `0.2.0`) & Post-Training Alignment (`#602`, `0.3.0`):**
+   - `TtsOrchestrator` adds `adaptive_escalate: true` (`--tts-adaptive`): executes Candidate 0 (`N=1`) + `1–2` `verify_cmd` debug rounds at `1×` local latency, escalating to `N-1` additional isolated candidates + pairwise distinguishing tests only when Candidate 0 fails `verify_cmd`.
+   - SFT/RLVR (`src/data/tool_sources.py`) applies Hammer-style tool/parameter schema randomization (`25–30%` of trajectories) for external harness compatibility (`customModels`) and includes external-plan clean-`BLOCKED` trajectories that reward honest abstention over out-of-scope edits or test tampering.
+

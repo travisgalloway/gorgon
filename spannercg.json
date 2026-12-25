@@ -1,0 +1,7 @@
+{
+  "exclude": [
+    "**/fixtures/",
+    "openspec/changes/archive/"
+  ],
+  "repoId": "travisgalloway/gorgon"
+}

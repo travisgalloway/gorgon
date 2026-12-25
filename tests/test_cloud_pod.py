@@ -66,8 +66,8 @@ def test_pod_templates_registry() -> None:
         assert tmpl["name"] == key
         assert tmpl["gpu"]
         assert isinstance(tmpl["gpu_count"], int) and tmpl["gpu_count"] >= 1
-        assert "runpod/pytorch:" in tmpl["image"]
-        assert tmpl["cuda_version"] == "12.4.1"
+        assert "pytorch:" in tmpl["image"]
+        assert tmpl["cuda_version"] == "12.4"
         assert tmpl["disk_gb"] >= 50
         assert tmpl["volume_gb"] == 0  # Standalone pods default to volume 0
         assert tmpl["cloud_type"] in ("ALL", "COMMUNITY", "SECURE")
@@ -1497,6 +1497,7 @@ def test_build_self_terminating_command_and_verify_terminated() -> None:
         idle_timeout_seconds=900,
     )
     assert "trap '_gorgon_on_exit' EXIT TERM INT" in script
+    assert 'runpodctl pod delete "$RUNPOD_POD_ID"' in script
     assert 'runpodctl remove pod "$RUNPOD_POD_ID"' in script
     assert "podTerminate(input: $input)" in script
     assert "sync_checkpoint_to_r2" in script
@@ -1594,7 +1595,8 @@ def test_prebaked_dockerfile_and_skypilot_010_recipe() -> None:
 
     sky_path = repo_root / "deploy" / "skypilot" / "gorgon-spot-pretrain.yaml"
     sky = yaml.safe_load(sky_path.read_text(encoding="utf-8"))
-    assert sky["resources"]["use_spot"] is True
+    # RunPod retired Spot pods; RunPod-pinned recipe keeps use_spot=False (override with --use-spot --cloud any)
+    assert sky["resources"]["use_spot"] is False
     assert "gorgon-cuda" in str(sky["resources"].get("image_id", ""))
     envs = sky["envs"]
     assert envs["GORGON_CONFIG"] == "config/gorgon-0.1.0.yaml"
@@ -1655,7 +1657,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     assert "DONE_OK" in res_ok.stdout
     assert "triggering self-termination" not in res_ok.stdout
     assert hb_file.is_file()
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
     # 2. Non-zero failure fires EXIT trap immediately and propagates failure exit code
     term_log.unlink()
@@ -1672,7 +1674,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     elapsed = time.monotonic() - t0
     assert res_fail.returncode == 17
     assert elapsed < 3.0, f"Failure teardown hung for {elapsed:.2f}s"
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
     # 3. heartbeat_mode='process' without GORGON_HEARTBEAT_FILE (empty string) must still keep
     #    live process alive past idle_timeout_seconds and self-terminate on completion.
@@ -1690,7 +1692,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     assert res_no_hb.returncode == 0, res_no_hb.stderr
     assert "NO_HB_OK" in res_no_hb.stdout
     assert "triggering self-termination" not in res_no_hb.stdout
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
     # 4. Hung child process in heartbeat_mode='process' is still bounded by max_runtime_seconds
     term_log.unlink()
@@ -1710,7 +1712,7 @@ def test_self_terminating_process_heartbeat_mode_and_exit_trap(tmp_path: Path) -
     elapsed = time.monotonic() - t0
     assert elapsed < 6.0, f"max_runtime_seconds failed to bound hung child ({elapsed:.2f}s)"
     assert "runtime=" in res_hung.stdout and "triggering self-termination" in res_hung.stdout
-    assert "remove pod pod-data-569" in term_log.read_text(encoding="utf-8")
+    assert "pod delete pod-data-569" in term_log.read_text(encoding="utf-8")
 
 
 def test_build_delta_569_offload_command_flags_and_syntax() -> None:
@@ -1908,4 +1910,373 @@ def test_launch_cli_process_heartbeat_enforces_max_runtime_seconds(tmp_path: Pat
     # 4. Explicit --max-runtime-seconds 0 is rejected in process mode
     with pytest.raises(SystemExit):
         _run_launch(["--max-runtime-seconds", "0"])
+
+
+def test_get_gpu_prices_and_prices_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    """RunPodClient.get_gpu_prices and `cloud_pod.py prices` report sorted Community vs. Secure rates."""
+    import scripts.cloud_pod as cloud_pod
+
+    sample_gpus = [
+        {
+            "id": "NVIDIA H100 80GB HBM3",
+            "displayName": "H100 SXM",
+            "memoryInGb": 80,
+            "communityPrice": 2.69,
+            "securePrice": 4.39,
+            "communitySpotPrice": None,
+            "secureSpotPrice": None,
+        },
+        {
+            "id": "NVIDIA L40S",
+            "displayName": "L40S",
+            "memoryInGb": 48,
+            "communityPrice": 0.79,
+            "securePrice": 1.09,
+            "communitySpotPrice": None,
+            "secureSpotPrice": None,
+        },
+    ]
+
+    def fake_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        assert mode == "graphql"
+        assert "gpuTypes" in query
+        return {"data": {"gpuTypes": sample_gpus}}
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=fake_transport)
+    all_gpus = client.get_gpu_prices()
+    assert [g["displayName"] for g in all_gpus] == ["L40S", "H100 SXM"]
+
+    h100_only = client.get_gpu_prices(gpu_filter="h100")
+    assert len(h100_only) == 1
+    assert h100_only[0]["id"] == "NVIDIA H100 80GB HBM3"
+
+    class _FakePricesClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get_gpu_prices(self, gpu_filter: str | None = None, **kwargs: object) -> list[dict]:
+            return client.get_gpu_prices(gpu_filter=gpu_filter, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        mock.patch.object(sys, "argv", ["cloud_pod.py", "prices", "--filter", "H100", "--gpu-count", "8"]),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "RunPodClient", _FakePricesClient),
+    ):
+        cloud_pod.main()
+    out = capsys.readouterr().out
+    assert "H100 SXM" in out
+    assert "$2.69" in out
+    assert "$21.52" in out
+    assert "--cloud-type COMMUNITY" in out
+
+    with (
+        mock.patch.object(sys, "argv", ["cloud_pod.py", "prices", "--json"]),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "RunPodClient", _FakePricesClient),
+    ):
+        cloud_pod.main()
+    parsed = json.loads(capsys.readouterr().out)
+    assert len(parsed) == 2
+    assert parsed[0]["displayName"] == "L40S"
+
+
+def test_get_gpu_prices_adversarial_edge_cases(capsys: pytest.CaptureFixture[str]) -> None:
+    """Adversarial edge cases for RunPodClient.get_gpu_prices and `cloud_pod.py prices`."""
+    import scripts.cloud_pod as cloud_pod
+
+    messy_gpus = [
+        {
+            "id": "NVIDIA Unpriced",
+            "displayName": "Unpriced",
+            "memoryInGb": "N/A",
+            "communityPrice": "N/A",
+            "securePrice": None,
+            "communitySpotPrice": "0",
+            "secureSpotPrice": "N/A",
+        },
+        {
+            "id": "NVIDIA SecureOnly",
+            "displayName": "SecureOnly",
+            "memoryInGb": 80,
+            "communityPrice": "0.0",
+            "securePrice": 3.50,
+            "communitySpotPrice": 0,
+            "secureSpotPrice": None,
+        },
+        {
+            "id": "NVIDIA StringPrice",
+            "displayName": "StringPrice",
+            "memoryInGb": "48",
+            "communityPrice": "1.25",
+            "securePrice": "2.00",
+            "communitySpotPrice": None,
+            "secureSpotPrice": None,
+        },
+        {
+            "id": "NVIDIA NegAndNan",
+            "displayName": "NegAndNan",
+            "memoryInGb": 0,
+            "communityPrice": -2.0,
+            "securePrice": float("nan"),
+            "communitySpotPrice": False,
+            "secureSpotPrice": "inf",
+        },
+        None,
+    ]
+
+    def messy_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        assert mode == "graphql"
+        return {"data": {"gpuTypes": messy_gpus}}
+
+    # REST and SDK modes both fall back to GraphQL for gpuTypes catalog
+    for mode in ("graphql", "rest", "sdk"):
+        client = RunPodClient(api_key="mock_key", api_mode=mode, transport=messy_transport)
+        ordered = client.get_gpu_prices()
+        assert [g["displayName"] for g in ordered] == [
+            "StringPrice",
+            "SecureOnly",
+            "NegAndNan",
+            "Unpriced",
+        ]
+
+    # CLI rendering handles non-numeric/zero/null prices without crashing and still notes 0 spot GPUs
+    class _MessyClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get_gpu_prices(self, gpu_filter: str | None = None, **kwargs: object) -> list[dict]:
+            return RunPodClient(
+                api_key="mock_key", api_mode="graphql", transport=messy_transport
+            ).get_gpu_prices(gpu_filter=gpu_filter, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        mock.patch.object(sys, "argv", ["cloud_pod.py", "prices", "--gpu-count", "8"]),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "RunPodClient", _MessyClient),
+    ):
+        cloud_pod.main()
+    out = capsys.readouterr().out
+    assert "$1.25" in out
+    assert "$10.00" in out
+    assert "$3.50" in out
+    assert "0 GPUs with spot pricing" in out
+
+    # --filter matching nothing prints clean empty message in table mode and [] in JSON mode
+    with (
+        mock.patch.object(sys, "argv", ["cloud_pod.py", "prices", "--filter", "NONEXISTENT_GPU"]),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "RunPodClient", _MessyClient),
+    ):
+        cloud_pod.main()
+    empty_out = capsys.readouterr().out
+    assert "No GPUs matched filter" in empty_out
+    assert "0 GPUs with spot pricing" not in empty_out
+
+    with (
+        mock.patch.object(sys, "argv", ["cloud_pod.py", "prices", "--filter", "NONEXISTENT_GPU", "--json"]),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "RunPodClient", _MessyClient),
+    ):
+        cloud_pod.main()
+    assert json.loads(capsys.readouterr().out) == []
+
+    # Empty gpuTypes and null GraphQL data payload do not crash
+    for payload in ({"data": {"gpuTypes": []}}, {"data": None}):
+        empty_client = RunPodClient(
+            api_key="mock_key",
+            api_mode="graphql",
+            transport=lambda _m, **_kw: payload,
+        )
+        assert empty_client.get_gpu_prices() == []
+
+    # Active positive spot price suppresses the 0-spot-GPUs notice
+    class _SpotClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get_gpu_prices(self, gpu_filter: str | None = None, **_kwargs: object) -> list[dict]:
+            return [
+                {
+                    "id": "NVIDIA H100",
+                    "displayName": "H100",
+                    "memoryInGb": 80,
+                    "communityPrice": 2.69,
+                    "securePrice": 4.39,
+                    "communitySpotPrice": 1.99,
+                    "secureSpotPrice": None,
+                }
+            ]
+
+    with (
+        mock.patch.object(sys, "argv", ["cloud_pod.py", "prices"]),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "RunPodClient", _SpotClient),
+    ):
+        cloud_pod.main()
+    spot_out = capsys.readouterr().out
+    assert "H100" in spot_out
+    assert "0 GPUs with spot pricing" not in spot_out
+
+
+def test_stock_downselection_prices_and_launch_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`prices --in-stock` and `launch --fallback-templates` / `--check-stock` down-select in-stock GPUs."""
+    import scripts.cloud_pod as cloud_pod
+    from scripts.cloud_pod import is_gpu_in_stock, select_in_stock_candidate
+
+    catalog_by_count = {
+        8: [
+            {
+                "id": "NVIDIA H100 80GB HBM3",
+                "displayName": "H100 SXM",
+                "memoryInGb": 80,
+                "communityPrice": 2.69,
+                "securePrice": 4.39,
+                "communityLowest": {"stockStatus": None, "uninterruptablePrice": None},
+                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 4.39},
+            },
+            {
+                "id": "NVIDIA A100-SXM4-80GB",
+                "displayName": "A100 SXM",
+                "memoryInGb": 80,
+                "communityPrice": 1.39,
+                "securePrice": 2.19,
+                "communityLowest": {"stockStatus": None, "uninterruptablePrice": None},
+                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 2.19},
+            },
+        ],
+        4: [
+            {
+                "id": "NVIDIA H100 80GB HBM3",
+                "displayName": "H100 SXM",
+                "memoryInGb": 80,
+                "communityPrice": 2.69,
+                "securePrice": 4.39,
+                "communityLowest": {"stockStatus": None, "uninterruptablePrice": None},
+                "secureLowest": {"stockStatus": "Medium", "uninterruptablePrice": 4.39},
+            },
+            {
+                "id": "NVIDIA A100-SXM4-80GB",
+                "displayName": "A100 SXM",
+                "memoryInGb": 80,
+                "communityPrice": 1.39,
+                "securePrice": 2.19,
+                "communityLowest": {"stockStatus": "Low", "uninterruptablePrice": 1.39},
+                "secureLowest": {"stockStatus": "Low", "uninterruptablePrice": 2.19},
+            },
+        ],
+    }
+
+    def stock_transport(mode: str, query: str = "", variables: dict | None = None) -> dict:
+        assert mode == "graphql"
+        cnt = int((variables or {}).get("gpuCount", 1))
+        return {"data": {"gpuTypes": catalog_by_count.get(cnt, [])}}
+
+    client = RunPodClient(api_key="mock_key", api_mode="graphql", transport=stock_transport)
+
+    # 1. `get_gpu_prices(..., in_stock_only=True)` filters down accurately per cloud tier & gpu_count
+    assert client.get_gpu_prices(gpu_count=8, cloud_type="COMMUNITY", in_stock_only=True) == []
+    comm_4x = client.get_gpu_prices(gpu_count=4, cloud_type="COMMUNITY", in_stock_only=True)
+    assert [g["displayName"] for g in comm_4x] == ["A100 SXM"]
+    sec_4x = client.get_gpu_prices(gpu_count=4, cloud_type="SECURE", in_stock_only=True)
+    assert [g["displayName"] for g in sec_4x] == ["A100 SXM", "H100 SXM"]
+    assert is_gpu_in_stock(catalog_by_count[4][0], cloud_type="COMMUNITY") is False
+    assert is_gpu_in_stock(catalog_by_count[4][0], cloud_type="SECURE") is True
+
+    # 2. `select_in_stock_candidate` skips out-of-stock 8x Community candidates and selects 4x A100 SXM
+    candidates = [
+        {"template": "8x-h100-sxm", "gpu": "NVIDIA H100 80GB HBM3", "gpu_count": 8, "approx_hourly_cost": 31.12},
+        {"template": "8x-a100-sxm4", "gpu": "NVIDIA A100-SXM4-80GB", "gpu_count": 8, "approx_hourly_cost": 19.92},
+        {"template": "4x-a100-sxm4", "gpu": "NVIDIA A100-SXM4-80GB", "gpu_count": 4, "approx_hourly_cost": 9.96},
+    ]
+    selected, checked = select_in_stock_candidate(client, candidates, cloud_type="COMMUNITY")
+    assert selected is not None
+    assert selected["template"] == "4x-a100-sxm4"
+    assert selected["gpu_count"] == 4
+    assert selected["stock_status"] == "Low"
+    assert selected["approx_hourly_cost"] == pytest.approx(5.56)
+    assert [c["in_stock"] for c in checked] == [False, False, True]
+
+    # 3. `launch --fallback-templates` down-selects to 4x-a100-sxm4 and injects GORGON_GPU_COUNT=4
+    created_calls: list[dict] = []
+
+    class _FallbackClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get_pods(self) -> list[dict]:
+            return []
+
+        def get_gpu_prices(self, gpu_filter: str | None = None, **kwargs: object) -> list[dict]:
+            return client.get_gpu_prices(gpu_filter=gpu_filter, **kwargs)  # type: ignore[arg-type]
+
+        def create_pod(self, **kwargs: object) -> dict:
+            created_calls.append(kwargs)
+            return {"id": "pod-fallback-4x", "costPerHr": 5.56}
+
+    with (
+        mock.patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                "8x-h100-sxm",
+                "--fallback-templates",
+                "8x-a100-sxm4,4x-a100-sxm4",
+                "--cloud-type",
+                "COMMUNITY",
+                "--name",
+                "stage1-auto",
+                "--no-wait",
+                "--force-new",
+            ],
+        ),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "get_ssh_key", return_value="ssh-ed25519 AAAA"),
+        mock.patch.object(cloud_pod, "RunPodClient", _FallbackClient),
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=LifecycleTracker(tmp_path / "t.json")),
+    ):
+        cloud_pod.main()
+
+    out = capsys.readouterr().out
+    assert "Skipping out-of-stock candidate '8x-h100-sxm'" in out
+    assert "Skipping out-of-stock candidate '8x-a100-sxm4'" in out
+    assert "Selected in-stock candidate '4x-a100-sxm4'" in out
+    assert len(created_calls) == 1
+    assert created_calls[0]["gpu_type_id"] == "NVIDIA A100-SXM4-80GB"
+    assert created_calls[0]["gpu_count"] == 4
+    assert created_calls[0]["env"]["GORGON_GPU_COUNT"] == "4"
+    assert created_calls[0]["env"]["GORGON_HOURLY_RATE_USD"] == "5.56"
+
+    # 4. `launch --check-stock` fails fast without calling create_pod when nothing is in stock
+    created_calls.clear()
+    with (
+        mock.patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                "8x-h100-sxm",
+                "--cloud-type",
+                "COMMUNITY",
+                "--check-stock",
+                "--no-wait",
+                "--force-new",
+            ],
+        ),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "get_ssh_key", return_value="ssh-ed25519 AAAA"),
+        mock.patch.object(cloud_pod, "RunPodClient", _FallbackClient),
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=LifecycleTracker(tmp_path / "t2.json")),
+    ):
+        with pytest.raises(SystemExit, match="No requested GPU candidates are currently in stock"):
+            cloud_pod.main()
+    assert created_calls == []
+
+
 

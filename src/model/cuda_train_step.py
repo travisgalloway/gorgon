@@ -72,9 +72,11 @@ def _global_grad_norm(params, *, ep_group=None, ep_param_ids=None) -> torch.Tens
     )
     from torch.distributed.tensor import DTensor, Replicate, Shard
 
-    local_non_ep = []
-    local_ep = []
-    # Map id(process_group) -> (process_group, sharded_non_ep_list, sharded_ep_list)
+    local_non_ep_tensors: list[torch.Tensor] = []
+    local_ep_tensors: list[torch.Tensor] = []
+    local_non_ep_scalars: list[torch.Tensor] = []
+    local_ep_scalars: list[torch.Tensor] = []
+    # Map id(process_group) -> (process_group, sharded_non_ep_tensors, sharded_ep_tensors)
     sharded_by_pg: dict[int, tuple] = {}
 
     for p, g in leaves:
@@ -83,55 +85,61 @@ def _global_grad_norm(params, *, ep_group=None, ep_param_ids=None) -> torch.Tens
             mesh = g.device_mesh
             placements = g.placements
             if mesh.ndim == 1 and isinstance(placements[0], Shard):
-                sq = g.to_local().detach().float().pow(2).sum()
+                loc = g.to_local().detach()
                 if mesh.size() > 1:
                     pg = mesh.get_group()
                     bucket = sharded_by_pg.get(id(pg))
                     if bucket is None:
                         bucket = (pg, [], [])
                         sharded_by_pg[id(pg)] = bucket
-                    bucket[2 if is_ep else 1].append(sq)
+                    bucket[2 if is_ep else 1].append(loc)
                 elif is_ep:
-                    local_ep.append(sq)
+                    local_ep_tensors.append(loc)
                 else:
-                    local_non_ep.append(sq)
+                    local_non_ep_tensors.append(loc)
             elif all(isinstance(pl, Replicate) for pl in placements):
-                sq = g.to_local().detach().float().pow(2).sum()
+                loc = g.to_local().detach()
                 if is_ep:
-                    local_ep.append(sq)
+                    local_ep_tensors.append(loc)
                 else:
-                    local_non_ep.append(sq)
+                    local_non_ep_tensors.append(loc)
             else:
                 # Fallback for multi-dim meshes or Partial placements.
                 sq = g.detach().float().pow(2).sum().full_tensor()
                 if is_ep:
-                    local_ep.append(sq)
+                    local_ep_scalars.append(sq)
                 else:
-                    local_non_ep.append(sq)
+                    local_non_ep_scalars.append(sq)
         else:
-            sq = g.detach().float().pow(2).sum()
+            loc = g.detach()
             if is_ep:
-                local_ep.append(sq)
+                local_ep_tensors.append(loc)
             else:
-                local_non_ep.append(sq)
+                local_non_ep_tensors.append(loc)
 
-    total_sq = (
-        torch.stack(local_non_ep).sum()
-        if local_non_ep
-        else torch.tensor(0.0, dtype=torch.float32, device=leaves[0][1].device)
-    )
+    def _sum_sq(tensors: list[torch.Tensor], scalars: list[torch.Tensor], default_dev) -> torch.Tensor:
+        parts = list(scalars)
+        if tensors:
+            by_dev_dtype: dict[tuple, list[torch.Tensor]] = {}
+            for t in tensors:
+                if t.numel() > 0:
+                    by_dev_dtype.setdefault((t.device, t.dtype), []).append(t)
+            for grp in by_dev_dtype.values():
+                norms = torch._foreach_norm(grp, 2.0, dtype=torch.float32)
+                parts.append(torch.stack(norms).pow(2).sum())
+        if not parts:
+            return torch.tensor(0.0, dtype=torch.float32, device=default_dev)
+        return torch.stack([p_.to(parts[0].device) for p_ in parts]).sum()
+
+    default_dev = leaves[0][1].device
+    total_sq = _sum_sq(local_non_ep_tensors, local_non_ep_scalars, default_dev)
+    local_ep = list(local_ep_scalars)
+    if local_ep_tensors:
+        local_ep.append(_sum_sq(local_ep_tensors, [], default_dev))
     for pg, non_ep_list, ep_list in sharded_by_pg.values():
         reduce_dev = "cuda" if torch.distributed.get_backend(pg) == "nccl" else "cpu"
-        non_ep_sum = (
-            torch.stack(non_ep_list).sum().to(reduce_dev)
-            if non_ep_list
-            else torch.tensor(0.0, dtype=torch.float32, device=reduce_dev)
-        )
-        ep_part_sum = (
-            torch.stack(ep_list).sum().to(reduce_dev)
-            if ep_list
-            else torch.tensor(0.0, dtype=torch.float32, device=reduce_dev)
-        )
+        non_ep_sum = _sum_sq(non_ep_list, [], reduce_dev).to(reduce_dev)
+        ep_part_sum = _sum_sq(ep_list, [], reduce_dev).to(reduce_dev)
         buf = torch.stack([non_ep_sum, ep_part_sum])
         torch.distributed.all_reduce(buf, op=torch.distributed.ReduceOp.SUM, group=pg)
         total_sq = total_sq.to(reduce_dev) + buf[0]
@@ -182,15 +190,60 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     n = len(micro_batches)
     s = scaler.scale if scaler else 1.0
     optimizer.zero_grad(set_to_none=True)
-    acc_loss = 0.0
-    for mb in micro_batches:
-        with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
-            loss = loss_fn(mb)
-            # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
-            # gradient (matches MLX's acc_grads / n).
-            (loss * (s / n)).backward()
-        acc_loss += float(loss.detach())
-    loss = acc_loss / n
+    fsdp_mods = [
+        m for m in model.modules() if hasattr(m, "set_requires_gradient_sync")
+    ] if n > 1 else []
+    defer_reshard = (
+        bool(fsdp_mods)
+        and not getattr(model, "_fsdp_reshard_after_forward", True)
+    )
+    fsdp_reshard_mods = (
+        [m for m in fsdp_mods if hasattr(m, "set_reshard_after_backward")]
+        if defer_reshard
+        else []
+    )
+    qk_track_mods = [
+        m for m in model.modules() if getattr(m, "_track_qk_max", False)
+    ] if n > 1 else []
+    has_unsharded_dp = getattr(model, "_unsharded_dp_sync", None) is not None
+    acc_loss_t: Optional[torch.Tensor] = None
+    try:
+        if has_unsharded_dp:
+            model._defer_unsharded_dp_sync = True
+        for idx, mb in enumerate(micro_batches):
+            is_last = (idx == n - 1)
+            if fsdp_mods:
+                for m in fsdp_mods:
+                    m.set_requires_gradient_sync(is_last)
+            if fsdp_reshard_mods:
+                for m in fsdp_reshard_mods:
+                    m.set_reshard_after_backward(is_last)
+            if qk_track_mods:
+                for m in qk_track_mods:
+                    m._track_qk_max_now = is_last
+            with mb_ctx(mb) if mb_ctx is not None else contextlib.nullcontext():
+                loss = loss_fn(mb)
+                # Scale for fp16 dynamic range; divide by n so accumulated .grad is the average
+                # gradient (matches MLX's acc_grads / n).
+                (loss * (s / n)).backward()
+            ld = loss.detach().float()
+            acc_loss_t = ld if acc_loss_t is None else (acc_loss_t + ld)
+        if has_unsharded_dp:
+            from .cuda_distributed import sync_unsharded_dp_grads
+            sync_unsharded_dp_grads(model)
+    finally:
+        if fsdp_mods:
+            for m in fsdp_mods:
+                m.set_requires_gradient_sync(True)
+        if fsdp_reshard_mods:
+            for m in fsdp_reshard_mods:
+                m.set_reshard_after_backward(True)
+        if qk_track_mods:
+            for m in qk_track_mods:
+                m._track_qk_max_now = True
+        if has_unsharded_dp:
+            model._defer_unsharded_dp_sync = False
+    loss = float(acc_loss_t.item()) / n if acc_loss_t is not None else 0.0
 
     ep_size = (
         torch.distributed.get_world_size(ep_group)
@@ -204,16 +257,23 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     ep_params = _ep_routed_expert_params(model) if ep_size > 1 else []
     ep_param_ids = {id(p) for p in ep_params} if ep_params else None
 
+    def _foreach_scale_grads(param_iter, scale_factor: float) -> None:
+        from torch.distributed.tensor import DTensor
+        groups: dict[tuple, list[torch.Tensor]] = {}
+        for p in param_iter:
+            g = p.grad
+            if g is None:
+                continue
+            loc = g.to_local() if isinstance(g, DTensor) else g
+            if loc.numel() > 0:
+                groups.setdefault((loc.device, loc.dtype), []).append(loc)
+        for grp in groups.values():
+            torch._foreach_mul_(grp, scale_factor)
+
     if scaler:
-        inv = 1.0 / s
-        for p in params:                                 # unscale grads
-            if p.grad is not None:
-                p.grad.mul_(inv)
+        _foreach_scale_grads(params, 1.0 / s)
     if ep_size > 1 and ep_params:
-        inv_ep = 1.0 / ep_size
-        for p in ep_params:
-            if p.grad is not None:
-                p.grad.mul_(inv_ep)
+        _foreach_scale_grads(ep_params, 1.0 / ep_size)
     norm = _global_grad_norm(params, ep_group=ep_group, ep_param_ids=ep_param_ids)
     if scaler:
         overflow = not bool(torch.isfinite(norm))
@@ -229,9 +289,7 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
     if grad_clip:
         factor = min(1.0, grad_clip / (float(norm) + 1e-6))
         if factor < 1.0:
-            for p in params:
-                if p.grad is not None:
-                    p.grad.mul_(factor)
+            _foreach_scale_grads(params, factor)
     for group in optimizer.param_groups:
         group["lr"] = lr * group.get("engram_lr_scale", 1.0)
     optimizer.step()
@@ -333,7 +391,15 @@ def fused_linear_cross_entropy(
         if ignore_index != -100:
             from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore[import-not-found]
             kernel = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
-        return kernel(weight.float(), flat_h.float(), flat_t, bias=bias.float() if bias is not None else None)
+        # Run Liger FLCE in flat_h.dtype (BF16 on BF16 CUDA runs, FP32 on FP32 parity runs);
+        # Liger's online safe-softmax is natively stable in BF16 and avoids 2x HBM/compute tax.
+        ce_dt = flat_h.dtype if flat_h.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        return kernel(
+            weight.to(ce_dt),
+            flat_h.to(ce_dt),
+            flat_t,
+            bias=bias.to(ce_dt) if bias is not None else None,
+        )
     if kind == "cce" and kernel is not None and bias is None:
         return kernel(flat_h.float(), weight.float(), flat_t, ignore_index=ignore_index)
     if not _FUSED_CE_WARNED:
