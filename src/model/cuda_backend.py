@@ -109,6 +109,9 @@ def _get_triton_gmm_kernels():
     try:
         import triton
         import triton.language as tl
+        # Triton >=3.3 evaluates stringified `tl.constexpr` annotations (PEP 563)
+        # against module globals, not enclosing function locals.
+        globals()["tl"] = tl
 
         @triton.jit
         def _triton_gmm_fwd_kernel(
@@ -727,6 +730,9 @@ def _get_triton_moe_permute_kernels():
     try:
         import triton
         import triton.language as tl
+        # Triton >=3.3 evaluates stringified `tl.constexpr` annotations (PEP 563)
+        # against module globals, not enclosing function locals.
+        globals()["tl"] = tl
 
         @triton.jit
         def _moe_gather_fwd_kernel(
@@ -1700,6 +1706,7 @@ class SelectiveSSM(nn.Module):
             y_out = y_out * _silu(z)
         return y_out
 
+    @_dynamo_disable
     def parallel(self, x: Array, seg_ids: Array = None, *,
                  return_state: bool = False, initial_state: Optional[Array] = None,
                  z: Optional[Array] = None) -> Array | Tuple[Array, Array]:
