@@ -14,6 +14,41 @@ use crate::rewind::RewindTree;
 use crate::sse::SseDecoder;
 use crate::tool_call::ToolCall;
 
+/// Standardized reasoning effort tier forwarded to `gorgon-serve` / OpenAI-compatible servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    /// Parse a case-insensitive reasoning effort string (`none | low | medium | high | xhigh`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
+
 /// Standard OpenAI chat message stored in local conversation history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -87,6 +122,8 @@ struct ChatCompletionsRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [Value]>,
 }
 
@@ -131,6 +168,7 @@ pub struct OpenAiCompatClient {
     http: Client,
     timeouts: ClientTimeouts,
     tools: Vec<Value>,
+    reasoning_effort: Option<ReasoningEffort>,
     history: Vec<ChatMessage>,
     rewind_tree: RewindTree<Vec<ChatMessage>>,
 }
@@ -177,9 +215,20 @@ impl OpenAiCompatClient {
             http,
             timeouts,
             tools: Vec::new(),
+            reasoning_effort: None,
             history: Vec::new(),
             rewind_tree,
         })
+    }
+
+    /// Sets optional `reasoning_effort` forwarded on subsequent `/v1/chat/completions` requests.
+    pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.reasoning_effort = effort;
+    }
+
+    /// Returns currently configured `reasoning_effort`.
+    pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
     }
 
     /// Returns the configured timeouts.
@@ -261,6 +310,7 @@ impl OpenAiCompatClient {
             stream: true,
             max_tokens,
             temperature,
+            reasoning_effort: self.reasoning_effort,
             tools: if self.tools.is_empty() {
                 None
             } else {
@@ -814,5 +864,36 @@ mod tests {
         assert!(last_msg.content.contains("\"path\":\"src/lib.rs\""));
 
         server.abort();
+    }
+
+    #[test]
+    fn reasoning_effort_serializes_in_chat_completions_request() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+        let with_effort = ChatCompletionsRequest {
+            model: "gorgon-local",
+            messages: &msgs,
+            stream: true,
+            max_tokens: Some(64),
+            temperature: Some(0.0),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            tools: None,
+        };
+        let v = serde_json::to_value(&with_effort).unwrap();
+        assert_eq!(v["reasoning_effort"], "low");
+
+        let without_effort = ChatCompletionsRequest {
+            model: "gorgon-local",
+            messages: &msgs,
+            stream: true,
+            max_tokens: Some(64),
+            temperature: Some(0.0),
+            reasoning_effort: None,
+            tools: None,
+        };
+        let v2 = serde_json::to_value(&without_effort).unwrap();
+        assert!(v2.get("reasoning_effort").is_none());
     }
 }

@@ -55,6 +55,9 @@ impl SuffixDecoder {
     }
 }
 
+/// Default maximum prompt+context length (tokens) for `Soft-MTP` drafting.
+pub const DEFAULT_MTP_MAX_CTX: usize = 32768;
+
 /// Configuration for the cascaded speculative decoder.
 #[derive(Debug, Clone)]
 pub struct SpeculativeConfig {
@@ -62,6 +65,9 @@ pub struct SpeculativeConfig {
     pub min_k: usize,
     /// `MoE-Spec` expert-union budget applied when drafting `K >= 3` tokens.
     pub moe_spec_budget: Option<usize>,
+    /// Maximum prompt+context length (tokens) where `Soft-MTP` drafting remains active.
+    /// Zero-weight `SuffixDecoding` remains active above this threshold.
+    pub mtp_max_ctx: usize,
     /// Number of verification rounds in the rolling acceptance window.
     pub backoff_window: usize,
     /// Drop `K` by 1 when rolling acceptance ratio falls below this threshold.
@@ -76,6 +82,7 @@ impl Default for SpeculativeConfig {
             max_k: 3,
             min_k: 1,
             moe_spec_budget: Some(8),
+            mtp_max_ctx: DEFAULT_MTP_MAX_CTX,
             backoff_window: 8,
             backoff_threshold: 0.45,
             recover_threshold: 0.70,
@@ -148,7 +155,8 @@ impl SpeculativeDecoder {
         }
     }
 
-    /// Propose up to `current_k` draft tokens using `SuffixDecoding` first, then `Soft-MTP` fallback.
+    /// Propose up to `current_k` draft tokens using `SuffixDecoding` first, then `Soft-MTP` fallback
+    /// when `history.len() <= mtp_max_ctx`.
     pub fn propose(
         &self,
         engine: &dyn Engine,
@@ -160,7 +168,7 @@ impl SpeculativeDecoder {
             return Ok(Vec::new());
         }
         let mut drafts = self.suffix.draft(history, self.current_k);
-        if drafts.is_empty() {
+        if drafts.is_empty() && self.cfg.mtp_max_ctx > 0 && history.len() <= self.cfg.mtp_max_ctx {
             drafts = engine.draft_mtp(state, last_token, self.current_k)?;
         }
         Ok(drafts)
@@ -301,6 +309,7 @@ mod tests {
             backoff_window: 4,
             backoff_threshold: 0.45,
             recover_threshold: 0.70,
+            ..Default::default()
         });
         assert_eq!(dec.current_k(), 3);
         for _ in 0..4 {
@@ -501,6 +510,7 @@ mod tests {
             backoff_window: 2,
             backoff_threshold: 0.45,
             recover_threshold: 0.70,
+            ..Default::default()
         });
         // Force backoff to K = 1
         dec.record_acceptance(0, 2);
@@ -521,5 +531,133 @@ mod tests {
         assert_eq!(out2.drafted, 1);
         assert_eq!(out2.accepted_drafts, 1);
         assert_eq!(dec.current_k(), 2);
+    }
+
+    #[test]
+    fn propose_skips_draft_mtp_above_mtp_max_ctx_while_keeping_suffix_active() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMtpEngine {
+            cfg: ModelConfig,
+            mtp_calls: AtomicUsize,
+        }
+
+        impl Engine for CountingMtpEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState {
+                    layer_states: Vec::new(),
+                    engram_states: Vec::new(),
+                    engram_token_history: Vec::new(),
+                    position: 0,
+                    last_trunk_hidden: None,
+                })
+            }
+            fn prefill(&mut self, _tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+                unreachable!()
+            }
+            fn prefill_with_state(
+                &mut self,
+                _tokens: &[u32],
+                _state: &mut EngineState,
+            ) -> Result<candle_core::Tensor> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _token: u32,
+                _state: &mut EngineState,
+            ) -> Result<candle_core::Tensor> {
+                unreachable!()
+            }
+            fn verify_block(
+                &mut self,
+                _tokens: &[u32],
+                _state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<crate::engine::VerifyBlockOutput> {
+                unreachable!()
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &crate::engine::ReplayBuffer,
+                _accepted: usize,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                k: usize,
+            ) -> Result<Vec<u32>> {
+                self.mtp_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![99; k])
+            }
+            fn snapshot(&self, _state: &EngineState) -> crate::engine::StateSnapshot {
+                unreachable!()
+            }
+            fn restore(&self, _snap: &crate::engine::StateSnapshot) -> EngineState {
+                unreachable!()
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+        }
+
+        let engine = CountingMtpEngine {
+            cfg: test_config(),
+            mtp_calls: AtomicUsize::new(0),
+        };
+        let state = engine.init_state().unwrap();
+        let dec = SpeculativeDecoder::new(SpeculativeConfig {
+            max_k: 3,
+            mtp_max_ctx: 8,
+            ..Default::default()
+        });
+
+        // 1. At/below mtp_max_ctx with no suffix match -> falls back to draft_mtp.
+        let short_unique: Vec<u32> = (1..=8).collect();
+        let drafts_short = dec.propose(&engine, &state, 8, &short_unique).unwrap();
+        assert_eq!(drafts_short, vec![99, 99, 99]);
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Above mtp_max_ctx with no suffix match -> skips draft_mtp completely.
+        let long_unique: Vec<u32> = (1..=9).collect();
+        let drafts_long = dec.propose(&engine, &state, 9, &long_unique).unwrap();
+        assert!(drafts_long.is_empty());
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Above mtp_max_ctx WITH a repeating suffix -> SuffixDecoding remains active.
+        let long_repeating = vec![10, 20, 30, 40, 50, 60, 70, 80, 10, 20];
+        let drafts_suffix = dec.propose(&engine, &state, 20, &long_repeating).unwrap();
+        assert_eq!(drafts_suffix, vec![30, 40, 50]);
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+
+        // 4. mtp_max_ctx == 0 disables draft_mtp even on empty or short history while keeping SuffixDecoding active.
+        let dec_zero = SpeculativeDecoder::new(SpeculativeConfig {
+            max_k: 3,
+            mtp_max_ctx: 0,
+            ..Default::default()
+        });
+        assert!(dec_zero
+            .propose(&engine, &state, 1, &[])
+            .unwrap()
+            .is_empty());
+        assert!(dec_zero
+            .propose(&engine, &state, 1, &[1, 2, 3])
+            .unwrap()
+            .is_empty());
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dec_zero
+                .propose(&engine, &state, 20, &long_repeating)
+                .unwrap(),
+            vec![30, 40, 50]
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
     }
 }

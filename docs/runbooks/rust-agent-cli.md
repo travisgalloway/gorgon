@@ -102,6 +102,7 @@ To disable automatic turn-boundary rewind on tool failure, pass `--no-rewind`.
 | `--rewind-depth <N>` | `16` | Maximum rewind snapshot depth (clamped to `>= 1`) |
 | `--max-turns <N>` | `20` | Maximum ReAct turns (`>= 1`; `0` fails with `--max-turns must be >= 1`) |
 | `--planning <POLICY>` | `adaptive` | Planning policy: `adaptive`, `sub_frontier` (`sub-frontier`/`subfrontier`), `frontier`, or `none` (`off`/`disabled`) |
+| `--effort <LEVEL>` | none (server default) | Reasoning effort forwarded to `gorgon-serve` / OpenAI-compatible backends: `none`, `low`, `medium`, `high`, or `xhigh` |
 | `--transcript <PATH>` | none | Optional append-only JSONL trajectory file (one serialized `AgentTurn` per line) |
 | `--no-rewind` | `false` | Disables automatic turn-boundary rewind on tool/parse failure |
 
@@ -140,10 +141,11 @@ cargo run -p gorgon-cli -- repl \
 
 ### Session Behavior
 - On startup, prints:
-  `Gorgon interactive REPL (backend=<stateful|openai>, type 'exit' or 'quit' to leave)`
+  `Gorgon interactive REPL (backend=<stateful|openai>, effort=<default|none|low|medium|high|xhigh>, type '/effort <level>' or 'exit')`
 - Reads one prompt per line from stdin, runs `AgentRuntime::run` against the workspace, and prints `result.final_response` to stdout.
+- Use `/effort` to inspect the active `reasoning_effort`, `/effort <none|low|medium|high|xhigh>` to change it live without restarting, or `/effort default` to clear the override. Invalid effort levels print an error without exiting the REPL.
 - Blank lines are skipped. Typing `exit`, `quit`, `:q`, or sending EOF (`Ctrl-D` / `Ctrl-Z`) exits cleanly with status `0`.
-- Supports `--workspace`, `--server` / `--openai-url`, `--model`, `--api-key`, `--rewind-depth`, `--max-turns`, and `--planning` with the same defaults as `gorgon run`.
+- Supports `--workspace`, `--server` / `--serve-url` / `--openai-url`, `--model`, `--api-key`, `--rewind-depth`, `--max-turns`, `--planning`, and `--effort` with the same defaults as `gorgon run`.
 
 ---
 
@@ -225,8 +227,8 @@ cargo run -p gorgon-cli -- benchmark \
 
 ### 2. Anti-Spin Circuit Breaker (`AntiSpinCircuitBreaker`)
 - Tool calls are hashed by `canonical_call_bytes(name, arguments)`, which recursively sorts all JSON object keys so semantically identical calls with reordered keys are detected as repeats.
-- **Redirection (default `5` consecutive identical calls or failures):** Injects `[ANTI-SPIN WARNING] You have invoked \`<name>\` with identical arguments <n> consecutive times. Change your approach, inspect the error, or try a different tool/path.` into the tool observation.
-- **Early termination (default `8` consecutive identical calls or failures):** Terminates the loop immediately with `RunStatus::CircuitBreakerTerminated` rather than burning the remaining `max_turns` budget.
+- **Identical `(tool, args, result)` wrap-up (`#593`):** When `AgentRuntime::run` records executed tool calls with their canonicalized results, **`3`** consecutive identical `(tool, args, result)` tuples emit a redirection warning (`SpinLoopRedirect`), and **`5`** consecutive identical tuples stop further tool execution and trigger a single forced final-answer wrap-up turn (ignoring any tool calls emitted in that wrap-up turn) so the run finishes cleanly.
+- **Identical call/failure fallback thresholds (default `5` redirect / `8` terminate):** For repeated identical calls/failures without matching identical results (e.g. malformed `<tool_call>` parse failures), `5` consecutive repeats inject `[ANTI-SPIN WARNING]` and `8` terminate immediately with `RunStatus::CircuitBreakerTerminated`.
 - **Malformed `<tool_call>` recovery:** Syntax errors from `IncrementalToolCallParser` do not crash the run; the runtime injects a structured `error_code: "malformed_tool_call"` observation (with JSON formatting hint) and tracks repeats through the same circuit breaker under `<tool_call_parse>`.
 
 ### 3. Staged Two-Tier Context Compaction (`ContextCompactor`)

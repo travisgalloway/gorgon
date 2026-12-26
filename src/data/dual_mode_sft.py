@@ -75,6 +75,7 @@ DUAL_MODE_SOURCES = (
     "code",
     "architecture",
     "opencodeinstruct",
+    "nl2sh_alfa",
     "mot",
     "openthoughts3",
     "tool",
@@ -1319,7 +1320,7 @@ def compose_dual_mode_sources(
                     continue
                 yield candidate
                 emitted += 1
-        elif src in ("code", "architecture", "opencodeinstruct"):
+        elif src in ("code", "architecture", "opencodeinstruct", "nl2sh_alfa"):
             from .sft_sources import iter_clean_sft
 
             for row in iter_clean_sft([src], max_per_source=None):

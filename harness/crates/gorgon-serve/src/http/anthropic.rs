@@ -16,6 +16,15 @@ use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, Tool
 use crate::http::AppState;
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
+use crate::think_guard::ReasoningEffort;
+
+#[derive(Debug, Deserialize)]
+struct AnthropicThinking {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    budget_tokens: Option<usize>,
+}
 
 #[derive(Debug, Deserialize)]
 struct AnthropicRequest {
@@ -35,6 +44,10 @@ struct AnthropicRequest {
     top_p: Option<f32>,
     #[serde(default)]
     stop_sequences: Vec<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinking>,
     #[serde(default)]
     stream: bool,
 }
@@ -245,11 +258,44 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
         }
     };
     let prompt_len = prompt_tokens.len();
+    let reasoning_effort = match req.reasoning_effort.as_deref() {
+        Some(raw) => match ReasoningEffort::parse(raw) {
+            Some(e) => Some(e),
+            None => {
+                return anthropic_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!(
+                        "invalid reasoning_effort '{raw}': expected one of none, low, medium, high, xhigh"
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+    let thinking_budget = match req.thinking.as_ref() {
+        Some(t) if t.kind.eq_ignore_ascii_case("disabled") => Some(0),
+        Some(t) if t.kind.eq_ignore_ascii_case("enabled") => t.budget_tokens,
+        Some(t) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!(
+                    "invalid thinking.type '{}': expected 'enabled' or 'disabled'",
+                    t.kind
+                ),
+            );
+        }
+        None => None,
+    };
+
     let sampling = SamplingParams {
         max_tokens: req.max_tokens,
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
         stop_sequences: req.stop_sequences.clone(),
+        reasoning_effort,
+        thinking_budget,
         ..Default::default()
     };
 
@@ -497,6 +543,7 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
                             .data(json!({ "type": "message_stop" }).to_string())))
                         .await;
                 }
+                GenerationEvent::Telemetry(_) => {}
                 GenerationEvent::Error(e) => {
                     let _ = sse_tx
                         .send(Ok(Event::default().event("error").data(
@@ -545,6 +592,7 @@ async fn collect_non_streaming(
                 prompt_tokens = pt;
                 completion_tokens = ct;
             }
+            GenerationEvent::Telemetry(_) => {}
             GenerationEvent::Error(e) => {
                 return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e);
             }

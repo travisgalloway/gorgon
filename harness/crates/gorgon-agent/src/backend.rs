@@ -8,8 +8,8 @@ use std::pin::Pin;
 use futures_util::StreamExt;
 use gorgon_client::{
     ChatMessage, ClientTimeouts, CreateSessionRequest, IncrementalToolCallParser,
-    OpenAiCompatClient, RewindTarget, RewindTree, StatefulModelClient, StreamEvent, StreamRequest,
-    ToolCall, ToolStreamEvent,
+    OpenAiCompatClient, ReasoningEffort, RewindTarget, RewindTree, StatefulModelClient,
+    StreamEvent, StreamRequest, ToolCall, ToolStreamEvent,
 };
 
 use crate::compaction::estimate_text_tokens;
@@ -23,6 +23,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct GenerationOptions {
     pub max_new_tokens: usize,
     pub temperature: Option<f64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for GenerationOptions {
@@ -30,6 +31,7 @@ impl Default for GenerationOptions {
         Self {
             max_new_tokens: 512,
             temperature: Some(0.0),
+            reasoning_effort: None,
         }
     }
 }
@@ -385,6 +387,7 @@ impl AgentModelBackend for OpenAiBackend {
             };
 
             let estimated_prompt = crate::compaction::estimate_tokens(messages);
+            self.client.set_reasoning_effort(opts.reasoning_effort);
             let turn = self
                 .client
                 .send_user_message(

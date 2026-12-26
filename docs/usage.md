@@ -516,10 +516,11 @@ adherence plus 32k multi-file repository context retention via `scripts/mvp_sft.
 
 ```bash
 # 1. Build the clean-license 32k dual-mode & repository-reasoning corpus
-#    (sources include mvp_repo, handauthored, tool, code, architecture, mot, openthoughts3;
-#    writes data/shared/sft/{cleaned/dual_mode/records.jsonl,tokenized/m12-32k/dual_mode.jsonl} + manifest):
+#    (Stage 4.1 SFT blend sources include mvp_repo, handauthored, opencodeinstruct,
+#    nl2sh_alfa, mot, openthoughts3, tool; writes
+#    data/shared/sft/{cleaned/dual_mode/records.jsonl,tokenized/m12-32k/dual_mode.jsonl} + manifest):
 .venv/bin/python scripts/mvp_sft.py build-data \
-    --sources mvp_repo handauthored tool --tokenizer m12 --seq-len 32768 --max-seq-len 32768 \
+    --sources mvp_repo handauthored tool nl2sh_alfa --tokenizer m12 --seq-len 32768 --max-seq-len 32768 \
     --out-root data/shared
 
 # 2. Validate the MVP 32k SFT plan and emit the exact scripts/sft.py launch command
@@ -556,6 +557,16 @@ adherence plus 32k multi-file repository context retention via `scripts/mvp_sft.
   confined to Python/Linux RLVR.
 - **`<tool_call>` forbidden inside `<think>`**: any `<tool_call>` or `</tool_call>` inside
   `<think>...</think>` (or after an unclosed `<think>`) fails validation.
+- **NL2SH-ALFA Stage 4.1 SFT ingestion & held-out test split guard (`#603`)**: `nl2sh_alfa`
+  (`src/data/sft_sources.py::load_nl2sh_alfa`, wired into `DUAL_MODE_SOURCES`,
+  `STAGE4_SFT_BLEND_SOURCES`, and `scripts/mvp_sft.py build-data --sources ... nl2sh_alfa`)
+  streams `westenfelder/NL2SH-ALFA` (`split="train"`, MIT, registered in
+  `STAGE4_APPROVED_SFT_SPECS`), hard-excludes the 600-row `test` split as `eval_only` via
+  `HARD_EXCLUDED_DATASETS`, `HELD_OUT_EVAL_SPLITS`, and `assert_dataset_split_allowed()` (blocking
+  `test`, slices, composites, quoted variants, and inline `dataset:split`), rejects destructive
+  host commands (`is_destructive_shell_command`), validates syntax with `bash -n` (zero execution,
+  graceful offline fallback), and emits a balanced 50/50 mix (`tool_call_ratio=0.5`) of direct
+  NL-to-Bash and `run_command` `<tool_call>` ChatML trajectories.
 - **1,000-dialogue ChatML/tool/dual-mode & 32k context retention gate**: `scripts/mvp_sft.py
   verify --strict` exits `1` unless all 1,000 held-out dialogues pass under `AdaptiveReasoningGate`
   (`chatml_adherence_rate == 1.0`, `tool_schema_adherence_rate == 1.0`,
@@ -1240,6 +1251,7 @@ Key CLI flags (`harness/crates/gorgon-cli/src/main.rs`):
 | `--turn-timeout-secs <SECS>` | `run`, `repl`, `benchmark` | none | Optional per-turn generation wall-clock timeout (`>= 1`) |
 | `--run-timeout-secs <SECS>` | `run`, `repl`, `benchmark` | none | Optional overall per-run wall-clock timeout (`>= 1`) |
 | `--stream-idle-timeout-secs <SECS>` | `run`, `repl`, `benchmark` | `30` (client default) | Optional SSE stream-idle timeout (`>= 1`; alongside `10s` connect and `120s` request timeouts) |
+| `--effort <LEVEL>` | `run`, `repl` | none (server default) | Reasoning effort forwarded to `gorgon-serve` / OpenAI-compatible backends: `none`, `low`, `medium`, `high`, or `xhigh` (`#593`) |
 | `--tts-candidates <N>` | `run` | `1` | Parallel `S*` candidates (`1` = disabled single-shot default; `4..=8` recommended; hard cap `8`) |
 | `--tts-debug-rounds <N>` | `run` | `2` | Bounded compiler/test-guided iterative debugging rounds per `S*` candidate (`0..=3`) |
 | `--tts-timeout-secs <SECS>` | `run` | `300` | Hard per-task wall-clock timeout in seconds for `S*` test-time scaling |
@@ -1247,6 +1259,49 @@ Key CLI flags (`harness/crates/gorgon-cli/src/main.rs`):
 | `--tts-critic-url <URL>` | `run` | none | Optional `MODEL-11` auxiliary critic endpoint URL (`SERVE-6`, falls back gracefully if unavailable) |
 
 - **Zero live LSP & exit codes:** `gorgon` registers `read`, `edit`, `write`, `glob`, `grep`, `run_command`, and `update_plan` (zero live LSP primitives). `gorgon run` exits `0` on completion, `2` on circuit-breaker / max-turns / timeout termination (`RunStatus::TimedOut`), and `1` on config/I/O error. When `--tts-candidates > 1`, `--transcript` appends structured `S*` JSONL telemetry and only the winning candidate's patch is applied atomically to `--workspace`.
+
+#### `gorgon-serve` reasoning effort, `--mtp-max-ctx` & loop recovery (`#593`)
+
+1. **Long-context `--mtp-max-ctx` tuning (`gorgon-serve`):**
+   `gorgon-serve` defaults `--mtp-max-ctx` to `32768` tokens. When prompt + generated context exceeds `--mtp-max-ctx`, `SpeculativeDecoder` bypasses `Soft-MTP` drafting (`draft_mtp`) to save unified RAM/bandwidth at 64K–128K context while keeping zero-weight `SuffixDecoding` active. Pass `--mtp-max-ctx 0` to disable `Soft-MTP` drafting altogether:
+
+```bash
+(cd harness && cargo run --release -p gorgon-serve -- \
+    --weights runs/gorgon-0.1.0/weights.safetensors \
+    --tokenizer data/tokenizer/tokenizer.json \
+    --model-id gorgon-0.1.0 --mtp-max-ctx 32768)
+```
+
+2. **Controlling reasoning effort & thinking budgets:**
+   Default `reasoning_effort` levels map to thinking budgets: `none = 0`, `low = 2048`, `medium = 4096`, `high = 12288`, and `xhigh = unbounded`. Explicit per-protocol budgets take precedence over `reasoning_effort` when both are supplied.
+
+   - **CLI & interactive REPL (`gorgon run` / `gorgon repl`):**
+     ```bash
+     # One-shot run with low reasoning effort:
+     (cd harness && cargo run --release -p gorgon-cli -- run \
+         --serve-url http://127.0.0.1:8080 --model gorgon-0.1.0 \
+         --effort low --prompt "Summarize src/lib.rs")
+
+     # Interactive REPL: inspect or change effort live without restarting:
+     (cd harness && cargo run --release -p gorgon-cli -- repl \
+         --serve-url http://127.0.0.1:8080 --model gorgon-0.1.0 --effort medium)
+     # Inside REPL:
+     #   /effort           -> prints current reasoning_effort
+     #   /effort high      -> switches active session to high
+     #   /effort default   -> clears explicit override (server default)
+     ```
+     Passing an invalid `/effort` argument prints an error message without exiting the REPL; passing an invalid `--effort` flag exits `1` before starting.
+
+   - **HTTP protocol payloads (`gorgon-serve`):**
+     - **OpenAI (`/v1/chat/completions`):** `reasoning_effort` (`"none" | "low" | "medium" | "high" | "xhigh"`) and/or explicit `thinking_budget` (non-negative integer).
+     - **Anthropic (`/v1/messages`):** `thinking: { "type": "enabled" | "disabled", "budget_tokens": <int> }` and/or `reasoning_effort`.
+     - **Google GenAI (`/v1beta/models/<id>:generateContent` & `:streamGenerateContent`):** `generationConfig.thinkingConfig.{thinkingBudget, thinkingLevel}` (`thinkingBudget: -1` = unbounded; `0` = disabled) and/or `generationConfig.reasoningEffort`.
+     - **Error recovery:** Invalid effort levels or invalid budgets return HTTP `400 Bad Request` in that protocol's native error envelope; retry with one of `none | low | medium | high | xhigh` or a valid budget.
+
+3. **Thinking-budget wrap-up, `ThinkLoopGuard`, and anti-spin wrap-up:**
+   - **`thinking_budget == 0` (`none`):** Masks `<think>` entry during sampling so generation proceeds directly to answer text or tool calls.
+   - **Positive budget exhaustion & `ThinkLoopGuard`:** When a positive thinking budget is exhausted inside `<think>`, or when `ThinkLoopGuard` detects repeated n-grams, repeated lines, or oscillating reconsideration clauses inside `<think>`, `gorgon-serve` deterministically injects `\n</think>\n` into both engine state and output stream (emitting structured `thinking_loop_detected` / `ThinkingLoopBreak` telemetry on loop breaks) and resumes normal decoding for a tool call or final answer.
+   - **Agent anti-spin wrap-up (`gorgon-agent`):** Identical canonical `(tool, args, result)` tuples trigger a redirection warning at **`3`** consecutive repeats (`SpinLoopRedirect`) and a forced final-answer wrap-up turn at **`5`** consecutive repeats — stopping further tool execution and invoking the model once more to return a clean final answer instead of looping to `max_turns`.
 
 ### Embedding it in an app
 

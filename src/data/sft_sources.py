@@ -18,14 +18,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional
 
-from .corpus_registry import assert_dataset_allowed
+from .chat_template import SYSTEM_PROMPT_DIRECT
+from .corpus_registry import assert_dataset_allowed, assert_dataset_split_allowed
+from .tool_sources import format_tool_call, render_tool_system
 
 # Source -> license, for the clean-license accounting (CC-BY-SA flagged share-alike).
 SOURCE_LICENSES = {"oasst1": "apache-2.0", "oasst2": "apache-2.0",
                    "aya_dataset": "apache-2.0", "taco_sft": "apache-2.0",
+                   "nl2sh_alfa": "mit",
                    "flan": "apache-2.0",
                    "dolly": "cc-by-sa-3.0", "handauthored": "cc0",
                    "architecture": "cc0", "code": "cc0",
@@ -584,6 +590,274 @@ def load_dolci_instruct_sft(
 
 
 # --------------------------------------------------------------------------- #
+# westenfelder/NL2SH-ALFA (MIT) — Stage 4.1 CLI / Bash SFT (#603)
+# --------------------------------------------------------------------------- #
+NL2SH_ALFA_DATASET = "westenfelder/NL2SH-ALFA"
+
+RUN_COMMAND_TOOL_SCHEMA: dict = {
+    "name": "run_command",
+    "description": "Execute a shell command inside the sandboxed workspace.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "cmd": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Command argv array (e.g. ['bash', '-lc', '...'])",
+            },
+            "timeout_secs": {
+                "type": "integer",
+                "description": "Optional per-command wall-clock timeout in seconds",
+            },
+        },
+        "required": ["cmd"],
+    },
+}
+
+_DANGEROUS_ROOT_EXPR = (
+    r"""['"]?(?:"""
+    r"""/(?:\*)?"""
+    r"""|/(?:etc|usr|bin|sbin|boot|lib|lib64|var|dev|proc|sys|root|home)(?:/\*?)?"""
+    r"""|~(?:/\*?)?"""
+    r"""|\$\{?HOME\}?(?:/\*?)?"""
+    r""")['"]?"""
+)
+_DANGEROUS_ROOT_TARGET = _DANGEROUS_ROOT_EXPR + r"(?:$|\s|[;&|)])"
+
+_DESTRUCTIVE_SHELL_PATTERNS = (
+    # `rm --no-preserve-root`
+    re.compile(
+        r"(?:^|[;&|(\s])rm\s+(?:[^\n;&|]*\s)?--no-preserve-root\b",
+        re.IGNORECASE,
+    ),
+    # Recursive `rm` (`-r`, `-R`, `-rf`, `-fr`, `-r -f`, `--recursive`) targeting root,
+    # top-level system dirs (`/etc`, `/usr`, `/bin`, ...), `~`, or `$HOME`
+    re.compile(
+        r"(?:^|[;&|(\s])rm\s+(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive\b)(?:[^\n;&|]*\s)"
+        + _DANGEROUS_ROOT_TARGET,
+    ),
+    # `mv` moving root / top-level system dirs / home into `/dev/null`
+    re.compile(
+        r"(?:^|[;&|(\s])mv\s+(?:-[^\s;&|]+\s+)*"
+        + _DANGEROUS_ROOT_EXPR
+        + r"""\s+['"]?/dev/null['"]?(?:$|\s|[;&|)])""",
+    ),
+    # Fork bombs: `:(){ :|:& };:`, `.(){ .|.& };.`, `function f { f|f& }; f`, `f(){ f&f& }; f`
+    re.compile(
+        r"([A-Za-z_:.-][\w.:-]*)\s*\(\s*\)\s*\{[^}]*\1\s*[|&]\s*\1[^}]*&[^}]*\}"
+    ),
+    re.compile(
+        r"\bfunction\s+([A-Za-z_][\w-]*)\s*(?:\(\s*\))?\s*\{[^}]*\1\s*[|&]\s*\1[^}]*&[^}]*\}"
+    ),
+    # Raw block device writes: `dd ... of=/dev/sd*`, `of=/dev/nvme*`, `of=/dev/disk*`, `> /dev/sd*`
+    re.compile(
+        r"\bdd\b[^\n;&|]*\bof=['\"]?/dev/(?:sd|hd|nvme|vd|xvd|disk|mmcblk)\w*",
+        re.IGNORECASE,
+    ),
+    re.compile(r">\s*['\"]?/dev/(?:sd|hd|nvme|vd|xvd|disk|mmcblk)\w*", re.IGNORECASE),
+    # Filesystem format / partition wipe / raw device shred
+    re.compile(
+        r"(?:^|[;&|(\s])(?:mkfs(?:\.[a-z0-9]+)?|wipefs|fdisk|parted|gdisk|sfdisk)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|(\s])shred\b[^\n;&|]*/dev/(?:sd|hd|nvme|vd|xvd|disk|mmcblk)\w*",
+        re.IGNORECASE,
+    ),
+    # Recursive root permission/ownership destruction
+    re.compile(
+        r"(?:^|[;&|(\s])(?:chmod|chown)\s+(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*R|--recursive\b)[^\n;&|]*\s+['\"]?/(?:\*)?['\"]?(?:$|\s|[;&|)])",
+    ),
+    # Host power-state commands
+    re.compile(
+        r"(?:^|[;&|(\s])(?:shutdown|reboot|poweroff|halt)\b|(?:^|[;&|(\s])init\s+[06]\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def is_destructive_shell_command(cmd: str) -> bool:
+    """Return True if `cmd` is empty, contains NUL bytes, or matches destructive host patterns."""
+    if not isinstance(cmd, str):
+        return True
+    stripped = cmd.strip()
+    if not stripped or "\x00" in stripped:
+        return True
+    return any(pat.search(stripped) is not None for pat in _DESTRUCTIVE_SHELL_PATTERNS)
+
+
+def _fallback_bash_syntax_ok(cmd: str) -> bool:
+    """Lightweight quote/paren balance check when `bash` binary is unavailable."""
+    in_single = False
+    in_double = False
+    escaped = False
+    paren_depth = 0
+    for ch in cmd:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+                if paren_depth < 0:
+                    return False
+    return not escaped and not in_single and not in_double and paren_depth == 0
+
+
+_UNSET_BASH_PATH = object()
+
+
+def validate_bash_syntax(
+    cmd: str,
+    *,
+    check_syntax: bool = True,
+    bash_path: object = _UNSET_BASH_PATH,
+) -> bool:
+    """Validate `cmd` syntax using `bash -n` (never executes), with graceful fallback."""
+    if not isinstance(cmd, str) or not cmd.strip() or "\x00" in cmd:
+        return False
+    if not check_syntax:
+        return True
+    resolved_bash = shutil.which("bash") if bash_path is _UNSET_BASH_PATH else bash_path
+    if resolved_bash is None:
+        return _fallback_bash_syntax_ok(cmd)
+    try:
+        proc = subprocess.run(
+            [str(resolved_bash), "-n", "-c", cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        return _fallback_bash_syntax_ok(cmd)
+    return proc.returncode == 0
+
+
+def nl2sh_row_to_messages(
+    row: dict,
+    *,
+    style: str = "direct",
+    check_syntax: bool = True,
+    bash_path: object = _UNSET_BASH_PATH,
+) -> Optional[dict]:
+    """Convert one `westenfelder/NL2SH-ALFA` row into a clean ChatML SFT example or `None`.
+
+    Supports `style="direct"` (direct NL -> fenced bash response) and `style="tool_call"`
+    (`run_command` `<tool_call>` trajectory matching `gorgon-tools`).
+    """
+    if not isinstance(row, dict):
+        return None
+    if style not in ("direct", "tool_call"):
+        raise ValueError(f"unknown nl2sh_alfa style {style!r}; expected 'direct' or 'tool_call'")
+
+    nl_raw = (
+        row.get("nl")
+        or row.get("prompt")
+        or row.get("instruction")
+        or row.get("natural_language")
+    )
+    cmd_raw = (
+        row.get("bash")
+        or row.get("cmd")
+        or row.get("command")
+        or row.get("target")
+    )
+    if not isinstance(nl_raw, str) or not isinstance(cmd_raw, str):
+        return None
+    nl = nl_raw.strip()
+    cmd = cmd_raw.strip()
+    if not nl or not cmd:
+        return None
+    if is_destructive_shell_command(cmd):
+        return None
+    if not validate_bash_syntax(cmd, check_syntax=check_syntax, bash_path=bash_path):
+        return None
+
+    if style == "tool_call":
+        sys_prompt = render_tool_system([RUN_COMMAND_TOOL_SCHEMA], preamble=SYSTEM_PROMPT_DIRECT)
+        assistant_msg = format_tool_call(
+            [{"name": "run_command", "arguments": {"cmd": ["bash", "-lc", cmd]}}]
+        )
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": nl},
+            {"role": "assistant", "content": assistant_msg},
+        ]
+    else:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT_DIRECT},
+            {"role": "user", "content": nl},
+            {"role": "assistant", "content": f"```bash\n{cmd}\n```"},
+        ]
+    return _tag(messages, "nl2sh_alfa")
+
+
+def load_nl2sh_alfa(
+    split: str = "train",
+    max_examples: Optional[int] = None,
+    *,
+    rows: Optional[Iterable[dict]] = None,
+    tool_call_ratio: float = 0.5,
+    check_syntax: bool = True,
+) -> Iterator[dict]:
+    """Stream `westenfelder/NL2SH-ALFA` (MIT) `train` split only with syntax/safety filtering.
+
+    Hard-excludes the 600-row `test` split via `assert_dataset_split_allowed()` and rejects
+    any non-`train` split so held-out CLI evaluation rows can never leak into SFT shards.
+    """
+    assert_dataset_split_allowed(NL2SH_ALFA_DATASET, split)
+    norm_split = (split or "").strip().lower()
+    if norm_split != "train":
+        raise ValueError(
+            f"nl2sh_alfa only permits split='train' (got {split!r}; test split is held out for CLI eval)"
+        )
+    if not (0.0 <= tool_call_ratio <= 1.0):
+        raise ValueError(f"tool_call_ratio must be in [0.0, 1.0], got {tool_call_ratio}")
+    if max_examples is not None and max_examples <= 0:
+        return
+    if rows is None:
+        from datasets import load_dataset  # pragma: no cover - network/optional extra
+        rows = load_dataset(NL2SH_ALFA_DATASET, split="train", streaming=True)
+
+    resolved_bash = shutil.which("bash") if check_syntax else None
+    emitted = 0
+    tool_emitted = 0
+    for row in rows:
+        want_tool = (
+            tool_call_ratio > 0.0
+            and (tool_call_ratio >= 1.0 or (tool_emitted / max(emitted, 1)) < tool_call_ratio)
+        )
+        style = "tool_call" if want_tool else "direct"
+        rec = nl2sh_row_to_messages(
+            row,
+            style=style,
+            check_syntax=check_syntax,
+            bash_path=resolved_bash,
+        )
+        if rec is None:
+            continue
+        emitted += 1
+        if want_tool:
+            tool_emitted += 1
+        yield rec
+        if max_examples is not None and emitted >= max_examples:
+            return
+
+
+# --------------------------------------------------------------------------- #
 # Aggregator + CLI
 # --------------------------------------------------------------------------- #
 _LOADERS = {
@@ -591,6 +865,7 @@ _LOADERS = {
     "oasst2": lambda n: load_oasst2(max_examples=n),
     "aya_dataset": lambda n: load_aya_dataset(max_examples=n),
     "taco_sft": lambda n: load_taco_sft(max_examples=n),
+    "nl2sh_alfa": lambda n: load_nl2sh_alfa(max_examples=n),
     "flan": lambda n: load_flan_slice(max_examples=n),
     "dolly": lambda n: load_dolly(max_examples=n),
     "handauthored": lambda n: handauthored_records(),

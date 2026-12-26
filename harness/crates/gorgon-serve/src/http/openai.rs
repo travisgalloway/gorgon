@@ -16,6 +16,7 @@ use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, Tool
 use crate::http::AppState;
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
+use crate::think_guard::ReasoningEffort;
 
 #[derive(Debug, Deserialize)]
 struct OpenAiRequest {
@@ -35,6 +36,10 @@ struct OpenAiRequest {
     stop: Option<Value>,
     #[serde(default)]
     response_format: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
     #[serde(default)]
     stream: bool,
 }
@@ -227,6 +232,22 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
         }
     }
 
+    let reasoning_effort = match req.reasoning_effort.as_deref() {
+        Some(raw) => match ReasoningEffort::parse(raw) {
+            Some(e) => Some(e),
+            None => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_reasoning_effort",
+                    format!(
+                        "invalid reasoning_effort '{raw}': expected one of none, low, medium, high, xhigh"
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+
     let sampling = SamplingParams {
         max_tokens: req.max_tokens.unwrap_or(256),
         temperature: req.temperature.unwrap_or(0.0),
@@ -234,6 +255,8 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
         stop_sequences,
         json_mode,
         json_schema,
+        reasoning_effort,
+        thinking_budget: req.thinking_budget,
         ..Default::default()
     };
 
@@ -377,6 +400,7 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
                         .await;
                     let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
                 }
+                GenerationEvent::Telemetry(_) => {}
                 GenerationEvent::Error(msg) => {
                     let err_chunk = json!({ "error": { "message": msg } });
                     let _ = sse_tx
@@ -424,6 +448,7 @@ async fn collect_non_streaming(
                 prompt_tokens = pt;
                 completion_tokens = ct;
             }
+            GenerationEvent::Telemetry(_) => {}
             GenerationEvent::Error(e) => {
                 return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e);
             }
