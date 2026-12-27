@@ -794,7 +794,7 @@ Gorgon supports two complementary operational workflows for multi-day cloud pret
 | **Manual on-demand RunPod launcher** | [`scripts/cloud_pod.py`](../scripts/cloud_pod.py) | Single-provider on-demand pods, interactive SSH debugging, RunPod network volumes | RunPod volume + R2 checkpoint sync |
 | **Optional SkyPilot Managed Jobs spot failover** | [`deploy/skypilot/gorgon-spot-pretrain.yaml`](../deploy/skypilot/gorgon-spot-pretrain.yaml) | Automated spot-GPU preemption recovery (`FAILOVER`) across hosts/regions | Fully stateless against Cloudflare R2 (`--stream-r2-shards`, `--r2-ckpt-uri`) |
 
-`scripts/cloud_pod.py` remains fully supported for manual on-demand RunPod workflows; SkyPilot is strictly optional.
+`scripts/cloud_pod.py` remains fully supported for manual on-demand RunPod workflows; SkyPilot is strictly optional. By default (`RUNPOD_API_MODE=rest`, `#587`), `scripts/cloud_pod.py` talks to **RunPod REST API v2** (`https://api.runpod.io/v2`) using `POST /v2/pods` (with strict pre-flight validation, `args` command serialization, and server-side RFC 3339 UTC `stopAt` populated automatically from `--max-runtime-hours`), cursor-paginated `GET /v2/pods`, `GET /v2/pods/{id}`, `POST /v2/pods/{id}/action` (`start`/`stop`/`restart`/`terminate`), `DELETE /v2/pods/{id}`, and `GET /v2/catalog/gpus` for live pricing and stock queries (`prices` and `--check-stock` / `--fallback-templates`). Set `RUNPOD_API_MODE=graphql` or `RUNPOD_API_MODE=sdk` only if an explicit legacy fallback is needed.
 
 ### 1. Local-first Trackio SQLite/Parquet tracking (`--tracker trackio`)
 
@@ -967,9 +967,11 @@ below are the generic shape.
   `kill -0` instead of requiring training `heartbeat.json` writes). On exit, preemption, or idle
   timeout it flushes pending checkpoints from `/tmp/gorgon-spot-run` to `--r2-ckpt-uri` via
   `src.data.r2_sync.sync_checkpoint_to_r2` and terminates the pod via
-  `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL `podTerminate`
-  fallback (verifying `TERMINATED` status via `GetPod`), even if the initiating laptop sleeps or
-  disconnects.
+  `runpodctl pod delete "$RUNPOD_POD_ID"` / `runpodctl remove pod "$RUNPOD_POD_ID"` with a RunPod
+  REST API v2 (`DELETE /v2/pods/{id}` + `GET /v2/pods/{id}` status verification) fallback, even if
+  the initiating laptop sleeps or disconnects. Passing `--max-runtime-hours` on
+  `scripts/cloud_pod.py launch` also sets RunPod's server-side `stopAt` auto-stop timestamp on
+  `POST /v2/pods` as an additional billing safeguard.
 
 - **Ephemeral `/tmp/gorgon-cache` R2 streaming & 15-min wall-clock checkpointing:**
   `scripts/train_dist.py --stream-r2-shards` defaults `--r2-cache-dir` to `/tmp/gorgon-cache`

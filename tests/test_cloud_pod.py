@@ -453,33 +453,41 @@ def test_graphql_error_handling() -> None:
 
 
 def test_rest_api_lifecycle() -> None:
-    """Verify REST API calls get, stop, and terminate endpoints properly."""
-    endpoints_called: list[tuple[str, str]] = []
+    """Verify REST API v2 calls get, action (start/stop/restart), and delete endpoints properly."""
+    endpoints_called: list[tuple[str, str, dict | None]] = []
 
     def mock_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
         assert mode == "rest"
-        endpoints_called.append((method, path))
-        if method == "GET" and path == "v1/pods/pod-rest-1":
-            return {"id": "pod-rest-1", "desiredStatus": "RUNNING", "costPerHr": 0.40}
-        if method == "POST" and path == "v1/pods/pod-rest-1/stop":
-            return {"id": "pod-rest-1", "status": "STOPPED"}
-        if method == "DELETE" and path == "v1/pods/pod-rest-1":
-            return {"id": "pod-rest-1", "status": "TERMINATED"}
+        endpoints_called.append((method, path, body))
+        if method == "GET" and path == "v2/pods/pod-rest-1":
+            return {"id": "pod-rest-1", "status": "RUNNING", "costPerHr": 0.40}
+        if method == "POST" and path == "v2/pods/pod-rest-1/action":
+            assert body is not None
+            action = body["action"]
+            status_map = {"start": "RUNNING", "stop": "STOPPED", "restart": "RUNNING", "terminate": "TERMINATED"}
+            return {"id": "pod-rest-1", "status": status_map[action]}
+        if method == "DELETE" and path == "v2/pods/pod-rest-1":
+            return {}
         return {}
 
-    client = RunPodClient(api_key="mock_key", api_mode="rest", transport=mock_transport)
+    client = RunPodClient(api_key="mock_key", transport=mock_transport)
+    assert client.api_mode == "rest"
     pod = client.get_pod("pod-rest-1")
-    assert pod["id"] == "pod-rest-1"
+    assert pod is not None and pod["id"] == "pod-rest-1"
 
-    stop_res = client.stop_pod("pod-rest-1")
-    assert stop_res["status"] == "STOPPED"
+    assert client.start_pod("pod-rest-1")["status"] == "RUNNING"
+    assert client.restart_pod("pod-rest-1")["status"] == "RUNNING"
+    assert client.stop_pod("pod-rest-1")["status"] == "STOPPED"
+    assert client.terminate_pod("pod-rest-1") == {"id": "pod-rest-1", "status": "TERMINATED"}
 
-    term_res = client.terminate_pod("pod-rest-1")
-    assert term_res["status"] == "TERMINATED"
+    with pytest.raises(ValueError, match="action must be one of"):
+        client.pod_action("pod-rest-1", "invalid")
 
-    assert ("GET", "v1/pods/pod-rest-1") in endpoints_called
-    assert ("POST", "v1/pods/pod-rest-1/stop") in endpoints_called
-    assert ("DELETE", "v1/pods/pod-rest-1") in endpoints_called
+    assert ("GET", "v2/pods/pod-rest-1", None) in endpoints_called
+    assert ("POST", "v2/pods/pod-rest-1/action", {"action": "start"}) in endpoints_called
+    assert ("POST", "v2/pods/pod-rest-1/action", {"action": "restart"}) in endpoints_called
+    assert ("POST", "v2/pods/pod-rest-1/action", {"action": "stop"}) in endpoints_called
+    assert ("DELETE", "v2/pods/pod-rest-1", None) in endpoints_called
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -933,7 +941,7 @@ def test_graphql_and_rest_create_pod_multi_gpu_and_network_volume() -> None:
 
     def rest_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
         assert mode == "rest"
-        assert method == "POST" and path == "v1/pods"
+        assert method == "POST" and path == "v2/pods"
         assert body is not None
         rest_captured.update(body)
         return {"id": "pod-8x", "costPerHr": 31.12}
@@ -1499,7 +1507,10 @@ def test_build_self_terminating_command_and_verify_terminated() -> None:
     assert "trap '_gorgon_on_exit' EXIT TERM INT" in script
     assert 'runpodctl pod delete "$RUNPOD_POD_ID"' in script
     assert 'runpodctl remove pod "$RUNPOD_POD_ID"' in script
-    assert "podTerminate(input: $input)" in script
+    assert 'base_url = "https://api.runpod.io/v2"' in script
+    assert 'quoted_id = urllib.parse.quote(pod_id, safe="")' in script
+    assert '_rest(f"pods/{quoted_id}", method="DELETE")' in script
+    assert '_rest(f"pods/{quoted_id}", method="GET")' in script
     assert "sync_checkpoint_to_r2" in script
     assert "GORGON_IDLE_TIMEOUT_SECONDS=900" in script
     # API key must be sent in Authorization Bearer header, never in URL query string
@@ -2028,8 +2039,8 @@ def test_get_gpu_prices_adversarial_edge_cases(capsys: pytest.CaptureFixture[str
         assert mode == "graphql"
         return {"data": {"gpuTypes": messy_gpus}}
 
-    # REST and SDK modes both fall back to GraphQL for gpuTypes catalog
-    for mode in ("graphql", "rest", "sdk"):
+    # GraphQL and SDK modes use the GraphQL gpuTypes catalog; REST v2 uses GET /v2/catalog/gpus
+    for mode in ("graphql", "sdk"):
         client = RunPodClient(api_key="mock_key", api_mode=mode, transport=messy_transport)
         ordered = client.get_gpu_prices()
         assert [g["displayName"] for g in ordered] == [
@@ -2038,6 +2049,18 @@ def test_get_gpu_prices_adversarial_edge_cases(capsys: pytest.CaptureFixture[str
             "NegAndNan",
             "Unpriced",
         ]
+
+    rest_messy_client = RunPodClient(
+        api_key="mock_key",
+        api_mode="rest",
+        transport=lambda mode, path="", method="GET", body=None: {"gpus": messy_gpus},
+    )
+    assert [g["displayName"] for g in rest_messy_client.get_gpu_prices()] == [
+        "StringPrice",
+        "SecureOnly",
+        "NegAndNan",
+        "Unpriced",
+    ]
 
     # CLI rendering handles non-numeric/zero/null prices without crashing and still notes 0 spot GPUs
     class _MessyClient:
@@ -2277,6 +2300,494 @@ def test_stock_downselection_prices_and_launch_fallback(
         with pytest.raises(SystemExit, match="No requested GPU candidates are currently in stock"):
             cloud_pod.main()
     assert created_calls == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. RunPod REST API v2 Migration (#587)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        ("https://api.runpod.io", "https://api.runpod.io/v2/pods"),
+        ("https://api.runpod.io/v2", "https://api.runpod.io/v2/pods"),
+        ("https://api.runpod.io/v2/", "https://api.runpod.io/v2/pods"),
+        ("https://rest.runpod.io", "https://api.runpod.io/v2/pods"),
+        ("https://rest.runpod.io/v1", "https://api.runpod.io/v2/pods"),
+        ("https://rest.runpod.io:443/v1", "https://api.runpod.io/v2/pods"),
+        ("https://api.runpod.io/graphql", "https://api.runpod.io/v2/pods"),
+        ("https://proxy.example.com/runpod/v2", "https://proxy.example.com/runpod/v2/pods"),
+    ],
+)
+def test_rest_v2_default_mode_and_base_url_normalization(raw_url: str, expected_url: str) -> None:
+    """#587: Default RunPodClient uses REST API v2 with normalized base URL and Bearer auth header."""
+    captured_reqs: list[object] = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({"pods": [], "pagination": {"nextCursor": None}}).encode("utf-8")
+
+    def fake_urlopen(req, timeout=30):
+        captured_reqs.append(req)
+        return _FakeResp()
+
+    client = RunPodClient(api_key="rk_test_v2", api_url=raw_url)
+    assert client.api_mode == "rest"
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        assert client.get_pods() == []
+
+    assert len(captured_reqs) == 1
+    req = captured_reqs[0]
+    assert req.full_url == expected_url  # type: ignore[attr-defined]
+    assert req.get_header("Authorization") == "Bearer rk_test_v2"  # type: ignore[attr-defined]
+
+
+def test_rest_v2_create_pod_args_stop_at_and_strict_validation(tmp_path: Path) -> None:
+    """#587: POST /v2/pods serializes args + stopAt, validates inputs before HTTP, and wires --max-runtime-hours."""
+    from datetime import datetime, timezone
+    import scripts.cloud_pod as cloud_pod
+
+    captured: list[tuple[str, str, dict]] = []
+
+    def rest_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        captured.append((method, path, dict(body or {})))
+        return {"id": "pod-v2-1", "status": "RUNNING", "costPerHr": 0.40}
+
+    client = RunPodClient(api_key="rk_test", transport=rest_transport)
+
+    # 1. Valid string docker_args -> args list, RFC 3339 stopAt serialized
+    res = client.create_pod(
+        name="gorgon-v2",
+        image_name="pytorch/pytorch:2.6.0",
+        gpu_type_id="NVIDIA A40",
+        docker_args="bash -c 'echo hello'",
+        stop_at="2026-12-27T18:30:00Z",
+    )
+    assert res["id"] == "pod-v2-1"
+    assert len(captured) == 1
+    method, path, body = captured[0]
+    assert method == "POST" and path == "v2/pods"
+    assert body["args"] == ["bash", "-c", "echo hello"]
+    assert "dockerArgs" not in body
+    assert body["stopAt"] == "2026-12-27T18:30:00Z"
+
+    # 2. List docker_args passes directly to args
+    client.create_pod(
+        name="gorgon-v2-list",
+        image_name="pytorch/pytorch:2.6.0",
+        gpu_type_id="NVIDIA A40",
+        docker_args=["python3", "-m", "scripts.train"],
+    )
+    assert captured[1][2]["args"] == ["python3", "-m", "scripts.train"]
+
+    # 3. Strict pre-flight validation fails fast without calling transport
+    calls_before = len(captured)
+    invalid_cases = [
+        {"name": "   ", "image_name": "img", "gpu_type_id": "GPU"},
+        {"name": "ok", "image_name": "", "gpu_type_id": "GPU"},
+        {"name": "ok", "image_name": "img", "gpu_type_id": " "},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "gpu_count": 0},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "cloud_type": "SPOT"},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "volume_in_gb": -1},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "container_disk_in_gb": 0},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "stop_at": "2026-12-27T18:30:00"},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "stop_at": "2026-12-27"},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "stop_at": "20261227T183000Z"},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "stop_at": "2026-W52-7T18:30:00Z"},
+        {"name": "ok", "image_name": "img", "gpu_type_id": "GPU", "stop_at": "not-a-date"},
+    ]
+    for kwargs in invalid_cases:
+        with pytest.raises(ValueError):
+            client.create_pod(**kwargs)  # type: ignore[arg-type]
+    assert len(captured) == calls_before
+
+    # 4. CLI launch --max-runtime-hours computes UTC RFC 3339 stopAt and defaults to api_mode='rest'
+    seen_init: dict[str, object] = {}
+    seen_create: dict[str, object] = {}
+
+    class _CapturingClient:
+        def __init__(self, **kwargs: object) -> None:
+            seen_init.update(kwargs)
+
+        def get_pods(self) -> list[dict]:
+            return []
+
+        def create_pod(self, **kwargs: object) -> dict:
+            seen_create.update(kwargs)
+            return {"id": "pod-v2-cli", "status": "RUNNING", "costPerHr": 0.40}
+
+    before = datetime.now(timezone.utc)
+    with (
+        mock.patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                "a40",
+                "--name",
+                "gorgon-v2",
+                "--max-runtime-hours",
+                "2.5",
+                "--no-wait",
+            ],
+        ),
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk_test"}),
+        mock.patch.object(cloud_pod, "get_ssh_key", return_value="ssh-ed25519 AAAA"),
+        mock.patch.object(cloud_pod, "RunPodClient", _CapturingClient),
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=LifecycleTracker(tmp_path / "t.json")),
+    ):
+        cloud_pod.main()
+
+    assert seen_init["api_mode"] == "rest"
+    stop_at_str = str(seen_create["stop_at"])
+    assert stop_at_str.endswith("Z")
+    parsed_stop = datetime.fromisoformat(stop_at_str.replace("Z", "+00:00"))
+    delta_hours = (parsed_stop - before).total_seconds() / 3600.0
+    assert 2.45 <= delta_hours <= 2.55
+
+
+def test_rest_v2_get_pods_pagination_cycle_guard_404_and_status_normalization(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#587: GET /v2/pods cursor pagination + cycle guard, GET /v2/pods/{id} 404 -> None, and v2 status normalization."""
+    from scripts.cloud_pod import find_active_pod_by_name, verify_pod_terminated
+
+    # 1. Multi-page cursor pagination
+    seen_paths: list[str] = []
+
+    def paged_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        assert mode == "rest" and method == "GET"
+        seen_paths.append(path)
+        if path == "v2/pods":
+            return {
+                "pods": [{"id": "pod-1", "name": "run-1", "status": "RUNNING", "gpuTypeId": "NVIDIA A40"}],
+                "pagination": {"nextCursor": "cur-2"},
+            }
+        if path == "v2/pods?cursor=cur-2":
+            return {
+                "pods": [{"id": "pod-2", "name": "run-2", "status": "STOPPED", "gpuTypeId": "NVIDIA L40S"}],
+                "pagination": {"nextCursor": None},
+            }
+        raise AssertionError(f"Unexpected path: {path}")
+
+    client = RunPodClient(api_key="rk_test", transport=paged_transport)
+    pods = client.get_pods()
+    assert [p["id"] for p in pods] == ["pod-1", "pod-2"]
+    assert seen_paths == ["v2/pods", "v2/pods?cursor=cur-2"]
+
+    # 2. Cycle guard stops if nextCursor repeats
+    cycle_calls = 0
+
+    def cyclic_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        nonlocal cycle_calls
+        cycle_calls += 1
+        return {"pods": [{"id": f"pod-{cycle_calls}"}], "pagination": {"nextCursor": "loop-cur"}}
+
+    cyclic_client = RunPodClient(api_key="rk_test", transport=cyclic_transport)
+    assert len(cyclic_client.get_pods()) == 2
+    assert cycle_calls == 2
+
+    # 3. GET /v2/pods/{id} returns None on HTTP 404
+    def missing_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        raise RuntimeError(f"REST request GET https://api.runpod.io/{path} failed with HTTP 404: not found")
+
+    missing_client = RunPodClient(api_key="rk_test", transport=missing_transport)
+    assert missing_client.get_pod("missing-id") is None
+
+    # 4. REST v2 `status` field (no `desiredStatus`) drives lifecycle helpers and CLI output
+    assert find_active_pod_by_name(client, "run-1")["id"] == "pod-1"  # type: ignore[index]
+    assert find_active_pod_by_name(client, "run-2") is None
+
+    v2_states = iter([{"id": "p-v2", "status": "RUNNING"}, {"id": "p-v2", "status": "TERMINATED"}])
+    term_client = RunPodClient(
+        api_key="rk_test",
+        transport=lambda _m, **_kw: next(v2_states),
+    )
+    assert verify_pod_terminated(term_client, "p-v2", retries=2, delay_seconds=0.0) is True
+
+    tracker = LifecycleTracker(tmp_path / "tracker.json")
+    tracker.track_pod(pod_id="p-watch", cost_per_hr=0.40, max_budget_usd=10.0)
+    watch_client = RunPodClient(
+        api_key="rk_test",
+        transport=lambda _m, **_kw: {"id": "p-watch", "status": "RUNNING", "costPerHr": 0.40, "uptimeSeconds": 120},
+    )
+    assert watch_pod(watch_client, tracker, "p-watch", once=True) == 0
+
+    with mock.patch("scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "rk_test"}), mock.patch.object(
+        RunPodClient,
+        "get_pod",
+        return_value={"id": "p-v2-status", "name": "v2-run", "status": "RUNNING", "costPerHr": 0.40, "gpuTypeId": "NVIDIA A40"},
+    ):
+        with mock.patch("sys.argv", ["cloud_pod.py", "status", "p-v2-status"]):
+            main()
+    status_out = capsys.readouterr().out
+    assert "Status:             RUNNING" in status_out
+    assert "GPU:                NVIDIA A40" in status_out
+
+
+def test_rest_v2_catalog_gpus_normalization_filtering_and_stock() -> None:
+    """#587: GET /v2/catalog/gpus normalizes live v2 schema, filters by count/tier/stock, and supports pagination."""
+    from scripts.cloud_pod import select_in_stock_candidate
+
+    seen_paths: list[str] = []
+    v2_page_1 = {
+        "gpus": [
+            {
+                "id": "NVIDIA H100 80GB HBM3",
+                "name": "H100 SXM",
+                "manufacturer": "NVIDIA",
+                "memory": 80,
+                "community": True,
+                "secure": True,
+                "maxCount": {"community": 1, "secure": 8},
+                "price": {"community": 2.69, "secure": 4.39, "serverless": 5.89},
+            },
+            {
+                "id": "NVIDIA A100-SXM4-80GB",
+                "name": "A100 SXM",
+                "manufacturer": "NVIDIA",
+                "memory": 80,
+                "community": True,
+                "secure": True,
+                "maxCount": {"community": 8, "secure": 8},
+                "price": {"community": 1.39, "secure": 2.19},
+            },
+        ],
+        "pagination": {"nextCursor": "gpu-page-2"},
+    }
+    v2_page_2 = {
+        "gpus": [
+            {
+                "id": "NVIDIA H100 NVL",
+                "name": "H100 NVL",
+                "manufacturer": "NVIDIA",
+                "memory": 94,
+                "community": True,
+                "secure": True,
+                "maxCount": {"community": 10, "secure": 8},
+                "price": {"community": 2.59, "secure": 3.19},
+            },
+        ],
+        "pagination": {"nextCursor": None},
+    }
+
+    def v2_catalog_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        assert mode == "rest" and method == "GET"
+        assert path.startswith("v2/catalog/gpus")
+        seen_paths.append(path)
+        if "cursor=gpu-page-2" in path:
+            return v2_page_2
+        return v2_page_1
+
+    client = RunPodClient(api_key="rk_test", transport=v2_catalog_transport)
+
+    # 1. Filtered 4x COMMUNITY in-stock: H100 SXM (maxCount.community=1) excluded, H100 NVL (maxCount.community=10) included
+    h100_comm_4x = client.get_gpu_prices(
+        gpu_filter="H100",
+        gpu_count=4,
+        cloud_type="COMMUNITY",
+        in_stock_only=True,
+    )
+    assert [g["displayName"] for g in h100_comm_4x] == ["H100 NVL"]
+    assert h100_comm_4x[0]["memoryInGb"] == 94
+    assert h100_comm_4x[0]["communityPrice"] == 2.59
+    assert h100_comm_4x[0]["securePrice"] == 3.19
+    assert any("gpuCount=4" in p and "cloudType=COMMUNITY" in p and "inStock=true" in p for p in seen_paths)
+
+    # 2. Filtered 4x SECURE in-stock: both H100 NVL ($3.19) and H100 SXM ($4.39) available and sorted ascending
+    h100_sec_4x = client.get_gpu_prices(
+        gpu_filter="H100",
+        gpu_count=4,
+        cloud_type="SECURE",
+        in_stock_only=True,
+    )
+    assert [g["displayName"] for g in h100_sec_4x] == ["H100 NVL", "H100 SXM"]
+
+    # 3. select_in_stock_candidate works seamlessly over REST v2 catalog
+    selected, checked = select_in_stock_candidate(
+        client,
+        [
+            {"template": "4x-h100-sxm", "gpu": "NVIDIA H100 80GB HBM3", "gpu_count": 4, "approx_hourly_cost": 15.56},
+            {"template": "4x-a100-sxm4", "gpu": "NVIDIA A100-SXM4-80GB", "gpu_count": 4, "approx_hourly_cost": 9.96},
+        ],
+        cloud_type="COMMUNITY",
+    )
+    assert selected is not None
+    assert selected["template"] == "4x-a100-sxm4"
+    assert selected["approx_hourly_cost"] == pytest.approx(5.56)
+    assert [c["in_stock"] for c in checked] == [False, True]
+
+
+def test_rest_v2_adversarial_edge_cases(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """#587: Adversarial edge cases — api_mode validation, 404 vs pod-404 500, wrapped args, inline teardown, mixed-tier cache, null machine."""
+    import shlex
+    from scripts.cloud_pod import (
+        RunPodHTTPError,
+        build_self_terminating_command,
+        select_in_stock_candidate,
+    )
+
+    # 1. api_mode normalization & rejection of invalid modes (no silent GraphQL fallback)
+    assert RunPodClient(api_key="rk", api_mode="").api_mode == "rest"
+    assert RunPodClient(api_key="rk", api_mode=" REST ").api_mode == "rest"
+    with pytest.raises(ValueError, match="api_mode must be one of"):
+        RunPodClient(api_key="rk", api_mode="invalid")
+
+    # 2. HTTP 500 on a pod ID containing "404" must raise, not return None
+    def err_500_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        raise RunPodHTTPError(
+            f"REST request GET https://api.runpod.io/{path} failed with HTTP 500: boom",
+            status_code=500,
+        )
+
+    err_client = RunPodClient(api_key="rk", transport=err_500_transport)
+    with pytest.raises(RunPodHTTPError, match="HTTP 500"):
+        err_client.get_pod("pod-404-abc")
+
+    # 3. Enveloped {"pod": {...}} response from POST /v2/pods + wrapped command args round-trip
+    wrapped = build_self_terminating_command("echo 'hi $USER'", idle_timeout_seconds=60)
+    captured_bodies: list[dict] = []
+
+    def envelope_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        captured_bodies.append(dict(body or {}))
+        return {"pod": {"id": "pod-env-1", "status": "RUNNING", "costPerHr": 0.40}}
+
+    env_client = RunPodClient(api_key="rk", transport=envelope_transport)
+    created = env_client.create_pod(
+        name="env-test",
+        image_name="pytorch/pytorch:2.6.0",
+        gpu_type_id="NVIDIA A40",
+        docker_args=f"bash -c {shlex.quote(wrapped)}",
+    )
+    assert created["id"] == "pod-env-1"
+    assert captured_bodies[0]["args"] == ["bash", "-c", wrapped]
+
+    # 4. Inline Python teardown block inside build_self_terminating_command compiles & calls REST v2
+    py_start = wrapped.index("<<'PYEOF'")
+    py_body = wrapped[wrapped.index("\n", py_start) + 1 : wrapped.index("\nPYEOF\n")]
+    code_obj = compile(py_body, "<gorgon-teardown>", "exec")
+    teardown_reqs: list[tuple[str, str, str]] = []
+
+    class _TeardownResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode("utf-8")
+
+    def fake_teardown_urlopen(req, timeout=20):
+        teardown_reqs.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+        if req.get_method() == "DELETE":
+            return _TeardownResp({})
+        return _TeardownResp({"pod": {"id": "pod-self-1", "status": "TERMINATED"}})
+
+    with mock.patch.dict(
+        os.environ,
+        {"RUNPOD_POD_ID": "pod-self-1", "RUNPOD_API_KEY": "rk_self", "GORGON_CTL_OK": "0", "GORGON_VERIFY_TERMINATED": "1"},
+    ), mock.patch("urllib.request.urlopen", side_effect=fake_teardown_urlopen):
+        exec(code_obj, {})
+    assert teardown_reqs == [
+        ("DELETE", "https://api.runpod.io/v2/pods/pod-self-1", "Bearer rk_self"),
+        ("GET", "https://api.runpod.io/v2/pods/pod-self-1", "Bearer rk_self"),
+    ]
+
+    # 4b. Inline teardown URL-encodes pod_id and tolerates HTTP 404 on both DELETE and GET
+    teardown_404_reqs: list[tuple[str, str]] = []
+
+    def fake_teardown_404_urlopen(req, timeout=20):
+        import urllib.error
+
+        teardown_404_reqs.append((req.get_method(), req.full_url))
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)
+
+    with mock.patch.dict(
+        os.environ,
+        {"RUNPOD_POD_ID": "pod/self?x=1", "RUNPOD_API_KEY": "rk_self", "GORGON_CTL_OK": "0", "GORGON_VERIFY_TERMINATED": "1"},
+    ), mock.patch("urllib.request.urlopen", side_effect=fake_teardown_404_urlopen):
+        exec(code_obj, {})
+    assert teardown_404_reqs == [
+        ("DELETE", "https://api.runpod.io/v2/pods/pod%2Fself%3Fx%3D1"),
+        ("GET", "https://api.runpod.io/v2/pods/pod%2Fself%3Fx%3D1"),
+    ]
+    assert "[gorgon-teardown] pod=pod/self?x=1 status=TERMINATED" in capsys.readouterr().out
+
+    # 4c. get_pod(), pod_action(), and terminate_pod() reject blank/non-string pod_id before dispatch
+    called_on_invalid: list[str] = []
+
+    def fail_if_called_transport(mode: str, **kwargs: Any) -> dict:
+        called_on_invalid.append(mode)
+        raise AssertionError("Transport must not be called for invalid pod_id")
+
+    for mode in ("rest", "graphql"):
+        guard_client = RunPodClient(api_key="rk", api_mode=mode, transport=fail_if_called_transport)
+        for bad_id in ("", "   ", None):
+            with pytest.raises(ValueError, match="pod_id must be a non-empty string"):
+                guard_client.get_pod(bad_id)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="pod_id must be a non-empty string"):
+                guard_client.pod_action(bad_id, "stop")  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="pod_id must be a non-empty string"):
+                guard_client.terminate_pod(bad_id)  # type: ignore[arg-type]
+    assert called_on_invalid == []
+
+    # 5. select_in_stock_candidate does not reuse COMMUNITY-filtered catalog for SECURE candidate of same gpu_count
+    def tier_specific_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        if "cloudType=COMMUNITY" in path:
+            return {"gpus": []}
+        if "cloudType=SECURE" in path:
+            return {
+                "gpus": [
+                    {
+                        "id": "NVIDIA A100-SXM4-80GB",
+                        "name": "A100 SXM",
+                        "memory": 80,
+                        "community": False,
+                        "secure": True,
+                        "maxCount": {"community": 0, "secure": 4},
+                        "price": {"community": None, "secure": 2.19},
+                    }
+                ]
+            }
+        return {"gpus": []}
+
+    tier_client = RunPodClient(api_key="rk", transport=tier_specific_transport)
+    sel, _ = select_in_stock_candidate(
+        tier_client,
+        [
+            {"template": "4x-a100-comm", "gpu": "NVIDIA A100-SXM4-80GB", "gpu_count": 4, "cloud_type": "COMMUNITY"},
+            {"template": "4x-a100-sec", "gpu": "NVIDIA A100-SXM4-80GB", "gpu_count": 4, "cloud_type": "SECURE"},
+        ],
+    )
+    assert sel is not None and sel["template"] == "4x-a100-sec"
+
+    # 6. Null machine & costPerHr do not crash watch_pod or status CLI
+    null_pod = {"id": "p-null", "name": "null-m", "status": "RUNNING", "costPerHr": None, "machine": None}
+    tracker = LifecycleTracker(tmp_path / "null_tracker.json")
+    tracker.track_pod(pod_id="p-null", cost_per_hr=0.40, max_budget_usd=10.0)
+    null_client = RunPodClient(api_key="rk", transport=lambda _m, **_kw: null_pod)
+    assert watch_pod(null_client, tracker, "p-null", once=True) == 0
+
+    with mock.patch("scripts.cloud_pod.load_env", return_value={"RUNPOD_API_KEY": "rk"}), mock.patch.object(
+        RunPodClient, "get_pod", return_value=null_pod
+    ):
+        with mock.patch("sys.argv", ["cloud_pod.py", "status", "p-null"]):
+            main()
+    assert "Status:             RUNNING" in capsys.readouterr().out
+
 
 
 
