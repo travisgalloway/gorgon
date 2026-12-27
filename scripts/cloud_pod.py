@@ -16,12 +16,16 @@ Supports:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
+import re
+import shlex
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -383,19 +387,189 @@ def _format_vram_gb(val: Any) -> str:
     return f"{int(num)}GB"
 
 
+def _normalize_rest_base_url(api_url: str) -> str:
+    """Normalize a RunPod REST API base URL so `v2/...` paths never double-prefix or hit retired v1 hosts."""
+    cleaned = (api_url or "").strip().rstrip("/")
+    if not cleaned:
+        return "https://api.runpod.io"
+    parsed = urllib.parse.urlparse(cleaned)
+    if (parsed.hostname or "").lower() == "rest.runpod.io":
+        return "https://api.runpod.io"
+    path = parsed.path.rstrip("/")
+    for suffix in ("/v2", "/v1", "/graphql"):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    if parsed.scheme and parsed.netloc:
+        return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", "", "")).rstrip("/")
+    return cleaned
+
+
+def _pod_status(pod: dict[str, Any] | None) -> str:
+    """Normalize pod status across REST API v2 (`status`) and legacy GraphQL (`desiredStatus`)."""
+    if not isinstance(pod, dict):
+        return ""
+    raw = pod.get("status") or pod.get("desiredStatus") or ""
+    return str(raw).strip().upper()
+
+
+def _pod_gpu_name(pod: dict[str, Any] | None) -> str:
+    """Extract human-readable GPU name across REST API v2 and legacy GraphQL pod payloads."""
+    if not isinstance(pod, dict):
+        return "Unknown"
+    machine = pod.get("machine")
+    if isinstance(machine, dict) and machine.get("gpuDisplayName"):
+        return str(machine["gpuDisplayName"])
+    gpu = pod.get("gpu")
+    if isinstance(gpu, dict):
+        if gpu.get("displayName"):
+            return str(gpu["displayName"])
+        if gpu.get("name"):
+            return str(gpu["name"])
+    if pod.get("gpuDisplayName"):
+        return str(pod["gpuDisplayName"])
+    if pod.get("gpuTypeId"):
+        return str(pod["gpuTypeId"])
+    return "Unknown"
+
+
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def _validate_rfc3339_timestamp(value: Any, field_name: str = "stop_at") -> str:
+    """Validate that `value` is a timezone-aware RFC 3339 date-time string."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty RFC 3339 timestamp string")
+    cleaned = value.strip()
+    if not _RFC3339_RE.match(cleaned):
+        raise ValueError(f"{field_name} must be a full RFC 3339 date-time with timezone, got {value!r}")
+    iso_candidate = cleaned[:-1] + "+00:00" if cleaned[-1] in ("Z", "z") else cleaned
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid RFC 3339 timestamp, got {value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{field_name} must include an explicit UTC/offset timezone, got {value!r}")
+    return cleaned
+
+
+def _compute_stop_at(max_runtime_hours: float, now: datetime | None = None) -> str:
+    """Compute a UTC RFC 3339 `stopAt` timestamp `max_runtime_hours` from `now`."""
+    if isinstance(max_runtime_hours, bool) or not isinstance(max_runtime_hours, (int, float)):
+        raise ValueError(f"max_runtime_hours must be a positive finite number, got {max_runtime_hours!r}")
+    hours = float(max_runtime_hours)
+    if not math.isfinite(hours) or hours <= 0.0:
+        raise ValueError(f"max_runtime_hours must be a positive finite number, got {max_runtime_hours!r}")
+    base = now if now is not None else datetime.now(timezone.utc)
+    target = (base.astimezone(timezone.utc) + timedelta(hours=hours)).replace(microsecond=0)
+    return target.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_non_negative_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num >= 0 else None
+
+
+def _derive_v2_stock_label(available_flag: Any, max_count: int | None, gpu_count: int) -> str | None:
+    """Derive a RunPod stock label from REST v2 boolean availability and `maxCount`."""
+    if available_flag is False:
+        return None
+    if available_flag is None and max_count is None:
+        return None
+    if max_count is not None and max_count < gpu_count:
+        return None
+    if max_count is None:
+        return "Available"
+    if max_count >= max(8, gpu_count * 2):
+        return "High"
+    if max_count >= max(4, gpu_count):
+        return "Medium"
+    return "Low"
+
+
+def _normalize_v2_gpu_row(row: dict[str, Any], *, gpu_count: int = 1) -> dict[str, Any]:
+    """Normalize a REST API v2 `/v2/catalog/gpus` entry into canonical pricing & stock fields."""
+    out = dict(row)
+    price_obj = row.get("price") if isinstance(row.get("price"), dict) else {}
+    max_count_obj = row.get("maxCount") if isinstance(row.get("maxCount"), dict) else {}
+
+    out["id"] = row.get("id")
+    out["displayName"] = row.get("displayName") or row.get("name") or row.get("id") or ""
+    if "memoryInGb" not in row:
+        out["memoryInGb"] = row.get("memory")
+    if "communityPrice" not in row:
+        out["communityPrice"] = price_obj.get("community")
+    if "securePrice" not in row:
+        out["securePrice"] = price_obj.get("secure")
+    if "communitySpotPrice" not in row:
+        out["communitySpotPrice"] = price_obj.get("communitySpot")
+    if "secureSpotPrice" not in row:
+        out["secureSpotPrice"] = price_obj.get("secureSpot")
+
+    if not isinstance(row.get("communityLowest"), dict):
+        comm_max = _parse_non_negative_int(max_count_obj.get("community"))
+        comm_label = _derive_v2_stock_label(row.get("community"), comm_max, gpu_count)
+        comm_price = _parse_positive_float(out.get("communityPrice"))
+        out["communityLowest"] = {
+            "stockStatus": comm_label,
+            "uninterruptablePrice": comm_price if comm_label is not None else None,
+        }
+    if not isinstance(row.get("secureLowest"), dict):
+        sec_max = _parse_non_negative_int(max_count_obj.get("secure"))
+        sec_label = _derive_v2_stock_label(row.get("secure"), sec_max, gpu_count)
+        sec_price = _parse_positive_float(out.get("securePrice"))
+        out["secureLowest"] = {
+            "stockStatus": sec_label,
+            "uninterruptablePrice": sec_price if sec_label is not None else None,
+        }
+    return out
+
+
+_ALLOWED_API_MODES = frozenset({"rest", "graphql", "sdk"})
+_ALLOWED_POD_ACTIONS = frozenset({"start", "stop", "restart", "terminate"})
+_MAX_PAGINATION_PAGES = 100
+
+
+def _validate_pod_id(pod_id: Any) -> str:
+    """Validate and return a stripped non-empty pod ID."""
+    if not isinstance(pod_id, str) or not pod_id.strip():
+        raise ValueError("pod_id must be a non-empty string")
+    return pod_id.strip()
+
+
+class RunPodHTTPError(RuntimeError):
+    """HTTP error raised by RunPod API requests with structured status code."""
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
 class RunPodClient:
-    """Client for RunPod GraphQL and REST APIs."""
+    """Client for RunPod REST API v2 (default) and legacy GraphQL / SDK fallbacks."""
 
     def __init__(
         self,
         api_key: str,
         api_url: str = "https://api.runpod.io",
-        api_mode: str = "graphql",
+        api_mode: str = "rest",
         transport: Any | None = None,
     ) -> None:
         self.api_key = api_key
-        self.api_url = api_url.rstrip("/")
-        self.api_mode = api_mode  # "graphql", "rest", or "sdk"
+        self.api_url = (api_url or "").strip().rstrip("/")
+        self.rest_base_url = _normalize_rest_base_url(self.api_url)
+        normalized_mode = (api_mode or "rest").strip().lower() if isinstance(api_mode, str) else ""
+        if normalized_mode not in _ALLOWED_API_MODES:
+            allowed = ", ".join(sorted(_ALLOWED_API_MODES))
+            raise ValueError(f"api_mode must be one of ({allowed}), got {api_mode!r}")
+        self.api_mode = normalized_mode  # "rest" (default), "graphql", or "sdk"
         self.transport = transport
 
     def execute_graphql(
@@ -406,11 +580,7 @@ class RunPodClient:
         if self.transport is not None:
             res = self.transport("graphql", query=query, variables=variables)
         else:
-            gql_base = (
-                "https://api.runpod.io"
-                if self.api_url == "https://rest.runpod.io"
-                else self.api_url
-            )
+            gql_base = self.rest_base_url
             url = f"{gql_base}/graphql"
             headers = {
                 "Content-Type": "application/json",
@@ -441,10 +611,18 @@ class RunPodClient:
         path: str,
         method: str = "GET",
         body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        clean_path = path.lstrip("/")
+        if params:
+            clean_params = {k: v for k, v in params.items() if v is not None}
+            if clean_params:
+                qs = urllib.parse.urlencode(clean_params)
+                sep = "&" if "?" in clean_path else "?"
+                clean_path = f"{clean_path}{sep}{qs}"
         if self.transport is not None:
-            return self.transport("rest", path=path, method=method, body=body)
-        url = f"{self.api_url}/{path.lstrip('/')}"
+            return self.transport("rest", path=clean_path, method=method, body=body)
+        url = f"{self.rest_base_url}/{clean_path}"
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "gorgon-cloud-pod/1.0",
@@ -458,26 +636,33 @@ class RunPodClient:
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"REST request {method} {url} failed with HTTP {exc.code}: {err_body}") from exc
+            raise RunPodHTTPError(
+                f"REST request {method} {url} failed with HTTP {exc.code}: {err_body}",
+                status_code=exc.code,
+            ) from exc
         except Exception as exc:
             raise RuntimeError(f"REST request {method} {url} failed: {exc}") from exc
 
     def get_pod(self, pod_id: str) -> dict[str, Any] | None:
+        clean_pod_id = _validate_pod_id(pod_id)
         if self.api_mode == "sdk":
             try:
                 import runpod
 
                 runpod.api_key = self.api_key
-                return runpod.get_pod(pod_id)
+                return runpod.get_pod(clean_pod_id)
             except ImportError:
                 pass
 
         if self.api_mode == "rest":
+            quoted_id = urllib.parse.quote(clean_pod_id, safe="")
             try:
-                res = self.execute_rest(f"v1/pods/{pod_id}", method="GET")
-                return res.get("pod", res)
+                res = self.execute_rest(f"v2/pods/{quoted_id}", method="GET")
+                if isinstance(res, dict):
+                    return res.get("pod", res)
+                return None
             except Exception as e:
-                if "404" in str(e):
+                if getattr(e, "status_code", None) == 404 or "HTTP 404" in str(e):
                     return None
                 raise
 
@@ -509,7 +694,7 @@ class RunPodClient:
             }
         }
         """
-        res = self.execute_graphql(query, variables={"input": {"podId": pod_id}})
+        res = self.execute_graphql(query, variables={"input": {"podId": clean_pod_id}})
         return res.get("data", {}).get("pod")
 
     def get_pods(self) -> list[dict[str, Any]]:
@@ -523,10 +708,27 @@ class RunPodClient:
                 pass
 
         if self.api_mode == "rest":
-            res = self.execute_rest("v1/pods", method="GET")
-            if isinstance(res, list):
-                return res
-            return res.get("pods", [])
+            all_pods: list[dict[str, Any]] = []
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            for _ in range(_MAX_PAGINATION_PAGES):
+                params = {"cursor": cursor} if cursor else None
+                res = self.execute_rest("v2/pods", method="GET", params=params)
+                if isinstance(res, list):
+                    all_pods.extend(p for p in res if isinstance(p, dict))
+                    break
+                if not isinstance(res, dict):
+                    break
+                items = res.get("pods") if "pods" in res else res.get("data")
+                if isinstance(items, list):
+                    all_pods.extend(p for p in items if isinstance(p, dict))
+                pagination = res.get("pagination") if isinstance(res.get("pagination"), dict) else {}
+                next_cursor = pagination.get("nextCursor")
+                if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            return all_pods
 
         query = """
         query {
@@ -559,6 +761,32 @@ class RunPodClient:
         myself = res.get("data", {}).get("myself") or {}
         return myself.get("pods", [])
 
+    def pod_action(self, pod_id: str, action: str) -> dict[str, Any]:
+        """Dispatch a RunPod REST API v2 lifecycle action (`start`, `stop`, `restart`, `terminate`)."""
+        clean_pod_id = _validate_pod_id(pod_id)
+        if action not in _ALLOWED_POD_ACTIONS:
+            allowed = ", ".join(sorted(_ALLOWED_POD_ACTIONS))
+            raise ValueError(f"action must be one of ({allowed}), got {action!r}")
+
+        if self.api_mode == "rest":
+            quoted_id = urllib.parse.quote(clean_pod_id, safe="")
+            res = self.execute_rest(f"v2/pods/{quoted_id}/action", method="POST", body={"action": action})
+            if isinstance(res, dict) and isinstance(res.get("pod"), dict):
+                return res["pod"]
+            return res if isinstance(res, dict) else {"id": clean_pod_id, "action": action}
+
+        if action == "stop":
+            return self.stop_pod(clean_pod_id)
+        if action == "terminate":
+            return self.terminate_pod(clean_pod_id)
+        raise RuntimeError(f"pod_action({action!r}) requires REST API v2 mode (api_mode='rest')")
+
+    def start_pod(self, pod_id: str) -> dict[str, Any]:
+        return self.pod_action(pod_id, "start")
+
+    def restart_pod(self, pod_id: str) -> dict[str, Any]:
+        return self.pod_action(pod_id, "restart")
+
     def stop_pod(self, pod_id: str) -> dict[str, Any]:
         if self.api_mode == "sdk":
             try:
@@ -570,7 +798,7 @@ class RunPodClient:
                 pass
 
         if self.api_mode == "rest":
-            return self.execute_rest(f"v1/pods/{pod_id}/stop", method="POST")
+            return self.pod_action(pod_id, "stop")
 
         mutation = """
         mutation StopPod($input: PodStopInput!) {
@@ -584,26 +812,29 @@ class RunPodClient:
         return res.get("data", {}).get("podStop", {})
 
     def terminate_pod(self, pod_id: str) -> dict[str, Any]:
+        clean_pod_id = _validate_pod_id(pod_id)
         if self.api_mode == "sdk":
             try:
                 import runpod
 
                 runpod.api_key = self.api_key
-                res = runpod.terminate_pod(pod_id)
-                return res if isinstance(res, dict) else {"id": pod_id, "status": "TERMINATED"}
+                res = runpod.terminate_pod(clean_pod_id)
+                return res if isinstance(res, dict) else {"id": clean_pod_id, "status": "TERMINATED"}
             except ImportError:
                 pass
 
         if self.api_mode == "rest":
-            return self.execute_rest(f"v1/pods/{pod_id}", method="DELETE")
+            quoted_id = urllib.parse.quote(clean_pod_id, safe="")
+            res = self.execute_rest(f"v2/pods/{quoted_id}", method="DELETE")
+            return res if (isinstance(res, dict) and res) else {"id": clean_pod_id, "status": "TERMINATED"}
 
         mutation = """
         mutation TerminatePod($input: PodTerminateInput!) {
             podTerminate(input: $input)
         }
         """
-        res = self.execute_graphql(mutation, variables={"input": {"podId": pod_id}})
-        return res.get("data", {}).get("podTerminate") or {"id": pod_id, "status": "TERMINATED"}
+        res = self.execute_graphql(mutation, variables={"input": {"podId": clean_pod_id}})
+        return res.get("data", {}).get("podTerminate") or {"id": clean_pod_id, "status": "TERMINATED"}
 
     def create_pod(
         self,
@@ -617,16 +848,48 @@ class RunPodClient:
         ports: str = "22/tcp",
         env: dict[str, str] | None = None,
         network_volume_id: str | None = None,
-        docker_args: str | None = None,
+        docker_args: str | list[str] | None = None,
+        stop_at: str | None = None,
     ) -> dict[str, Any]:
-        if isinstance(gpu_count, bool) or int(gpu_count) < 1:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name must be a non-empty string")
+        if not isinstance(image_name, str) or not image_name.strip():
+            raise ValueError("image_name must be a non-empty string")
+        if not isinstance(gpu_type_id, str) or not gpu_type_id.strip():
+            raise ValueError("gpu_type_id must be a non-empty string")
+        if isinstance(gpu_count, bool) or not isinstance(gpu_count, int) or gpu_count < 1:
             raise ValueError(f"gpu_count must be >= 1, got {gpu_count}")
-        gpu_count = int(gpu_count)
+        if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
+            raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
+        if isinstance(volume_in_gb, bool) or not isinstance(volume_in_gb, int) or volume_in_gb < 0:
+            raise ValueError(f"volume_in_gb must be >= 0, got {volume_in_gb}")
+        if isinstance(container_disk_in_gb, bool) or not isinstance(container_disk_in_gb, int) or container_disk_in_gb < 1:
+            raise ValueError(f"container_disk_in_gb must be >= 1, got {container_disk_in_gb}")
+        clean_stop_at = _validate_rfc3339_timestamp(stop_at, "stop_at") if stop_at is not None else None
+
+        clean_name = name.strip()
+        clean_image_name = image_name.strip()
+        clean_gpu_type_id = gpu_type_id.strip()
         clean_network_volume_id = (
             network_volume_id.strip()
             if isinstance(network_volume_id, str) and network_volume_id.strip()
             else None
         )
+
+        rest_args: list[str] | None = None
+        docker_args_str: str | None = None
+        if isinstance(docker_args, list):
+            if any(not isinstance(item, str) for item in docker_args):
+                raise ValueError("docker_args list elements must be strings")
+            if docker_args:
+                rest_args = list(docker_args)
+                docker_args_str = shlex.join(docker_args)
+        elif isinstance(docker_args, str):
+            if docker_args.strip():
+                rest_args = shlex.split(docker_args)
+                docker_args_str = docker_args
+        elif docker_args is not None:
+            raise ValueError("docker_args must be a string, list of strings, or None")
 
         # Normalize env without mutating caller input; ensure NCCL stability for multi-GPU pods.
         env_dict: dict[str, str] = {}
@@ -645,9 +908,9 @@ class RunPodClient:
 
                 runpod.api_key = self.api_key
                 sdk_kwargs: dict[str, Any] = {
-                    "name": name,
-                    "image_name": image_name,
-                    "gpu_type_id": gpu_type_id,
+                    "name": clean_name,
+                    "image_name": clean_image_name,
+                    "gpu_type_id": clean_gpu_type_id,
                     "gpu_count": gpu_count,
                     "cloud_type": cloud_type,
                     "volume_in_gb": volume_in_gb,
@@ -660,17 +923,17 @@ class RunPodClient:
                     sdk_kwargs["volume_mount_path"] = "/workspace"
                 if clean_network_volume_id:
                     sdk_kwargs["network_volume_id"] = clean_network_volume_id
-                if docker_args:
-                    sdk_kwargs["docker_args"] = docker_args
+                if docker_args_str:
+                    sdk_kwargs["docker_args"] = docker_args_str
                 return runpod.create_pod(**sdk_kwargs)
             except ImportError:
                 pass
 
         if self.api_mode == "rest":
             body: dict[str, Any] = {
-                "name": name,
-                "imageName": image_name,
-                "gpuTypeId": gpu_type_id,
+                "name": clean_name,
+                "imageName": clean_image_name,
+                "gpuTypeId": clean_gpu_type_id,
                 "gpuCount": gpu_count,
                 "cloudType": cloud_type,
                 "volumeInGb": volume_in_gb,
@@ -682,9 +945,14 @@ class RunPodClient:
                 body["volumeMountPath"] = "/workspace"
             if clean_network_volume_id:
                 body["networkVolumeId"] = clean_network_volume_id
-            if docker_args:
-                body["dockerArgs"] = docker_args
-            return self.execute_rest("v1/pods", method="POST", body=body)
+            if rest_args:
+                body["args"] = rest_args
+            if clean_stop_at is not None:
+                body["stopAt"] = clean_stop_at
+            res = self.execute_rest("v2/pods", method="POST", body=body)
+            if isinstance(res, dict) and isinstance(res.get("pod"), dict):
+                return res["pod"]
+            return res if isinstance(res, dict) else {}
 
         env_list: list[dict[str, str]] = [{"key": k, "value": v} for k, v in env_dict.items()]
 
@@ -699,9 +967,9 @@ class RunPodClient:
         }
         """
         input_vars: dict[str, Any] = {
-            "name": name,
-            "imageName": image_name,
-            "gpuTypeId": gpu_type_id,
+            "name": clean_name,
+            "imageName": clean_image_name,
+            "gpuTypeId": clean_gpu_type_id,
             "gpuCount": gpu_count,
             "cloudType": cloud_type,
             "volumeInGb": volume_in_gb,
@@ -714,8 +982,8 @@ class RunPodClient:
             input_vars["volumeMountPath"] = "/workspace"
         if clean_network_volume_id:
             input_vars["networkVolumeId"] = clean_network_volume_id
-        if docker_args:
-            input_vars["dockerArgs"] = docker_args
+        if docker_args_str:
+            input_vars["dockerArgs"] = docker_args_str
         variables = {"input": input_vars}
         res = self.execute_graphql(mutation, variables=variables)
         return res.get("data", {}).get("podFindAndDeployOnDemand", {}) or {}
@@ -730,8 +998,8 @@ class RunPodClient:
     ) -> list[dict[str, Any]]:
         """Query live RunPod GPU pricing and stock status (Community Cloud vs. Secure Cloud).
 
-        RunPod's `gpuTypes` pricing catalog is served over GraphQL; `rest` and `sdk`
-        modes fall back to `execute_graphql` automatically.
+        Uses RunPod REST API v2 (`GET /v2/catalog/gpus`) in `rest` mode, and retains
+        the GraphQL `gpuTypes` query for explicit `graphql`/`sdk` fallbacks.
         """
         if isinstance(gpu_count, bool) or int(gpu_count) < 1:
             raise ValueError(f"gpu_count must be >= 1, got {gpu_count}")
@@ -739,30 +1007,60 @@ class RunPodClient:
         if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
             raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
 
-        query = """
-        query GpuTypes($gpuCount: Int!) {
-            gpuTypes {
-                id
-                displayName
-                memoryInGb
-                communityPrice
-                securePrice
-                communitySpotPrice
-                secureSpotPrice
-                communityLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: false}) {
-                    stockStatus
-                    uninterruptablePrice
-                }
-                secureLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: true}) {
-                    stockStatus
-                    uninterruptablePrice
+        if self.api_mode == "rest":
+            raw_gpus: list[Any] = []
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            for _ in range(_MAX_PAGINATION_PAGES):
+                params: dict[str, Any] = {"gpuCount": gpu_count}
+                if cloud_type != "ALL":
+                    params["cloudType"] = cloud_type
+                if in_stock_only:
+                    params["inStock"] = "true"
+                if cursor:
+                    params["cursor"] = cursor
+                res = self.execute_rest("v2/catalog/gpus", method="GET", params=params)
+                if isinstance(res, list):
+                    raw_gpus.extend(res)
+                    break
+                if not isinstance(res, dict):
+                    break
+                items = res.get("gpus") if "gpus" in res else res.get("data")
+                if isinstance(items, list):
+                    raw_gpus.extend(items)
+                pagination = res.get("pagination") if isinstance(res.get("pagination"), dict) else {}
+                next_cursor = pagination.get("nextCursor")
+                if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            gpus = [_normalize_v2_gpu_row(g, gpu_count=gpu_count) for g in raw_gpus if isinstance(g, dict)]
+        else:
+            query = """
+            query GpuTypes($gpuCount: Int!) {
+                gpuTypes {
+                    id
+                    displayName
+                    memoryInGb
+                    communityPrice
+                    securePrice
+                    communitySpotPrice
+                    secureSpotPrice
+                    communityLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: false}) {
+                        stockStatus
+                        uninterruptablePrice
+                    }
+                    secureLowest: lowestPrice(input: {gpuCount: $gpuCount, secureCloud: true}) {
+                        stockStatus
+                        uninterruptablePrice
+                    }
                 }
             }
-        }
-        """
-        res = self.execute_graphql(query, variables={"gpuCount": gpu_count})
-        raw_gpus = (res.get("data") or {}).get("gpuTypes") or []
-        gpus = [g for g in raw_gpus if isinstance(g, dict)]
+            """
+            res = self.execute_graphql(query, variables={"gpuCount": gpu_count})
+            raw_gpus = (res.get("data") or {}).get("gpuTypes") or []
+            gpus = [g for g in raw_gpus if isinstance(g, dict)]
+
         if gpu_filter is not None:
             needle = gpu_filter.strip().lower()
             if needle:
@@ -830,14 +1128,15 @@ def select_in_stock_candidate(
     if cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
         raise ValueError(f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {cloud_type!r}")
 
-    catalog_by_count: dict[int, dict[str, dict[str, Any]]] = {}
+    catalog_by_key: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
     checked: list[dict[str, Any]] = []
 
     for cand in candidates:
         cnt = int(cand["gpu_count"])
         gpu_id = str(cand["gpu"])
         cand_cloud = str(cand.get("cloud_type") or cloud_type)
-        if cnt not in catalog_by_count:
+        cache_key = (cnt, cand_cloud)
+        if cache_key not in catalog_by_key:
             rows = client.get_gpu_prices(gpu_count=cnt, cloud_type=cand_cloud, in_stock_only=False)
             by_id: dict[str, dict[str, Any]] = {}
             for row in rows:
@@ -847,9 +1146,9 @@ def select_in_stock_candidate(
                 dn = str(row.get("displayName") or "").strip()
                 if dn:
                     by_id.setdefault(dn.lower(), row)
-            catalog_by_count[cnt] = by_id
+            catalog_by_key[cache_key] = by_id
 
-        row = catalog_by_count[cnt].get(gpu_id.lower())
+        row = catalog_by_key[cache_key].get(gpu_id.lower())
         comm_stock = _stock_status_label((row or {}).get("communityLowest")) if row else None
         sec_stock = _stock_status_label((row or {}).get("secureLowest")) if row else None
 
@@ -914,7 +1213,7 @@ def verify_pod_terminated(
         else:
             if not info:
                 return True
-            status = str(info.get("desiredStatus", "")).upper()
+            status = _pod_status(info)
             if status == "TERMINATED":
                 return True
         if attempt + 1 < attempts and delay_seconds > 0:
@@ -936,8 +1235,8 @@ def build_self_terminating_command(
     """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle/runtime watchdog (#576, #570).
 
     Ensures the pod flushes pending atomic R2 checkpoint syncs and terminates itself via
-    `runpodctl remove pod "$RUNPOD_POD_ID"` with a parameterized RunPod GraphQL
-    `podTerminate` fallback even if the initiating workstation sleeps or disconnects.
+    `runpodctl pod delete "$RUNPOD_POD_ID"` with a RunPod REST API v2
+    (`DELETE /v2/pods/{id}` + `GET /v2/pods/{id}`) fallback even if the initiating workstation sleeps or disconnects.
 
     `heartbeat_mode`:
       - `"file"` (default): monitors `heartbeat_file` mtime (for training pods).
@@ -949,8 +1248,6 @@ def build_self_terminating_command(
         modes (0 = disabled). Bounds hung jobs (e.g., stalled R2 requests) even if the child PID
         remains alive and the initiating workstation disconnects.
     """
-    import shlex
-
     if not command or not command.strip():
         raise ValueError("command must be a non-empty shell command")
     if idle_timeout_seconds < 0:
@@ -994,30 +1291,34 @@ def build_self_terminating_command(
         "  fi",
         '  if [ -n "${RUNPOD_API_KEY:-}" ]; then',
         '    GORGON_CTL_OK="${_gorgon_ctl_ok}" python3 - <<\'PYEOF\' || true',
-        "import json, os, sys, urllib.error, urllib.request",
+        "import json, os, sys, urllib.error, urllib.parse, urllib.request",
         'pod_id = os.environ.get("RUNPOD_POD_ID", "").strip()',
         'api_key = os.environ.get("RUNPOD_API_KEY", "").strip()',
         'verify = os.environ.get("GORGON_VERIFY_TERMINATED", "1") == "1"',
         'ctl_ok = os.environ.get("GORGON_CTL_OK", "0") == "1"',
         "if pod_id and api_key:",
-        '    url = "https://api.runpod.io/graphql"',
-        "    def _gql(query, variables):",
-        '        req = urllib.request.Request(url, data=json.dumps({"query": query, "variables": variables}).encode("utf-8"), headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}, method="POST")',
+        '    base_url = "https://api.runpod.io/v2"',
+        '    quoted_id = urllib.parse.quote(pod_id, safe="")',
+        '    def _rest(path, method="GET"):',
+        '        req = urllib.request.Request(f"{base_url}/{path}", headers={"Content-Type": "application/json", "User-Agent": "gorgon-cloud-pod/1.0", "Authorization": f"Bearer {api_key}"}, method=method)',
         "        try:",
         "            with urllib.request.urlopen(req, timeout=20) as resp:",
-        '                return json.loads(resp.read().decode("utf-8"))',
+        '                raw = resp.read().decode("utf-8")',
+        "                return json.loads(raw) if raw else {}",
         "        except urllib.error.HTTPError as exc:",
-        '            print(f"[gorgon-teardown] GraphQL HTTP error status={exc.code}", file=sys.stderr)',
+        '            if exc.code == 404 and method in ("GET", "DELETE"):',
+        '                return None if method == "GET" else {}',
+        '            print(f"[gorgon-teardown] REST v2 HTTP error status={exc.code}", file=sys.stderr)',
         "            raise",
         "        except urllib.error.URLError as exc:",
-        '            print(f"[gorgon-teardown] GraphQL transport error: {type(exc.reason).__name__}", file=sys.stderr)',
+        '            print(f"[gorgon-teardown] REST v2 transport error: {type(exc.reason).__name__}", file=sys.stderr)',
         "            raise",
         "    if not ctl_ok:",
-        '        _gql("mutation TerminatePod($input: PodTerminateInput!) { podTerminate(input: $input) }", {"input": {"podId": pod_id}})',
+        '        _rest(f"pods/{quoted_id}", method="DELETE")',
         "    if verify:",
-        '        res = _gql("query GetPod($input: PodFilter!) { pod(input: $input) { id desiredStatus } }", {"input": {"podId": pod_id}})',
-        '        pod = (res.get("data") or {}).get("pod")',
-        '        status = str((pod or {}).get("desiredStatus", "TERMINATED")).upper()',
+        '        res = _rest(f"pods/{quoted_id}", method="GET")',
+        '        pod = res.get("pod", res) if isinstance(res, dict) else None',
+        '        status = str((pod or {}).get("status") or (pod or {}).get("desiredStatus") or "TERMINATED").upper()',
         '        print(f"[gorgon-teardown] pod={pod_id} status={status}")',
         "PYEOF",
         "  fi",
@@ -1416,7 +1717,7 @@ def find_active_pod_by_name(client: RunPodClient, name: str) -> dict[str, Any] |
     for pod in client.get_pods():
         if pod.get("name") != name:
             continue
-        status = str(pod.get("desiredStatus", "")).upper()
+        status = _pod_status(pod)
         if status not in _INACTIVE_POD_STATUSES:
             return pod
     return None
@@ -1468,7 +1769,7 @@ def watch_pod(
             tracker.update_status(pod_id, "NOT_FOUND")
             return 1
 
-        desired_status = str(info.get("desiredStatus", "")).upper()
+        desired_status = _pod_status(info)
         if desired_status in ("TERMINATED", "EXITED"):
             print(f"Pod {pod_id} has terminated ({desired_status}).")
             tracker.update_status(pod_id, desired_status)
@@ -1489,7 +1790,7 @@ def watch_pod(
 
         cost_per_hr = info.get("costPerHr")
         if cost_per_hr is None:
-            cost_per_hr = info.get("machine", {}).get("costPerHr")
+            cost_per_hr = (info.get("machine") or {}).get("costPerHr")
         if cost_per_hr is None:
             cost_per_hr = record.get("cost_per_hr", 0.44)
         cost_per_hr = float(cost_per_hr)
@@ -1765,8 +2066,8 @@ def main() -> None:
     if not api_key:
         sys.exit("RUNPOD_API_KEY not found in .env or environment.")
 
-    api_mode = env.get("RUNPOD_API_MODE", "graphql")
-    api_url = env.get("RUNPOD_API_BASE_URL", "https://api.runpod.io")
+    api_mode = (env.get("RUNPOD_API_MODE") or "rest").strip().lower()
+    api_url = (env.get("RUNPOD_API_BASE_URL") or "https://api.runpod.io").strip()
     client = RunPodClient(api_key=api_key, api_url=api_url, api_mode=api_mode)
 
     if args.command == "prices":
@@ -1829,7 +2130,8 @@ def main() -> None:
         print(f"Active pods ({len(pods)}):")
         for p in pods:
             pid = p.get("id")
-            gpu_name = p.get("machine", {}).get("gpuDisplayName", "Unknown")
+            gpu_name = _pod_gpu_name(p)
+            pod_status = _pod_status(p) or "UNKNOWN"
             rec = tracker.get_pod(pid) if pid else None
             extra = ""
             if rec:
@@ -1838,7 +2140,7 @@ def main() -> None:
                 extra = f" | Tracked Spend: ${spend:.2f} (Cap: ${limit:.2f})"
             print(
                 f"  - ID: {pid} | Name: {p.get('name')} | "
-                f"Status: {p.get('desiredStatus')} | GPU: {gpu_name}{extra}"
+                f"Status: {pod_status} | GPU: {gpu_name}{extra}"
             )
         return
 
@@ -1852,7 +2154,7 @@ def main() -> None:
         rec = tracker.get_pod(args.pod_id) or {}
         runtime_dict = pod.get("runtime") or {}
         uptime = runtime_dict.get("uptimeInSeconds") or pod.get("uptimeSeconds") or 0
-        rate = pod.get("costPerHr") or pod.get("machine", {}).get("costPerHr") or rec.get("cost_per_hr", 0.44)
+        rate = pod.get("costPerHr") or (pod.get("machine") or {}).get("costPerHr") or rec.get("cost_per_hr", 0.44)
         spend = (float(uptime) / 3600.0) * float(rate)
         now = time.time()
         last_hb = float(rec.get("last_heartbeat") or rec.get("started_at") or now)
@@ -1861,8 +2163,8 @@ def main() -> None:
         print("=== RunPod Instance Status ===")
         print(f"Pod ID:             {pod.get('id')}")
         print(f"Name:               {pod.get('name')}")
-        print(f"Status:             {pod.get('desiredStatus')}")
-        print(f"GPU:                {pod.get('machine', {}).get('gpuDisplayName', 'Unknown')}")
+        print(f"Status:             {_pod_status(pod) or 'UNKNOWN'}")
+        print(f"GPU:                {_pod_gpu_name(pod)}")
         print(f"Hourly Rate:        ${float(rate):.2f}/hr")
         print(f"Uptime:             {uptime}s ({uptime / 3600.0:.2f}h)")
         print(f"Estimated Spend:    ${spend:.2f}")
@@ -1970,7 +2272,7 @@ def main() -> None:
             pod_id = pod.get("id")
             if not pod_id:
                 sys.exit(f"Found matching pod '{name}' without an ID: {pod}")
-            status = pod.get("desiredStatus", "UNKNOWN")
+            status = _pod_status(pod) or "UNKNOWN"
             rate = float(
                 pod.get("costPerHr")
                 or (pod.get("machine") or {}).get("costPerHr")
@@ -2085,7 +2387,6 @@ def main() -> None:
                 pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
             docker_args: str | None = None
             if getattr(args, "wrap_command", None):
-                import shlex
                 pod_env["RUNPOD_API_KEY"] = api_key
                 hb_mode = getattr(args, "heartbeat_mode", "file")
                 raw_max_rt_s = getattr(args, "max_runtime_seconds", None)
@@ -2130,6 +2431,8 @@ def main() -> None:
             }
             if docker_args is not None:
                 create_kwargs["docker_args"] = docker_args
+            if max_runtime_hours > 0:
+                create_kwargs["stop_at"] = _compute_stop_at(max_runtime_hours)
             pod = client.create_pod(**create_kwargs)
             pod_id = pod.get("id")
             if not pod_id:
@@ -2162,7 +2465,7 @@ def main() -> None:
                 info = client.get_pod(pod_id)
                 if not info:
                     continue
-                status = info.get("desiredStatus")
+                status = _pod_status(info)
                 runtime = info.get("runtime") or {}
                 ports = runtime.get("ports", [])
                 if runtime and ports:
