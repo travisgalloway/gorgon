@@ -251,10 +251,22 @@ impl EngramBlock {
         ))
     }
 
-    /// Single-token step.
+    fn gather_step_batch(&self, indices: &[Vec<usize>], device: &Device) -> Result<Tensor> {
+        let b = indices.first().map_or(0, Vec::len);
+        let mut parts = Vec::with_capacity(self.tables.len());
+        for (t, table) in self.tables.iter().enumerate() {
+            let rows = table.gather_rows_f32(&indices[t])?;
+            let tensor = Tensor::from_vec(rows, (b, self.head_dim), device)?;
+            parts.push(tensor);
+        }
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        Ok(Tensor::cat(&refs, D::Minus1)?)
+    }
+
+    /// Single-token step (supports arbitrary batch size `B >= 1`).
     ///
-    /// - `h`: `(1, d_model)`
-    /// - `indices`: `(n_tables, 1)`
+    /// - `h`: `(B, d_model)`
+    /// - `indices`: `(n_tables, B)`
     pub fn step(
         &self,
         h: &Tensor,
@@ -262,7 +274,7 @@ impl EngramBlock {
         state: &EngramBlockState,
         return_delta: bool,
     ) -> Result<(Tensor, EngramBlockState)> {
-        let e = self.gather_seq(indices, h.device())?.squeeze(1)?; // (1, d_engram)
+        let e = self.gather_step_batch(indices, h.device())?; // (B, d_engram)
         let u = self.gate_and_mul(h, &e)?;
         if self.conv_width == 0 {
             let out = if return_delta { u } else { (h + u)? };

@@ -170,3 +170,16 @@ On a 200 GB/s M1 Pro, W4A16 single-token (`M=1`) MoE Metal decode saturates arou
    - Phase 3: Live multi-turn tool-calling smoke test via OpenAI SDK / `LocalOpenAIAgentConfig`.
    - Multi-session interleaving: 2+ simultaneous streaming SSE clients make interleaved progress without head-of-line blocking and without state cross-contamination.
 4. **Throughput gate:** Measure `M=1` base decode, batched `Soft-MTP` (`K=2..3`), `SuffixDecoding` file-edit throughput, multi-turn cached TTFT, and peak RSS/VRAM on Apple Silicon M1 Pro (Metal) and Linux CUDA under W4A16.
+
+---
+
+## 8. Stage 4 RLVR Grouped Rollout Offload (`#608`)
+
+To eliminate Python token-by-token decode overhead during Stage 4 RLVR (`GSPO` + `R3` + `AZR`/`SDPO`), `gorgon-serve` exposes an opt-in batched RLVR rollout engine and atomic weight lifecycle API while preserving workspace-wide `unsafe_code = "forbid"`:
+
+- **On-device MoE routing & batched `B = G` grouped decode (`src/engine/moe.rs`, `src/engine/model.rs`):** Eliminates per-layer `to_vec2::<f32>()` host syncs via Candle on-device `arg_sort_last_dim` + `gather` + masked dispatch. Prefills each prompt once (`B = 1`, reusing `PrefixStateCache` when available), broadcasts `StateSnapshot` to `BatchedEngineState` (`B = G`), decodes `G` lanes in lockstep with per-lane deterministic seeding and EOS masking, and captures `fp32`/`fp64` `token_logps` + `seq_logp` plus packed `(n_layers, G, seq_len, top_k)` `u16` `rollout_routing` for R3 replay (`#488`, `#533`).
+- **HTTP & Unix domain socket endpoints (`src/http/rlvr.rs`, `--unix-socket`, `--rlvr-only`):**
+  - `POST /v1/rlvr/rollout_group` — accepts `prompt_ids`, `group_size`, `max_new_tokens`, `temperature`, `top_k`, `top_p`, `eos_ids`, `seeds`, `return_logprobs`, `return_routing`; returns `policy_version`, `prompt_prefill_count`, per-lane `token_ids`/`token_logps`/`seq_logp`/`finish_reason`, and optional `routing`.
+  - `POST /v1/admin/reload_weights` — atomically loads `.safetensors` into `RwLock<ActivePolicy>`, bumps `policy_version` and monotonic `epoch`, and evicts all stale `PrefixStateCache` entries (`--rlvr-only` mode; returns HTTP `409 Conflict` in dual-mode alongside `SchedulerHandle`).
+  - `POST /v1/admin/sleep` / `POST /v1/admin/wake` — drops active weights and prefix caches to free VRAM on colocated `1×–2×` GPU spot pods (returning HTTP `503 Service Unavailable` to rollouts while asleep) and reloads weights on wake (`--rlvr-only` mode; returns HTTP `409 Conflict` in dual-mode).
+- **Portable Python client (`src/train/rollout_client.py`):** Zero `torch`/`mlx`/`bitsandbytes` imports (enforced by `tests/test_import_guard.py`), wired into `scripts/rlvr.py` (`--rollout-server`, `--rollout-colocated-sleep`, `--rollout-weight-dir`) and `src/train/mvp_rlvr.py::MVPRLVRPlan`, with transparent fallback to in-process generation when `--rollout-server` is omitted.

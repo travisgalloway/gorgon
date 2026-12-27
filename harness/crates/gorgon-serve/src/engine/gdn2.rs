@@ -108,19 +108,20 @@ impl Gdn2Block {
         })
     }
 
-    /// Single-token step: `x` `(1, d_model)`.
+    /// Single-token step: `x` `(B, d_model)`.
     pub fn step(
         &self,
         x: &Tensor,
         state: &Gdn2State,
         return_delta: bool,
     ) -> Result<(Tensor, Gdn2State)> {
+        let b_sz = x.dim(0)?;
         let xn = self.norm.forward(x)?;
         let qkv_pre = self.qkv_proj.forward(&xn)?;
         let g_gate = self.g_proj.forward(&xn)?;
-        let alpha = sigmoid(&self.alpha_proj.forward(&xn)?)?; // (1, H)
-        let b = (sigmoid(&self.b_proj.forward(&xn)?)? * 2.0)?; // (1, H)
-        let w = (sigmoid(&self.w_proj.forward(&xn)?)? * 2.0)?; // (1, H)
+        let alpha = sigmoid(&self.alpha_proj.forward(&xn)?)?; // (B, H)
+        let b = (sigmoid(&self.b_proj.forward(&xn)?)? * 2.0)?; // (B, H)
+        let w = (sigmoid(&self.w_proj.forward(&xn)?)? * 2.0)?; // (B, H)
         let gamma = match &self.gamma_proj {
             Some(gp) => Some(sigmoid(&gp.forward(&xn)?)?),
             None => None,
@@ -129,17 +130,17 @@ impl Gdn2Block {
         let (conv_out, new_conv) =
             causal_depthwise_conv1d_step(&qkv_pre, &self.conv_w, &self.conv_b, &state.conv_state)?;
         let qkv = silu(&conv_out)?;
-        let q = qkv
-            .narrow(D::Minus1, 0, self.d_gdn)?
-            .reshape((1, self.n_heads, self.head_dim))?;
+        let q =
+            qkv.narrow(D::Minus1, 0, self.d_gdn)?
+                .reshape((b_sz, self.n_heads, self.head_dim))?;
         let k = qkv.narrow(D::Minus1, self.d_gdn, self.d_gdn)?.reshape((
-            1,
+            b_sz,
             self.n_heads,
             self.head_dim,
         ))?;
         let v = qkv
             .narrow(D::Minus1, 2 * self.d_gdn, self.d_gdn)?
-            .reshape((1, self.n_heads, self.head_dim))?;
+            .reshape((b_sz, self.n_heads, self.head_dim))?;
 
         let mut q = safe_l2_norm(&q, 1e-6)?;
         let mut k = safe_l2_norm(&k, 1e-6)?;
@@ -153,7 +154,7 @@ impl Gdn2Block {
         }
 
         let (v_bar, new_prev_v) = if let Some(ref gam) = gamma {
-            let g_u = gam.unsqueeze(2)?; // (1, H, 1)
+            let g_u = gam.unsqueeze(2)?; // (B, H, 1)
             let one_minus_g = (g_u.ones_like()? - &g_u)?;
             let vb = (v.broadcast_mul(&one_minus_g)? + state.prev_v.broadcast_mul(&g_u)?)?;
             (vb, v)
@@ -163,13 +164,13 @@ impl Gdn2Block {
 
         let s_hat = state
             .s_state
-            .broadcast_mul(&alpha.reshape((1, self.n_heads, 1, 1))?)?;
-        let sk = s_hat.broadcast_mul(&k.unsqueeze(3)?)?.sum(2)?; // (1, H, D)
+            .broadcast_mul(&alpha.reshape((b_sz, self.n_heads, 1, 1))?)?;
+        let sk = s_hat.broadcast_mul(&k.unsqueeze(3)?)?.sum(2)?; // (B, H, D)
         let u = (v_bar.broadcast_mul(&w.unsqueeze(2)?)? - sk.broadcast_mul(&b.unsqueeze(2)?)?)?;
         let s_new = (s_hat + k.unsqueeze(3)?.broadcast_mul(&u.unsqueeze(2)?)?)?;
-        let y_h = s_new.broadcast_mul(&q.unsqueeze(3)?)?.sum(2)?; // (1, H, D)
+        let y_h = s_new.broadcast_mul(&q.unsqueeze(3)?)?.sum(2)?; // (B, H, D)
 
-        let y = self.out_norm.forward(&y_h)?.reshape((1, self.d_gdn))?;
+        let y = self.out_norm.forward(&y_h)?.reshape((b_sz, self.d_gdn))?;
         let y = (y * silu(&g_gate)?)?;
         let delta = self.out_proj.forward(&y)?;
         let out = if return_delta { delta } else { (x + delta)? };

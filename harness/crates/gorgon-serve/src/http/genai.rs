@@ -153,7 +153,7 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Value> {
                 "name": format!("models/{model_id}"),
                 "version": env!("CARGO_PKG_VERSION"),
                 "displayName": model_id,
-                "description": "Gorgon v2 local Candle inference server",
+                "description": "Gorgon 0.1.0 local Candle inference server",
                 "supportedGenerationMethods": [
                     "generateContent",
                     "streamGenerateContent",

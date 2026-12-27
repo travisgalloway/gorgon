@@ -1,14 +1,15 @@
-//! `gorgon-serve` CLI binary — pure-Rust Candle local inference server for Gorgon v2.
+//! `gorgon-serve` CLI binary — pure-Rust Candle local inference server for Gorgon 0.1.0.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use candle_core::Device;
 use clap::{Parser, ValueEnum};
 use gorgon_serve::engine::parity::run_parity_fixture;
 use gorgon_serve::{
-    build_router, CandleGorgonEngine, SchedulerConfig, SchedulerHandle, ServeTokenizer,
-    SpeculativeConfig,
+    build_rlvr_router, build_router_with_rlvr, CandleGorgonEngine, RlvrState, SchedulerConfig,
+    SchedulerHandle, ServeTokenizer, SpeculativeConfig,
 };
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -25,7 +26,7 @@ enum DeviceArg {
 #[command(
     name = "gorgon-serve",
     version,
-    about = "Pure-Rust Candle local inference server for Gorgon v2"
+    about = "Pure-Rust Candle local inference server for Gorgon 0.1.0"
 )]
 struct Cli {
     /// Path to portable `.safetensors` weights file.
@@ -47,6 +48,15 @@ struct Cli {
     /// Bind TCP port.
     #[arg(long, default_value_t = 8080)]
     port: u16,
+
+    /// Optional Unix domain socket path (preferred for local RLVR trainer offload on Linux/macOS).
+    #[arg(long)]
+    unix_socket: Option<PathBuf>,
+
+    /// Serve only the RLVR rollout + admin endpoints (`/v1/rlvr/rollout_group`, `/v1/admin/*`)
+    /// without requiring `--tokenizer`.
+    #[arg(long, default_value_t = false)]
+    rlvr_only: bool,
 
     /// Compute device (`cpu`, `metal`, or `cuda`).
     #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
@@ -131,32 +141,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let weights_path = cli
-        .weights
-        .ok_or("--weights <path.safetensors> is required unless --parity-fixture is set")?;
-    let tokenizer_path = cli
-        .tokenizer
-        .ok_or("--tokenizer <tokenizer.json> is required unless --parity-fixture is set")?;
-
     let device = resolve_device(cli.device)?;
-    let engine = CandleGorgonEngine::load_from_files(&weights_path, cli.config.as_deref(), device)?;
-    let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
+    let app = if cli.rlvr_only {
+        let engine = match cli.weights.as_ref() {
+            Some(wp) => Some(Arc::new(CandleGorgonEngine::load_from_files(
+                wp,
+                cli.config.as_deref(),
+                device.clone(),
+            )?)),
+            None => None,
+        };
+        let rlvr_state = Arc::new(RlvrState::new(
+            engine,
+            cli.cache_entries,
+            device,
+            cli.weights.clone(),
+            cli.config.clone(),
+        ));
+        build_rlvr_router(rlvr_state)
+            .layer(CorsLayer::permissive())
+            .layer(TraceLayer::new_for_http())
+    } else {
+        let weights_path = cli
+            .weights
+            .ok_or("--weights <path.safetensors> is required unless --parity-fixture or --rlvr-only is set")?;
+        let tokenizer_path = cli
+            .tokenizer
+            .ok_or("--tokenizer <tokenizer.json> is required unless --parity-fixture or --rlvr-only is set")?;
 
-    let sched_cfg = SchedulerConfig {
-        model_id: cli.model_id.clone(),
-        cache_entries: cli.cache_entries,
-        quantum_tokens: cli.quantum_tokens,
-        speculative: SpeculativeConfig {
-            max_k: cli.spec_max_k,
-            moe_spec_budget: Some(cli.moe_spec_budget),
-            mtp_max_ctx: cli.mtp_max_ctx,
-            ..Default::default()
-        },
+        let engine = CandleGorgonEngine::load_from_files(
+            &weights_path,
+            cli.config.as_deref(),
+            device.clone(),
+        )?;
+        let rlvr_state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(engine.clone())),
+                cli.cache_entries,
+                device,
+                Some(weights_path),
+                cli.config.clone(),
+            )
+            .with_admin_lifecycle(false),
+        );
+        let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
+
+        let sched_cfg = SchedulerConfig {
+            model_id: cli.model_id.clone(),
+            cache_entries: cli.cache_entries,
+            quantum_tokens: cli.quantum_tokens,
+            speculative: SpeculativeConfig {
+                max_k: cli.spec_max_k,
+                moe_spec_budget: Some(cli.moe_spec_budget),
+                mtp_max_ctx: cli.mtp_max_ctx,
+                ..Default::default()
+            },
+        };
+        let handle = SchedulerHandle::spawn(Box::new(engine), tokenizer, sched_cfg);
+        build_router_with_rlvr(handle, Some(rlvr_state))
+            .layer(CorsLayer::permissive())
+            .layer(TraceLayer::new_for_http())
     };
-    let handle = SchedulerHandle::spawn(Box::new(engine), tokenizer, sched_cfg);
-    let app = build_router(handle)
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http());
+
+    if let Some(sock_path) = cli.unix_socket {
+        #[cfg(unix)]
+        {
+            if sock_path.exists() {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+            if let Some(parent) = sock_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            tracing::info!("gorgon-serve listening on unix://{}", sock_path.display());
+            let listener = tokio::net::UnixListener::bind(&sock_path)?;
+            axum::serve(listener, app).await?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_path;
+            return Err("--unix-socket is only supported on Unix platforms".into());
+        }
+    }
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
     tracing::info!("gorgon-serve listening on http://{addr}");

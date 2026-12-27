@@ -1,6 +1,6 @@
-//! Pure-Rust Candle local inference server for Gorgon v2.
+//! Pure-Rust Candle local inference server for Gorgon 0.1.0.
 //!
-//! Provides the `Engine` trait and Candle Gorgon v2 implementation, turn-boundary
+//! Provides the `Engine` trait and Candle Gorgon 0.1.0 implementation, turn-boundary
 //! LRU prefix state caching, ReplaySSM speculative decoding, Tier 1 token-quantum
 //! scheduling, and multi-protocol HTTP/SSE adapters (Google GenAI v1beta,
 //! Anthropic Messages, and OpenAI Chat Completions).
@@ -18,9 +18,13 @@ pub mod think_guard;
 pub mod tokenizer;
 
 pub use chat_template::{render_chatml, CanonicalRequest, ChatRole, ChatTurn, ToolSpec};
-pub use engine::{CandleGorgonEngine, Engine, EngineState, StateSnapshot};
+pub use engine::{
+    BatchedEngineState, CandleGorgonEngine, Engine, EngineState, RolloutGroupOutput,
+    RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture, StateSnapshot,
+};
 pub use error::{Result, ServeError};
-pub use http::build_router;
+pub use http::rlvr::{build_rlvr_router, RlvrState};
+pub use http::{build_router, build_router_with_rlvr};
 pub use json_mask::JsonLogitMask;
 pub use prefix_cache::PrefixStateCache;
 pub use scheduler::{

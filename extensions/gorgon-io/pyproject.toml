@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "gorgon-io"
+version = "0.1.0"
+description = "Rust/PyO3 Cloudflare R2 checkpoint and shard streaming accelerator for Gorgon (#609)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[tool.maturin]
+module-name = "gorgon_io"
+features = ["extension-module"]
+bindings = "pyo3"

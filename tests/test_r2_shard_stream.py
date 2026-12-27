@@ -1176,4 +1176,193 @@ def test_verify_merged_stage_shards_failure_modes() -> None:
         verify_merged_stage_shards(u11, seq_len=16, max_batches=1)
 
 
+def test_gorgon_io_vs_python_fallback_bit_identical_elastic_cursor_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#609: Rust MmapShardReader vs GORGON_DISABLE_RUST_IO=1 yield byte-identical batches across elastic cursor resume."""
+    corpus_dir = tmp_path / "corpus_parity"
+    seq_len, batch_size = 8, 3  # batch_size=3 forces cross-shard carryover batches (6 % 3 == 0; use 5 chunks/shard)
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=5, seq_len=seq_len)
+    uri = corpus_dir.as_uri()
+
+    # Run full epoch under pure-Python fallback
+    monkeypatch.setenv("GORGON_DISABLE_RUST_IO", "1")
+    with R2ShardStreamLoader(
+        uri,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=tmp_path / "cache_py_full",
+        max_cache_shards=2,
+        shuffle=True,
+        seed=123,
+        drop_last=False,
+    ) as py_full:
+        assert py_full._use_rust_mmap is False
+        py_batches: list[tuple[np.ndarray, np.ndarray]] = []
+        mid_cursor_py = None
+        for i, (inp, tgt) in enumerate(py_full.epoch(reseed=123)):
+            py_batches.append((inp.copy(), tgt.copy()))
+            if i == 2:
+                mid_cursor_py = py_full.cursor_state()
+    assert mid_cursor_py is not None
+
+    # Run full epoch under gorgon_io (if wheel is installed, exercises real Rust MmapShardReader)
+    monkeypatch.delenv("GORGON_DISABLE_RUST_IO", raising=False)
+    with R2ShardStreamLoader(
+        uri,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=tmp_path / "cache_rs_full",
+        max_cache_shards=2,
+        shuffle=True,
+        seed=123,
+        drop_last=False,
+    ) as rs_full:
+        rs_batches: list[tuple[np.ndarray, np.ndarray]] = []
+        mid_cursor_rs = None
+        for i, (inp, tgt) in enumerate(rs_full.epoch(reseed=123)):
+            rs_batches.append((inp.copy(), tgt.copy()))
+            if i == 2:
+                mid_cursor_rs = rs_full.cursor_state()
+    assert mid_cursor_rs == mid_cursor_py
+    assert len(rs_batches) == len(py_batches)
+    for (pi, pt), (ri, rt) in zip(py_batches, rs_batches):
+        assert np.array_equal(pi, ri)
+        assert np.array_equal(pt, rt)
+
+    # Cross-resume: cursor saved under Python resumed under gorgon_io, and vice versa
+    monkeypatch.delenv("GORGON_DISABLE_RUST_IO", raising=False)
+    with R2ShardStreamLoader(
+        uri,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=tmp_path / "cache_rs_resume",
+        max_cache_shards=2,
+        shuffle=True,
+        seed=999,
+        drop_last=False,
+    ) as rs_resumed:
+        tail_rs = [(inp.copy(), tgt.copy()) for inp, tgt in rs_resumed.seek_cursor(mid_cursor_py)]
+
+    monkeypatch.setenv("GORGON_DISABLE_RUST_IO", "1")
+    with R2ShardStreamLoader(
+        uri,
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=tmp_path / "cache_py_resume",
+        max_cache_shards=2,
+        shuffle=True,
+        seed=888,
+        drop_last=False,
+    ) as py_resumed:
+        tail_py = [(inp.copy(), tgt.copy()) for inp, tgt in py_resumed.seek_cursor(mid_cursor_rs)]
+
+    expected_tail = py_batches[3:]
+    assert len(tail_rs) == len(tail_py) == len(expected_tail)
+    for (ei, et), (ri, rt), (pi, pt) in zip(expected_tail, tail_rs, tail_py):
+        assert np.array_equal(ei, ri) and np.array_equal(et, rt)
+        assert np.array_equal(ei, pi) and np.array_equal(et, pt)
+
+
+def test_gorgon_io_s3_bridge_and_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#609: s3:// URIs route manifest + shard prefetch through gorgon_io unless GORGON_DISABLE_RUST_IO=1."""
+    import shutil
+    import types
+
+    corpus_dir = tmp_path / "s3_corpus"
+    seq_len, batch_size = 8, 2
+    _make_sharded_corpus(corpus_dir, n_shards=3, chunks_per_shard=4, seq_len=seq_len)
+
+    # Capture real MmapShardReader if installed so we exercise it end-to-end.
+    try:
+        import gorgon_io as real_gorgon_io  # type: ignore[import-not-found]
+        mmap_cls = real_gorgon_io.MmapShardReader
+    except ImportError:
+        mmap_cls = None
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_read_object_bytes(uri: str) -> bytes:
+        calls.append(("read_object_bytes", uri))
+        rel = uri.split("s3://gorgon-test/shards/", 1)[1]
+        p = corpus_dir / rel
+        if not p.is_file():
+            raise FileNotFoundError(uri)
+        return p.read_bytes()
+
+    def fake_download_shard_verified(
+        src_uri: str,
+        dst_path: str,
+        *,
+        expected_size=None,
+        expected_sha256=None,
+    ):
+        calls.append(("download_shard_verified", src_uri))
+        rel = src_uri.split("s3://gorgon-test/shards/", 1)[1]
+        src_file = corpus_dir / rel
+        shutil.copyfile(src_file, dst_path)
+        size = Path(dst_path).stat().st_size
+        sha = sha256_file(dst_path)
+        if expected_size is not None and size != expected_size:
+            raise ValueError("size mismatch")
+        if expected_sha256 is not None and sha != expected_sha256:
+            raise ValueError("sha256 mismatch")
+        return (size, sha)
+
+    fake_mod_kwargs = {
+        "read_object_bytes": fake_read_object_bytes,
+        "download_shard_verified": fake_download_shard_verified,
+    }
+    if mmap_cls is not None:
+        fake_mod_kwargs["MmapShardReader"] = mmap_cls
+    fake_mod = types.SimpleNamespace(**fake_mod_kwargs)
+
+    monkeypatch.setitem(sys.modules, "gorgon_io", fake_mod)
+    monkeypatch.delenv("GORGON_DISABLE_RUST_IO", raising=False)
+
+    with R2ShardStreamLoader(
+        "s3://gorgon-test/shards",
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=tmp_path / "cache_s3_rs",
+        max_cache_shards=2,
+        verify_checksums=True,
+        shuffle=False,
+        drop_last=False,
+    ) as loader:
+        assert loader._use_rust_s3 is True
+        batches = [(i.copy(), t.copy()) for i, t in loader.epoch()]
+
+    assert any(kind == "read_object_bytes" and uri.endswith("/manifest.json") for kind, uri in calls)
+    assert sum(1 for kind, _ in calls if kind == "download_shard_verified") == 3
+    assert len(batches) == (3 * 4) // batch_size
+
+    # Kill-switch bypasses gorgon_io even for s3://
+    monkeypatch.setenv("GORGON_DISABLE_RUST_IO", "1")
+    import src.data.r2_shard_stream as shard_mod
+
+    n_before = len(calls)
+    orig_fs_for = shard_mod._fs_for
+    monkeypatch.setattr(shard_mod, "_fs_for", lambda uri: orig_fs_for(corpus_dir.as_uri()))
+    with R2ShardStreamLoader(
+        "s3://gorgon-test/shards",
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=tmp_path / "cache_s3_py",
+        max_cache_shards=2,
+        verify_checksums=True,
+        shuffle=False,
+        drop_last=False,
+    ) as loader_py:
+        assert loader_py._use_rust_s3 is False
+        batches_py = [(i.copy(), t.copy()) for i, t in loader_py.epoch()]
+    assert len(calls) == n_before
+    assert len(batches_py) == len(batches)
+    for (i1, t1), (i2, t2) in zip(batches, batches_py):
+        assert np.array_equal(i1, i2) and np.array_equal(t1, t2)
+
+
+
 
