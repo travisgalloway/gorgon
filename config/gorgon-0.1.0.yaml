@@ -10,7 +10,8 @@
 #   - Fused Linear Cross-Entropy (graceful PyTorch fallback) + regional per-block torch.compile.
 #   - Lean 30B WSD curriculum: 23.4B (8k, 2k->4k->8k warmup) + 3.6B (32k)
 #     -> 0.1.0-stable-27B pre-decay snapshot -> 3.0B (64k linear anneal).
-#   - Experimental 0.2.0 flags (GDN-2, Latent MoE, Soft-MTP) remain OFF (#577).
+#   - Architecture-breaking 0.5.0 flags (GDN-2, LatentMoE, 20% Engram, Soft-MTP) remain OFF (#605);
+#     0.4.0 (#577) stays strictly arch-frozen for zero-waste continuation from 0.1.0-stable-27B.
 
 block_mode: paired
 recurrent_mixer: mamba2

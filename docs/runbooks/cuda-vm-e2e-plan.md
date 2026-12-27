@@ -2,6 +2,13 @@
 
 [← Target Configuration Matrix](../design/16-target-configuration-matrix.md) | [← E2E Runbook](e2e-training-eval-serving.md) | [← Infrastructure Guide](../infrastructure.md)
 
+> **Historical POC Runbook (Completed 2026-09-18):** This runbook records the original Tier 1/2
+> CUDA POC bring-up (including retired Swift 5.10 `gorgon-tokenize`, `gorgon-lsp`, and
+> `swift/engine/` steps). For current `0.1.0` `30B` WSD multi-GPU training, Rust `gorgon-tok` /
+> `gorgon-serve`, `--r2-ckpt-uri`, `--skip-intermediate-portable`, `--dp-mode ddp`, and
+> `GORGON_DIST_TIMEOUT_SEC`, use [`docs/usage.md`](../usage.md#3d-multi-gpu-pretraining-010-30b-wsd--mvp-50b70b--scriptsmvp_pretrainpy--scriptstrain_distpy)
+> and [`docs/infrastructure.md`](../infrastructure.md).
+
 This operational plan defines the step-by-step procedure to transition from the local Apple Silicon (Tier 1 Mac POC) run to an on-demand NVIDIA CUDA VM (e.g. RunPod / Lambda), complete all necessary code adaptations, and execute a full end-to-end tokenize, train, and eval run.
 
 ---

@@ -2,6 +2,15 @@
 
 [← Index](README.md)
 
+> **Historical Architecture Record (`0.1.0` Supersession Notice):** The frozen `0.1.0` production
+> architecture is defined in [`config/gorgon-0.1.0.yaml`](../../config/gorgon-0.1.0.yaml) (paired
+> `1536d/28L` Mamba-2 + Gated GQA + `32 top-4` MoE + `Block AttnRes` + `Engram`, `30B` linear WSD;
+> see [`24-architecture-research-review.md`](24-architecture-research-review.md) and
+> [`27-capacity-and-small-model-scaling.md`](27-capacity-and-small-model-scaling.md)). The legacy
+> `768d/56L` Large A shape, Swift tokenizer (`GorgonTokenizer` → Rust `gorgon-tok`, `#468`), and
+> Swift engine (`swift/engine/` → Rust/Candle `gorgon-serve`, `#552`) referenced in the original
+> 2026-07/08 sections below are superseded.
+
 This is the **live program** ([issue #198](https://github.com/travisgalloway/gorgon/issues/198),
 the 2026-07-18 "MHM fold"). It supersedes the M10 distillation program (#65), whose design record
 now lives under [`../reserve/`](../reserve/10-distillation.md). Where the earlier docs describe

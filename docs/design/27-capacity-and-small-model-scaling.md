@@ -10,7 +10,7 @@ This specification aggregates 2024–2026 literature and ecosystem findings (`Ki
 
 ```mermaid
 flowchart LR
-    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params)<br/>2. Engram 6% -> ~20% (INT8)<br/>3. LatentMoE 64/top-8 A/B<br/>4. Rho-1 / ESLM Token Loss"] --> S3["Stage 3: 30B 0.1.0 -> 65B+ 0.4.0<br/>Frozen Backbone<br/>Muon + Soft-MTP + 3-Stage WSD"]
+    S2["Stage 2: Local Ablations<br/>1. Block AttnRes (~43K params, ON in 0.1.0)<br/>2. Engram 6% -> ~20% (INT8, 0.5.0)<br/>3. LatentMoE 64/top-8 A/B (0.5.0)<br/>4. Rho-1 / ESLM Token Loss (0.4.0)"] --> S3["Stage 3: 30B 0.1.0 -> 65B+ 0.4.0<br/>Frozen Backbone (Block AttnRes + 6% Engram)<br/>Muon + 3-Stage WSD (Soft-MTP OFF in 0.1.0)"]
     S3 --> S4["Stage 4: Clean Post-Train<br/>SFT -> GSPO/R3 RLVR<br/>+ AZR Self-Play + SDPO"]
     S4 --> S6["Stage 6: Serving & Agent<br/>gorgon-serve (W4 + INT8 Engram)<br/>+ S* Selection + Critic BoN<br/>+ Optional 2b Cold / REAP"]
 ```
@@ -19,12 +19,12 @@ flowchart LR
 
 ## 1. Projected Profile: Gorgon 0.1.0 Baseline vs. `0.1.0+` Target
 
-| Dimension | Current Gorgon 0.1.0 ([`code-large-v2.yaml`](../../config/code-large-v2.yaml)) | Target `0.1.0+` (Pending Stage 2 Gates) | Net Effect |
+| Dimension | Frozen `0.1.0` ([`gorgon-0.1.0.yaml`](../../config/gorgon-0.1.0.yaml); pre-freeze [`code-large-v2.yaml`](../../config/code-large-v2.yaml)) | Target `0.5.0` (Architecture-Breaking Next-Gen, `#605`) | Net Effect |
 | :--- | :--- | :--- | :--- |
 | **Active Backbone Params** | `~1.14B` | `~1.14B` (`~1.21B` if LatentMoE `d↔l` adopted) | `+0%` to `+5.8%` active |
-| **Active Expressivity** | Standard PreNorm residuals | **+ Block AttnRes** (`N = 7` layer blocks / 8 bank entries incl. $h_0$; `~43K` paired-layer or `~86K` sublayer params) | `~1.25×` training compute efficiency; `< 2%` decode overhead |
+| **Active Expressivity** | **Block AttnRes ON in `0.1.0`** (`N = 7` layer blocks / 8 bank entries incl. $h_0$; `~43K` params; pre-freeze `code-large-v2.yaml` used Standard PreNorm) | Block AttnRes (`layer` or `sublayer`, `~43K–86K` params) | `~1.25×` training compute efficiency; `< 2%` decode overhead |
 | **Routed MoE Experts** | `32` experts, `top_k=4` (`4.23B`, `12.5%` tok/expert) | **`64` experts, `top_k=8` at $\ell=768$** (if A/B passes) | **2× distinct experts** in same `~4.23B` (`~2.4 GB` W4) & same `12.5%` tok/expert |
-| **Inactive Lookup Memory (Engram)** | `268.4M` (`6.0%` of sparse budget) | **`~1.07B`** (`~20%` of sparse budget, INT8 host-RAM/`mmap`) | **`+800M` raw inactive params**, constant `1.0 KB/tok` INT8 read (`2.0 KB/tok` BF16), `+0 GB` VRAM if offloaded |
+| **Inactive Lookup Memory (Engram)** | `268.4M` lookup tables (`271.6M` incl. projections/conv; `6.0%` of sparse budget) | **`~1.07B`** (`~20%` of sparse budget, INT8 host-RAM/`mmap`) | **`+800M` raw inactive params**, constant `1.0 KB/tok` INT8 read (`2.0 KB/tok` BF16), `+0 GB` VRAM if offloaded |
 | **Total Parameters** | `~5.11B` | **`~5.91B–5.98B`** | `+16%` raw inactive params + `2×` routing granularity |
 | **Local Resident Footprint (`gorgon-serve`)** | `~3.0 GB` (W4A16) | `~3.0 GB` GPU/unified + `~1.07 GB` INT8 Engram (RAM/`mmap`) | Fits 8–16 GB Apple Silicon; preserves `>= 250 tok/s` target |
 

@@ -746,10 +746,14 @@ optimizations alongside periodic R2 checkpointing:
 
 #### MVP post-train DPO & rejection fine-tuning (#435)
 
-Following Phase 4 MVP composite RLVR (`#434`), align the MVP backbone (`config/code-large-v2.yaml`,
-with optional `--seq-len` / `--rope-base` overrides) to reduce generation verbosity/redundancy and
-eliminate circular reasoning loops while preserving 100% functional test pass rate through the
-existing single RFT (`scripts/sft.py --corpus-form generic`) and DPO (`scripts/dpo.py`) drivers:
+> **Stage 4 ordering invariant (`#574`, `docs/roadmap.md`):** Run optional lightweight DPO **after
+> Stage 4.1 SFT and strictly before Stage 4.3 RLVR** — offline DPO after RLVR degrades coding
+> `pass@1`.
+
+Align the SFT backbone (`config/gorgon-0.1.0.yaml` or `config/code-large-v2.yaml`, with optional
+`--seq-len` / `--rope-base` overrides) to reduce generation verbosity/redundancy and eliminate
+circular reasoning loops while preserving 100% functional test pass rate through the existing
+single RFT (`scripts/sft.py --corpus-form generic`) and DPO (`scripts/dpo.py`) drivers:
 
 ```bash
 # 1. Build clean-license ChatML response-masked DPO preference pairs & RFT datasets
@@ -1433,9 +1437,11 @@ Recorded toy-rung Apple Silicon baselines and gate verdicts live in
 
 Both Stage 2 Phase 2 capabilities are implemented behind the portable seam across MLX and CUDA
 (design: [`design/27-capacity-and-small-model-scaling.md`](design/27-capacity-and-small-model-scaling.md),
-[`design/19-engram-conditional-memory.md`](design/19-engram-conditional-memory.md)). Production
-`config/code-large-v2.yaml` remains **unchanged** (`engram_table_size: 262139`, selective token
-loss disabled by default) pending Stage 2 GPU/M1 Pro full small-rung A/B sign-off.
+[`design/19-engram-conditional-memory.md`](design/19-engram-conditional-memory.md)). Both the
+pre-freeze baseline `config/code-large-v2.yaml` and frozen `0.1.0` `config/gorgon-0.1.0.yaml` keep
+baseline `engram_table_size: 262139` and selective token loss disabled by default (`gorgon-0.1.0.yaml`
+promotes `use_block_attn_res: true`, while `Rho-1`/`ESLM` is reserved for `0.4.0` `#577` and `20%`
+Engram / `LatentMoE` for `0.5.0` `#605`).
 
 - **Selective Token Loss (`#549`):**
   - Config dataclass: `SelectiveLossConfig` (`src/train/selective_loss.py`, wired via

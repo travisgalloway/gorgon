@@ -244,7 +244,6 @@ always re-checking live rates). For Gorgon `0.1.0` (`5.11B` total params), **Spo
 primary `$/TFLOP` winner for multi-GPU pretraining (`#573`, avoiding H200's ~35% higher `$/TFLOP`
 when 80GB/GPU HBM is already sufficient with FSDP2+EP), while **L40S** is the cost-optimal tier for
 SFT, DPO, evals, and `1×–2×` RLVR rollouts (`#574`, `#426`–`#436`).
-[`reserve/path-b-run.md`](reserve/path-b-run.md)).
 
 ### Billing hygiene — stop is not terminate; the Startup Program
 
@@ -262,15 +261,22 @@ eligibility and apply *before* spending on the M12 large run (#223), the program
 cost. Terms are external and change; verify at application time, same as the external-rate
 discipline above.
 
-### Checkpoint cadence on interruptible pods
+### Checkpoint cadence on interruptible pods (legacy single-GPU `scripts/train.py`)
+
+> **Note for multi-GPU `scripts/train_dist.py`:** Distributed runs support wall-clock checkpointing
+> via `--ckpt-every-minutes` (e.g. `15.0`), automatic async R2 sync (`--r2-ckpt-uri`), and elastic
+> `MicroBatchStream` dataloader-cursor resume (`#216` / `#534` / `#576`; see
+> [Durable R2 checkpoint sync](#durable-r2-checkpoint-sync-and-preemption-recovery-431) below). The
+> step-count-only notes below apply strictly to legacy single-GPU `scripts/train.py` runs without
+> `--ckpt-every-minutes`.
 
 1. **Target: a committed checkpoint every 20–30 minutes.** Interruptible/spot capacity can vanish
    without warning; the exposure window between commits is the loss budget.
-2. **The knob is a step count, not wall-clock.** `--ckpt-every` (`scripts/train.py:58`, CLI
+2. **The knob on `scripts/train.py` is a step count.** `--ckpt-every` (`scripts/train.py:58`, CLI
    default **500**) sets `TrainConfig.ckpt_every` (`src/train/loop.py:38`, dataclass default
    **100** — the CLI default wins for `scripts/train.py`; the two must not be conflated), and the
-   loop fires on `step % cfg.ckpt_every == 0` (`src/train/loop.py:120`). There is **no timer** —
-   the operator must convert minutes to steps.
+   loop fires on `step % cfg.ckpt_every == 0` (`src/train/loop.py:120`). On `scripts/train.py`,
+   convert minutes to steps; on `scripts/train_dist.py`, prefer `--ckpt-every-minutes 15`.
 3. **The arithmetic:**
 
    ```
@@ -299,12 +305,11 @@ discipline above.
    double-buffered layout makes a mid-sync copy safe to interpret: `LATEST` is the single commit
    point (`src/train/checkpoint.py:126-139`).
 
-> **Status.** A checkpoint restores **model weights, optimizer state, step, and fp16 loss-scale
-> state — and nothing else.** `resume_meta.json` holds exactly `{step, loss_scale_state}`
-> (`src/train/checkpoint.py:189`), and resume reads back only those
-> (`scripts/train.py:120-126`). **No dataloader/stream state is saved.** The data position is
-> *re-derived* from `start_step * grad_accum` (`src/train/loop.py:95-96`) against the loader's
-> epoch length (`src/train/loop.py:60-67`, `src/data/loader.py:46-48`).
+> **Status (`#216` landed):** `scripts/train.py` and `scripts/train_dist.py` now persist explicit
+> `MicroBatchStream` dataloader state (`stage_idx`, `micro_in_stage`, `global_micro`, `epoch_idx`,
+> `batches_into_epoch`, plus elastic shard cursors under `--stream-r2-shards`) in `resume_meta.json`
+> / DCP `extra`. The legacy fallback below applies only when `--ignore-data-state` is passed or when
+> resuming a pre-`#216` checkpoint that holds only `{step, loss_scale_state}`.
 
 The operational consequence is the whole point of the callout: the stream is reproduced **only if
 every implicit input is byte-identical** across the kill —
@@ -669,6 +674,12 @@ is ignored without regressing the tracker).
 Downstream evaluation suites can verify or pull only the live slot's portable weights
 (`weights.safetensors`, `weights.safetensors.config.json`, `resume_meta.json`) without downloading
 the inactive slot or multi-GB DCP optimizer shards:
+
+> **Note (`--skip-intermediate-portable`):** `verify-ckpt` and `fetch-weights` require portable
+> `weights.safetensors` in the live slot. When running `scripts/train_dist.py` with
+> `--skip-intermediate-portable`, intermediate checkpoints store full DCP state only and omit
+> `weights.safetensors`; run `verify-ckpt` / `fetch-weights` after normal completion (which forces
+> portable export) or omit `--skip-intermediate-portable` if mid-run weight streaming is needed.
 
 ```bash
 set -a; . ./.env; set +a
