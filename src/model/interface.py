@@ -90,12 +90,16 @@ class ModelInterface(ABC):
         seg_ids: Array = None,
         *,
         soft_kl_scales: Optional[Sequence[float]] = None,
+        detach_trunk: bool = False,
     ) -> Tuple[Array, list[Array]]:
-        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463).
+        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463, #595).
 
         When Soft-MTP KL gradient recovery is active (`config.mtp_soft_kl_weight > 0`
         or explicit `soft_kl_scales`), straight-through hidden-state shifts cancel the
         noisy hard-label residual without allocating extra vocab-sized logit matrices.
+        When `detach_trunk=True`, trunk activations, embeddings, and the shared LM head
+        weight are detached so only `mtp_blocks.*` receive gradients (Stage 6 frozen-trunk
+        on-policy self-distillation).
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not implement forward_with_mtp"

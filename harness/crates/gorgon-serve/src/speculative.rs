@@ -90,6 +90,36 @@ impl Default for SpeculativeConfig {
     }
 }
 
+/// Source of speculative draft tokens for a decode round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftSource {
+    None,
+    Suffix,
+    SoftMtp,
+}
+
+/// Cumulative per-source speculative decoding telemetry (#595).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpeculativeStats {
+    pub rounds: usize,
+    pub total_emitted: usize,
+    pub suffix_drafted: usize,
+    pub suffix_accepted: usize,
+    pub mtp_drafted: usize,
+    pub mtp_accepted: usize,
+}
+
+impl SpeculativeStats {
+    /// Mean emitted tokens per decode round (`tau >= 1.0`).
+    pub fn tau(&self) -> f64 {
+        if self.rounds == 0 {
+            1.0
+        } else {
+            (self.total_emitted as f64) / (self.rounds as f64)
+        }
+    }
+}
+
 /// Outcome of one speculative decode round.
 #[derive(Debug, Clone)]
 pub struct SpecRoundOutcome {
@@ -101,6 +131,8 @@ pub struct SpecRoundOutcome {
     pub accepted_drafts: usize,
     /// Maximum unique routed experts activated across any MoE layer during `verify_block`.
     pub max_active_experts: usize,
+    /// Which drafter produced the proposed tokens for this round.
+    pub draft_source: DraftSource,
 }
 
 /// Per-session cascaded speculative decoder with dynamic `K` backoff.
@@ -110,6 +142,7 @@ pub struct SpeculativeDecoder {
     suffix: SuffixDecoder,
     current_k: usize,
     acceptance_history: VecDeque<f32>,
+    stats: SpeculativeStats,
 }
 
 impl SpeculativeDecoder {
@@ -124,11 +157,16 @@ impl SpeculativeDecoder {
             suffix: SuffixDecoder::default(),
             current_k: initial_k,
             acceptance_history: VecDeque::new(),
+            stats: SpeculativeStats::default(),
         }
     }
 
     pub fn current_k(&self) -> usize {
         self.current_k
+    }
+
+    pub fn stats(&self) -> &SpeculativeStats {
+        &self.stats
     }
 
     /// Record the outcome of a verification round and adjust `current_k` dynamically.
@@ -155,6 +193,30 @@ impl SpeculativeDecoder {
         }
     }
 
+    /// Propose up to `current_k` draft tokens along with the active `DraftSource`.
+    pub fn propose_with_source(
+        &self,
+        engine: &dyn Engine,
+        state: &EngineState,
+        last_token: u32,
+        history: &[u32],
+    ) -> Result<(Vec<u32>, DraftSource)> {
+        if self.current_k == 0 {
+            return Ok((Vec::new(), DraftSource::None));
+        }
+        let drafts = self.suffix.draft(history, self.current_k);
+        if !drafts.is_empty() {
+            return Ok((drafts, DraftSource::Suffix));
+        }
+        if self.cfg.mtp_max_ctx > 0 && history.len() <= self.cfg.mtp_max_ctx {
+            let mtp_drafts = engine.draft_mtp(state, last_token, self.current_k)?;
+            if !mtp_drafts.is_empty() {
+                return Ok((mtp_drafts, DraftSource::SoftMtp));
+            }
+        }
+        Ok((Vec::new(), DraftSource::None))
+    }
+
     /// Propose up to `current_k` draft tokens using `SuffixDecoding` first, then `Soft-MTP` fallback
     /// when `history.len() <= mtp_max_ctx`.
     pub fn propose(
@@ -164,13 +226,7 @@ impl SpeculativeDecoder {
         last_token: u32,
         history: &[u32],
     ) -> Result<Vec<u32>> {
-        if self.current_k == 0 {
-            return Ok(Vec::new());
-        }
-        let mut drafts = self.suffix.draft(history, self.current_k);
-        if drafts.is_empty() && self.cfg.mtp_max_ctx > 0 && history.len() <= self.cfg.mtp_max_ctx {
-            drafts = engine.draft_mtp(state, last_token, self.current_k)?;
-        }
+        let (drafts, _) = self.propose_with_source(engine, state, last_token, history)?;
         Ok(drafts)
     }
 
@@ -189,16 +245,20 @@ impl SpeculativeDecoder {
     where
         F: FnMut(&[f32]) -> u32,
     {
-        let drafts = self.propose(engine, state, last_token, history)?;
+        let (drafts, draft_source) =
+            self.propose_with_source(engine, state, last_token, history)?;
         if drafts.is_empty() {
             let logits = engine.step(last_token, state)?;
             let logits_vec = logits.squeeze(0)?.to_vec1::<f32>()?;
             let next_tok = sampler(&logits_vec);
+            self.stats.rounds += 1;
+            self.stats.total_emitted += 1;
             return Ok(SpecRoundOutcome {
                 emitted_tokens: vec![next_tok],
                 drafted: 0,
                 accepted_drafts: 0,
                 max_active_experts: 0,
+                draft_source: DraftSource::None,
             });
         }
 
@@ -236,12 +296,26 @@ impl SpeculativeDecoder {
         // Commit strictly the `accepted + 1` consumed tokens (`last_token` + `drafts[..accepted]`).
         engine.commit_verify_block(state, &vout.replay, accepted + 1)?;
         self.record_acceptance(accepted, k);
+        self.stats.rounds += 1;
+        self.stats.total_emitted += emitted.len();
+        match draft_source {
+            DraftSource::Suffix => {
+                self.stats.suffix_drafted += k;
+                self.stats.suffix_accepted += accepted;
+            }
+            DraftSource::SoftMtp => {
+                self.stats.mtp_drafted += k;
+                self.stats.mtp_accepted += accepted;
+            }
+            DraftSource::None => {}
+        }
 
         Ok(SpecRoundOutcome {
             emitted_tokens: emitted,
             drafted: k,
             accepted_drafts: accepted,
             max_active_experts: vout.max_active_experts,
+            draft_source,
         })
     }
 }
@@ -659,5 +733,199 @@ mod tests {
             vec![30, 40, 50]
         );
         assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn mtp_test_config() -> ModelConfig {
+        let mut cfg = test_config();
+        cfg.mtp_depth = 2;
+        cfg
+    }
+
+    fn deterministic_sampled(logits: &[f32], temp: f32, rng_state: &mut u64) -> u32 {
+        // Xorshift64* deterministic PRNG shared between speculated and baseline decode.
+        let mut x = *rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *rng_state = x;
+        let u = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / ((1u64 << 53) as f64);
+
+        let inv_t = 1.0f64 / (temp as f64);
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mut probs = Vec::with_capacity(logits.len());
+        let mut sum = 0.0f64;
+        for &v in logits {
+            let p = (((v as f64) - max_l) * inv_t).exp();
+            probs.push(p);
+            sum += p;
+        }
+        let mut acc = 0.0f64;
+        let target = u * sum;
+        for (idx, p) in probs.iter().enumerate() {
+            acc += *p;
+            if acc >= target {
+                return idx as u32;
+            }
+        }
+        (logits.len().saturating_sub(1)) as u32
+    }
+
+    #[test]
+    fn stage6_cascade_lossless_greedy_and_sampled_with_source_counters() {
+        let mut engine = CandleGorgonEngine::new_random_for_test(mtp_test_config(), 77).unwrap();
+        // Prompt includes both a repeating suffix and unique continuation so both SuffixDecoding and Soft-MTP fire.
+        let prompt = [4u32, 8, 15, 16, 23, 42, 4, 8];
+        let target_new = 10usize;
+
+        for sampled_mode in [false, true] {
+            let mut rng_spec = 0x9E37_79B9_7F4A_7C15u64;
+            let mut rng_base = 0x9E37_79B9_7F4A_7C15u64;
+
+            let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
+            let first_row = pf_logits
+                .i((0, prompt.len() - 1, ..))
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let first_tok = if sampled_mode {
+                deterministic_sampled(&first_row, 0.8, &mut rng_spec)
+            } else {
+                argmax(&first_row)
+            };
+
+            let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+                max_k: 2,
+                min_k: 1,
+                moe_spec_budget: None,
+                mtp_max_ctx: 128,
+                ..Default::default()
+            });
+            assert_eq!(dec.stats().rounds, 0);
+            assert_eq!(dec.stats().tau(), 1.0);
+            let mut spec_emitted = vec![first_tok];
+            let mut history = prompt.to_vec();
+            history.push(first_tok);
+            let mut last_tok = first_tok;
+
+            while spec_emitted.len() < target_new {
+                let outcome = dec
+                    .decode_round(&mut engine, &mut spec_state, last_tok, &history, |row| {
+                        if sampled_mode {
+                            deterministic_sampled(row, 0.8, &mut rng_spec)
+                        } else {
+                            argmax(row)
+                        }
+                    })
+                    .unwrap();
+                for tok in outcome.emitted_tokens {
+                    spec_emitted.push(tok);
+                    history.push(tok);
+                    last_tok = tok;
+                    if spec_emitted.len() >= target_new {
+                        break;
+                    }
+                }
+            }
+
+            // Unspeculated baseline with identical sampler stream.
+            let (base_pf, mut base_state) = engine.prefill(&prompt).unwrap();
+            let base_first_row = base_pf
+                .i((0, prompt.len() - 1, ..))
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let base_first = if sampled_mode {
+                deterministic_sampled(&base_first_row, 0.8, &mut rng_base)
+            } else {
+                argmax(&base_first_row)
+            };
+            let mut base_emitted = vec![base_first];
+            let mut prev = base_first;
+            while base_emitted.len() < target_new {
+                let logits = engine
+                    .step(prev, &mut base_state)
+                    .unwrap()
+                    .squeeze(0)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let next_tok = if sampled_mode {
+                    deterministic_sampled(&logits, 0.8, &mut rng_base)
+                } else {
+                    argmax(&logits)
+                };
+                base_emitted.push(next_tok);
+                prev = next_tok;
+            }
+
+            assert_eq!(
+                spec_emitted, base_emitted,
+                "Stage 6 cascade must be 100% token-for-token lossless (sampled_mode={sampled_mode})"
+            );
+            let st = dec.stats();
+            assert!(st.rounds > 0);
+            assert!(st.tau() >= 1.0);
+            assert!(
+                st.suffix_drafted + st.mtp_drafted > 0,
+                "expected at least one speculative draft from SuffixDecoding or Soft-MTP"
+            );
+            assert!(
+                st.mtp_drafted > 0,
+                "expected Soft-MTP fallback to draft once suffix no longer matches"
+            );
+        }
+    }
+
+    #[test]
+    fn stage6_replay_ssm_mtp_fp32_parity_within_1e4() {
+        let mut engine = CandleGorgonEngine::new_random_for_test(mtp_test_config(), 91).unwrap();
+        let prompt = [5u32, 13, 21, 34, 55];
+
+        let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
+        let first_tok = argmax(
+            &pf_logits
+                .i((0, prompt.len() - 1, ..))
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+        );
+        let mtp_drafts = engine.draft_mtp(&spec_state, first_tok, 2).unwrap();
+        assert_eq!(mtp_drafts.len(), 2);
+
+        let mut block = vec![first_tok];
+        block.extend_from_slice(&mtp_drafts);
+        let vout = engine.verify_block(&block, &mut spec_state, None).unwrap();
+        engine
+            .commit_verify_block(&mut spec_state, &vout.replay, 2)
+            .unwrap();
+        let probe = 19u32;
+        let spec_after = engine
+            .step(probe, &mut spec_state)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
+        let _ = engine.step(first_tok, &mut seq_state).unwrap();
+        let _ = engine.step(mtp_drafts[0], &mut seq_state).unwrap();
+        let seq_after = engine
+            .step(probe, &mut seq_state)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        let mut max_rel = 0.0f32;
+        for (a, b) in spec_after.iter().zip(seq_after.iter()) {
+            let denom = b.abs().max(1e-5);
+            max_rel = max_rel.max((a - b).abs() / denom);
+        }
+        assert!(
+            max_rel <= 1e-4,
+            "ReplaySSM + Soft-MTP rollback fp32 max_rel={max_rel:.3e} exceeded 1e-4"
+        );
     }
 }

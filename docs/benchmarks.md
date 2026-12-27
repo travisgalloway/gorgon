@@ -416,6 +416,27 @@ Reproducible command:
     --output results/mtp_code_benchmark.json
 ```
 
+### Stage 6 On-Policy Soft-MTP Self-Distillation & `gorgon-serve` Cascade Gate (`scripts/train_mtp_draft.py`, #595)
+
+Distills `Soft-MTP` draft heads (`mtp_blocks.*`) strictly on-policy over self-generated clean-license completions (`code`, `<think>`, `repo_edit`, `tool_call`) with a frozen trunk (`freeze_trunk=True, detach_trunk=True`, zero trunk or `moe_route_bias.*` drift), supporting both detached attachment onto `mtp_depth: 0` trunks (`0.1.0`) and pretrain-initialized continuation (`0.5.0` `#605`).
+
+| Configuration | Rollout Tokens | Steps / Loss (`init -> final`) | Trunk Invariance | Eval (`humaneval_ts` / `gorgon-serve`) | Lossless Parity | Provenance |
+|---|---|---|---|---|---|---|
+| Local synthetic paired-MoE (`d_model=64`, `n_layers=2`, `n_experts=4`, `mtp_depth=0 -> 1`, `mtp_soft_kl_weight=1.0`, MLX fp32) | `512` (in-process, `on_policy=true`) | `40` steps (`8.3632 -> 4.4730`, `mean_grad_norm=0.4494`) | `verified=true` (`56/56` trunk tensors bit-identical) | `10` prompts (`max_new=16`, `gamma=1`): `tau=2.0`, `161.3 tok/s` | Greedy `true`, Sampled (`T=0.8`) `true` | Local Apple Silicon MLX smoke (`scripts/train_mtp_draft.py` + `scripts/eval_mtp_code_bench.py --verify-sampled`); synthetic weights only |
+| `gorgon-serve` Rust/Candle `SuffixDecoding -> Soft-MTP` + `ReplaySSM` (`mtp_depth=2`, paired MoE + Engram + GQA, fp32) | n/a (unit/integration gate) | n/a | n/a | `stage6_cascade_lossless_greedy_and_sampled_with_source_counters` + `stage6_replay_ssm_mtp_fp32_parity_within_1e4` (`cargo test -p gorgon-serve`) | `<= 1e-4` rel fp32 `ReplaySSM` parity; 100% exact greedy & sampled (`T=0.8`) cascade equivalence with per-source `suffix_*`/`mtp_*` counters | Local Rust/Candle verification (`harness/crates/gorgon-serve/src/speculative.rs`) |
+| Live `0.1.0` 30B Stage 4 post-RLVR weights (`config/gorgon-0.1.0.yaml`, `50M–150M` on-policy tokens) | *Hardware-pending* (`#574`) | *Hardware-pending* | *Hardware-pending* | *Hardware-pending* (live `τ` & `SuffixDecoding -> Soft-MTP` tok/s speedup await Stage 4 `0.1.0` weights) | *Hardware-pending* | Cloud GPU execution blocked on `#574` Stage 4 post-RLVR weights |
+
+Reproducible Stage 6 distillation + verification command:
+```bash
+.venv/bin/python scripts/train_mtp_draft.py \
+    --mode all --config config/gorgon-0.1.0.yaml \
+    --checkpoint <stage4_post_rlvr.safetensors> \
+    --mtp-depth 1 --mtp-soft-kl-weight 1.0 \
+    --rollout-server http://127.0.0.1:8080 \
+    --target-tokens 100000000 --steps 2000 \
+    --output runs/mtp_stage6/gorgon-0.1.0-mtp.safetensors
+```
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row

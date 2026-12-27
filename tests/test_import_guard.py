@@ -84,6 +84,7 @@ PORTABLE_MODULES = [
     "src.train.grpo",
     "src.train.async_rlvr",
     "src.train.rollout_client",
+    "src.train.mtp_distill",
     "src.train.post_sft_guard",
     "src.train.azr",
     "src.train.sdpo",

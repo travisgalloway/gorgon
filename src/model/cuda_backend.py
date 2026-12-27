@@ -4974,23 +4974,33 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         seg_ids: Array = None,
         *,
         soft_kl_scales: Optional[Sequence[float]] = None,
+        detach_trunk: bool = False,
     ) -> Tuple[Array, list[Array]]:
-        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463)."""
+        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463, #595)."""
         ids = _to_tensor(token_batch, torch.long, self._device)
-        embed = _cast(self.embedding(ids), self._cd)
         seg = None
         if seg_ids is not None:
             seg = _to_tensor(seg_ids, torch.long, self._device)
-        h = self._run_layers(ids, embed, seg)
-        h_trunk = self.norm_f(h)
+        if detach_trunk:
+            with torch.no_grad():
+                embed = _cast(self.embedding(ids), self._cd)
+                h = self._run_layers(ids, embed, seg)
+                h_trunk = self.norm_f(h)
+            embed = embed.detach()
+            h_trunk = h_trunk.detach()
+        else:
+            embed = _cast(self.embedding(ids), self._cd)
+            h = self._run_layers(ids, embed, seg)
+            h_trunk = self.norm_f(h)
 
         aux_logits = []
         h_ntp = h_trunk
         if getattr(self.config, "mtp_depth", 0) > 0 and len(self.mtp_blocks) > 0:
             curr_h = h_trunk
             L = ids.shape[1]
-            self._fsdp_unshard(self.embedding)
-            shared_weight = self.embedding.weight if self._tie_embeddings else self.lm_head.weight
+            shared_weight, _ = self.lm_head_weight()
+            if detach_trunk:
+                shared_weight = shared_weight.detach()
             alpha = float(getattr(self.config, "mtp_soft_kl_weight", 0.0))
             lam = float(getattr(self.config, "mtp_loss_weight", 0.3))
             use_soft_kl = soft_kl_scales is not None or alpha > 0.0
@@ -5018,7 +5028,13 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 curr_h = next_h
             if kl_shift is not None:
                 h_ntp = _f32(h_trunk) + kl_shift
-        logits = self._head(h_ntp)
+        if detach_trunk:
+            head_w, head_b = self.lm_head_weight()
+            logits = _f32(h_ntp) @ _f32(head_w.detach()).t()
+            if head_b is not None:
+                logits = logits + _f32(head_b.detach())
+        else:
+            logits = self._head(h_ntp)
         return logits, aux_logits
 
     def forward_hidden(self, token_batch: Array, seg_ids: Array = None) -> Array:
@@ -5391,10 +5407,20 @@ class CUDAMambaModel(ModelInterface, nn.Module):
     ) -> Tuple[Array, State]:
         if not (1 <= depth <= len(self.mtp_blocks)):
             raise ValueError(f"depth={depth} invalid for mtp_blocks of length {len(self.mtp_blocks)}")
-        h_t = torch.as_tensor(np.asarray(h_last), dtype=torch.float32, device=self._device)
+        h_t = (
+            h_last.detach().to(device=self._device, dtype=torch.float32)
+            if isinstance(h_last, torch.Tensor)
+            else torch.as_tensor(np.asarray(h_last), dtype=torch.float32, device=self._device)
+        )
         if state is None:
             state = self.init_mtp_state(h_t.shape[0], depth=depth)
-        pred_tok = torch.as_tensor(np.asarray(token_pred), dtype=torch.long, device=self._device)
+        pred_tok = (
+            token_pred.detach().to(device=self._device, dtype=torch.long)
+            if isinstance(token_pred, torch.Tensor)
+            else torch.as_tensor(np.asarray(token_pred), dtype=torch.long, device=self._device)
+        )
+        if pred_tok.ndim == 0:
+            pred_tok = pred_tok.unsqueeze(0)
         embed = _cast(self.embedding(pred_tok), self._cd)
         self._fsdp_unshard(self.embedding)
         shared_weight = self.embedding.weight if self._tie_embeddings else self.lm_head.weight
@@ -5743,7 +5769,13 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 out[f"{self._MOE_BIAS_PREFIX}{i}"] = moe_blk._route_bias.detach().cpu().numpy()
         return out
 
-    def _load_portable(self, weights: dict, *, skip_keys: Optional[set] = None) -> None:
+    def _load_portable(
+        self,
+        weights: dict,
+        *,
+        skip_keys: Optional[set] = None,
+        allow_missing_mtp: bool = False,
+    ) -> None:
         # Pop the non-parameter route-bias keys FIRST — they must never reach
         # `load_state_dict`, which only knows about the real parameter/buffer tree and
         # would raise (strict=True) on an unexpected key. Absent keys (an old checkpoint,
@@ -5802,12 +5834,17 @@ class CUDAMambaModel(ModelInterface, nn.Module):
             if p is not None and hasattr(p, "device_mesh"):
                 from torch.distributed.tensor import distribute_tensor
                 tensors[k] = distribute_tensor(t.to(p.dtype), p.device_mesh, p.placements)
-        if skip_keys:
+        if skip_keys or allow_missing_mtp:
             incompatible = self.load_state_dict(tensors, strict=False)
-            extra_missing = set(incompatible.missing_keys) - set(skip_keys)
+            allowed_skip = set(skip_keys) if skip_keys else set()
+            extra_missing = [
+                k for k in incompatible.missing_keys
+                if k not in allowed_skip and not (allow_missing_mtp and k.startswith("mtp_blocks."))
+            ]
             if extra_missing or incompatible.unexpected_keys:
                 raise RuntimeError(
-                    f"load_state_dict mismatch (skip_keys={sorted(skip_keys)}): "
+                    f"load_state_dict mismatch (skip_keys={sorted(allowed_skip)}, "
+                    f"allow_missing_mtp={allow_missing_mtp}): "
                     f"missing={sorted(extra_missing)}, unexpected={sorted(incompatible.unexpected_keys)}"
                 )
         else:

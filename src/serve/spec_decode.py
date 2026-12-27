@@ -170,6 +170,15 @@ def prune_draft_trajectory(
     return pruned_draft, telemetry
 
 
+def _to_np(arr: Any) -> np.ndarray:
+    """Portable backend-to-numpy conversion (handles PyTorch tensors with grad and MLX arrays)."""
+    if hasattr(arr, "detach"):
+        arr = arr.detach()
+    if hasattr(arr, "cpu"):
+        arr = arr.cpu()
+    return np.asarray(arr)
+
+
 def propose_mtp(
     model: Any,
     context: Sequence[int] | None = None,
@@ -296,7 +305,7 @@ def spec_decode(
 
     while len(generated) < max_new:
         remaining = max_new - len(generated)
-        x_greedy = int(np.argmax(np.asarray(logits).reshape(-1)))
+        x_greedy = int(np.argmax(_to_np(logits).reshape(-1)))
 
         if has_mtp:
             # Step the trunk with greedy token to verify and get post-norm hidden state
@@ -313,12 +322,14 @@ def spec_decode(
                 break
 
             # Draft using MTP depth-1 head
-            cand_tokens = propose_mtp(model, ctx, h_last=h_last, next_token=x_greedy, gamma=min(gamma, remaining - 1))
+            cand_tokens = propose_mtp(
+                model, ctx, h_last=h_last, next_token=x_greedy, gamma=min(gamma, remaining - 1), to_numpy=_to_np
+            )
             if cand_tokens:
                 cand = cand_tokens[0]
                 drafted += 1
                 rounds += 1
-                verifier_pred = int(np.argmax(np.asarray(logits_next).reshape(-1)))
+                verifier_pred = int(np.argmax(_to_np(logits_next).reshape(-1)))
                 if cand == verifier_pred:
                     accepted += 1
                     generated.append(cand)
@@ -354,7 +365,7 @@ def spec_decode(
             # Verify draft block
             if hasattr(model, "verify_block"):
                 block_logits, block_states = model.verify_block(draft, state)
-                all_logits = [np.asarray(logits).reshape(-1)] + [np.asarray(bl).reshape(-1) for bl in block_logits]
+                all_logits = [_to_np(logits).reshape(-1)] + [_to_np(bl).reshape(-1) for bl in block_logits]
                 preds = [int(np.argmax(l)) for l in all_logits]
                 m = first_mismatch(draft, preds[:len(draft)])
                 accept = draft[:m]
