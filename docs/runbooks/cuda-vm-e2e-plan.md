@@ -436,7 +436,7 @@ python scripts/cloud_pod.py terminate <pod_id>
 | :--- | :--- | :--- |
 | **`ImportError: mamba_ssm` or `causal_conv1d`** | Header mismatch during wheel build | Re-run `pip install -e '.[cuda-fast]' --no-build-isolation` against CUDA 12.4 headers. |
 | **`torch.cuda.OutOfMemoryError`** | Context length prefill or batch size too large | Reduce `--batch-size` or set `grad_checkpoint: true` in config YAML. |
-| **NCCL timeout during `train_dist.py`** | Multi-GPU interconnect or firewall block | Set `export NCCL_DEBUG=INFO` and `export NCCL_IB_DISABLE=1` if InfiniBand is unavailable. |
+| **NCCL timeout during `train_dist.py`** | Multi-GPU interconnect, firewall block, or long `torch.compile`/DCP/R2-sync stall | Increase `export GORGON_DIST_TIMEOUT_SEC=1800` (default `1800` s in `init_distributed`), pass `--skip-intermediate-portable` to avoid intermediate full-state gathers, and set `export NCCL_DEBUG=INFO` / `export NCCL_IB_DISABLE=1` if InfiniBand is unavailable. |
 | **Loss spikes or NaN** | Learning rate warm-up too aggressive or router instability | Enable `--loss-free-balancing` and verify gradient clipping `--grad-clip 1.0`. |
 | **Resume trajectory divergence** | Loader state or seed mismatch across restart | Ensure `--seed`, batch size, and dataset token count match the pre-interruption run exactly. |
 

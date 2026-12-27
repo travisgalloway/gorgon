@@ -364,12 +364,18 @@ Built (`src/model/cuda_distributed.py`, `src/train/parallel.py`, `scripts/train_
 gloo/CPU-provable (`tests/test_cuda_distributed.py`); NCCL/real-GPU verification is still open —
 see `docs/infrastructure.md`'s "Multi-GPU training pod" checklist, which this record feeds.
 
-- **ZeRO-2 by default, ZeRO-3 (`--reshard-after-forward`) for Large A.** `reshard_after_forward`
+- **ZeRO-2 by default, ZeRO-3 (`--reshard-after-forward`) or DDP (`--dp-mode ddp`) by VRAM budget.** `reshard_after_forward`
   is the dial (`cuda_distributed.wrap_backbone`): keeping params materialized after forward
-  (ZeRO-2) costs more peak memory but less communication than resharding every layer (ZeRO-3).
-  #222 (small, one card, doesn't even need #271) never exercises this; #223 (Large A) is the
-  first real user and should default to ZeRO-3 given the memory pressure that motivated #271 in
-  the first place — #219's sweep / the actual #223 bring-up should confirm.
+  (ZeRO-2) costs more peak memory but less communication than resharding every layer (ZeRO-3), while
+  `--dp-mode ddp` replicates parameters on high-VRAM GPUs (96–141 GB) for zero `all_gather` overhead
+  and coalesced bucketed `all_reduce` once per step (`#606`).
+- **Configurable collective timeout & DCP-only intermediate checkpoints (`#573`):** `init_distributed()`
+  sets `dist.init_process_group(..., timeout=...)` from `GORGON_DIST_TIMEOUT_SEC` (default `1800` s)
+  to prevent spurious NCCL timeouts during `torch.compile`, DCP saves, or R2 sync drains. Passing
+  `--skip-intermediate-portable` to `scripts/train_dist.py` omits `gather_portable_state_dict` +
+  `weights.safetensors` export on intermediate checkpoints (retaining full DCP resume state and
+  forcing portable export on final completion), paired with concurrent `active_slot_only=True`
+  payload uploads in `src/data/r2_sync.py`.
 - **Expert-parallel degree is a run-time flag, not a config field.** `--ep-size` (must divide
   both `--nproc_per_node` and the config's `n_experts` — `ParallelConfig` raises loudly
   otherwise) rather than a `MambaConfig` field: EP shard layout is a *deployment* decision (how

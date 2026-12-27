@@ -610,9 +610,20 @@ When `scripts/train_dist.py` runs with `--r2-ckpt-uri`:
 - **Startup auto-restore:** if `<out>/resume` (or `--resume`) has no local DCP bundle, rank 0 pulls
   `--r2-ckpt-uri` before model init and resumes from the committed slot.
 - **Two-phase atomic upload (`src/data/r2_sync.py`):** `BackgroundCheckpointSync` runs on a single
-  daemon thread on rank 0, skips `.tmp-*` swap files, uploads all payload files first, and writes
-  commit markers (`manifest.json`, `dcp_meta.json`, `LATEST`) last — with `LATEST` very last so a
-  mid-sync failure never corrupts the previously committed slot.
+  daemon thread on rank 0, skips `.tmp-*` swap files, uploads payload files concurrently via
+  `upload_dir(..., max_workers=8, active_slot_only=True)` (skipping inactive sibling `slot-*`
+  directories so stale portable weights are not re-uploaded), and writes commit markers
+  (`manifest.json`, `consolidation_manifest.json`, `dcp_meta.json`, `COMMIT`, `LATEST`) sequentially
+  last — with `LATEST` very last so a mid-sync failure never corrupts the previously committed slot.
+- **Intermediate DCP-only checkpoints (`--skip-intermediate-portable`):** Pass
+  `--skip-intermediate-portable` to `scripts/train_dist.py` to skip `gather_portable_state_dict`
+  and `weights.safetensors` serialization on intermediate checkpoints (still saving full DCP resume
+  state and refreshing `LATEST` for atomic R2 sync), while unconditionally exporting final portable
+  weights on normal run completion.
+- **Distributed collective timeout (`GORGON_DIST_TIMEOUT_SEC`):** `src/model/cuda_distributed.py::init_distributed`
+  configures `dist.init_process_group(..., timeout=timedelta(seconds=...))` from
+  `GORGON_DIST_TIMEOUT_SEC` (default `1800` s / 30 min) so long `torch.compile` compilations, DCP
+  saves, and R2 sync drains do not trigger PyTorch's default 10-minute NCCL watchdog timeout.
 - **Retry, backoff, and coalescing:** transient upload errors retry with exponential backoff
   (`--r2-sync-retries`, default `3`; `--r2-sync-backoff`, default `1.0` s), superseded requests
   coalesce to the newest snapshot, and rank-0 sync failures propagate across all ranks before the
