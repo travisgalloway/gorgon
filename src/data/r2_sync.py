@@ -41,7 +41,9 @@ DEFAULT_R2_CKPT_URI = "s3://gorgon-training/ckpt/mvp/"
 
 #: Environment variables that hold the R2 S3 endpoint, in precedence order.
 #: `R2_*` variables take priority so `AWS_*` remains isolated for AWS S3 (Software Heritage).
-_ENDPOINT_ENV = ("R2_ENDPOINT_URL_S3", "R2_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL")
+_R2_ENDPOINT_ENV = ("R2_ENDPOINT_URL_S3", "R2_ENDPOINT")
+_AWS_ENDPOINT_ENV = ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL")
+_ENDPOINT_ENV = _R2_ENDPOINT_ENV + _AWS_ENDPOINT_ENV
 
 #: Basenames treated as commit/pointer markers and uploaded only after all payload files succeed.
 #: Ordered by publication precedence so `LATEST` is always written very last (#440).
@@ -54,9 +56,25 @@ _POINTER_FILENAMES = (
 )
 
 
+def _has_r2_credentials() -> bool:
+    """Return True when either `R2_ACCESS_KEY_ID` or `R2_SECRET_ACCESS_KEY` is non-empty."""
+    return bool(os.environ.get("R2_ACCESS_KEY_ID") or os.environ.get("R2_SECRET_ACCESS_KEY"))
+
+
 def r2_endpoint() -> str | None:
-    """The configured R2/S3 endpoint URL from the environment, or None (then s3fs hits AWS)."""
-    for var in _ENDPOINT_ENV:
+    """The configured R2/S3 endpoint URL from the environment, or None (then s3fs hits AWS).
+
+    Falls back to `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL` only when BOTH
+    `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` are unset, so R2 credentials are never
+    sent to an AWS endpoint by accident.
+    """
+    for var in _R2_ENDPOINT_ENV:
+        val = os.environ.get(var)
+        if val:
+            return val
+    if _has_r2_credentials():
+        return None
+    for var in _AWS_ENDPOINT_ENV:
         val = os.environ.get(var)
         if val:
             return val
@@ -116,6 +134,49 @@ def r2_boto3_client(endpoint_url: str | None = None):
     return boto3.client("s3", **kwargs)
 
 
+def _is_s3_uri(uri: Any) -> bool:
+    """Return True when `uri` targets an `s3://` object-store prefix."""
+    return str(uri).startswith("s3://")
+
+
+def _rust_io_disabled() -> bool:
+    """Return True when `GORGON_DISABLE_RUST_IO` explicitly disables `gorgon_io`."""
+    raw = os.environ.get("GORGON_DISABLE_RUST_IO", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _try_import_gorgon_io():
+    """Lazily import the optional `gorgon_io` Rust accelerator unless disabled.
+
+    Returns the `gorgon_io` module when installed and enabled, or `None` when
+    `GORGON_DISABLE_RUST_IO=1` is set or the wheel is not installed.
+    """
+    if _rust_io_disabled():
+        return None
+    try:
+        import gorgon_io  # type: ignore[import-not-found]
+
+        return gorgon_io
+    except ImportError:
+        return None
+
+
+def _inactive_slot_name(local_dir: Path) -> Optional[str]:
+    """Return the inactive checkpoint slot (`slot-a` or `slot-b`) from `local_dir/LATEST`, if any."""
+    latest_path = local_dir / "LATEST"
+    if not latest_path.is_file():
+        return None
+    try:
+        slot = latest_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if slot == "slot-a":
+        return "slot-b"
+    if slot == "slot-b":
+        return "slot-a"
+    return None
+
+
 def _fs_for(uri):
     """Resolve an fsspec URI to (filesystem, path). For `s3://` inject R2 credentials and
     endpoint via `r2_storage_options()`; everything else (bare paths, `file://`, `memory://`)
@@ -123,7 +184,7 @@ def _fs_for(uri):
     import fsspec
 
     opts: dict[str, Any] = {}
-    if str(uri).startswith("s3://"):
+    if _is_s3_uri(uri):
         opts = r2_storage_options()
     return fsspec.core.url_to_fs(str(uri), **opts)
 
@@ -134,27 +195,45 @@ def _relpath(remote: str, root: str) -> str:
     return rel.lstrip("/")
 
 
-def upload_dir(local_dir, dst_uri) -> List[str]:
+def upload_dir(local_dir, dst_uri, *, active_slot_only: bool = False) -> List[str]:
     """Mirror every file under local `local_dir` to `dst_uri` (a directory prefix on any fsspec
     backend), preserving the relative tree. Returns the destination paths written, in order.
 
-    Two-phase atomic ordering (#440): all non-pointer payload files are uploaded in deterministic
-    sorted order first; pointer/commit markers (`manifest.json`, `COMMIT`, `LATEST`) are uploaded
-    only after every payload upload succeeds, with `LATEST` always last.
+    Two-phase atomic ordering (#440): all non-pointer payload files are uploaded first;
+    pointer/commit markers (`manifest.json`, `consolidation_manifest.json`, `dcp_meta.json`,
+    `COMMIT`, `LATEST`) are uploaded sequentially only after every payload upload succeeds,
+    with `LATEST` always last. `.tmp-*` staging artifacts are skipped. When
+    `active_slot_only=True` and `local_dir/LATEST` names `slot-a` or `slot-b`, files under
+    the inactive slot are skipped.
 
-    Per-file `put_file` (not a recursive `put`) keeps the behaviour identical across the local /
-    `memory://` / `s3://` backends the tests and R2 use."""
+    For `s3://` URIs, automatically accelerates uploads via the optional `gorgon_io` Rust
+    extension (#609) unless `GORGON_DISABLE_RUST_IO=1` is set; non-`s3://` URIs (`memory://`,
+    `file://`, local paths) always use the pure-Python `fsspec` path."""
     local_dir = Path(local_dir)
     if not local_dir.is_dir():
         raise NotADirectoryError(f"{local_dir} is not a directory")
+
+    if _is_s3_uri(dst_uri):
+        rust_io = _try_import_gorgon_io()
+        if rust_io is not None:
+            return list(
+                rust_io.upload_dir(
+                    str(local_dir),
+                    str(dst_uri),
+                    active_slot_only=bool(active_slot_only),
+                )
+            )
+
     fs, root = _fs_for(dst_uri)
     root = root.rstrip("/")
+    inactive_slot = _inactive_slot_name(local_dir) if active_slot_only else None
 
     all_files = sorted(
         (
             p for p in local_dir.rglob("*")
             if p.is_file()
             and not any(part.startswith(".tmp-") for part in p.relative_to(local_dir).parts)
+            and (inactive_slot is None or p.relative_to(local_dir).parts[0] != inactive_slot)
         ),
         key=lambda p: p.relative_to(local_dir).as_posix(),
     )
@@ -183,6 +262,7 @@ def sync_checkpoint_to_r2(
     local_dir: Path | str,
     dst_uri: str,
     *,
+    active_slot_only: bool = False,
     max_retries: int = 3,
     retry_backoff_seconds: float = 1.0,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -213,6 +293,8 @@ def sync_checkpoint_to_r2(
     last_exc: Optional[BaseException] = None
     for attempt in range(max_retries + 1):
         try:
+            if active_slot_only:
+                return upload_dir(local_path, dst_uri.strip(), active_slot_only=True)
             return upload_dir(local_path, dst_uri.strip())
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -227,7 +309,15 @@ def sync_checkpoint_to_r2(
 
 def download_dir(src_uri, local_dir) -> List[str]:
     """Pull every file under `src_uri` (a directory prefix on any fsspec backend) to local
-    `local_dir`, preserving the relative tree. Reverses `upload_dir`; returns the local paths."""
+    `local_dir`, preserving the relative tree. Reverses `upload_dir`; returns the local paths.
+
+    For `s3://` URIs, automatically accelerates downloads via `gorgon_io` (#609) unless
+    `GORGON_DISABLE_RUST_IO=1` is set."""
+    if _is_s3_uri(src_uri):
+        rust_io = _try_import_gorgon_io()
+        if rust_io is not None:
+            return list(rust_io.download_dir(str(src_uri), str(local_dir)))
+
     fs, root = _fs_for(src_uri)
     root = root.rstrip("/")
     local_dir = Path(local_dir)
@@ -246,6 +336,14 @@ def download_dir_if_exists(src_uri, local_dir) -> List[str]:
     Returns the list of downloaded local paths, or `[]` when the remote prefix does
     not exist yet (e.g. fresh training run with `--r2-ckpt-uri` before step 1).
     """
+    if _is_s3_uri(src_uri):
+        rust_io = _try_import_gorgon_io()
+        if rust_io is not None:
+            try:
+                return list(rust_io.download_dir(str(src_uri), str(local_dir)))
+            except FileNotFoundError:
+                return []
+
     fs, root = _fs_for(src_uri)
     root = root.rstrip("/")
     if not fs.exists(root):

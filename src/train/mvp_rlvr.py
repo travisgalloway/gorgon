@@ -158,6 +158,9 @@ class MVPRLVRPlan:
     enforce_kl_stability: bool = True
     enforce_anti_hacking: bool = True
     enforce_post_sft: bool = True
+    rollout_server: Optional[str] = None
+    rollout_colocated_sleep: bool = False
+    rollout_weight_dir: Optional[Path] = None
 
     def validate(self) -> MambaConfig:
         """Validate hyperparameters, KL/anti-hacking guards, and config; return `MambaConfig`."""
@@ -254,6 +257,18 @@ class MVPRLVRPlan:
         _require_int("max_staleness", self.max_staleness, min_val=0)
         _require_float("tis_cap", self.tis_cap, min_val=0.0, strict_gt=True)
         _require_int("seed", self.seed)
+        if self.rollout_server is not None:
+            from .rollout_client import validate_rollout_endpoint
+
+            validate_rollout_endpoint(self.rollout_server)
+        if self.rollout_colocated_sleep and self.rollout_server is None:
+            raise ValueError(
+                "rollout_colocated_sleep=True requires rollout_server to be configured"
+            )
+        if self.rollout_colocated_sleep and self.async_verifier_queue:
+            raise ValueError(
+                "rollout_colocated_sleep=True cannot be combined with async_verifier_queue=True"
+            )
         return cfg
 
     def build_rlvr_command(self, python_executable: str = sys.executable) -> List[str]:
@@ -361,6 +376,12 @@ class MVPRLVRPlan:
             cmd.append("--dr-grpo")
         if self.length_curriculum:
             cmd.extend(["--length-curriculum", self.length_curriculum])
+        if self.rollout_server is not None:
+            cmd.extend(["--rollout-server", str(self.rollout_server).strip()])
+            if self.rollout_colocated_sleep:
+                cmd.append("--rollout-colocated-sleep")
+            if self.rollout_weight_dir is not None:
+                cmd.extend(["--rollout-weight-dir", str(self.rollout_weight_dir)])
         return cmd
 
     def to_dict(self) -> Dict[str, Any]:

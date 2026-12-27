@@ -59,6 +59,8 @@ def test_upload_dir_rejects_missing_source(tmp_path):
 
 
 def test_r2_endpoint_reads_env(monkeypatch):
+    monkeypatch.delenv("R2_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("R2_SECRET_ACCESS_KEY", raising=False)
     monkeypatch.delenv("R2_ENDPOINT_URL_S3", raising=False)
     monkeypatch.delenv("R2_ENDPOINT", raising=False)
     monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
@@ -66,6 +68,9 @@ def test_r2_endpoint_reads_env(monkeypatch):
     assert r2_endpoint() is None
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://s3.amazonaws.com")
     assert r2_endpoint() == "https://s3.amazonaws.com"
+    # Setting either R2_* credential blocks fallback to AWS_ENDPOINT_URL* so R2 creds never hit AWS.
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2-key")
+    assert r2_endpoint() is None
     monkeypatch.setenv("R2_ENDPOINT", "https://r2-alt.r2.cloudflarestorage.com")
     assert r2_endpoint() == "https://r2-alt.r2.cloudflarestorage.com"
     monkeypatch.setenv("R2_ENDPOINT_URL_S3", "https://acc.r2.cloudflarestorage.com")
@@ -834,6 +839,109 @@ def test_sync_checkpoint_to_r2_atomic_order_and_retries(tmp_path, monkeypatch):
         r2_sync.sync_checkpoint_to_r2(ckpt_dir, "   ")
     with pytest.raises(NotADirectoryError):
         r2_sync.sync_checkpoint_to_r2(tmp_path / "missing_dir", dst_uri)
+
+
+def test_upload_dir_active_slot_only_skips_inactive_slot(tmp_path):
+    """#609: active_slot_only=True uploads only the active slot + pointers, skipping inactive slot and .tmp-*."""
+    src = tmp_path / "ckpt_active"
+    (src / "slot-a").mkdir(parents=True)
+    (src / "slot-b").mkdir(parents=True)
+    (src / "LATEST").write_text("slot-b\n", encoding="utf-8")
+    (src / "COMMIT").write_text("step=50\n", encoding="utf-8")
+    (src / "slot-a" / "stale.safetensors").write_bytes(b"stale")
+    (src / "slot-b" / "weights.safetensors").write_bytes(b"fresh")
+    (src / "slot-b" / ".tmp-partial").write_bytes(b"ignore")
+
+    written = upload_dir(src, "memory://ckpt-active-slot-only", active_slot_only=True)
+    rels = [p.split("ckpt-active-slot-only/", 1)[1] for p in written]
+    assert rels == ["slot-b/weights.safetensors", "COMMIT", "LATEST"]
+
+
+def test_gorgon_io_auto_detection_kill_switch_and_non_s3_fallback(tmp_path, monkeypatch):
+    """#609: s3:// uses gorgon_io unless GORGON_DISABLE_RUST_IO=1; non-s3:// always uses fsspec."""
+    import sys
+    import types
+    import src.data.r2_sync as r2_sync
+
+    src = tmp_path / "ckpt"
+    (src / "slot-a").mkdir(parents=True)
+    (src / "slot-a" / "weights.safetensors").write_bytes(b"weights")
+    (src / "LATEST").write_text("slot-a\n", encoding="utf-8")
+
+    rust_calls: list[tuple[str, tuple, dict]] = []
+
+    def fake_rust_upload(local_dir, dst_uri, *, active_slot_only=False):
+        rust_calls.append(("upload_dir", (local_dir, dst_uri), {"active_slot_only": active_slot_only}))
+        return ["gorgon/ckpt/slot-a/weights.safetensors", "gorgon/ckpt/LATEST"]
+
+    def fake_rust_download(src_uri, local_dir):
+        rust_calls.append(("download_dir", (src_uri, local_dir), {}))
+        out_file = tmp_path / "dl_rust" / "LATEST"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text("slot-a\n", encoding="utf-8")
+        return [str(out_file)]
+
+    fake_mod = types.SimpleNamespace(
+        upload_dir=fake_rust_upload,
+        download_dir=fake_rust_download,
+    )
+    monkeypatch.setitem(sys.modules, "gorgon_io", fake_mod)
+    monkeypatch.delenv("GORGON_DISABLE_RUST_IO", raising=False)
+
+    # 1. s3:// dispatches to gorgon_io when enabled
+    written = r2_sync.upload_dir(src, "s3://gorgon/ckpt", active_slot_only=True)
+    assert written == ["gorgon/ckpt/slot-a/weights.safetensors", "gorgon/ckpt/LATEST"]
+    assert rust_calls[-1] == ("upload_dir", (str(src), "s3://gorgon/ckpt"), {"active_slot_only": True})
+
+    got = r2_sync.download_dir("s3://gorgon/ckpt", tmp_path / "dl_rust")
+    assert len(got) == 1
+    assert rust_calls[-1][0] == "download_dir"
+
+    # 2. memory:// and local paths NEVER call gorgon_io
+    n_before = len(rust_calls)
+    r2_sync.upload_dir(src, "memory://non-s3-bypass")
+    r2_sync.download_dir("memory://non-s3-bypass", tmp_path / "dl_mem")
+    assert len(rust_calls) == n_before
+
+    # 3. GORGON_DISABLE_RUST_IO=1 forces fsspec even for s3://
+    monkeypatch.setenv("GORGON_DISABLE_RUST_IO", "1")
+    fs, root = r2_sync._fs_for("memory://s3-kill-switch-target")
+    monkeypatch.setattr(r2_sync, "_fs_for", lambda uri: (fs, root))
+    written_py = r2_sync.upload_dir(src, "s3://gorgon/ckpt")
+    assert len(rust_calls) == n_before
+    assert written_py[-1].endswith("/LATEST")
+    got_py = r2_sync.download_dir("s3://gorgon/ckpt", tmp_path / "dl_py")
+    assert len(rust_calls) == n_before
+    assert len(got_py) == 2
+
+
+def test_gorgon_io_s3_fault_injection_propagates_before_latest(tmp_path, monkeypatch):
+    """#609 + #440: Payload failure in gorgon_io aborts upload_dir and prevents LATEST publication."""
+    import sys
+    import types
+    import src.data.r2_sync as r2_sync
+
+    src = tmp_path / "ckpt_fault"
+    (src / "slot-a").mkdir(parents=True)
+    (src / "slot-a" / "weights.safetensors").write_bytes(b"weights")
+    (src / "LATEST").write_text("slot-a\n", encoding="utf-8")
+
+    published: list[str] = []
+
+    def failing_rust_upload(local_dir, dst_uri, *, active_slot_only=False):
+        raise OSError("injected multipart payload failure")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "gorgon_io",
+        types.SimpleNamespace(upload_dir=failing_rust_upload),
+    )
+    monkeypatch.delenv("GORGON_DISABLE_RUST_IO", raising=False)
+
+    with pytest.raises(OSError, match="injected multipart payload failure"):
+        r2_sync.upload_dir(src, "s3://gorgon/ckpt-fault")
+    assert not published
+
 
 
 

@@ -1,5 +1,7 @@
 //! SwiGLU Mixture-of-Experts (MoE) block with shared experts, optional Stable LatentMoE
-//! bottleneck + post-aggregation RMSNorm (#548), and `MoE-Spec` expert-union budgeting.
+//! bottleneck + post-aggregation RMSNorm (#548), on-device top-k routing (zero per-layer
+//! GPU->CPU host syncs), optional R3 `top_k` `u16` routing capture (#608), and `MoE-Spec`
+//! expert-union budgeting.
 
 use std::collections::HashSet;
 
@@ -8,7 +10,7 @@ use candle_core::{DType, Tensor, D};
 use crate::engine::config::ModelConfig;
 use crate::engine::ops::{silu, RmsNorm};
 use crate::engine::quant::{LinearLayer, WeightStore};
-use crate::error::Result;
+use crate::error::{Result, ServeError};
 
 /// Single SwiGLU expert: `down(silu(gate(x)) * up(x))`.
 #[derive(Debug, Clone)]
@@ -51,8 +53,22 @@ pub struct MoEBlock {
     pub experts: Vec<Expert>,
     pub shared_experts: Vec<Expert>,
     pub route_bias: Option<Vec<f32>>,
+    pub route_bias_tensor: Option<Tensor>,
     pub n_experts: usize,
     pub top_k: usize,
+}
+
+/// Convert an on-device `U32` routing index tensor into a flat `Vec<u16>` for R3 telemetry.
+pub fn routing_tensor_to_u16(topk_ids: &Tensor) -> Result<Vec<u16>> {
+    let flat = topk_ids.flatten_all()?.to_vec1::<u32>()?;
+    let mut out = Vec::with_capacity(flat.len());
+    for id in flat {
+        let id_u16 = u16::try_from(id).map_err(|_| {
+            ServeError::State(format!("expert index {id} exceeds u16::MAX for R3 routing"))
+        })?;
+        out.push(id_u16);
+    }
+    Ok(out)
 }
 
 impl MoEBlock {
@@ -84,6 +100,14 @@ impl MoEBlock {
                 &format!("{prefix}.shared_experts.{s}"),
             )?);
         }
+        let route_bias_tensor = match &route_bias {
+            Some(bias) => Some(Tensor::from_slice(
+                bias.as_slice(),
+                (1, config.n_experts),
+                store.device(),
+            )?),
+            None => None,
+        };
         Ok(Self {
             norm,
             router,
@@ -91,18 +115,123 @@ impl MoEBlock {
             experts,
             shared_experts,
             route_bias,
+            route_bias_tensor,
             n_experts: config.n_experts,
             top_k: config.top_k,
         })
     }
 
-    /// Select top-k expert indices and renormalized weights per token.
+    /// On-device top-k expert selection and weight renormalization (zero host syncs).
     ///
-    /// When `moe_budget` is `Some(budget)` and the union of selected experts across a
-    /// multi-token verification block exceeds `budget`, restricts routing to the top
-    /// `budget` experts by summed router probability across the block (MoE-Spec),
-    /// while shared experts remain unaffected.
-    fn select_routes(
+    /// Returns `(topk_ids: (N, k) U32 sorted ascending, topk_weights: (N, k) F32)` matching
+    /// `src/model/cuda_backend.py::MoEBlock._moe`.
+    fn select_routes_on_device(&self, logits: &Tensor, probs: &Tensor) -> Result<(Tensor, Tensor)> {
+        let e = self.n_experts;
+        let k = self.top_k.min(e);
+        let device = logits.device();
+
+        let scores = if let Some(ref bias_t) = self.route_bias_tensor {
+            logits.broadcast_add(bias_t)?
+        } else if let Some(ref bias_vec) = self.route_bias {
+            let bias_t = Tensor::from_slice(bias_vec.as_slice(), (1, e), device)?;
+            logits.broadcast_add(&bias_t)?
+        } else {
+            probs.clone()
+        };
+
+        // Descending argsort along expert axis; take top_k and sort ascending per token
+        // so expert ordering matches Python `torch.sort(order[..., :k], dim=-1)`.
+        let sorted_ids = scores.arg_sort_last_dim(false)?; // (N, E) U32
+        let topk_unsorted = sorted_ids.narrow(D::Minus1, 0, k)?.contiguous()?; // (N, k) U32
+        let (topk_sorted_f32, _) = topk_unsorted.to_dtype(DType::F32)?.sort_last_dim(true)?;
+        let topk_ids = topk_sorted_f32.to_dtype(DType::U32)?.contiguous()?;
+
+        let topk_probs = probs.gather(&topk_ids, D::Minus1)?; // (N, k) F32
+        let denom_raw = topk_probs.sum_keepdim(D::Minus1)?; // (N, 1) F32
+        let eps = Tensor::full(1e-12f32, denom_raw.shape(), device)?;
+        let denom = denom_raw
+            .gt(&eps)?
+            .where_cond(&denom_raw, &denom_raw.ones_like()?)?;
+        let topk_weights = topk_probs.broadcast_div(&denom)?;
+        Ok((topk_ids, topk_weights))
+    }
+
+    /// Combine routed experts strictly on-device given `(topk_ids, topk_weights)`.
+    fn dispatch_on_device(
+        &self,
+        x_routed: &Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+    ) -> Result<Tensor> {
+        let (n_tokens, d_routed) = x_routed.dims2()?;
+        let k = topk_ids.dim(D::Minus1)?;
+        let device = x_routed.device();
+
+        let mut y_2d = Tensor::zeros((n_tokens, d_routed), DType::F32, device)?;
+        for eid in 0..self.n_experts {
+            let eid_t = Tensor::full(eid as u32, (n_tokens, k), device)?;
+            let mask = topk_ids.eq(&eid_t)?.to_dtype(DType::F32)?; // (N, k)
+            let w_e = (topk_weights * &mask)?.sum_keepdim(D::Minus1)?; // (N, 1)
+            let e_out = self.experts[eid].forward(x_routed)?; // (N, d_routed)
+            y_2d = (y_2d + e_out.broadcast_mul(&w_e)?)?;
+        }
+        Ok(y_2d)
+    }
+
+    /// On-device MoE forward pass with zero per-layer host syncs.
+    ///
+    /// Supports arbitrary leading dimensions `(1, L, d_model)`, `(B, d_model)`, or `(B, L, d_model)`.
+    /// When `capture_routing` is `true`, returns the on-device `U32` `topk_ids` tensor of shape
+    /// `(*lead_dims, top_k)` (sorted ascending along the last axis).
+    pub fn forward_on_device(
+        &self,
+        x: &Tensor,
+        return_delta: bool,
+        capture_routing: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let orig_dims = x.dims().to_vec();
+        let d_model = *orig_dims.last().expect("non-empty dims");
+        let n_tokens: usize = orig_dims[..orig_dims.len() - 1].iter().product();
+        let xn = self.norm.forward(x)?;
+        let xn_2d = xn.reshape((n_tokens, d_model))?;
+
+        let logits = self.router.forward(&xn_2d)?.to_dtype(DType::F32)?; // (N, E)
+        let probs = candle_nn::ops::softmax_last_dim(&logits)?;
+        let (topk_ids, topk_weights) = self.select_routes_on_device(&logits, &probs)?;
+
+        let x_routed = match &self.latent {
+            Some(lat) => lat.down.forward(&xn_2d)?,
+            None => xn_2d.clone(),
+        };
+        let mut y_2d = self.dispatch_on_device(&x_routed, &topk_ids, &topk_weights)?;
+
+        if let Some(lat) = &self.latent {
+            let normed = lat.norm.forward(&y_2d)?;
+            y_2d = lat.up.forward(&normed)?;
+        }
+
+        for se in &self.shared_experts {
+            let se_out = se.forward(&xn_2d)?;
+            y_2d = (y_2d + se_out)?;
+        }
+
+        let delta = y_2d.reshape(orig_dims.as_slice())?;
+        let out = if return_delta { delta } else { (x + delta)? };
+
+        let captured = if capture_routing {
+            let k = self.top_k.min(self.n_experts);
+            let mut route_dims = orig_dims[..orig_dims.len() - 1].to_vec();
+            route_dims.push(k);
+            Some(topk_ids.reshape(route_dims.as_slice())?)
+        } else {
+            None
+        };
+        Ok((out, captured))
+    }
+
+    /// Select top-k expert indices and renormalized weights per token when `MoE-Spec`
+    /// expert-union budgeting is active.
+    fn select_routes_budgeted(
         &self,
         logits_2d: &[Vec<f32>],
         probs_2d: &[Vec<f32>],
@@ -185,7 +314,8 @@ impl MoEBlock {
         routes
     }
 
-    /// Forward pass for `x` of shape `(1, L, d_model)` or `(1, d_model)`.
+    /// Forward pass for `x` of shape `(1, L, d_model)` or `(B, d_model)` with optional
+    /// `MoE-Spec` expert-union budget cap (used by speculative `verify_block`).
     ///
     /// Returns `(output, active_routed_expert_count)`.
     pub fn forward_with_budget(
@@ -194,18 +324,25 @@ impl MoEBlock {
         return_delta: bool,
         moe_budget: Option<usize>,
     ) -> Result<(Tensor, usize)> {
+        if moe_budget.is_none() {
+            let (out, captured) = self.forward_on_device(x, return_delta, true)?;
+            let ids = routing_tensor_to_u16(&captured.expect("captured routing"))?;
+            let unique: HashSet<u16> = ids.into_iter().collect();
+            return Ok((out, unique.len()));
+        }
+
         let orig_dims = x.dims().to_vec();
         let d_model = *orig_dims.last().expect("non-empty dims");
         let n_tokens: usize = orig_dims[..orig_dims.len() - 1].iter().product();
         let xn = self.norm.forward(x)?;
         let xn_2d = xn.reshape((n_tokens, d_model))?;
 
-        let logits = self.router.forward(&xn_2d)?; // (N, E)
-        let probs = candle_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
+        let logits = self.router.forward(&xn_2d)?.to_dtype(DType::F32)?; // (N, E)
+        let probs = candle_nn::ops::softmax_last_dim(&logits)?;
         let logits_vec = logits.to_vec2::<f32>()?;
         let probs_vec = probs.to_vec2::<f32>()?;
 
-        let routes = self.select_routes(&logits_vec, &probs_vec, moe_budget);
+        let routes = self.select_routes_budgeted(&logits_vec, &probs_vec, moe_budget);
         let mut active_experts: HashSet<usize> = HashSet::new();
         for r in &routes {
             for &(eid, _) in r {
@@ -219,7 +356,6 @@ impl MoEBlock {
         };
         let d_routed = x_routed.dim(D::Minus1)?;
 
-        // Dispatch per token only to its selected top_k experts.
         let mut token_outs = Vec::with_capacity(n_tokens);
         for (t, pairs) in routes.iter().enumerate() {
             let x_t = x_routed.narrow(0, t, 1)?; // (1, d_routed)
@@ -246,5 +382,143 @@ impl MoEBlock {
         let delta = y_2d.reshape(orig_dims.as_slice())?;
         let out = if return_delta { delta } else { (x + delta)? };
         Ok((out, active_experts.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    struct SmallRng(u64);
+    impl SmallRng {
+        fn next_f32(&mut self) -> f32 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        }
+        fn tensor(&mut self, shape: &[usize], scale: f32) -> Tensor {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n).map(|_| self.next_f32() * scale).collect();
+            Tensor::from_vec(vals, shape, &Device::Cpu).unwrap()
+        }
+    }
+
+    fn make_test_moe(route_bias: Option<Vec<f32>>, latent_dim: Option<usize>) -> MoEBlock {
+        let mut rng = SmallRng(42);
+        let d_model = 16;
+        let d_ff = 24;
+        let n_experts = 6;
+        let top_k = 2;
+        let d_exp = latent_dim.unwrap_or(d_model);
+        let latent = latent_dim.map(|l| LatentMoEProj {
+            down: LinearLayer::dense(rng.tensor(&[l, d_model], 0.1), None),
+            norm: RmsNorm::new(Tensor::ones(l, DType::F32, &Device::Cpu).unwrap()),
+            up: LinearLayer::dense(rng.tensor(&[d_model, l], 0.1), None),
+        });
+        let experts = (0..n_experts)
+            .map(|_| Expert {
+                gate: LinearLayer::dense(rng.tensor(&[d_ff, d_exp], 0.1), None),
+                up: LinearLayer::dense(rng.tensor(&[d_ff, d_exp], 0.1), None),
+                down: LinearLayer::dense(rng.tensor(&[d_exp, d_ff], 0.1), None),
+            })
+            .collect();
+        let shared_experts = vec![Expert {
+            gate: LinearLayer::dense(rng.tensor(&[d_ff, d_model], 0.1), None),
+            up: LinearLayer::dense(rng.tensor(&[d_ff, d_model], 0.1), None),
+            down: LinearLayer::dense(rng.tensor(&[d_model, d_ff], 0.1), None),
+        }];
+        let route_bias_tensor = route_bias
+            .as_ref()
+            .map(|b| Tensor::from_slice(b.as_slice(), (1, n_experts), &Device::Cpu).unwrap());
+        MoEBlock {
+            norm: RmsNorm::new(Tensor::ones(d_model, DType::F32, &Device::Cpu).unwrap()),
+            router: LinearLayer::dense(rng.tensor(&[n_experts, d_model], 0.2), None),
+            latent,
+            experts,
+            shared_experts,
+            route_bias,
+            route_bias_tensor,
+            n_experts,
+            top_k,
+        }
+    }
+
+    #[test]
+    fn moe_on_device_routing_matches_reference_and_captures_u16() {
+        for (bias, latent) in [
+            (None, None),
+            (Some(vec![0.15, -0.2, 0.3, 0.0, -0.1, 0.25]), None),
+            (None, Some(8)),
+        ] {
+            let moe = make_test_moe(bias, latent);
+            let mut rng = SmallRng(99);
+            let x = rng.tensor(&[1, 5, 16], 0.5);
+
+            // On-device path (zero host syncs)
+            let (out_dev, cap) = moe.forward_on_device(&x, false, true).unwrap();
+            let cap_t = cap.expect("routing captured");
+            assert_eq!(cap_t.dims(), &[1, 5, 2]);
+            let cap_u16 = routing_tensor_to_u16(&cap_t).unwrap();
+
+            // Reference path via select_routes_budgeted (budget = Some(n_experts) -> no cap)
+            let (out_ref, _) = moe
+                .forward_with_budget(&x, false, Some(moe.n_experts))
+                .unwrap();
+
+            let a = out_dev.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let b = out_ref.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let max_diff = a
+                .iter()
+                .zip(b.iter())
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "on-device MoE mismatch: max_diff={max_diff}"
+            );
+
+            // Verify captured u16 expert IDs match reference router bit-for-bit
+            let xn = moe.norm.forward(&x).unwrap().reshape((5, 16)).unwrap();
+            let logits = moe.router.forward(&xn).unwrap();
+            let probs = candle_nn::ops::softmax_last_dim(&logits).unwrap();
+            let ref_routes = moe.select_routes_budgeted(
+                &logits.to_vec2::<f32>().unwrap(),
+                &probs.to_vec2::<f32>().unwrap(),
+                None,
+            );
+            let expected_u16: Vec<u16> = ref_routes
+                .into_iter()
+                .flat_map(|pairs| pairs.into_iter().map(|(id, _)| id as u16))
+                .collect();
+            assert_eq!(cap_u16, expected_u16);
+        }
+    }
+
+    #[test]
+    fn moe_on_device_batched_matches_single_token() {
+        let moe = make_test_moe(Some(vec![0.1, -0.05, 0.2, -0.1, 0.0, 0.15]), None);
+        let mut rng = SmallRng(123);
+        let x_batch = rng.tensor(&[4, 16], 0.5);
+        let (y_batch, cap_batch) = moe.forward_on_device(&x_batch, false, true).unwrap();
+        let cap_batch_u16 = routing_tensor_to_u16(&cap_batch.unwrap()).unwrap();
+        let y_batch_vec = y_batch.to_vec2::<f32>().unwrap();
+
+        for i in 0..4 {
+            let x_i = x_batch.narrow(0, i, 1).unwrap();
+            let (y_i, cap_i) = moe.forward_on_device(&x_i, false, true).unwrap();
+            let y_i_vec = y_i.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+            let cap_i_u16 = routing_tensor_to_u16(&cap_i.unwrap()).unwrap();
+            assert_eq!(&cap_batch_u16[i * 2..(i + 1) * 2], cap_i_u16.as_slice());
+            let max_diff = y_batch_vec[i]
+                .iter()
+                .zip(y_i_vec.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "lane {i} mismatch: max_diff={max_diff}");
+        }
     }
 }

@@ -37,7 +37,8 @@ Every claim here is sourced from a docstring or config comment in the code, with
 7. [Configs & locked decisions](07-configs-and-decisions.md) — `toy.yaml` /
    `poc.yaml` in full, plus the precision benchmark and sizing math.
 8. [Corpus pipeline](08-corpus-pipeline.md) — the clean-license data flow: `datatrove`
-   stages, the common schema, R2 storage layout, RunPod topology. The reusable foundation for
+   stages, the common schema, R2 storage layout, RunPod topology, and the optional standalone
+   Rust R2 accelerator (`extensions/gorgon-io/`, `#609`). The reusable foundation for
    the M12 corpus (Essential-Web + Stack-v2, #193).
 9. [Hybrid architectures](09-hybrid-architectures.md) — why the model is a Mamba-2
    hybrid (config-gated attention) and how it sizes.
@@ -112,7 +113,9 @@ Every claim here is sourced from a docstring or config comment in the code, with
     high-performance Rust/Candle inference server (`harness/crates/gorgon-serve`) exposing Gorgon 0.1.0
     directly to external coding agents (Antigravity/Gemini GenAI protocol first, then Claude
     Anthropic `/v1/messages` and ChatGPT/OpenAI `/v1/chat/completions`) with a turn-boundary prefix
-    state cache, native `EngramBlock`, fused Mamba-2 kernels, and `mistralrs-quant` W4 MoE.
+    state cache, native `EngramBlock`, on-device MoE routing, Stage 4 RLVR grouped rollout offload
+    (`/v1/rlvr/rollout_group`, `/v1/admin/{reload_weights,sleep,wake}`, `#608`), fused Mamba-2
+    kernels, and `mistralrs-quant` W4 MoE.
 27. [Capacity & low-parameter scaling plan (`0.1.0+`)](27-capacity-and-small-model-scaling.md) —
     adopted Stage 2 ablation gates and Stage 4/6 multipliers for scaling active/inactive capacity
     without bloating local size: `Block AttnRes` (`~43K` params, `1.25×` compute efficiency),

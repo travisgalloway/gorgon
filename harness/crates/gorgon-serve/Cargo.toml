@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust Candle local inference server for Gorgon v2 with prefix caching, ReplaySSM speculative decoding, and multi-protocol HTTP/SSE shims"
+description = "Pure-Rust Candle local inference server for Gorgon 0.1.0 with prefix caching, ReplaySSM speculative decoding, RLVR grouped rollout offload, and multi-protocol HTTP/SSE shims"
 
 [lib]
 name = "gorgon_serve"

@@ -119,21 +119,22 @@ impl MambaBlock {
         Ok((delta, a, b_m, c_m))
     }
 
-    /// One-step SSM recurrence: `xc` `(1, d_inner)`, `ssm_state` `(1, H, P, N)`.
+    /// One-step SSM recurrence: `xc` `(B, d_inner)`, `ssm_state` `(B, H, P, N)`.
     fn ssm_recurrence(&self, xc: &Tensor, ssm_state: &Tensor) -> Result<(Tensor, Tensor)> {
+        let b = xc.dim(0)?;
         let (delta, a, b_m, c_m) = self.ssm_project(xc)?;
-        let xh = xc.reshape((1, self.n_heads, self.head_dim))?; // (1, H, P)
-        let da = delta.broadcast_mul(&a.unsqueeze(0)?)?.exp()?; // (1, H)
-        let dx = xh.broadcast_mul(&delta.unsqueeze(2)?)?; // (1, H, P)
+        let xh = xc.reshape((b, self.n_heads, self.head_dim))?; // (B, H, P)
+        let da = delta.broadcast_mul(&a.unsqueeze(0)?)?.exp()?; // (B, H)
+        let dx = xh.broadcast_mul(&delta.unsqueeze(2)?)?; // (B, H, P)
         let dbx = dx
             .unsqueeze(3)?
-            .broadcast_mul(&b_m.reshape((1, 1, 1, self.d_state))?)?; // (1, H, P, N)
-        let h_new = (ssm_state.broadcast_mul(&da.reshape((1, self.n_heads, 1, 1))?)? + dbx)?;
+            .broadcast_mul(&b_m.reshape((b, 1, 1, self.d_state))?)?; // (B, H, P, N)
+        let h_new = (ssm_state.broadcast_mul(&da.reshape((b, self.n_heads, 1, 1))?)? + dbx)?;
         let y_ssm = h_new
-            .broadcast_mul(&c_m.reshape((1, 1, 1, self.d_state))?)?
-            .sum(3)?; // (1, H, P)
+            .broadcast_mul(&c_m.reshape((b, 1, 1, self.d_state))?)?
+            .sum(3)?; // (B, H, P)
         let skip = xh.broadcast_mul(&self.d_skip.reshape((1, self.n_heads, 1))?)?;
-        let y = (y_ssm + skip)?.reshape((1, self.d_inner))?;
+        let y = (y_ssm + skip)?.reshape((b, self.d_inner))?;
         Ok((y, h_new))
     }
 

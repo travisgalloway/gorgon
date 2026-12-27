@@ -31,7 +31,7 @@ from typing import Any, Iterator, Optional
 
 import numpy as np
 
-from .r2_sync import _fs_for, sha256_file
+from .r2_sync import _fs_for, _is_s3_uri, _try_import_gorgon_io, sha256_file
 
 DEFAULT_R2_SHARDS_URI = "s3://gorgon-training/data/shards/"
 CURSOR_VERSION = 1
@@ -135,14 +135,30 @@ class R2ShardStreamLoader:
         self.prefetch = bool(prefetch)
         self.rng = np.random.default_rng(seed)
 
-        self._fs, root = _fs_for(self.data_uri)
-        self._remote_root = root.rstrip("/")
-        manifest_remote = f"{self._remote_root}/manifest.json"
-        if not self._fs.exists(manifest_remote):
-            raise FileNotFoundError(f"Remote shard manifest not found: {self.data_uri} (manifest.json)")
+        self._rust_io = _try_import_gorgon_io()
+        self._use_rust_s3 = bool(self._rust_io is not None and _is_s3_uri(self.data_uri))
+        if self._use_rust_s3:
+            self._fs = None
+            self._remote_root = self.data_uri.rstrip("/")
+            manifest_remote = f"{self._remote_root}/manifest.json"
+            try:
+                raw_manifest = self._rust_io.read_object_bytes(manifest_remote)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"Remote shard manifest not found: {self.data_uri} (manifest.json)"
+                ) from exc
+            self.manifest: dict = json.loads(bytes(raw_manifest).decode("utf-8"))
+        else:
+            self._fs, root = _fs_for(self.data_uri)
+            self._remote_root = root.rstrip("/")
+            manifest_remote = f"{self._remote_root}/manifest.json"
+            if not self._fs.exists(manifest_remote):
+                raise FileNotFoundError(
+                    f"Remote shard manifest not found: {self.data_uri} (manifest.json)"
+                )
 
-        with self._fs.open(manifest_remote, "rb") as f:
-            self.manifest: dict = json.loads(f.read().decode("utf-8"))
+            with self._fs.open(manifest_remote, "rb") as f:
+                self.manifest = json.loads(f.read().decode("utf-8"))
 
         self.dtype = np.dtype(self.manifest.get("dtype", "uint16"))
         raw_shards = self.manifest.get("shards")
@@ -217,6 +233,12 @@ class R2ShardStreamLoader:
         self._lock = threading.Lock()
         self._cache: OrderedDict[int, Path] = OrderedDict()
         self._mmaps: dict[int, np.memmap] = {}
+        self._rust_readers: dict[int, Any] = {}
+        self._use_rust_mmap = bool(
+            self._rust_io is not None
+            and hasattr(self._rust_io, "MmapShardReader")
+            and self.dtype.name in ("uint16", "uint32", "int32", "int64")
+        )
         self._pinned_shards: set[int] = set()
         self._executor: Optional[ThreadPoolExecutor] = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="r2-shard-prefetch")
@@ -466,6 +488,9 @@ class R2ShardStreamLoader:
         mm = self._mmaps.pop(shard_idx, None)
         if mm is not None and hasattr(mm, "_mmap") and mm._mmap is not None:
             mm._mmap.close()
+        reader = self._rust_readers.pop(shard_idx, None)
+        if reader is not None and hasattr(reader, "close"):
+            reader.close()
 
     def _cached_bytes_locked(self) -> int:
         total = 0
@@ -532,9 +557,17 @@ class R2ShardStreamLoader:
 
         tmp_path = self.cache_dir / f".{spec.name}.{uuid.uuid4().hex}.tmp"
         try:
-            self._fs.get_file(spec.remote_path, str(tmp_path))
-            if self.verify_checksums:
-                self._verify_file(tmp_path, spec)
+            if self._use_rust_s3:
+                self._rust_io.download_shard_verified(
+                    spec.remote_path,
+                    str(tmp_path),
+                    expected_size=spec.size_bytes if self.verify_checksums else None,
+                    expected_sha256=spec.sha256 if self.verify_checksums else None,
+                )
+            else:
+                self._fs.get_file(spec.remote_path, str(tmp_path))
+                if self.verify_checksums:
+                    self._verify_file(tmp_path, spec)
             incoming_bytes = tmp_path.stat().st_size
             with self._lock:
                 self._evict_for_slot_locked(reserve_slots=1, incoming_bytes=incoming_bytes)
@@ -545,6 +578,19 @@ class R2ShardStreamLoader:
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
+
+    def _open_rust_reader(self, shard_idx: int) -> Any:
+        path = self._ensure_cached(shard_idx)
+        spec = self._shards[shard_idx]
+        with self._lock:
+            reader = self._rust_readers.get(shard_idx)
+            if reader is None:
+                reader = self._rust_io.MmapShardReader(
+                    str(path), self.dtype.name, spec.n_tokens
+                )
+                self._rust_readers[shard_idx] = reader
+            self._cache.move_to_end(shard_idx)
+            return reader
 
     def _open_shard(self, shard_idx: int) -> np.memmap:
         path = self._ensure_cached(shard_idx)
@@ -623,6 +669,9 @@ class R2ShardStreamLoader:
                 groups.append((s_idx, [c_idx]))
 
         batch: list[np.ndarray] = []
+        carry_inp: Optional[np.ndarray] = None
+        carry_tgt: Optional[np.ndarray] = None
+        carry_len = 0
         prefetch_fut: Optional[Future[Path]] = None
         prefetch_shard_idx: Optional[int] = None
 
@@ -640,7 +689,8 @@ class R2ShardStreamLoader:
                         prefetch_shard_idx = None
                         fut.result()
 
-                    mm = self._open_shard(s_idx)
+                    rust_reader = self._open_rust_reader(s_idx) if self._use_rust_mmap else None
+                    mm = None if rust_reader is not None else self._open_shard(s_idx)
 
                     # Prefetch the next distinct shard in the background while iterating this shard,
                     # pinning it so neither the active shard nor the prefetched shard can be evicted.
@@ -652,25 +702,78 @@ class R2ShardStreamLoader:
                             prefetch_shard_idx = next_shard
                             prefetch_fut = self._executor.submit(self._ensure_cached, next_shard)
 
-                    for c_idx in chunk_indices:
-                        start = c_idx * self.stride
-                        chunk = np.asarray(mm[start : start + self.stride], dtype=np.int64)
-                        batch.append(chunk)
-                        if len(batch) == self.batch_size:
-                            self._prev_cursor_shard_idx = self._cursor_shard_idx
-                            yielded_samples += len(batch)
-                            self._cursor_sample_offset = yielded_samples
-                            if yielded_samples < len(full_schedule):
-                                self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                    if rust_reader is not None:
+                        pos = 0
+                        n_group = len(chunk_indices)
+                        while pos < n_group:
+                            need = self.batch_size - carry_len
+                            take = chunk_indices[pos : pos + need]
+                            pos += len(take)
+                            inp_part, tgt_part = rust_reader.read_batch(
+                                take, self.stride, self.vocab_size
+                            )
+                            if carry_len == 0 and len(take) == self.batch_size:
+                                self._prev_cursor_shard_idx = self._cursor_shard_idx
+                                yielded_samples += self.batch_size
+                                self._cursor_sample_offset = yielded_samples
+                                if yielded_samples < len(full_schedule):
+                                    self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                                else:
+                                    self._cursor_shard_idx = s_idx
+                                yield inp_part, tgt_part
                             else:
-                                self._cursor_shard_idx = s_idx
-                            yield self._collate(batch)
-                            batch = []
+                                if carry_inp is None:
+                                    carry_inp, carry_tgt = inp_part, tgt_part
+                                else:
+                                    assert carry_tgt is not None
+                                    carry_inp = np.concatenate((carry_inp, inp_part), axis=0)
+                                    carry_tgt = np.concatenate((carry_tgt, tgt_part), axis=0)
+                                carry_len += len(take)
+                                if carry_len == self.batch_size:
+                                    assert carry_inp is not None and carry_tgt is not None
+                                    self._prev_cursor_shard_idx = self._cursor_shard_idx
+                                    yielded_samples += carry_len
+                                    self._cursor_sample_offset = yielded_samples
+                                    if yielded_samples < len(full_schedule):
+                                        self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                                    else:
+                                        self._cursor_shard_idx = s_idx
+                                    out_inp, out_tgt = carry_inp, carry_tgt
+                                    carry_inp = None
+                                    carry_tgt = None
+                                    carry_len = 0
+                                    yield out_inp, out_tgt
+                    else:
+                        assert mm is not None
+                        for c_idx in chunk_indices:
+                            start = c_idx * self.stride
+                            chunk = np.asarray(mm[start : start + self.stride], dtype=np.int64)
+                            batch.append(chunk)
+                            if len(batch) == self.batch_size:
+                                self._prev_cursor_shard_idx = self._cursor_shard_idx
+                                yielded_samples += len(batch)
+                                self._cursor_sample_offset = yielded_samples
+                                if yielded_samples < len(full_schedule):
+                                    self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                                else:
+                                    self._cursor_shard_idx = s_idx
+                                yield self._collate(batch)
+                                batch = []
                 finally:
                     with self._lock:
                         self._pinned_shards.discard(s_idx)
 
-            if batch and not self.drop_last:
+            if carry_len > 0 and not self.drop_last:
+                assert carry_inp is not None and carry_tgt is not None
+                self._prev_cursor_shard_idx = self._cursor_shard_idx
+                yielded_samples += carry_len
+                self._cursor_sample_offset = yielded_samples
+                if yielded_samples < len(full_schedule):
+                    self._cursor_shard_idx = full_schedule[yielded_samples][0]
+                elif full_schedule:
+                    self._cursor_shard_idx = full_schedule[-1][0]
+                yield carry_inp, carry_tgt
+            elif batch and not self.drop_last:
                 self._prev_cursor_shard_idx = self._cursor_shard_idx
                 yielded_samples += len(batch)
                 self._cursor_sample_offset = yielded_samples
@@ -700,7 +803,7 @@ class R2ShardStreamLoader:
             self._executor.shutdown(wait=True)
             self._executor = None
         with self._lock:
-            for shard_idx in list(self._mmaps.keys()):
+            for shard_idx in list(set(self._mmaps.keys()) | set(self._rust_readers.keys())):
                 self._close_mmap_locked(shard_idx)
             self._pinned_shards.clear()
         if self._temp_dir is not None:
@@ -856,27 +959,32 @@ def verify_merged_stage_shards(
                     target_entries.append(entry)
 
         # 3. Verify .bin, .bounds, .domains presence, exact token-length alignment, and SHA-256 digests.
+        if loader._fs is not None:
+            sidecar_fs, sidecar_root = loader._fs, loader._remote_root
+        else:
+            sidecar_fs, raw_sidecar_root = _fs_for(data_uri)
+            sidecar_root = raw_sidecar_root.rstrip("/")
         itemsize = int(loader.dtype.itemsize)
         verified_names: list[str] = []
         sidecar_checksums_verified: list[str] = []
         skipped_baseline_sidecar_checksums: list[str] = []
         for entry in target_entries:
             name = str(entry["name"])
-            bin_path = f"{loader._remote_root}/{name}.bin"
-            bounds_path = f"{loader._remote_root}/{name}.bounds"
-            domains_path = f"{loader._remote_root}/{name}.domains"
+            bin_path = f"{sidecar_root}/{name}.bin"
+            bounds_path = f"{sidecar_root}/{name}.bounds"
+            domains_path = f"{sidecar_root}/{name}.domains"
 
             for ext, remote_path in ((".bin", bin_path), (".bounds", bounds_path), (".domains", domains_path)):
-                if not loader._fs.exists(remote_path):
+                if not sidecar_fs.exists(remote_path):
                     raise FileNotFoundError(
                         f"Shard {name!r} missing required {ext} sidecar in {data_uri} ({remote_path})"
                     )
 
-            bin_sha, bin_bytes = _stream_hash_and_size(loader._fs, bin_path)
+            bin_sha, bin_bytes = _stream_hash_and_size(sidecar_fs, bin_path)
             bounds_sha, bounds_bytes = _stream_hash_and_size(
-                loader._fs, bounds_path, validate_binary_bounds=True
+                sidecar_fs, bounds_path, validate_binary_bounds=True
             )
-            domains_sha, domains_bytes = _stream_hash_and_size(loader._fs, domains_path)
+            domains_sha, domains_bytes = _stream_hash_and_size(sidecar_fs, domains_path)
 
             if bin_bytes % itemsize != 0:
                 raise ValueError(

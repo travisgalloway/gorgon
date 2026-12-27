@@ -66,7 +66,7 @@ fn default_group_size() -> usize {
     64
 }
 
-/// Portable Gorgon v2 architecture configuration loaded from `<weights>.config.json`.
+/// Portable Gorgon 0.1.0 architecture configuration loaded from `<weights>.config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub d_model: usize,

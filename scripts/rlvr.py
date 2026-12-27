@@ -263,6 +263,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="when --use-r3 is active, also log train-vs-rollout KL without R3 and r3_kl_delta (#533)")
     ap.add_argument("--enforce-post-sft", action=argparse.BooleanOptionalAction, default=False,
                     help="verify SFT completion provenance in --init sidecar before RLVR (rejects zero-SFT base checkpoints, #551)")
+    ap.add_argument("--rollout-server", type=str, default=None,
+                    help="optional external gorgon-serve RLVR rollout endpoint (e.g. unix:///tmp/gorgon-serve.sock or http://127.0.0.1:8080, #608)")
+    ap.add_argument("--rollout-colocated-sleep", action=argparse.BooleanOptionalAction, default=False,
+                    help="when --rollout-server shares a GPU with the trainer, call /v1/admin/sleep before policy updates and /v1/admin/wake after (#608)")
+    ap.add_argument("--rollout-weight-dir", type=Path, default=None,
+                    help="directory for atomic safetensors policy weight swaps with --rollout-server (default: auto /dev/shm when >=25 GiB free else tempdir, #608)")
     args = ap.parse_args(argv)
 
     if args.use_gspo and args.use_sapo:
@@ -279,6 +285,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ap.error(f"--max-staleness must be >= 0, got {args.max_staleness}")
     if not math.isfinite(args.tis_cap) or args.tis_cap <= 0.0:
         ap.error(f"--tis-cap must be finite and > 0, got {args.tis_cap}")
+    if args.rollout_colocated_sleep and not args.rollout_server:
+        ap.error("--rollout-colocated-sleep requires --rollout-server")
+    if args.rollout_colocated_sleep and args.async_verifier_queue:
+        ap.error(
+            "--rollout-colocated-sleep cannot be combined with --async-verifier-queue "
+            "(colocated GPU sleep requires synchronous rollout -> sleep -> update -> wake)"
+        )
+    if args.rollout_server is not None:
+        from src.train.rollout_client import validate_rollout_endpoint
+        try:
+            args.rollout_server = validate_rollout_endpoint(args.rollout_server)
+        except ValueError as exc:
+            ap.error(str(exc))
 
     if args.enforce_post_sft:
         from src.train.post_sft_guard import verify_post_sft_checkpoint
@@ -774,6 +793,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             (r3_active or args.track_router_drift) and has_moe_routing
         )
 
+        rollout_client = None
+        rollout_weight_dir = None
+        if args.rollout_server is not None:
+            from src.train.rollout_client import RolloutClient, resolve_rollout_weight_dir
+            rollout_client = RolloutClient(args.rollout_server)
+            rollout_weight_dir = resolve_rollout_weight_dir(args.rollout_weight_dir)
+            rollout_client.export_and_sync_weights(
+                model.save,
+                rollout_weight_dir,
+                policy_version=policy_version,
+                colocated_sleep=False,
+            )
+
         def write_telemetry() -> None:
             elapsed = time.monotonic() - run_start
             t = verifier.telemetry() if verifier is not None else {}
@@ -921,73 +953,97 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 if verifier is not None else reward_fn
             )
             recorded_routing = None
-            p_np = np.repeat(
-                np.asarray([int(t) for t in prompt_ids], dtype=np.int64)[None, :],
-                step_group_size,
-                axis=0,
+            step_max_new_tokens = (
+                len_curriculum.max_new_tokens_at(step_idx)
+                if len_curriculum is not None
+                else args.max_new_tokens
             )
-            p_batch = _make_token_batch(backend.name, p_np, model=model)
-            if record_rollout_routing:
-                model.pop_moe_recorded_routing()
-                model.set_moe_routing_record(True)
-            rollout_ctx = contextlib.nullcontext()
-            if backend.name == "cuda":
-                import torch
-                rollout_ctx = torch.no_grad()
-            try:
-                with rollout_ctx:
-                    logits, state = model.prefill(p_batch, last_only=True)
-                    batched_gens = [[] for _ in range(step_group_size)]
-                    rollout_logp = np.zeros(step_group_size, dtype=np.float64)
-                    finished = [False] * step_group_size
-                    rngs = [
-                        np.random.default_rng(int(rng.integers(1 << 30)))
-                        for _ in range(step_group_size)
-                    ]
-
-                    logits_np = np_to(logits)
-                    step_max_new_tokens = (
-                        len_curriculum.max_new_tokens_at(step_idx)
-                        if len_curriculum is not None
-                        else args.max_new_tokens
-                    )
-                    for _ in range(step_max_new_tokens):
-                        next_tokens = []
-                        all_done = True
-                        for k in range(step_group_size):
-                            if finished[k]:
-                                next_tokens.append(eos or 0)
-                                continue
-                            row = np.asarray(logits_np[k], dtype=np.float64).reshape(-1)
-                            tk = sample(
-                                logits_np[k],
-                                temperature=args.temperature,
-                                top_k=args.top_k,
-                                rng=rngs[k],
-                            )
-                            row_max = float(row.max())
-                            lse = row_max + float(np.log(np.exp(row - row_max).sum()))
-                            rollout_logp[k] += float(row[tk] - lse)
-                            batched_gens[k].append(tk)
-                            if (eos is not None and tk == eos) or (eos_set and tk in eos_set):
-                                finished[k] = True
-                                next_tokens.append(tk)
-                            else:
-                                all_done = False
-                                next_tokens.append(tk)
-                        if all_done:
-                            break
-                        step_batch = _make_token_batch(
-                            backend.name,
-                            np.asarray(next_tokens, dtype=np.int64),
-                            model=model,
-                        )
-                        logits, state = model.step(step_batch, state)
-                        logits_np = np_to(logits)
-            finally:
+            if rollout_client is not None:
+                lane_seeds = [int(rng.integers(1, 1 << 30)) for _ in range(step_group_size)]
+                eos_list = (
+                    sorted(int(e) for e in eos_set)
+                    if eos_set
+                    else ([int(eos)] if eos is not None else [])
+                )
+                rg_out = rollout_client.rollout_group(
+                    prompt_ids,
+                    group_size=step_group_size,
+                    max_new_tokens=step_max_new_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    eos_ids=eos_list,
+                    seeds=lane_seeds,
+                    return_logprobs=True,
+                    return_routing=record_rollout_routing,
+                )
+                batched_gens = rg_out.completions
+                rollout_logp = rg_out.seq_logp
+                recorded_routing = rg_out.recorded_routing
+                if args.rollout_colocated_sleep:
+                    rollout_client.sleep()
+            else:
+                p_np = np.repeat(
+                    np.asarray([int(t) for t in prompt_ids], dtype=np.int64)[None, :],
+                    step_group_size,
+                    axis=0,
+                )
+                p_batch = _make_token_batch(backend.name, p_np, model=model)
                 if record_rollout_routing:
-                    model.set_moe_routing_record(False)
-                    recorded_routing = model.pop_moe_recorded_routing()
+                    model.pop_moe_recorded_routing()
+                    model.set_moe_routing_record(True)
+                rollout_ctx = contextlib.nullcontext()
+                if backend.name == "cuda":
+                    import torch
+                    rollout_ctx = torch.no_grad()
+                try:
+                    with rollout_ctx:
+                        logits, state = model.prefill(p_batch, last_only=True)
+                        batched_gens = [[] for _ in range(step_group_size)]
+                        rollout_logp = np.zeros(step_group_size, dtype=np.float64)
+                        finished = [False] * step_group_size
+                        rngs = [
+                            np.random.default_rng(int(rng.integers(1 << 30)))
+                            for _ in range(step_group_size)
+                        ]
+
+                        logits_np = np_to(logits)
+                        for _ in range(step_max_new_tokens):
+                            next_tokens = []
+                            all_done = True
+                            for k in range(step_group_size):
+                                if finished[k]:
+                                    next_tokens.append(eos or 0)
+                                    continue
+                                row = np.asarray(logits_np[k], dtype=np.float64).reshape(-1)
+                                tk = sample(
+                                    logits_np[k],
+                                    temperature=args.temperature,
+                                    top_k=args.top_k,
+                                    rng=rngs[k],
+                                )
+                                row_max = float(row.max())
+                                lse = row_max + float(np.log(np.exp(row - row_max).sum()))
+                                rollout_logp[k] += float(row[tk] - lse)
+                                batched_gens[k].append(tk)
+                                if (eos is not None and tk == eos) or (eos_set and tk in eos_set):
+                                    finished[k] = True
+                                    next_tokens.append(tk)
+                                else:
+                                    all_done = False
+                                    next_tokens.append(tk)
+                            if all_done:
+                                break
+                            step_batch = _make_token_batch(
+                                backend.name,
+                                np.asarray(next_tokens, dtype=np.int64),
+                                model=model,
+                            )
+                            logits, state = model.step(step_batch, state)
+                            logits_np = np_to(logits)
+                finally:
+                    if record_rollout_routing:
+                        model.set_moe_routing_record(False)
+                        recorded_routing = model.pop_moe_recorded_routing()
 
             rollouts = [(prompt_ids, g or [eos or 0]) for g in batched_gens]
             ans_str = str(
@@ -1048,6 +1104,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 latest_stats = reward_stats(rewards)
                 if args.ckpt_every and step_idx > 0 and step_idx % args.ckpt_every == 0:
                     model.save(weights_path)
+                if rollout_client is not None and args.rollout_colocated_sleep:
+                    rollout_client.wake()
                 return
 
             adv = group_advantages([rewards], normalize_std=args.normalize_std)[0]  # (K,)
@@ -1114,6 +1172,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 metrics["r3_kl_delta"] = float(kl_no_r3_val - kl_with_r3_val)
             latest_metrics = metrics
             policy_version += 1
+            if rollout_client is not None and rollout_weight_dir is not None:
+                rollout_client.export_and_sync_weights(
+                    model.save,
+                    rollout_weight_dir,
+                    policy_version=policy_version,
+                    colocated_sleep=bool(args.rollout_colocated_sleep),
+                )
 
             if step_idx % args.log_every == 0:
                 stats = reward_stats(rewards)

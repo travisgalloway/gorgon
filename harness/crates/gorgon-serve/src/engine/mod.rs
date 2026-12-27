@@ -1,4 +1,4 @@
-//! Pure-Rust Candle Gorgon v2 inference engine and minimal `Engine` trait.
+//! Pure-Rust Candle Gorgon 0.1.0 inference engine and minimal `Engine` trait.
 
 pub mod attention;
 pub mod config;
@@ -53,6 +53,133 @@ pub struct EngineState {
 #[derive(Debug, Clone)]
 pub struct StateSnapshot {
     pub state: EngineState,
+}
+
+/// Batched (`B = G`) inference state broadcast from a single `B = 1` prompt `StateSnapshot`.
+#[derive(Debug, Clone)]
+pub struct BatchedEngineState {
+    pub batch_size: usize,
+    pub layer_states: Vec<LayerState>,
+    pub engram_states: Vec<EngramBlockState>,
+    pub engram_token_histories: Vec<Vec<u32>>,
+    pub position: usize,
+}
+
+impl BatchedEngineState {
+    /// Broadcast/clone a single-sequence (`B = 1`) `EngineState` into `batch_size = G`
+    /// independent decoding lanes.
+    pub fn from_single(state: &EngineState, batch_size: usize) -> Result<Self> {
+        if batch_size == 0 {
+            return Err(crate::error::ServeError::BadRequest(
+                "batch_size must be >= 1".to_string(),
+            ));
+        }
+        let mut layer_states = Vec::with_capacity(state.layer_states.len());
+        for ls in &state.layer_states {
+            let batched = match ls {
+                LayerState::Mamba2(m) => LayerState::Mamba2(MambaState {
+                    conv_state: m.conv_state.repeat((batch_size, 1, 1))?,
+                    ssm_state: m.ssm_state.repeat((batch_size, 1, 1, 1))?,
+                }),
+                LayerState::Gdn2(g) => LayerState::Gdn2(Gdn2State {
+                    conv_state: g.conv_state.repeat((batch_size, 1, 1))?,
+                    s_state: g.s_state.repeat((batch_size, 1, 1, 1))?,
+                    prev_v: g.prev_v.repeat((batch_size, 1, 1))?,
+                    pos_offset: g.pos_offset,
+                }),
+                LayerState::Attention(a) => LayerState::Attention(AttentionState {
+                    k_cache: match &a.k_cache {
+                        Some(k) => Some(k.repeat((batch_size, 1, 1, 1))?),
+                        None => None,
+                    },
+                    v_cache: match &a.v_cache {
+                        Some(v) => Some(v.repeat((batch_size, 1, 1, 1))?),
+                        None => None,
+                    },
+                }),
+                LayerState::Stateless => LayerState::Stateless,
+            };
+            layer_states.push(batched);
+        }
+
+        let mut engram_states = Vec::with_capacity(state.engram_states.len());
+        for es in &state.engram_states {
+            let conv_state = match &es.conv_state {
+                Some(c) => Some(c.repeat((batch_size, 1, 1))?),
+                None => None,
+            };
+            engram_states.push(EngramBlockState { conv_state });
+        }
+
+        Ok(Self {
+            batch_size,
+            layer_states,
+            engram_states,
+            engram_token_histories: vec![state.engram_token_history.clone(); batch_size],
+            position: state.position,
+        })
+    }
+}
+
+/// Request parameters for grouped RLVR rollout decoding (`B = G` from a single `B = 1` prefill).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RolloutGroupRequest {
+    pub prompt_ids: Vec<u32>,
+    pub group_size: usize,
+    pub max_new_tokens: usize,
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    #[serde(default)]
+    pub top_k: usize,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default)]
+    pub eos_ids: Vec<u32>,
+    #[serde(default)]
+    pub seeds: Vec<u64>,
+    #[serde(default = "default_true")]
+    pub return_logprobs: bool,
+    #[serde(default)]
+    pub return_routing: bool,
+}
+
+fn default_temperature() -> f32 {
+    1.0
+}
+
+fn default_top_p() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Per-lane completion and log-probability telemetry from `rollout_group`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RolloutLaneOutput {
+    pub token_ids: Vec<u32>,
+    pub token_logps: Vec<f32>,
+    pub seq_logp: f64,
+    pub finish_reason: String,
+}
+
+/// Packed row-major `(n_layers, group_size, seq_len, top_k)` `u16` MoE routing telemetry for R3.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RolloutRoutingCapture {
+    pub n_layers: usize,
+    pub group_size: usize,
+    pub seq_len: usize,
+    pub top_k: usize,
+    pub data: Vec<u16>,
+}
+
+/// Full output of a grouped RLVR rollout decoding pass.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RolloutGroupOutput {
+    pub lanes: Vec<RolloutLaneOutput>,
+    pub prompt_prefill_count: usize,
+    pub routing: Option<RolloutRoutingCapture>,
 }
 
 /// ReplaySSM buffer captured across all layers during a `verify_block` call.

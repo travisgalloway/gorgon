@@ -47,6 +47,11 @@ impl PrefixStateCache {
         self.misses
     }
 
+    /// Evict all cached prefix snapshots (mandatory on policy weight reload or sleep).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     /// Insert or update a turn-boundary snapshot, evicting the least-recently-used entry
     /// if `max_entries` is exceeded.
     pub fn insert(&mut self, tokens: Vec<u32>, snapshot: StateSnapshot) {

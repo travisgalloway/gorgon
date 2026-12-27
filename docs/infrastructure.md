@@ -1145,3 +1145,48 @@ below are the generic shape.
   once during pre-flight, or `--skip-preflight` on non-Docker hosts (recorded explicitly in
   `manifest.json`).
 
+- **Stage 4 RLVR `gorgon-serve` rollout offload (`#608`):**
+  Offload Stage 4 `GSPO`/`R3` grouped rollout generation (`B = G` from a single `B = 1` prompt
+  prefill) to a local `gorgon-serve --rlvr-only` daemon over Unix domain socket or loopback HTTP.
+  On colocated `1×–2×` GPU spot pods, pass `--rollout-colocated-sleep` so `gorgon-serve` drops
+  weights during PyTorch backward updates (`/v1/admin/sleep`) and reloads them before the next
+  rollout (`/v1/admin/wake`):
+
+  ```bash
+  # 1. Start the RLVR rollout daemon (CUDA feature enabled on GPU pods):
+  gorgon-serve --rlvr-only --device cuda --unix-socket /tmp/gorgon-serve.sock
+
+  # 2. Launch Stage 4 RLVR pointed at the rollout server:
+  python scripts/rlvr.py \
+      --config config/code-large-v2.yaml --backend cuda \
+      --init runs/mvp_sft/weights.safetensors --problems data/rlvr/problems.jsonl \
+      --out runs/mvp_rlvr --use-gspo --use-r3 \
+      --rollout-server unix:///tmp/gorgon-serve.sock \
+      --rollout-colocated-sleep
+  ```
+
+  `--rollout-weight-dir` defaults to `/dev/shm/gorgon-policy-sync` when `/dev/shm` has `>= 25 GiB`
+  free (sized for two `5.11B` `bf16` snapshots) and falls back cleanly to `<tempdir>/gorgon-policy-sync`
+  on ephemeral NVMe when `/dev/shm` is smaller. Omitting `--rollout-server` preserves the default
+  in-process Python rollout generator with zero behavioral change.
+
+- **Rust R2 checkpoint & shard I/O accelerator (`extensions/gorgon-io/`, `#609`):**
+  Build and install the standalone `abi3-py310` wheel (isolated outside `harness/` so
+  `harness/Cargo.toml` keeps `unsafe_code = "forbid"`) in spot Docker images or local venvs:
+
+  ```bash
+  # Build a release abi3-py310 wheel (or install directly into the active venv):
+  (cd extensions/gorgon-io && maturin build --release)
+  (cd extensions/gorgon-io && maturin develop --release)
+  ```
+
+  When `gorgon_io` is installed, `src/data/r2_sync.py` (`upload_dir`, `download_dir`,
+  `download_dir_if_exists`) and `src/data/r2_shard_stream.py` (`R2ShardStreamLoader`)
+  automatically accelerate `s3://` transfers using concurrent multipart uploads (`16 MiB`
+  threshold/chunk, `8` concurrent workers by default), strict `#440` sequential pointer-last
+  publication (`LATEST` always last, optional `active_slot_only=True`), split `R2_*` vs `AWS_*`
+  credential isolation (`region = "auto"`), parallel `16 MiB` HTTP range-GET shard prefetching
+  with single-pass SHA-256 verification, and `memmap2` zero-copy NumPy batching. Set
+  `GORGON_DISABLE_RUST_IO=1` at any time to revert to the pure-Python `fsspec` path; non-`s3://`
+  URIs (`file://`, `memory://`, local paths) always use `fsspec`.
+

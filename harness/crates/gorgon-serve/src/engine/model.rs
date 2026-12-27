@@ -1,4 +1,4 @@
-//! Full Candle Gorgon v2 model (`CandleGorgonEngine`) implementing the `Engine` trait.
+//! Full Candle Gorgon 0.1.0 model (`CandleGorgonEngine`) implementing the `Engine` trait.
 //!
 //! Supports:
 //! - Paired `[Mixer + MoE]` and sequential block modes
@@ -17,16 +17,19 @@ use candle_core::{DType, Device, IndexOp, Tensor, D};
 
 use crate::engine::attention::{AttentionBlock, AttentionState};
 use crate::engine::config::ModelConfig;
-use crate::engine::engram::{compute_engram_indices, EngramBlock, EngramReplay};
+use crate::engine::engram::{compute_engram_indices, EngramBlock, EngramBlockState, EngramReplay};
 use crate::engine::gdn2::Gdn2Block;
 use crate::engine::mamba2::{MambaBlock, MambaState};
-use crate::engine::moe::{Expert, LatentMoEProj, MoEBlock};
+use crate::engine::moe::{routing_tensor_to_u16, Expert, LatentMoEProj, MoEBlock};
 use crate::engine::ops::RmsNorm;
 use crate::engine::quant::{EngramTable, LinearLayer, WeightStore};
 use crate::engine::{
-    Engine, EngineState, LayerReplay, LayerState, ReplayBuffer, StateSnapshot, VerifyBlockOutput,
+    BatchedEngineState, Engine, EngineState, LayerReplay, LayerState, ReplayBuffer,
+    RolloutGroupOutput, RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture,
+    StateSnapshot, VerifyBlockOutput,
 };
 use crate::error::{Result, ServeError};
+use crate::prefix_cache::PrefixStateCache;
 
 /// Block Attention Residuals (#547) matching `src/model/cuda_backend.py::BlockAttnRes`.
 #[derive(Debug, Clone)]
@@ -238,7 +241,7 @@ impl LayerBlock {
     }
 }
 
-/// Pure-Rust Candle implementation of Gorgon v2.
+/// Pure-Rust Candle implementation of Gorgon 0.1.0.
 #[derive(Debug, Clone)]
 pub struct CandleGorgonEngine {
     pub config: ModelConfig,
@@ -254,7 +257,7 @@ pub struct CandleGorgonEngine {
 }
 
 impl CandleGorgonEngine {
-    /// Load a Gorgon v2 checkpoint from `<weights>.safetensors` and `<config>.json`.
+    /// Load a Gorgon 0.1.0 checkpoint from `<weights>.safetensors` and `<config>.json`.
     pub fn load_from_files(
         weights_path: &Path,
         config_path: Option<&Path>,
@@ -513,6 +516,47 @@ impl CandleGorgonEngine {
         moe_budget: Option<usize>,
         capture_replay: bool,
     ) -> Result<(Tensor, Option<ReplayBuffer>, usize)> {
+        let (logits, replay, max_active, _) =
+            self.run_sequence_with_routing(tokens, state, moe_budget, capture_replay, false)?;
+        Ok((logits, replay, max_active))
+    }
+
+    fn run_moe_layer(
+        moe: &MoEBlock,
+        x: &Tensor,
+        return_delta: bool,
+        moe_budget: Option<usize>,
+        capture_replay: bool,
+        capture_routing: bool,
+        captured_routing: &mut Vec<Tensor>,
+    ) -> Result<(Tensor, usize)> {
+        if moe_budget.is_none() && !capture_replay {
+            let (out, route) = moe.forward_on_device(x, return_delta, capture_routing)?;
+            if let Some(r) = route {
+                captured_routing.push(r);
+            }
+            Ok((out, 0))
+        } else {
+            let (out, active) = moe.forward_with_budget(x, return_delta, moe_budget)?;
+            if capture_routing {
+                let (_, route) = moe.forward_on_device(x, return_delta, true)?;
+                if let Some(r) = route {
+                    captured_routing.push(r);
+                }
+            }
+            Ok((out, active))
+        }
+    }
+
+    /// Sequence forward with optional per-layer on-device MoE routing capture.
+    pub fn run_sequence_with_routing(
+        &self,
+        tokens: &[u32],
+        state: &mut EngineState,
+        moe_budget: Option<usize>,
+        capture_replay: bool,
+        capture_routing: bool,
+    ) -> Result<(Tensor, Option<ReplayBuffer>, usize, Vec<Tensor>)> {
         if tokens.is_empty() {
             return Err(ServeError::BadRequest(
                 "cannot run forward on empty token slice".to_string(),
@@ -520,6 +564,7 @@ impl CandleGorgonEngine {
         }
         let h0 = self.embed_tokens(tokens)?; // (1, L, d_model)
         let mut max_active_experts = 0usize;
+        let mut captured_routing: Vec<Tensor> = Vec::new();
 
         let pre_engram_history = state.engram_token_history.clone();
         let pre_last_trunk_hidden = if capture_replay {
@@ -600,7 +645,15 @@ impl CandleGorgonEngine {
                     });
 
                     let h_moe = ar.read(2 * i + 1, &bank, partial.as_ref())?;
-                    let (d_moe, active) = moe.forward_with_budget(&h_moe, true, moe_budget)?;
+                    let (d_moe, active) = Self::run_moe_layer(
+                        moe,
+                        &h_moe,
+                        true,
+                        moe_budget,
+                        capture_replay,
+                        capture_routing,
+                        &mut captured_routing,
+                    )?;
                     max_active_experts = max_active_experts.max(active);
                     partial = Some((partial.expect("partial initialized") + d_moe)?);
 
@@ -642,8 +695,15 @@ impl CandleGorgonEngine {
                             if capture_replay {
                                 layer_replays[i] = rep;
                             }
-                            let (d_moe, active) =
-                                moe.forward_with_budget(&(&h_in + &d_mix)?, true, moe_budget)?;
+                            let (d_moe, active) = Self::run_moe_layer(
+                                moe,
+                                &(&h_in + &d_mix)?,
+                                true,
+                                moe_budget,
+                                capture_replay,
+                                capture_routing,
+                                &mut captured_routing,
+                            )?;
                             max_active_experts = max_active_experts.max(active);
                             (d_mix + d_moe)?
                         }
@@ -661,8 +721,15 @@ impl CandleGorgonEngine {
                             d_mix
                         }
                         LayerBlock::MoE(moe) => {
-                            let (d_moe, active) =
-                                moe.forward_with_budget(&h_in, true, moe_budget)?;
+                            let (d_moe, active) = Self::run_moe_layer(
+                                moe,
+                                &h_in,
+                                true,
+                                moe_budget,
+                                capture_replay,
+                                capture_routing,
+                                &mut captured_routing,
+                            )?;
                             max_active_experts = max_active_experts.max(active);
                             d_moe
                         }
@@ -711,7 +778,15 @@ impl CandleGorgonEngine {
                         if capture_replay {
                             layer_replays[i] = rep;
                         }
-                        let (h_out, active) = moe.forward_with_budget(&h_mid, false, moe_budget)?;
+                        let (h_out, active) = Self::run_moe_layer(
+                            moe,
+                            &h_mid,
+                            false,
+                            moe_budget,
+                            capture_replay,
+                            capture_routing,
+                            &mut captured_routing,
+                        )?;
                         max_active_experts = max_active_experts.max(active);
                         h_out
                     }
@@ -729,7 +804,15 @@ impl CandleGorgonEngine {
                         h_out
                     }
                     LayerBlock::MoE(moe) => {
-                        let (h_out, active) = moe.forward_with_budget(&h, false, moe_budget)?;
+                        let (h_out, active) = Self::run_moe_layer(
+                            moe,
+                            &h,
+                            false,
+                            moe_budget,
+                            capture_replay,
+                            capture_routing,
+                            &mut captured_routing,
+                        )?;
                         max_active_experts = max_active_experts.max(active);
                         h_out
                     }
@@ -757,26 +840,20 @@ impl CandleGorgonEngine {
         } else {
             None
         };
-        Ok((logits, replay, max_active_experts))
+        Ok((logits, replay, max_active_experts, captured_routing))
     }
 
-    /// Single-token incremental step (`token`) advancing `state`. Returns `(1, vocab_size)` logits.
-    pub fn step_token(&self, token: u32, state: &mut EngineState) -> Result<Tensor> {
-        let h0 = self.embed_tokens(&[token])?.squeeze(1)?; // (1, d_model)
-        let engram_indices = if self.config.use_engram && !self.engram_blocks.is_empty() {
-            let (idx, new_hist) = compute_engram_indices(
-                &[token],
-                &state.engram_token_history,
-                &self.config.engram_orders,
-                self.config.engram_n_heads,
-                self.config.engram_table_size,
-            );
-            state.engram_token_history = new_hist;
-            Some(idx)
-        } else {
-            None
-        };
-
+    /// Shared single-step trunk forward supporting arbitrary batch size `B >= 1` and
+    /// optional per-layer on-device MoE routing capture (zero host syncs).
+    fn step_trunk(
+        &self,
+        h0: Tensor,
+        engram_indices: Option<&[Vec<usize>]>,
+        layer_states: &mut [LayerState],
+        engram_states: &mut [EngramBlockState],
+        capture_routing: bool,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
+        let mut captured_routing = Vec::new();
         let h_final = if let Some(ref ar) = self.attn_res {
             let mut bank: Vec<Tensor> = vec![h0];
             let mut partial: Option<Tensor> = None;
@@ -784,16 +861,16 @@ impl CandleGorgonEngine {
                 for (i, layer) in self.layers.iter().enumerate() {
                     let mut h_mix = ar.read(2 * i, &bank, partial.as_ref())?;
                     let mut e_delta: Option<Tensor> = None;
-                    if let (Some(ref indices), Some(&e_idx)) =
-                        (&engram_indices, self.engram_layer_map.get(&i))
+                    if let (Some(indices), Some(&e_idx)) =
+                        (engram_indices, self.engram_layer_map.get(&i))
                     {
                         let (ed, new_est) = self.engram_blocks[e_idx].step(
                             &h_mix,
                             indices,
-                            &state.engram_states[e_idx],
+                            &engram_states[e_idx],
                             true,
                         )?;
-                        state.engram_states[e_idx] = new_est;
+                        engram_states[e_idx] = new_est;
                         h_mix = (h_mix + &ed)?;
                         e_delta = Some(ed);
                     }
@@ -802,8 +879,8 @@ impl CandleGorgonEngine {
                             "sublayer BlockAttnRes requires paired block_mode".to_string(),
                         ));
                     };
-                    let (mut d_mix, new_ls) = mixer.step(&h_mix, &state.layer_states[i], true)?;
-                    state.layer_states[i] = new_ls;
+                    let (mut d_mix, new_ls) = mixer.step(&h_mix, &layer_states[i], true)?;
+                    layer_states[i] = new_ls;
                     if let Some(ed) = e_delta {
                         d_mix = (ed + d_mix)?;
                     }
@@ -813,7 +890,10 @@ impl CandleGorgonEngine {
                     });
 
                     let h_moe = ar.read(2 * i + 1, &bank, partial.as_ref())?;
-                    let (d_moe, _) = moe.forward_with_budget(&h_moe, true, None)?;
+                    let (d_moe, route) = moe.forward_on_device(&h_moe, true, capture_routing)?;
+                    if let Some(r) = route {
+                        captured_routing.push(r);
+                    }
                     partial = Some((partial.expect("partial") + d_moe)?);
                     if (i + 1) % ar.block_size == 0 {
                         bank.push(partial.take().expect("partial"));
@@ -824,36 +904,41 @@ impl CandleGorgonEngine {
                 for (i, layer) in self.layers.iter().enumerate() {
                     let mut h_in = ar.read(i, &bank, partial.as_ref())?;
                     let mut e_delta: Option<Tensor> = None;
-                    if let (Some(ref indices), Some(&e_idx)) =
-                        (&engram_indices, self.engram_layer_map.get(&i))
+                    if let (Some(indices), Some(&e_idx)) =
+                        (engram_indices, self.engram_layer_map.get(&i))
                     {
                         let (ed, new_est) = self.engram_blocks[e_idx].step(
                             &h_in,
                             indices,
-                            &state.engram_states[e_idx],
+                            &engram_states[e_idx],
                             true,
                         )?;
-                        state.engram_states[e_idx] = new_est;
+                        engram_states[e_idx] = new_est;
                         h_in = (h_in + &ed)?;
                         e_delta = Some(ed);
                     }
                     let mut delta = match layer {
                         LayerBlock::Paired { mixer, moe } => {
-                            let (d_mix, new_ls) =
-                                mixer.step(&h_in, &state.layer_states[i], true)?;
-                            state.layer_states[i] = new_ls;
-                            let (d_moe, _) =
-                                moe.forward_with_budget(&(&h_in + &d_mix)?, true, None)?;
+                            let (d_mix, new_ls) = mixer.step(&h_in, &layer_states[i], true)?;
+                            layer_states[i] = new_ls;
+                            let (d_moe, route) =
+                                moe.forward_on_device(&(&h_in + &d_mix)?, true, capture_routing)?;
+                            if let Some(r) = route {
+                                captured_routing.push(r);
+                            }
                             (d_mix + d_moe)?
                         }
                         LayerBlock::Mixer(mixer) => {
-                            let (d_mix, new_ls) =
-                                mixer.step(&h_in, &state.layer_states[i], true)?;
-                            state.layer_states[i] = new_ls;
+                            let (d_mix, new_ls) = mixer.step(&h_in, &layer_states[i], true)?;
+                            layer_states[i] = new_ls;
                             d_mix
                         }
                         LayerBlock::MoE(moe) => {
-                            let (d_moe, _) = moe.forward_with_budget(&h_in, true, None)?;
+                            let (d_moe, route) =
+                                moe.forward_on_device(&h_in, true, capture_routing)?;
+                            if let Some(r) = route {
+                                captured_routing.push(r);
+                            }
                             d_moe
                         }
                     };
@@ -873,44 +958,435 @@ impl CandleGorgonEngine {
         } else {
             let mut h = h0;
             for (i, layer) in self.layers.iter().enumerate() {
-                if let (Some(ref indices), Some(&e_idx)) =
-                    (&engram_indices, self.engram_layer_map.get(&i))
+                if let (Some(indices), Some(&e_idx)) =
+                    (engram_indices, self.engram_layer_map.get(&i))
                 {
                     let (h_next, new_est) = self.engram_blocks[e_idx].step(
                         &h,
                         indices,
-                        &state.engram_states[e_idx],
+                        &engram_states[e_idx],
                         false,
                     )?;
-                    state.engram_states[e_idx] = new_est;
+                    engram_states[e_idx] = new_est;
                     h = h_next;
                 }
                 h = match layer {
                     LayerBlock::Paired { mixer, moe } => {
-                        let (h_mid, new_ls) = mixer.step(&h, &state.layer_states[i], false)?;
-                        state.layer_states[i] = new_ls;
-                        let (h_out, _) = moe.forward_with_budget(&h_mid, false, None)?;
+                        let (h_mid, new_ls) = mixer.step(&h, &layer_states[i], false)?;
+                        layer_states[i] = new_ls;
+                        let (h_out, route) =
+                            moe.forward_on_device(&h_mid, false, capture_routing)?;
+                        if let Some(r) = route {
+                            captured_routing.push(r);
+                        }
                         h_out
                     }
                     LayerBlock::Mixer(mixer) => {
-                        let (h_out, new_ls) = mixer.step(&h, &state.layer_states[i], false)?;
-                        state.layer_states[i] = new_ls;
+                        let (h_out, new_ls) = mixer.step(&h, &layer_states[i], false)?;
+                        layer_states[i] = new_ls;
                         h_out
                     }
                     LayerBlock::MoE(moe) => {
-                        let (h_out, _) = moe.forward_with_budget(&h, false, None)?;
+                        let (h_out, route) = moe.forward_on_device(&h, false, capture_routing)?;
+                        if let Some(r) = route {
+                            captured_routing.push(r);
+                        }
                         h_out
                     }
                 };
             }
             h
         };
+        Ok((h_final, captured_routing))
+    }
 
+    /// Single-token incremental step (`token`) advancing `state`. Returns `(1, vocab_size)` logits.
+    pub fn step_token(&self, token: u32, state: &mut EngineState) -> Result<Tensor> {
+        let h0 = self.embed_tokens(&[token])?.squeeze(1)?; // (1, d_model)
+        let engram_indices = if self.config.use_engram && !self.engram_blocks.is_empty() {
+            let (idx, new_hist) = compute_engram_indices(
+                &[token],
+                &state.engram_token_history,
+                &self.config.engram_orders,
+                self.config.engram_n_heads,
+                self.config.engram_table_size,
+            );
+            state.engram_token_history = new_hist;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let (h_final, _) = self.step_trunk(
+            h0,
+            engram_indices.as_deref(),
+            &mut state.layer_states,
+            &mut state.engram_states,
+            false,
+        )?;
         let normed = self.norm_f.forward(&h_final)?;
         state.last_trunk_hidden = Some(normed);
         state.position += 1;
         self.head_logits(&h_final)
     }
+
+    /// Batched (`B = G`) incremental step advancing `BatchedEngineState`.
+    ///
+    /// Returns `(logits: (B, vocab_size), per_moe_layer_routing: Vec<Tensor (B, top_k) U32>)`.
+    pub fn step_batch_with_routing(
+        &self,
+        tokens: &[u32],
+        state: &mut BatchedEngineState,
+        capture_routing: bool,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
+        let b = state.batch_size;
+        if tokens.len() != b {
+            return Err(ServeError::BadRequest(format!(
+                "step_batch expected {b} tokens, got {}",
+                tokens.len()
+            )));
+        }
+        let ids = Tensor::from_slice(tokens, (b,), &self.device)?;
+        let h0 = self.embedding.index_select(&ids, 0)?; // (B, d_model)
+
+        let engram_indices = if self.config.use_engram && !self.engram_blocks.is_empty() {
+            let n_tables = self.config.engram_n_tables();
+            let mut transposed = vec![vec![0usize; b]; n_tables];
+            for (lane, &tok) in tokens.iter().enumerate() {
+                let (idx, new_hist) = compute_engram_indices(
+                    &[tok],
+                    &state.engram_token_histories[lane],
+                    &self.config.engram_orders,
+                    self.config.engram_n_heads,
+                    self.config.engram_table_size,
+                );
+                state.engram_token_histories[lane] = new_hist;
+                for (t, row) in idx.into_iter().enumerate() {
+                    transposed[t][lane] = row[0];
+                }
+            }
+            Some(transposed)
+        } else {
+            None
+        };
+
+        let (h_final, captured) = self.step_trunk(
+            h0,
+            engram_indices.as_deref(),
+            &mut state.layer_states,
+            &mut state.engram_states,
+            capture_routing,
+        )?;
+        state.position += 1;
+        let logits = self.head_logits(&h_final)?;
+        Ok((logits, captured))
+    }
+
+    /// Prefill a prompt once (`B = 1`, reusing `PrefixStateCache` when available), broadcast
+    /// the resulting state to `B = G`, decode `G` lanes in lockstep with per-lane deterministic
+    /// seeding and EOS masking, and optionally capture `fp32`/`fp64` log-probabilities and
+    /// `u16` R3 MoE routing indices.
+    pub fn rollout_group(
+        &self,
+        req: &RolloutGroupRequest,
+        cache: Option<&mut PrefixStateCache>,
+    ) -> Result<RolloutGroupOutput> {
+        if req.prompt_ids.is_empty() {
+            return Err(ServeError::BadRequest(
+                "prompt_ids must not be empty".to_string(),
+            ));
+        }
+        let vocab_size = self.config.vocab_size;
+        if let Some(&bad_tok) = req.prompt_ids.iter().find(|&&t| (t as usize) >= vocab_size) {
+            return Err(ServeError::BadRequest(format!(
+                "prompt token id {bad_tok} out of range for vocab_size {vocab_size}"
+            )));
+        }
+        if req.group_size == 0 {
+            return Err(ServeError::BadRequest(
+                "group_size must be >= 1".to_string(),
+            ));
+        }
+        if !req.temperature.is_finite() || req.temperature < 0.0 {
+            return Err(ServeError::BadRequest(format!(
+                "temperature must be finite and >= 0, got {}",
+                req.temperature
+            )));
+        }
+        if !req.top_p.is_finite() || req.top_p <= 0.0 || req.top_p > 1.0 {
+            return Err(ServeError::BadRequest(format!(
+                "top_p must be in (0, 1], got {}",
+                req.top_p
+            )));
+        }
+
+        let g = req.group_size;
+        let prompt = &req.prompt_ids;
+
+        // 1. Prefill prompt ONCE (B = 1), reusing PrefixStateCache when not capturing full-prompt routing.
+        let (prefill_logits, prefill_state, prefill_routing) = if let Some(pcache) = cache {
+            if !req.return_routing {
+                if let Some((matched, snap)) =
+                    pcache.longest_prefix_up_to(prompt, prompt.len().saturating_sub(1))
+                {
+                    let mut st = self.restore(&snap);
+                    let (logits, _, _, _) = self.run_sequence_with_routing(
+                        &prompt[matched..],
+                        &mut st,
+                        None,
+                        false,
+                        false,
+                    )?;
+                    pcache.insert(prompt.clone(), self.snapshot(&st));
+                    (logits, st, Vec::new())
+                } else {
+                    let mut st = self.init_state()?;
+                    let (logits, _, _, _) =
+                        self.run_sequence_with_routing(prompt, &mut st, None, false, false)?;
+                    pcache.insert(prompt.clone(), self.snapshot(&st));
+                    (logits, st, Vec::new())
+                }
+            } else {
+                let mut st = self.init_state()?;
+                let (logits, _, _, routing) =
+                    self.run_sequence_with_routing(prompt, &mut st, None, false, true)?;
+                pcache.insert(prompt.clone(), self.snapshot(&st));
+                (logits, st, routing)
+            }
+        } else {
+            let mut st = self.init_state()?;
+            let (logits, _, _, routing) =
+                self.run_sequence_with_routing(prompt, &mut st, None, false, req.return_routing)?;
+            (logits, st, routing)
+        };
+
+        // Extract last-token prompt logits (1, V) and broadcast to (G, V).
+        let l_out = prefill_logits.dim(1)?;
+        let last_prompt_logits = prefill_logits.narrow(1, l_out - 1, 1)?.squeeze(1)?; // (1, V)
+        let mut cur_logits = last_prompt_logits.repeat((g, 1))?; // (G, V)
+
+        // 2. Broadcast B = 1 state snapshot to B = G independent lanes.
+        let mut batch_state = BatchedEngineState::from_single(&prefill_state, g)?;
+
+        let mut rngs: Vec<u64> = (0..g)
+            .map(|lane| {
+                if lane < req.seeds.len() {
+                    req.seeds[lane].max(1)
+                } else {
+                    let base = req.seeds.first().copied().unwrap_or(42);
+                    base.wrapping_add((lane as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        .max(1)
+                }
+            })
+            .collect();
+
+        let mut token_ids: Vec<Vec<u32>> = vec![Vec::new(); g];
+        let mut token_logps: Vec<Vec<f32>> = vec![Vec::new(); g];
+        let mut seq_logps: Vec<f64> = vec![0.0f64; g];
+        let mut finished: Vec<bool> = vec![false; g];
+        let mut finish_reasons: Vec<String> = vec!["length".to_string(); g];
+        let pad_tok = req
+            .eos_ids
+            .iter()
+            .copied()
+            .find(|&id| (id as usize) < vocab_size)
+            .unwrap_or(0);
+
+        let n_moe_layers = prefill_routing.len();
+        let mut per_layer_steps: Vec<Vec<Tensor>> = if req.return_routing && n_moe_layers > 0 {
+            prefill_routing
+                .into_iter()
+                .map(|r| {
+                    // r: (1, P, top_k) -> repeat to (G, P, top_k)
+                    let repeated = r.repeat((g, 1, 1))?;
+                    Ok(vec![repeated])
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        // 3. Batched B = G decode loop.
+        for step_idx in 0..req.max_new_tokens {
+            let logits_rows = cur_logits.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            let mut next_tokens = vec![pad_tok; g];
+            let mut all_done = true;
+
+            for lane in 0..g {
+                if finished[lane] {
+                    continue;
+                }
+                let (tok, logp_f64) = sample_row_with_logp(
+                    &logits_rows[lane],
+                    req.temperature,
+                    req.top_k,
+                    req.top_p,
+                    &mut rngs[lane],
+                );
+                token_ids[lane].push(tok);
+                seq_logps[lane] += logp_f64;
+                if req.return_logprobs {
+                    token_logps[lane].push(logp_f64 as f32);
+                }
+                next_tokens[lane] = tok;
+                if req.eos_ids.contains(&tok) {
+                    finished[lane] = true;
+                    finish_reasons[lane] = "stop".to_string();
+                } else {
+                    all_done = false;
+                }
+            }
+
+            if all_done || step_idx + 1 >= req.max_new_tokens {
+                break;
+            }
+
+            let (next_logits, step_routing) = self.step_batch_with_routing(
+                &next_tokens,
+                &mut batch_state,
+                req.return_routing && n_moe_layers > 0,
+            )?;
+            cur_logits = next_logits;
+
+            if req.return_routing && n_moe_layers > 0 {
+                for (m, r) in step_routing.into_iter().enumerate() {
+                    // r: (G, top_k) -> (G, 1, top_k)
+                    per_layer_steps[m].push(r.unsqueeze(1)?);
+                }
+            }
+        }
+
+        // 4. Single host transfer for R3 routing capture (if requested).
+        let routing = if req.return_routing && n_moe_layers > 0 {
+            let mut layer_tensors = Vec::with_capacity(n_moe_layers);
+            let mut seq_len = 0usize;
+            for chunks in &per_layer_steps {
+                let refs: Vec<&Tensor> = chunks.iter().collect();
+                let cat = Tensor::cat(&refs, 1)?; // (G, seq_len, top_k)
+                seq_len = cat.dim(1)?;
+                layer_tensors.push(cat);
+            }
+            let refs: Vec<&Tensor> = layer_tensors.iter().collect();
+            let stacked = Tensor::stack(&refs, 0)?; // (n_moe_layers, G, seq_len, top_k)
+            let data = routing_tensor_to_u16(&stacked)?;
+            Some(RolloutRoutingCapture {
+                n_layers: n_moe_layers,
+                group_size: g,
+                seq_len,
+                top_k: self.config.top_k.min(self.config.n_experts),
+                data,
+            })
+        } else {
+            None
+        };
+
+        let lanes = (0..g)
+            .map(|lane| RolloutLaneOutput {
+                token_ids: std::mem::take(&mut token_ids[lane]),
+                token_logps: std::mem::take(&mut token_logps[lane]),
+                seq_logp: seq_logps[lane],
+                finish_reason: std::mem::take(&mut finish_reasons[lane]),
+            })
+            .collect();
+
+        Ok(RolloutGroupOutput {
+            lanes,
+            prompt_prefill_count: 1,
+            routing,
+        })
+    }
+}
+
+/// Deterministic SplitMix64 PRNG step returning a uniform float in `[0, 1)`.
+#[inline]
+fn next_uniform_f64(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+/// Sample one token from raw fp32 logits and return `(token_id, raw_log_prob_f64)`.
+///
+/// The returned log-probability is computed in `f64` over the unmodified raw logits
+/// (`logits[tok] - logsumexp(logits)`), matching `scripts/rlvr.py`.
+fn sample_row_with_logp(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng_state: &mut u64,
+) -> (u32, f64) {
+    let raw_max = logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |a, b| a.max(b as f64));
+    let raw_sum: f64 = logits.iter().map(|&v| ((v as f64) - raw_max).exp()).sum();
+    let raw_lse = raw_max + raw_sum.ln();
+
+    if temperature <= 0.0 {
+        let tok = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(idx, _)| idx);
+        let logp = (logits[tok] as f64) - raw_lse;
+        return (tok as u32, logp);
+    }
+
+    let inv_t = 1.0 / (temperature as f64);
+    let mut scored: Vec<(usize, f64)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, (v as f64) * inv_t))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    if top_k > 0 && top_k < scored.len() {
+        scored.truncate(top_k);
+    }
+
+    let max_s = scored[0].1;
+    let mut probs: Vec<(usize, f64)> = scored
+        .iter()
+        .map(|&(i, s)| (i, (s - max_s).exp()))
+        .collect();
+    let sum_p: f64 = probs.iter().map(|&(_, p)| p).sum();
+    for (_, p) in &mut probs {
+        *p /= sum_p;
+    }
+
+    if top_p < 1.0 {
+        let mut cum = 0.0f64;
+        let mut keep = 0usize;
+        for &(_, p) in &probs {
+            cum += p;
+            keep += 1;
+            if cum >= top_p as f64 {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        let renorm: f64 = probs.iter().map(|&(_, p)| p).sum();
+        for (_, p) in &mut probs {
+            *p /= renorm;
+        }
+    }
+
+    let u = next_uniform_f64(rng_state);
+    let mut acc = 0.0f64;
+    let mut chosen = probs[0].0;
+    for &(idx, p) in &probs {
+        acc += p;
+        if u <= acc {
+            chosen = idx;
+            break;
+        }
+    }
+    let logp = (logits[chosen] as f64) - raw_lse;
+    (chosen as u32, logp)
 }
 
 impl Engine for CandleGorgonEngine {
@@ -1274,6 +1750,7 @@ fn make_random_moe(config: &ModelConfig, rng: &mut TestRng, device: &Device) -> 
         experts,
         shared_experts,
         route_bias: None,
+        route_bias_tensor: None,
         n_experts: config.n_experts,
         top_k: config.top_k,
     })

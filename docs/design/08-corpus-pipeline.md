@@ -49,6 +49,20 @@ no `mlx`/`torch` import. It produces shards; the trainer consumes them.
 - **Secrets:** R2 key/secret and the HF token live in RunPod secrets / env, never committed.
 - **Cost shape:** R2 Class A operations cost per million, so prefer **few large shards** over
   many small files (see tokenize/shard below).
+- **Optional Rust R2 I/O accelerator (`extensions/gorgon-io/`, `#609`):** `src/data/r2_sync.py`
+  (`upload_dir`, `download_dir`, `download_dir_if_exists`) and `src/data/r2_shard_stream.py`
+  (`R2ShardStreamLoader`) lazily auto-detect the standalone `gorgon_io` PyO3 wheel (`abi3-py310`,
+  built via `maturin` outside `harness/` so `harness/Cargo.toml` retains workspace-wide
+  `unsafe_code = "forbid"`). Backed by Apache Arrow `object_store` (`aws`, `region = "auto"`) +
+  a shared multi-threaded `tokio` runtime releasing the GIL (`py.allow_threads`), `gorgon_io`
+  provides concurrent multipart payload uploads with strict `#440` sequential pointer-last
+  publication (`manifest.json` → `consolidation_manifest.json` → `dcp_meta.json` → `COMMIT` →
+  `LATEST`, skipping `.tmp-*` and supporting `active_slot_only=True`), split `R2_*` vs `AWS_*`
+  credential isolation (preserving Software Heritage S3 credentials), parallel HTTP range-GET
+  shard prefetching with single-pass SHA-256 verification before atomic rename, and `memmap2` +
+  `pyo3-numpy` zero-copy `(inputs, targets)` batching (`MmapShardReader`). Set
+  `GORGON_DISABLE_RUST_IO=1` to force the pure-Python `fsspec` fallback; non-`s3://` URIs
+  (`memory://`, `file://`, local paths) always use `fsspec` transparently.
 
 ## The six stages (Phase 2–3, #69–#74)
 
