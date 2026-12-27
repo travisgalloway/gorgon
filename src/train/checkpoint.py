@@ -19,7 +19,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -129,6 +129,14 @@ def save_weights(state_dict: Dict[str, np.ndarray], path: str,
         _atomic_write_text(path + ".config.json", json.dumps(sidecar, indent=2))
 
 
+def list_weight_keys(path: str) -> List[str]:
+    """Return tensor key names from a safetensors checkpoint without deserializing tensors."""
+    from safetensors import safe_open  # lazy
+
+    with safe_open(str(path), framework="numpy") as f:
+        return list(f.keys())
+
+
 def load_weights_dict(path: str) -> Dict[str, np.ndarray]:
     """Load the portable weight dict (numpy). Backends map it into their params."""
     from safetensors.numpy import load_file  # lazy
@@ -136,13 +144,24 @@ def load_weights_dict(path: str) -> Dict[str, np.ndarray]:
     return load_file(str(path))
 
 
-def load_weights(model: Any, path: str, *, keep_engram_int8: bool = False) -> None:
+def load_weights(
+    model: Any,
+    path: str,
+    *,
+    keep_engram_int8: bool = False,
+    allow_missing_mtp: bool = False,
+) -> None:
     """Load portable weights into a backend model via its `_load_portable` hook.
 
     When `keep_engram_int8=True` and the checkpoint sidecar carries a `quant.engram_int8`
     block (and the backend implements `_load_engram_int8_tables`), Engram tables stay in
     per-row symmetric INT8 + per-row scales for low-memory serving instead of being
     dequantized to full fp32 tables in RAM (#550).
+
+    When `allow_missing_mtp=True` (#595), checkpoints trained with `mtp_depth=0` may be
+    loaded into a model instantiated with `mtp_depth >= 1`, keeping freshly initialized
+    `mtp_blocks.*` parameters intact while still failing fast on any missing trunk key
+    or unexpected key.
     """
     weights = load_weights_dict(path)
     quant_block = load_quant_sidecar(path)
@@ -181,11 +200,17 @@ def load_weights(model: Any, path: str, *, keep_engram_int8: bool = False) -> No
         raise NotImplementedError(
             "Backend must implement `_load_portable(dict)` to map portable weights."
         )
+    load_kwargs: Dict[str, Any] = {}
     if skip_keys:
-        model._load_portable(weights, skip_keys=skip_keys)
-        model._load_engram_int8_tables(engram_int8_map)
+        load_kwargs["skip_keys"] = skip_keys
+    if allow_missing_mtp:
+        load_kwargs["allow_missing_mtp"] = True
+    if load_kwargs:
+        model._load_portable(weights, **load_kwargs)
     else:
         model._load_portable(weights)
+    if skip_keys:
+        model._load_engram_int8_tables(engram_int8_map)
 
 
 def load_config_sidecar(weights_path: str) -> Optional[Any]:

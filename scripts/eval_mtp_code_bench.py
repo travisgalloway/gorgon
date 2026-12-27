@@ -73,6 +73,10 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="Verify exact token-for-token greedy equivalence (default: enabled)")
     ap.add_argument("--no-verify-greedy", dest="verify_greedy", action="store_false",
                     help="Disable unspeculated greedy equivalence check")
+    ap.add_argument("--verify-sampled", action="store_true", default=False,
+                    help="Also verify deterministic-seed sampled lossless equivalence (#595)")
+    ap.add_argument("--sample-temperature", type=float, default=0.8,
+                    help="Temperature for --verify-sampled check (default: 0.8)")
     ap.add_argument("--train-local-steps", type=int, default=0,
                     help="Train a small deterministic local MTP checkpoint for N steps on "
                          "clean-license eval_sets/code_recall/fixture_repo.jsonl")
@@ -225,8 +229,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit(
             "--train-local-steps cannot be combined with --config or --checkpoint"
         )
-    if args.train_local_steps == 0 and args.config is None:
-        raise SystemExit("pass --config (and --checkpoint), or --train-local-steps > 0")
+    if args.train_local_steps == 0 and args.config is None and args.checkpoint is None:
+        raise SystemExit("pass --config (and --checkpoint), or --checkpoint with sidecar, or --train-local-steps > 0")
 
     try:
         if args.tokenizer_json is not None:
@@ -240,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     from src.model.backend import get_backend
     from src.model.blocks import load_config
-    from src.train.checkpoint import load_weights
+    from src.train.checkpoint import load_config_sidecar, load_weights
 
     backend_obj = get_backend(args.backend)
     extra_meta: dict = {}
@@ -273,14 +277,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         extra_meta["local_training"] = train_meta
     else:
         try:
-            cfg = load_config(str(args.config))
+            if args.config is not None:
+                cfg = load_config(str(args.config))
+            else:
+                cfg = load_config_sidecar(str(args.checkpoint))
+                if cfg is None:
+                    raise ValueError(f"No .config.json sidecar found for {args.checkpoint}; pass --config")
             cfg.validate()
         except (ValueError, FileNotFoundError) as exc:
             raise SystemExit(str(exc)) from exc
         if cfg.mtp_depth < 1:
             raise SystemExit(
                 f"MTP code benchmark requires mtp_depth >= 1, got mtp_depth={cfg.mtp_depth} "
-                f"in {args.config}. Refusing to fall back to prompt-lookup drafting."
+                f"in {args.config or args.checkpoint}. Refusing to fall back to prompt-lookup drafting."
             )
         if args.checkpoint is None:
             raise SystemExit(
@@ -294,8 +303,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (ValueError, FileNotFoundError) as exc:
             raise SystemExit(str(exc)) from exc
         provenance_kind = "trained_checkpoint"
-        config_str = str(args.config)
+        config_str = str(args.config) if args.config is not None else f"{args.checkpoint}.config.json"
         checkpoint_str = str(args.checkpoint)
+        sidecar_path = Path(f"{args.checkpoint}.config.json")
+        if sidecar_path.exists():
+            try:
+                raw_sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                if isinstance(raw_sidecar, dict) and "stage_meta" in raw_sidecar:
+                    extra_meta["stage_meta"] = raw_sidecar["stage_meta"]
+            except Exception:
+                pass
 
     try:
         validate_mtp_model(model)
@@ -313,6 +330,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             gamma=args.gamma,
             max_prompt_tokens=args.max_prompt_tokens,
             verify_greedy=args.verify_greedy,
+            verify_sampled=args.verify_sampled,
+            sample_temperature=args.sample_temperature,
             eval_set=args.eval_set,
             eval_path=str(args.eval_path) if args.eval_path else DEFAULT_EVAL_PATHS[args.eval_set],
             checkpoint=checkpoint_str,

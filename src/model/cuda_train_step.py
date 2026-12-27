@@ -161,7 +161,8 @@ def _global_grad_norm(params, *, ep_group=None, ep_param_ids=None) -> torch.Tens
 def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
                          grad_clip, scaler, balancer=None, load_reduce=None,
                          mb_ctx: Optional[Callable] = None,
-                         ep_group=None) -> dict:
+                         ep_group=None,
+                         skip_qk_clip: bool = False) -> dict:
     """Shared accumulate -> (unscale) -> clip -> optimizer-step tail.
 
     `loss_fn(micro_batch) -> scalar torch loss` is the only objective-specific piece;
@@ -300,18 +301,19 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         pop_qk = getattr(model, "pop_attention_max_logits", None)
         if pop_qk is not None:
             max_logits = pop_qk()
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                non_none_idx = [i for i, t in enumerate(max_logits) if t is not None]
-                if non_none_idx:
-                    reduce_dev = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
-                    stacked = torch.stack(
-                        [max_logits[i].detach().float().to(reduce_dev) for i in non_none_idx]
-                    )
-                    torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.MAX)
-                    for k, i in enumerate(non_none_idx):
-                        max_logits[i] = stacked[k]
-            from .cuda_muon import apply_qk_clip
-            out.update(apply_qk_clip(model, max_logits, float(qk_thresh)))
+            if not skip_qk_clip:
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    non_none_idx = [i for i, t in enumerate(max_logits) if t is not None]
+                    if non_none_idx:
+                        reduce_dev = "cuda" if torch.distributed.get_backend() == "nccl" else "cpu"
+                        stacked = torch.stack(
+                            [max_logits[i].detach().float().to(reduce_dev) for i in non_none_idx]
+                        )
+                        torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.MAX)
+                        for k, i in enumerate(non_none_idx):
+                            max_logits[i] = stacked[k]
+                from .cuda_muon import apply_qk_clip
+                out.update(apply_qk_clip(model, max_logits, float(qk_thresh)))
     if scaler:
         out["loss_scale"] = scaler.scale
         out["skipped"] = False
@@ -417,7 +419,8 @@ def fused_linear_cross_entropy(
 
 def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     scaler=None, balancer=None, load_reduce=None,
-                    ep_group=None) -> Callable:
+                    ep_group=None, freeze_trunk: bool = False,
+                    mtp_ce_weight: Optional[float] = None) -> Callable:
     """Build a `train_step(model, micro_batches, lr) -> dict` (pretraining CE).
 
     `micro_batches` is a list of `(inputs, targets)` numpy pairs or optional 3-tuples
@@ -434,8 +437,28 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     default) for dense/hybrid models and for MoE configs with `moe_balance_rate` unset.
     `load_reduce` (#271) — see `_accumulate_and_step`'s docstring; None (the default) for
     non-distributed runs.
+    `freeze_trunk=True` (#595) freezes all non-`mtp_blocks.*` parameters, detaches the
+    trunk in `forward_with_mtp`, and disables MoE balancer/aux updates.
+    `mtp_ce_weight` (#595), when non-None, adds an explicit CE weight alongside the
+    Soft-MTP KL weight (`alpha * mtp_loss_weight * KL + mtp_ce_weight * CE`).
     """
-    params = list(model.parameters())
+    if mtp_ce_weight is not None and float(mtp_ce_weight) < 0.0:
+        raise ValueError(f"mtp_ce_weight must be >= 0.0, got {mtp_ce_weight}")
+    if freeze_trunk:
+        if getattr(model.config, "mtp_depth", 0) < 1 or len(getattr(model, "mtp_blocks", ())) == 0:
+            raise ValueError(
+                "freeze_trunk=True requires a model with mtp_depth >= 1 and active mtp_blocks"
+            )
+        params = []
+        for n, p in model.named_parameters():
+            is_mtp = n.startswith("mtp_blocks.")
+            p.requires_grad_(is_mtp)
+            if is_mtp:
+                params.append(p)
+        if not params:
+            raise ValueError("freeze_trunk=True found no trainable mtp_blocks.* parameters")
+    else:
+        params = list(model.parameters())
     step_seq_aux: list[torch.Tensor] = []
 
     def _weighted_ce(
@@ -454,7 +477,7 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
         else:
             inputs, targets, loss_weights = mb
         if getattr(model.config, "mtp_depth", 0) > 0:
-            logits, aux_logits = model.forward_with_mtp(inputs)
+            logits, aux_logits = model.forward_with_mtp(inputs, detach_trunk=freeze_trunk)
             V = logits.shape[-1]
             device = logits.device
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
@@ -476,7 +499,10 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 else:
                     ce_k = _weighted_ce(aux_logit.reshape(-1, V), t_k, w_all[:, k:])
                 mtp_loss = mtp_loss + ce_k
-            loss = ce_next + float(model.config.mtp_loss_weight) * mtp_loss
+            alpha = float(getattr(model.config, "mtp_soft_kl_weight", 0.0))
+            lam = float(model.config.mtp_loss_weight)
+            mtp_aux_scale = (alpha * lam + float(mtp_ce_weight)) if mtp_ce_weight is not None else lam
+            loss = ce_next + mtp_aux_scale * mtp_loss
         elif bool(getattr(model.config, "fused_cross_entropy", False)) and loss_weights is None:
             hidden = model.forward_hidden(inputs)                # (B, L, D)
             device = hidden.device
@@ -498,7 +524,7 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     np.asarray(loss_weights), dtype=torch.float32, device=device
                 )
                 loss = _weighted_ce(logits.reshape(-1, V), t, w_all)
-        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+        if not freeze_trunk and float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
             aux = pop_aux() if pop_aux is not None else None
             if aux is not None:
@@ -510,8 +536,11 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
         step_seq_aux.clear()
         try:
             out = _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                       grad_clip, scaler, balancer, load_reduce,
-                                       ep_group=ep_group)
+                                       grad_clip, scaler,
+                                       None if freeze_trunk else balancer,
+                                       load_reduce,
+                                       ep_group=ep_group,
+                                       skip_qk_clip=freeze_trunk)
             if step_seq_aux and not out.get("skipped", False):
                 out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
             return out
@@ -533,26 +562,47 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
 # --------------------------------------------------------------------------- #
 def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                         scaler=None, balancer=None, load_reduce=None,
-                        ep_group=None) -> Callable:
+                        ep_group=None, freeze_trunk: bool = False,
+                        mtp_ce_weight: Optional[float] = None) -> Callable:
     """Build an SFT `train_step(model, micro_batches, lr) -> dict` (masked CE).
 
     `micro_batches` is a list of `(inputs, targets, mask)` (the `SFTLoader` 3-tuple). The
     loss is the per-token cross-entropy averaged over the *response* tokens only:
     `sum(mask * CE) / sum(mask)`, so prompt/padding positions (mask 0) never contribute.
     `balancer` (#213/#214) and `load_reduce` (#271) as in `make_train_step`.
+    `freeze_trunk=True` (#595) freezes all non-`mtp_blocks.*` parameters, detaches the
+    trunk in `forward_with_mtp`, and disables MoE balancer/aux updates.
+    `mtp_ce_weight` (#595), when non-None, adds an explicit CE weight alongside the
+    Soft-MTP KL weight (`alpha * mtp_loss_weight * KL + mtp_ce_weight * CE`).
     """
-    params = list(model.parameters())
+    if mtp_ce_weight is not None and float(mtp_ce_weight) < 0.0:
+        raise ValueError(f"mtp_ce_weight must be >= 0.0, got {mtp_ce_weight}")
+    if freeze_trunk:
+        if getattr(model.config, "mtp_depth", 0) < 1 or len(getattr(model, "mtp_blocks", ())) == 0:
+            raise ValueError(
+                "freeze_trunk=True requires a model with mtp_depth >= 1 and active mtp_blocks"
+            )
+        params = []
+        for n, p in model.named_parameters():
+            is_mtp = n.startswith("mtp_blocks.")
+            p.requires_grad_(is_mtp)
+            if is_mtp:
+                params.append(p)
+        if not params:
+            raise ValueError("freeze_trunk=True found no trainable mtp_blocks.* parameters")
+    else:
+        params = list(model.parameters())
     step_seq_aux: list[torch.Tensor] = []
 
     def _loss(mb) -> torch.Tensor:
         inputs, targets, mask = mb
         if getattr(model.config, "mtp_depth", 0) > 0:
             alpha = float(getattr(model.config, "mtp_soft_kl_weight", 0.0))
+            lam = float(model.config.mtp_loss_weight)
             soft_kl_scales = None
             if alpha > 0.0:
                 mask_np = np.asarray(mask, dtype=np.float32)
                 m0 = max(float(mask_np.sum()), 1.0)
-                lam = float(model.config.mtp_loss_weight)
                 K = int(model.config.mtp_depth)
                 L = mask_np.shape[1]
                 soft_kl_scales = [
@@ -560,7 +610,9 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     for k in range(1, K + 1)
                     if L > k
                 ]
-            logits, aux_logits = model.forward_with_mtp(inputs, soft_kl_scales=soft_kl_scales)
+            logits, aux_logits = model.forward_with_mtp(
+                inputs, soft_kl_scales=soft_kl_scales, detach_trunk=freeze_trunk
+            )
             V = logits.shape[-1]
             device = logits.device
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long, device=device).reshape(-1)
@@ -577,7 +629,8 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 ce_k = F.cross_entropy(aux_logit.reshape(-1, V).float(), t_k, reduction="none")
                 loss_k = (ce_k * m_k).sum() / torch.clamp(m_k.sum(), min=1.0)
                 mtp_loss = mtp_loss + loss_k
-            loss = loss_next + float(model.config.mtp_loss_weight) * mtp_loss
+            mtp_aux_scale = (alpha * lam + float(mtp_ce_weight)) if mtp_ce_weight is not None else lam
+            loss = loss_next + mtp_aux_scale * mtp_loss
         else:
             logits = model.forward(inputs)                       # (B, L, V)
             V = logits.shape[-1]
@@ -586,7 +639,7 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
             ce = F.cross_entropy(logits.reshape(-1, V).float(), t, reduction="none")   # (B*L,)
             m = torch.as_tensor(np.asarray(mask), dtype=torch.float32, device=device).reshape(-1)
             loss = (ce * m).sum() / torch.clamp(m.sum(), min=1.0)    # response-token mean
-        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+        if not freeze_trunk and float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
             aux = pop_aux() if pop_aux is not None else None
             if aux is not None:
@@ -598,8 +651,11 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
         step_seq_aux.clear()
         try:
             out = _accumulate_and_step(model, optimizer, params, _loss, micro_batches, lr,
-                                       grad_clip, scaler, balancer, load_reduce,
-                                       ep_group=ep_group)
+                                       grad_clip, scaler,
+                                       None if freeze_trunk else balancer,
+                                       load_reduce,
+                                       ep_group=ep_group,
+                                       skip_qk_clip=freeze_trunk)
             if step_seq_aux and not out.get("skipped", False):
                 out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
             return out

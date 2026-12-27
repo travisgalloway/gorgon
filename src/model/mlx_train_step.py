@@ -8,7 +8,7 @@ matching `TrainStepFn = (model, micro_batches, lr) -> {loss, grad_norm, ...}`.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -117,7 +117,8 @@ def _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches, lr,
 
 
 def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
-                    scaler=None, balancer=None) -> Callable:
+                    scaler=None, balancer=None, freeze_trunk: bool = False,
+                    mtp_ce_weight: Optional[float] = None) -> Callable:
     """Build a `train_step(model, micro_batches, lr) -> dict` (pretraining CE).
 
     `micro_batches` is a list of `(inputs, targets)` or optional 3-tuples
@@ -128,7 +129,21 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
     `_accumulate_and_step`). Pass None for fp32 (toy/smoke). `balancer` (a `MoEBalancer`,
     #213) is the Loss-Free-Balancing policy; None (the default) for dense/hybrid models
     and for MoE configs with `moe_balance_rate` unset.
+    `freeze_trunk=True` (#595) freezes all non-`mtp_blocks.*` parameters, detaches the
+    trunk in `forward_with_mtp`, and disables MoE balancer/aux updates.
+    `mtp_ce_weight` (#595), when non-None, adds an explicit CE weight alongside the
+    Soft-MTP KL weight (`alpha * mtp_loss_weight * KL + mtp_ce_weight * CE`).
     """
+    if mtp_ce_weight is not None and float(mtp_ce_weight) < 0.0:
+        raise ValueError(f"mtp_ce_weight must be >= 0.0, got {mtp_ce_weight}")
+    if freeze_trunk:
+        if getattr(model.config, "mtp_depth", 0) < 1 or len(getattr(model, "mtp_blocks", ())) == 0:
+            raise ValueError(
+                "freeze_trunk=True requires a model with mtp_depth >= 1 and active mtp_blocks"
+            )
+        model.freeze(recurse=True)
+        for blk in model.mtp_blocks:
+            blk.unfreeze(recurse=True)
     step_seq_aux: list[mx.array] = []
 
     def _weighted_ce(logits_flat: mx.array, targets_flat: mx.array, weights_arr: mx.array) -> mx.array:
@@ -142,7 +157,7 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
 
     def loss_fn(model, inputs, targets, loss_weights=None):
         if getattr(model.config, "mtp_depth", 0) > 0:
-            logits, aux_logits = model.forward_with_mtp(inputs)
+            logits, aux_logits = model.forward_with_mtp(inputs, detach_trunk=freeze_trunk)
             V = logits.shape[-1]
             t = mx.array(targets).reshape(-1).astype(mx.int32)
             if loss_weights is None:
@@ -161,7 +176,10 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                 else:
                     ce_k = _weighted_ce(aux_logit.reshape(-1, V), t_k, w_all[:, k:])
                 mtp_loss = mtp_loss + ce_k
-            ce = ce_next + float(model.config.mtp_loss_weight) * mtp_loss
+            alpha = float(getattr(model.config, "mtp_soft_kl_weight", 0.0))
+            lam = float(model.config.mtp_loss_weight)
+            mtp_aux_scale = (alpha * lam + float(mtp_ce_weight)) if mtp_ce_weight is not None else lam
+            ce = ce_next + mtp_aux_scale * mtp_loss
         else:
             logits = model.forward(inputs)                      # (B, L, V)
             V = logits.shape[-1]
@@ -171,7 +189,7 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
                                              t, reduction="mean")
             else:
                 ce = _weighted_ce(logits.reshape(-1, V), t, mx.array(loss_weights))
-        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+        if not freeze_trunk and float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
             aux = pop_aux() if pop_aux is not None else None
             if aux is not None:
@@ -192,7 +210,8 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
         step_seq_aux.clear()
         try:
             out = _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
-                                       lr, grad_clip, scaler, balancer)
+                                       lr, grad_clip, scaler,
+                                       None if freeze_trunk else balancer)
             if step_seq_aux and not out.get("skipped", False):
                 mx.eval(*step_seq_aux)
                 out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)
@@ -207,7 +226,8 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
 
 
 def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
-                        scaler=None, balancer=None) -> Callable:
+                        scaler=None, balancer=None, freeze_trunk: bool = False,
+                        mtp_ce_weight: Optional[float] = None) -> Callable:
     """Build an SFT `train_step(model, micro_batches, lr) -> dict` (masked CE).
 
     `micro_batches` is a list of `(inputs, targets, mask)` (the `SFTLoader` 3-tuple). The
@@ -215,17 +235,31 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
     `sum(mask * CE) / sum(mask)`, so prompt/padding positions (mask 0) never contribute.
     Accumulation, fp16 scaling/overflow-skip, clipping, and the optimizer step are shared
     with pretraining via `_accumulate_and_step`. `balancer` (#213) as in `make_train_step`.
+    `freeze_trunk=True` (#595) freezes all non-`mtp_blocks.*` parameters, detaches the
+    trunk in `forward_with_mtp`, and disables MoE balancer/aux updates.
+    `mtp_ce_weight` (#595), when non-None, adds an explicit CE weight alongside the
+    Soft-MTP KL weight (`alpha * mtp_loss_weight * KL + mtp_ce_weight * CE`).
     """
+    if mtp_ce_weight is not None and float(mtp_ce_weight) < 0.0:
+        raise ValueError(f"mtp_ce_weight must be >= 0.0, got {mtp_ce_weight}")
+    if freeze_trunk:
+        if getattr(model.config, "mtp_depth", 0) < 1 or len(getattr(model, "mtp_blocks", ())) == 0:
+            raise ValueError(
+                "freeze_trunk=True requires a model with mtp_depth >= 1 and active mtp_blocks"
+            )
+        model.freeze(recurse=True)
+        for blk in model.mtp_blocks:
+            blk.unfreeze(recurse=True)
     step_seq_aux: list[mx.array] = []
 
     def loss_fn(model, inputs, targets, mask):
         if getattr(model.config, "mtp_depth", 0) > 0:
             alpha = float(getattr(model.config, "mtp_soft_kl_weight", 0.0))
+            lam = float(model.config.mtp_loss_weight)
             soft_kl_scales = None
             if alpha > 0.0:
                 mask_np = np.asarray(mask, dtype=np.float32)
                 m0 = max(float(mask_np.sum()), 1.0)
-                lam = float(model.config.mtp_loss_weight)
                 K = int(model.config.mtp_depth)
                 L = mask_np.shape[1]
                 soft_kl_scales = [
@@ -233,7 +267,9 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                     for k in range(1, K + 1)
                     if L > k
                 ]
-            logits, aux_logits = model.forward_with_mtp(inputs, soft_kl_scales=soft_kl_scales)
+            logits, aux_logits = model.forward_with_mtp(
+                inputs, soft_kl_scales=soft_kl_scales, detach_trunk=freeze_trunk
+            )
             V = logits.shape[-1]
             t = mx.array(targets).reshape(-1).astype(mx.int32)
             ce = nn.losses.cross_entropy(logits.reshape(-1, V).astype(mx.float32),
@@ -251,7 +287,8 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                                               t_k, reduction="none")
                 loss_k = (ce_k * m_k).sum() / mx.maximum(m_k.sum(), 1.0)
                 mtp_loss = mtp_loss + loss_k
-            loss = loss_next + float(model.config.mtp_loss_weight) * mtp_loss
+            mtp_aux_scale = (alpha * lam + float(mtp_ce_weight)) if mtp_ce_weight is not None else lam
+            loss = loss_next + mtp_aux_scale * mtp_loss
         else:
             logits = model.forward(inputs)                      # (B, L, V)
             V = logits.shape[-1]
@@ -260,7 +297,7 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
                                          t, reduction="none")    # (B*L,)
             m = mx.array(mask).reshape(-1).astype(mx.float32)
             loss = (ce * m).sum() / mx.maximum(m.sum(), 1.0)     # response-token mean
-        if float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
+        if not freeze_trunk and float(getattr(model.config, "moe_seq_aux_loss_alpha", 0.0)) > 0.0:
             pop_aux = getattr(model, "pop_moe_seq_aux_loss", None)
             aux = pop_aux() if pop_aux is not None else None
             if aux is not None:
@@ -278,7 +315,8 @@ def make_sft_train_step(model, optimizer, *, grad_clip: float = 1.0,
         step_seq_aux.clear()
         try:
             out = _accumulate_and_step(model, optimizer, loss_and_grad, micro_batches,
-                                       lr, grad_clip, scaler, balancer)
+                                       lr, grad_clip, scaler,
+                                       None if freeze_trunk else balancer)
             if step_seq_aux and not out.get("skipped", False):
                 mx.eval(*step_seq_aux)
                 out["moe_seq_aux_loss"] = sum(float(a) for a in step_seq_aux) / len(step_seq_aux)

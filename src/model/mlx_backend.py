@@ -2884,13 +2884,17 @@ class MLXMambaModel(ModelInterface, nn.Module):
         seg_ids: Array = None,
         *,
         soft_kl_scales: Optional[Sequence[float]] = None,
+        detach_trunk: bool = False,
     ) -> Tuple[Array, list[Array]]:
-        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463)."""
+        """Full-sequence forward pass returning (logits, aux_mtp_logits) (#356, #463, #595)."""
         ids = mx.array(token_batch)
         embed = _cast(self.embedding(ids), self._cd)
         seg = mx.array(seg_ids) if seg_ids is not None else None
         h = self._run_layers(ids, embed, seg)
         h_trunk = self.norm_f(h)
+        if detach_trunk:
+            embed = mx.stop_gradient(embed)
+            h_trunk = mx.stop_gradient(h_trunk)
 
         aux_logits = []
         h_ntp = h_trunk
@@ -2898,6 +2902,8 @@ class MLXMambaModel(ModelInterface, nn.Module):
             curr_h = h_trunk
             L = ids.shape[1]
             shared_weight = self.embedding.weight if self._tie_embeddings else self.lm_head.weight
+            if detach_trunk:
+                shared_weight = mx.stop_gradient(shared_weight)
             alpha = float(getattr(self.config, "mtp_soft_kl_weight", 0.0))
             lam = float(getattr(self.config, "mtp_loss_weight", 0.3))
             use_soft_kl = soft_kl_scales is not None or alpha > 0.0
@@ -2925,7 +2931,13 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 curr_h = next_h
             if kl_shift is not None:
                 h_ntp = _f32(h_trunk) + kl_shift
-        logits = self._head(h_ntp)
+        if detach_trunk:
+            head_w = mx.stop_gradient(
+                self.embedding.weight if self._tie_embeddings else self.lm_head.weight
+            )
+            logits = _f32(h_ntp) @ _f32(head_w).T
+        else:
+            logits = self._head(h_ntp)
         return logits, aux_logits
 
     def forward_hidden(self, token_batch: Array, seg_ids: Array = None) -> Array:
@@ -3608,7 +3620,13 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 out[f"{self._MOE_BIAS_PREFIX}{i}"] = np.array(moe_blk._route_bias)
         return out
 
-    def _load_portable(self, weights: dict, *, skip_keys: Optional[set] = None) -> None:
+    def _load_portable(
+        self,
+        weights: dict,
+        *,
+        skip_keys: Optional[set] = None,
+        allow_missing_mtp: bool = False,
+    ) -> None:
         # Pop the non-parameter route-bias keys first — they must never reach
         # `Module.update`, which only knows about the parameter tree. Absent keys (an old
         # checkpoint, balancing off, a dense model) simply leave every block inactive.
@@ -3623,6 +3641,20 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 biases[int(k[len(self._MOE_BIAS_PREFIX):])] = v
             else:
                 params.append((k, mx.array(v)))
+        if allow_missing_mtp:
+            expected_keys = {k for k, _ in tree_flatten(self.parameters())}
+            provided_keys = {k for k, _ in params}
+            allowed_skip = set(skip_keys) if skip_keys else set()
+            unexpected = sorted(provided_keys - expected_keys)
+            missing = sorted(
+                k for k in (expected_keys - provided_keys - allowed_skip)
+                if not k.startswith("mtp_blocks.")
+            )
+            if unexpected or missing:
+                raise RuntimeError(
+                    f"load_portable mismatch (allow_missing_mtp=True): "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
         self.update(tree_unflatten(params))
         for i, vec in biases.items():
             # Check the key names a real MoE layer before indexing: a balanced checkpoint

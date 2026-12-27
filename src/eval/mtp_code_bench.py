@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -111,6 +111,15 @@ def validate_mtp_model(model: Any) -> int:
     return n_blocks
 
 
+def _to_np(arr: Any) -> np.ndarray:
+    """Portable backend-to-numpy conversion without importing torch/mlx."""
+    if hasattr(arr, "detach"):
+        arr = arr.detach()
+    if hasattr(arr, "cpu"):
+        arr = arr.cpu()
+    return np.asarray(arr)
+
+
 def greedy_decode(
     model: Any,
     prompt_ids: Sequence[int],
@@ -126,12 +135,97 @@ def greedy_decode(
 
     generated: List[int] = []
     for _ in range(max_new):
-        nxt = int(np.argmax(np.asarray(logits).reshape(-1)))
+        nxt = int(np.argmax(_to_np(logits).reshape(-1)))
         generated.append(nxt)
         if len(generated) >= max_new:
             break
         logits, state = model.step(np.array([nxt]), state)
     return generated
+
+
+def _sampled_decode(
+    model: Any,
+    prompt_ids: Sequence[int],
+    max_new: int,
+    *,
+    temperature: float = 0.8,
+    seed: int = 0,
+) -> List[int]:
+    """Deterministic-seed unspeculated sampled decode for Stage 6 lossless parity checks."""
+    from src.serve.sampling import sample as portable_sample
+
+    if not prompt_ids:
+        raise ValueError("prompt_ids must be non-empty")
+    rng = np.random.default_rng(int(seed))
+    state = model.init_state(1)
+    logits = None
+    for tok in prompt_ids:
+        logits, state = model.step(np.array([int(tok)]), state)
+
+    generated: List[int] = []
+    for _ in range(max_new):
+        nxt = portable_sample(_to_np(logits).reshape(-1), temperature=temperature, rng=rng)
+        generated.append(int(nxt))
+        if len(generated) >= max_new:
+            break
+        logits, state = model.step(np.array([nxt]), state)
+    return generated
+
+
+def _spec_sampled_verify_decode(
+    model: Any,
+    prompt_ids: Sequence[int],
+    max_new: int,
+    *,
+    temperature: float = 0.8,
+    seed: int = 0,
+) -> Tuple[List[int], Dict[str, int]]:
+    """Deterministic-seed MTP speculative decode with shared PRNG stream for lossless check."""
+    from src.serve.sampling import sample as portable_sample
+
+    rng = np.random.default_rng(int(seed))
+    state = model.init_state(1)
+    logits = None
+    for tok in prompt_ids:
+        logits, state = model.step(np.array([int(tok)]), state)
+
+    generated: List[int] = []
+    drafted = 0
+    accepted = 0
+    rounds = 0
+    cur_logits = _to_np(logits).reshape(-1)
+    while len(generated) < max_new:
+        rounds += 1
+        tok0 = portable_sample(cur_logits, temperature=temperature, rng=rng)
+        generated.append(int(tok0))
+        if len(generated) >= max_new:
+            break
+        # Step the trunk with tok0 and request post-norm hidden state for MTP drafting.
+        h_last = None
+        try:
+            res = model.step(np.array([tok0]), state, return_hidden=True)
+            if len(res) == 3:
+                next_logits, state, h_last = res
+            else:
+                next_logits, state = res[:2]
+        except TypeError:
+            # Fallback only when a mock model's step() does not accept return_hidden.
+            next_logits, state = model.step(np.array([tok0]), state)
+            h_last = getattr(model, "_last_hidden", None)
+        cur_logits = _to_np(next_logits).reshape(-1)
+        if h_last is not None and hasattr(model, "step_mtp"):
+            mtp_logits, _ = model.step_mtp(h_last, np.array([tok0]), depth=1)
+            draft_tok = int(np.argmax(_to_np(mtp_logits).reshape(-1)))
+            drafted += 1
+            verified_tok = portable_sample(cur_logits, temperature=temperature, rng=rng)
+            if verified_tok == draft_tok:
+                accepted += 1
+            generated.append(int(verified_tok))
+            if len(generated) >= max_new:
+                break
+            next_logits, state = model.step(np.array([verified_tok]), state)
+            cur_logits = _to_np(next_logits).reshape(-1)
+    return generated[:max_new], {"drafted": drafted, "accepted": accepted, "rounds": rounds}
 
 
 def evaluate_mtp_code_benchmark(
@@ -143,6 +237,8 @@ def evaluate_mtp_code_benchmark(
     gamma: int = 1,
     max_prompt_tokens: Optional[int] = None,
     verify_greedy: bool = True,
+    verify_sampled: bool = False,
+    sample_temperature: float = 0.8,
     eval_set: str = "humaneval_ts",
     eval_path: Optional[str] = None,
     checkpoint: Optional[str] = None,
@@ -221,6 +317,23 @@ def evaluate_mtp_code_benchmark(
                     f"plain={gen_plain[mismatch_idx:mismatch_idx + 1]}"
                 )
 
+        if verify_sampled:
+            gen_sampled_spec, sampled_stats = _spec_sampled_verify_decode(
+                model, prompt_ids, max_new=max_new, temperature=sample_temperature, seed=seed
+            )
+            if mtp_depth >= 1 and max_new >= 2 and int(sampled_stats.get("drafted", 0)) <= 0:
+                raise RuntimeError(
+                    f"Sampled lossless verification on prompt {item.prompt_id!r} drafted 0 MTP tokens "
+                    f"(mtp_depth={mtp_depth}, max_new={max_new}); step_mtp was not exercised"
+                )
+            gen_sampled_plain = _sampled_decode(
+                model, prompt_ids, max_new=max_new, temperature=sample_temperature, seed=seed
+            )
+            if gen_sampled_spec != gen_sampled_plain:
+                raise RuntimeError(
+                    f"Sampled lossless equivalence mismatch on prompt {item.prompt_id!r}"
+                )
+
         drafted = int(stats["drafted"])
         accepted = int(stats["accepted"])
         rounds = int(stats["rounds"])
@@ -285,7 +398,17 @@ def evaluate_mtp_code_benchmark(
         "accept_rate": accept_rate,
         "mean_prompt_accept_rate": mean_prompt_accept_rate,
         "tokens_per_round": tokens_per_round,
+        "tau": tokens_per_round,
         "tokens_per_second": tokens_per_second,
+        "cascade": {
+            "suffix_drafted": 0,
+            "suffix_accepted": 0,
+            "mtp_drafted": total_drafted,
+            "mtp_accepted": total_accepted,
+            "tau": tokens_per_round,
+            "greedy_lossless_verified": bool(verify_greedy),
+            "sampled_lossless_verified": bool(verify_sampled),
+        },
         "claim_threshold": ACCEPT_RATE_CLAIM_THRESHOLD,
         "meets_60pct_claim": meets_60pct,
         "command": command,

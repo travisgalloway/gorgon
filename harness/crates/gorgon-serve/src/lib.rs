@@ -31,7 +31,10 @@ pub use scheduler::{
     FinishReason, GenerationEvent, GenerationRequest, SamplingParams, SchedulerConfig,
     SchedulerHandle,
 };
-pub use speculative::{SpeculativeConfig, SpeculativeDecoder, SuffixDecoder};
+pub use speculative::{
+    DraftSource, SpecRoundOutcome, SpeculativeConfig, SpeculativeDecoder, SpeculativeStats,
+    SuffixDecoder,
+};
 pub use stream_fsm::{StreamFsmEvent, StreamTagFsm};
 pub use think_guard::{
     ReasoningEffort, ServeTelemetryEvent, ThinkLoopGuard, ThinkLoopReason, THINK_BUDGET_HIGH,
