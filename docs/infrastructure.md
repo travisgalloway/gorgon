@@ -339,6 +339,43 @@ and RunPod. Apply these guardrails before committing spend on any new host.
   `~28.4M tok/$` vs. `8× H200 SXM5` (`$32.00/hr`, `~245k tok/s`, `~27.6M tok/$`), with lower hourly
   burn and multi-day stability (`42+` hours uninterrupted).
 
+#### Automated 15-second GPU pre-flight gate (`scripts/preflight_gpu.py`, `#622`)
+
+Run `scripts/preflight_gpu.py` (backed by the portable, stdlib-only engine in
+`src/ops/fleet/preflight.py`) immediately after SSH comes up on any freshly provisioned GPU host,
+before `pip install` or shard downloads:
+
+```bash
+# Default SXM / NVSwitch gate (8x A100/H100/H200: >= 350 W, >= 500 MHz max SM, >= 400 GB /tmp, >= 100 GB/s NCCL)
+python3 scripts/preflight_gpu.py --json --expected-gpus 8
+
+# PCIe multi-GPU tier override (e.g. 4x L40S / RTX 4090 / PCIe A100)
+python3 scripts/preflight_gpu.py --json --expected-gpus 4 --min-power-w 250 --min-busbw-gbps 15
+
+# Single-GPU host (skips NCCL AllReduce cleanly with nccl_busbw_gbps=null)
+python3 scripts/preflight_gpu.py --json --expected-gpus 1
+```
+
+Key flags: `--json`, `--expected-gpus`, `--min-power-w` (`350.0`), `--min-sm-clock-mhz` (`500`),
+`--cache-dir` (`/tmp`), `--min-disk-gb` (`400.0`), `--min-busbw-gbps` (`100.0` SXM/NVSwitch;
+`15.0` PCIe), `--nccl-size-mb` (`128`), `--nccl-duration-s` (`5.0`), `--nccl-timeout-s` (`30.0`),
+and `--skip-nccl`.
+
+| `failure_code` | Exit Code | Trigger |
+|----------------|-----------|---------|
+| `PASS` | `0` | All applicable checks succeeded |
+| `PREFLIGHT_NO_GCC` | `10` | `gcc` missing or failed (`-runtime` CUDA container) |
+| `PREFLIGHT_CUDA_ERROR` | `11` | `nvidia-smi` failure, CUDA Error 802 / broken `nvidia-fabricmanager`, `0` GPUs, or `--expected-gpus` mismatch |
+| `PREFLIGHT_LOW_POWER` | `12` | Any GPU `power.limit < --min-power-w` or `clocks.max.sm < --min-sm-clock-mhz` |
+| `PREFLIGHT_LOW_DISK` | `13` | `df -BG <cache_dir>` failed or free space `< --min-disk-gb` |
+| `PREFLIGHT_LOW_NCCL` | `14` | `torchrun` 128 MB NCCL AllReduce `busbw < --min-busbw-gbps`, non-zero exit, or timeout |
+
+With `--json`, stdout emits a single RFC 8259 JSON verdict object with stable keys for `#614`
+(`ComputeProvider`) and `#623` (`scripts/fleet_runner.py`):
+`passed`, `failure_code`, `gpu_name`, `gpu_count`, `min_power_limit_w`, `free_nvme_gb`,
+`nccl_busbw_gbps`, `cuda_version`, `details`, and `warnings` (unmeasured metrics are `null` on
+early failures or when NCCL is skipped).
+
 ### 2. Empirical throughput A/B findings (what worked vs. what hurt)
 
 - **What worked:**
