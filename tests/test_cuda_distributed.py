@@ -1199,3 +1199,33 @@ def test_async_dcp_double_buffered_save_drain_and_resume(tmp_path):
     assert res["latest"] == "dcp-slot-b"
     assert res["slot_a"] is True and res["slot_b"] is True
     torch.testing.assert_close(res["loaded"], res["expected"], rtol=0.0, atol=0.0)
+
+
+def _ddp_muon_sharded_worker(rank, world_size, tmp_path):
+    import torch.distributed as dist
+    from src.model.cuda_muon import Muon
+
+    torch.manual_seed(123)
+    params_ref = [torch.nn.Parameter(torch.randn(16, 16)) for _ in range(5)]
+    params_dut = [torch.nn.Parameter(p.detach().clone()) for p in params_ref]
+    grads = [torch.randn(16, 16) for _ in range(5)]
+    for p_r, p_d, g in zip(params_ref, params_dut, grads):
+        p_r.grad = g.clone()
+        p_d.grad = g.clone()
+
+    opt_ref = Muon(params_ref, lr=1e-2, lr_scale=1.0, momentum=0.95, ns_steps=5)
+    opt_dut = Muon(params_dut, lr=1e-2, lr_scale=1.0, momentum=0.95, ns_steps=5, dp_group=dist.group.WORLD)
+    opt_ref.step()
+    opt_dut.step()
+
+    for p_r, p_d in zip(params_ref, params_dut):
+        torch.testing.assert_close(p_d, p_r, rtol=1e-5, atol=1e-5)
+
+
+def test_ddp_muon_sharded_parity_and_sm80_tile_config(tmp_path):
+    """#618: DP-sharded plain-DDP Muon matches single-rank Muon; SM80 tile selector picks 128x128x64."""
+    from src.model.cuda_backend import _triton_gmm_tile_config
+
+    assert _triton_gmm_tile_config(1536, 2048) == (128, 128, 64, 8)
+    assert _triton_gmm_tile_config(32, 64) == (64, 64, 64, 4)
+    _spawn_gloo(_ddp_muon_sharded_worker, world_size=2, tmp_path=tmp_path)

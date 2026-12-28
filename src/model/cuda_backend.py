@@ -276,6 +276,26 @@ def _get_triton_gmm_kernels():
     return _TRITON_GMM_KERNELS if _TRITON_GMM_KERNELS else None
 
 
+_SM_COUNT_CACHE: dict[str, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    key = str(device)
+    cached = _SM_COUNT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    _SM_COUNT_CACHE[key] = count
+    return count
+
+
+def _triton_gmm_tile_config(k_dim: int, n_dim: int) -> tuple[int, int, int, int]:
+    """Return `(BLOCK_M, BLOCK_N, BLOCK_K, num_warps)` for SM80+ Triton grouped GEMM (#618)."""
+    if k_dim >= 128 and n_dim >= 128:
+        return (128, 128, 64, 8)
+    return (64, 64, 64, 4)
+
+
 def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = False) -> Array:
     kernels = _get_triton_gmm_kernels()
     if kernels is None:
@@ -295,7 +315,8 @@ def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = 
         raise ValueError(f"_triton_grouped_mm K mismatch: a={a_c.shape}, b={b_c.shape}")
     if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
         y = torch.empty((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
-        num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
+        num_ctas = 2 * _get_sm_count(a_c.device)
+        bm, bn, bk, n_warps = _triton_gmm_tile_config(k_dim, n_dim)
         in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
         fwd_kernel[(num_ctas,)](
             a_c, b_c, y, offs_c,
@@ -303,9 +324,9 @@ def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = 
             a_c.stride(0), a_c.stride(1),
             b_c.stride(0), stride_bk, stride_bn,
             y.stride(0), y.stride(1),
-            NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+            NUM_CTAS=num_ctas, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
             INPUT_PRECISION=in_prec,
-            num_warps=4, num_stages=3,
+            num_warps=n_warps, num_stages=3,
         )
         return y
     return torch.zeros((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
@@ -325,16 +346,17 @@ def _launch_triton_gmm_db(a: Array, dy: Array, offs: Array) -> Array:
     in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
     if n_experts > 0 and total_m > 0 and k_dim > 0 and n_dim > 0:
         db = torch.empty((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
-        grid_kn = ((k_dim + 63) // 64) * ((n_dim + 63) // 64)
+        bm, bn, bk, n_warps = _triton_gmm_tile_config(k_dim, n_dim)
+        grid_kn = ((k_dim + bk - 1) // bk) * ((n_dim + bn - 1) // bn)
         wgrad_kernel[(grid_kn, n_experts)](
             a_c, dy_c, db, offs_c,
             k_dim, n_dim,
             a_c.stride(0), a_c.stride(1),
             dy_c.stride(0), dy_c.stride(1),
             db.stride(0), db.stride(1), db.stride(2),
-            BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
             INPUT_PRECISION=in_prec,
-            num_warps=4, num_stages=3,
+            num_warps=n_warps, num_stages=3,
         )
         return db
     return torch.zeros((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)

@@ -615,11 +615,13 @@ def main() -> None:
                     adam_named.append((name, p))
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
             adam = _make_adamw(_adamw_groups(adam_named), base_lr) if adam_named else None
+            muon_dp_group = mesh["dp"].get_group() if (args.dp_mode == "ddp" and pcfg.dp_size > 1) else None
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
                          momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
                          weight_decay=cfg.muon_weight_decay,
                          rms_scale=cfg.muon_rms_scale,
-                         bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()))
+                         bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()),
+                         dp_group=muon_dp_group)
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:

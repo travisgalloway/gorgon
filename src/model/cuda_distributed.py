@@ -432,7 +432,7 @@ def wrap_backbone(
 
 
 def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
-    """Coalesced bucketed DP gradient average for unsharded/DDP params after final microbatch."""
+    """Async-pipelined coalesced bucketed DP gradient average for unsharded/DDP params (#618)."""
     info = getattr(model, "_unsharded_dp_sync", None)
     if info is None or not is_distributed():
         return
@@ -448,42 +448,51 @@ def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
             g = p.grad
             by_key.setdefault((g.device, g.dtype), []).append(g)
 
+    pending: list[tuple[Any, list[torch.Tensor], Optional[torch.Tensor]]] = []
+
+    def _submit(items: list[torch.Tensor]) -> None:
+        if not items:
+            return
+        if len(items) == 1:
+            g0 = items[0]
+            work = dist.all_reduce(g0, op=dist.ReduceOp.SUM, group=dp_group, async_op=True)
+            pending.append((work, items, None))
+            return
+        flat = torch.cat([g.reshape(-1) for g in items])
+        work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group, async_op=True)
+        pending.append((work, items, flat))
+
     for grads in by_key.values():
         bucket: list[torch.Tensor] = []
         bucket_bytes = 0
+        for g in grads:
+            g_bytes = g.numel() * g.element_size()
+            if g_bytes >= max_bytes:
+                _submit(bucket)
+                bucket = []
+                bucket_bytes = 0
+                _submit([g])
+                continue
+            if bucket and bucket_bytes + g_bytes > max_bytes:
+                _submit(bucket)
+                bucket = []
+                bucket_bytes = 0
+            bucket.append(g)
+            bucket_bytes += g_bytes
+        _submit(bucket)
 
-        def _flush(items: list[torch.Tensor]) -> None:
-            if not items:
-                return
-            if len(items) == 1:
-                g0 = items[0]
-                dist.all_reduce(g0, op=dist.ReduceOp.SUM, group=dp_group)
-                g0.mul_(inv)
-                return
-            flat = torch.cat([g.reshape(-1) for g in items])
-            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group)
+    for work, items, flat in pending:
+        if work is not None:
+            work.wait()
+        if flat is None:
+            items[0].mul_(inv)
+        else:
             flat.mul_(inv)
             offset = 0
             for g in items:
                 n = g.numel()
                 g.copy_(flat[offset:offset + n].view_as(g))
                 offset += n
-
-        for g in grads:
-            g_bytes = g.numel() * g.element_size()
-            if g_bytes >= max_bytes:
-                _flush(bucket)
-                bucket = []
-                bucket_bytes = 0
-                _flush([g])
-                continue
-            if bucket and bucket_bytes + g_bytes > max_bytes:
-                _flush(bucket)
-                bucket = []
-                bucket_bytes = 0
-            bucket.append(g)
-            bucket_bytes += g_bytes
-        _flush(bucket)
 
 
 # --------------------------------------------------------------------------- #
