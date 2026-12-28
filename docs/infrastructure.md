@@ -273,6 +273,94 @@ sandbox constraints:
 
 ---
 
+## Lessons learned — Gorgon `0.1.0` Stage 1 pretraining (`#573`)
+
+Empirical operational findings from the `0.1.0` Stage 1 pretraining run across Vast.ai, Shadeform,
+and RunPod. Apply these guardrails before committing spend on any new host.
+
+### 1. Cloud hardware & pre-flight guardrails
+
+- **Always run a pre-flight gate before `pip install`:** Cheap marketplace listings can have silent
+  hardware cripples that only surface under load. Check `torch.cuda.is_available()`, GPU count,
+  `power.limit` / SM clocks, and a 5-second `torchrun` 128 MB NCCL AllReduce (`busbw >= 15 GB/s`)
+  before installing dependencies:
+  - **Vast.ai `mach=140139` (Nebraska H100 NVL):** dual-NUMA PCIe Gen4 `SYS` interconnect
+    (`0.68 GB/s` NCCL busbw, `17.1k tok/s`).
+  - **Vast.ai `mach=161177` (Wyoming `8× A100 SXM4`):** hard operator power cap at `100 W` /
+    `210 MHz` (`17.95k tok/s`).
+  - **RunPod `caamjkifeh6u` (`8× A100 SXM`):** broken `nvidia-fabricmanager` (`CUDA Error 802`).
+  - **Healthy benchmark references:** Vast.ai `mach=150663` (NC `8× A100 SXM4 80GB`, `400 W` /
+    `1410 MHz`, `NV12` NVSwitch, `198.03 GB/s` busbw, `~94k tok/s`) and Shadeform `8× H200 SXM5`
+    (`NV18` NVSwitch, `331–397 GB/s` busbw, `~248k tok/s`).
+- **Use `-devel` CUDA images, never `-runtime`:** Triton JIT requires `gcc` at runtime;
+  `pytorch:2.5.1-cuda12.4-cudnn9-runtime` failed immediately on compile, whereas `-devel` worked
+  cleanly.
+- **Cost-per-token favors verified `A100 SXM4` over `H200` for this workload:** On
+  `config/gorgon-0.1.0.yaml`, `8× A100 SXM4` (`$11.30/hr`, `~89k tok/s` net wall-clock) delivered
+  `~28.4M tok/$` vs. `8× H200 SXM5` (`$32.00/hr`, `~245k tok/s`, `~27.6M tok/$`), with lower hourly
+  burn and multi-day stability (`42+` hours uninterrupted).
+
+### 2. Empirical throughput A/B findings (what worked vs. what hurt)
+
+- **What worked:**
+  - **Local NVMe shards (when disk `>= 300 GB`):** Eliminated R2 streaming stalls (`~8–11%`
+    wall-clock gain on H200). On smaller disks (`250 GB` on `68182554`), streaming with
+    `--r2-cache-max-shards 4` and omitting `--verify-manifest` kept wall-clock within `~5%` of
+    steady-state compute (`~89k` vs. `94k tok/s`).
+  - **Larger micro-batch on `141 GB` H200:** `--batch-size 4 --grad-accum 2` reduced FSDP2/comm
+    overhead on H200; on `80 GB` A100, `--batch-size 2 --grad-accum 4 --grad-checkpoint-mode full`
+    sat cleanly at `69.3 / 81.9 GiB` VRAM.
+- **What hurt (empirically disproven — do not repeat without architecture changes):**
+  - **`--fp8` on H200 (`torchao==0.18.0` + `torch 2.10`):** Ran slower than BF16 (`216k–232k` vs.
+    `247k–250k tok/s`) due to dynamic quantization overhead, missing C++ extension on `torch 2.10`,
+    and higher `moe_max_vio`. Inapplicable on Ampere (`sm_80`).
+  - **`--ep-size 2/4/8` under current EP layout:** Because `dp_size = world_size // ep_size`,
+    non-MoE layers (`24` Mamba-2 + `8` Attention) replicate identical compute across EP ranks.
+    Isolated `ep=2` on `8× H200` dropped throughput `-64%` (`89.1k` vs. `248k tok/s`). Defer EP
+    until Attention/SSM are data-parallelized across all ranks.
+  - **`--compile-mode max-autotune-no-cudagraphs`:** Added `8+` min compile warmup while cuBLAS
+    `mm` and `_scaled_grouped_mm` still beat Triton autotuned kernels.
+  - **`--grad-checkpoint-mode sac --chunk-size 256` on A100 `80 GB`:** Pushed VRAM to
+    `80.1 / 81.9 GiB` and ran slower (`85.1k–88.4k` vs. `91.8k–94k tok/s` for `full` +
+    `chunk-size 128`).
+
+### 3. Checkpointing, R2 sync & crash-safety
+
+- **Skip intermediate portable `.safetensors` exports:** Gathering full portable weights
+  (`20.4 GB`) on every time-based checkpoint added `~2 min` of GPU barrier pauses and `20–40 GB` of
+  redundant R2 uploads. Adding `--skip-intermediate-portable` in `scripts/train_dist.py` (while
+  still exporting `.safetensors` on final completion) removed the barrier overhead.
+- **Parallelize R2 payload uploads with atomic marker ordering:** Switching `upload_dir` in
+  `src/data/r2_sync.py` to an 8-thread `ThreadPoolExecutor` (with `active_slot_only=True` in
+  `BackgroundCheckpointSync`) cut `43.27 GB` DCP sync time from `~15–18 min` to `~3–4 min` while
+  preserving sequential `dcp_meta.json -> LATEST`-last atomic commit semantics.
+- **Avoid `SIGTERM` when preserving local DCP cache:** `PreemptionGuard` traps `SIGTERM` and begins
+  an emergency DCP write into `/tmp/gorgon-stage1/resume/`; interrupting it leaves half-written
+  `.distcp` files of identical byte size. Either let the emergency save finish, use `pkill -KILL`
+  after a verified R2 commit, or wipe `resume/` + `.presync_complete` before re-syncing from R2.
+- **Keep `.presync_complete` outside `resume/`:** Placing `.presync_complete` at
+  `/tmp/gorgon-stage1/.presync_complete` prevents it from being uploaded to R2 or clobbered during
+  DCP directory operations.
+- **30-min distributed timeout:** Raising `GORGON_DIST_TIMEOUT_SEC=1800` in
+  `src/model/cuda_distributed.py` prevented false NCCL timeouts during long compile warmups and
+  checkpoint barriers.
+
+### 4. Operations & monitoring
+
+- **Single-writer discipline + consistent R2 handoffs:** Running strictly one host against
+  `s3://gorgon-training/checkpoints/0.1.0-stage1-run1/` and verifying all 8 `.distcp` shards +
+  `.metadata` + `dcp_meta.json` + `LATEST` before terminating Shadeform (`step=15,212`) made the
+  `H200 -> A100` host transition seamless with zero lost steps.
+- **Cadence alignment:** Setting `--ckpt-every-minutes 45` with a 30-minute monitoring cron (`:20`
+  and `:50`) kept checkpoint overhead negligible (`<0.5%`) while confirming every R2 commit within
+  minutes of completion and tracking Vast.ai auto-refills cleanly.
+- **Keep default API contracts backward-compatible:** Defaulting
+  `upload_dir(..., active_slot_only=False)` while opting `BackgroundCheckpointSync` into
+  `active_slot_only=True` preserved all 21 existing tests in `tests/test_r2_sync.py` and
+  `tests/test_import_guard.py`.
+
+---
+
 ## RunPod specifics
 
 RunPod provides the on-demand compute. Two roles, kept separate:
