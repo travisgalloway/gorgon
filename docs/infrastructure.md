@@ -263,13 +263,20 @@ sandbox constraints:
   Always filter for verified hosts with high reliability and sufficient disk for `/tmp/gorgon-cache`,
   and enable `--ckpt-every-minutes 15 --r2-ckpt-uri ...` on interruptible offers.
 
-> **Multi-provider VM refactor (`#614`):** `scripts/cloud_pod.py` currently implements RunPod
-> directly (`RunPodClient`, REST v2 `#587`). Issue [#614](https://github.com/travisgalloway/gorgon/issues/614)
-> scopes extracting a portable `ComputeProvider` abstraction above the hardware seam covering
-> **RunPod**, **Shadeform**, **Vast.ai**, **SkyPilot**, and **Google Colab** (bootstrap/notebook
-> generator with single-GPU/Docker guardrails and `runtime.unassign()` teardown), unified
-> `LifecycleTracker`, cross-provider `prices --provider all`, and provider-agnostic
-> `build_self_terminating_command()`.
+> **Multi-provider VM refactor & deterministic fleet automation (`#614`, `#621`–`#623`):**
+> `scripts/cloud_pod.py` currently implements RunPod directly (`RunPodClient`, REST v2 `#587`).
+> Issue [#614](https://github.com/travisgalloway/gorgon/issues/614) scopes extracting a portable
+> `ComputeProvider` abstraction above the hardware seam covering **RunPod**, **Shadeform**,
+> **Vast.ai**, **SkyPilot**, and **Google Colab** (bootstrap/notebook generator with
+> single-GPU/Docker guardrails and `runtime.unassign()` teardown). On top of `#614` and PR `#620`
+> (`--grad-checkpoint-layers`, `--r2-cache-shared`, `--fsdp-reduce-dtype`, `--async-dcp`,
+> `--dcp-double-buffer`), the deterministic preemptible fleet runner is phased across
+> [#621](https://github.com/travisgalloway/gorgon/issues/621) (immutable R2 `commit-<step>-<token>/`
+> checkpoints + `lease.json` fencing + host-agnostic `global_tokens_per_step` resume),
+> [#622](https://github.com/travisgalloway/gorgon/issues/622) (15-second automated GPU pre-flight
+> gate), and [#623](https://github.com/travisgalloway/gorgon/issues/623) (`scripts/fleet_runner.py`
+> `$/B tok` scheduler, machine quarantine, hard USD budget ledger, and bounded `google-genai`
+> escalation advisor).
 
 ---
 
