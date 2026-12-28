@@ -91,8 +91,30 @@ except Exception:
     _CAUSAL_CONV1D = None
 
 
+_CAUSAL_CONV1D_SUPPORTS_SEQ_IDX: Optional[bool] = None
+
+
+def _causal_conv1d_supports_seq_idx() -> bool:
+    """Return True if the installed `causal_conv1d_fn` accepts a `seq_idx` kwarg (#617)."""
+    global _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX
+    if _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX is not None:
+        return _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX
+    if _CAUSAL_CONV1D is None:
+        _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX = False
+        return False
+    import inspect
+    try:
+        sig = inspect.signature(_CAUSAL_CONV1D)
+        _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX = "seq_idx" in sig.parameters
+    except (TypeError, ValueError):
+        _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX = False
+    return _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX
+
+
 @_dynamo_disable
-def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None):
+def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None, seq_idx: Optional[Array] = None):
+    if seq_idx is not None:
+        return _CAUSAL_CONV1D(x_t, w, bias, activation=activation, seq_idx=seq_idx)
     return _CAUSAL_CONV1D(x_t, w, bias, activation=activation)
 
 
@@ -1327,26 +1349,136 @@ def _report_fla_status_once(device: "torch.device", recurrent_mixer: str = "mamb
         print("[cuda] FLA Triton Mamba-2 kernel ACTIVE.")
 
 
-def _seg_ids_to_cu_seqlens(seg_ids: torch.Tensor) -> torch.Tensor:
-    """Convert Gorgon's `(B, L)` document-id tensor into 1D `cu_seqlens` offsets (#531).
+_FLASH_ATTN_VARLEN_FN = None
+_FLEX_ATTN_FNS = None
+_VARLEN_META_CACHE: dict[tuple[int, int, tuple[int, ...], str], tuple[torch.Tensor, int, torch.Tensor]] = {}
+_VARLEN_META_CACHE_MAX = 32
 
-    Flattens `(B, L)` into a single packed sequence of length `B * L` and places a
-    segment boundary at every batch-row start (`b * L`) and every adjacent transition
-    `seg_ids[b, t] != seg_ids[b, t - 1]`, plus the terminal offset `B * L`.
-    Supports chunk-aligned, arbitrary mid-chunk unaligned, and single-token segments.
+
+def _flash_attn_varlen_fn():
+    """Lazily probe `flash_attn.flash_attn_varlen_func` (#617)."""
+    global _FLASH_ATTN_VARLEN_FN
+    if _FLASH_ATTN_VARLEN_FN is not None:
+        return _FLASH_ATTN_VARLEN_FN if _FLASH_ATTN_VARLEN_FN else None
+    try:
+        from flash_attn import flash_attn_varlen_func  # type: ignore[import-not-found]
+        _FLASH_ATTN_VARLEN_FN = flash_attn_varlen_func
+    except Exception:
+        _FLASH_ATTN_VARLEN_FN = False
+    return _FLASH_ATTN_VARLEN_FN if _FLASH_ATTN_VARLEN_FN else None
+
+
+def _flex_attention_fns():
+    """Lazily probe PyTorch `flex_attention` + `create_block_mask` (#617)."""
+    global _FLEX_ATTN_FNS
+    if _FLEX_ATTN_FNS is not None:
+        return _FLEX_ATTN_FNS if _FLEX_ATTN_FNS else None
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+        _FLEX_ATTN_FNS = (flex_attention, create_block_mask)
+    except Exception:
+        _FLEX_ATTN_FNS = False
+    return _FLEX_ATTN_FNS if _FLEX_ATTN_FNS else None
+
+
+def _build_varlen_metadata(seg_ids: torch.Tensor) -> tuple[torch.Tensor, int, torch.Tensor]:
+    """Build cached `(cu_seqlens_i32, max_seqlen, seq_idx_i32)` from `(B, L)` `seg_ids` (#617).
+
+    Computes document boundaries once per `(seg_ids, version)` across all layers so
+    Mamba-2, Attention, and Engram share a single `cu_seqlens` / `seq_idx` computation.
     """
     if seg_ids.ndim != 2:
         raise ValueError(f"seg_ids must be 2D (B, L), got shape {tuple(seg_ids.shape)}")
     B, L = seg_ids.shape
     dev = seg_ids.device
     if B == 0 or L == 0:
-        return torch.zeros((1,), dtype=torch.long, device=dev)
-    is_start = torch.ones((B, L), dtype=torch.bool, device=dev)
-    if L > 1:
-        is_start[:, 1:] = seg_ids[:, 1:] != seg_ids[:, :-1]
-    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.long)
-    end = torch.tensor([B * L], dtype=torch.long, device=dev)
-    return torch.cat([starts, end], dim=0)
+        empty_cu = torch.zeros((1,), dtype=torch.int32, device=dev)
+        empty_idx = torch.zeros((B, L), dtype=torch.int32, device=dev)
+        return empty_cu, 0, empty_idx
+
+    cache_key = None
+    if not torch.compiler.is_compiling() and not (
+        dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    ):
+        cache_key = (id(seg_ids), int(seg_ids._version), (B, L), str(dev))
+        cached = _VARLEN_META_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    with torch.inference_mode(False), torch.no_grad():
+        is_start = torch.ones((B, L), dtype=torch.bool, device=dev)
+        if L > 1:
+            is_start[:, 1:] = seg_ids[:, 1:] != seg_ids[:, :-1]
+        starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
+        end = torch.tensor([B * L], dtype=torch.int32, device=dev)
+        cu_seqlens = torch.cat([starts, end], dim=0)
+        lens = cu_seqlens[1:] - cu_seqlens[:-1]
+        max_seqlen = int(lens.max().item()) if lens.numel() else 0
+        seq_idx = seg_ids.to(torch.int32).contiguous()
+
+    result = (cu_seqlens, max_seqlen, seq_idx)
+    if cache_key is not None:
+        if len(_VARLEN_META_CACHE) >= _VARLEN_META_CACHE_MAX:
+            _VARLEN_META_CACHE.clear()
+        _VARLEN_META_CACHE[cache_key] = result
+    return result
+
+
+def _seg_ids_to_cu_seqlens(seg_ids: torch.Tensor) -> torch.Tensor:
+    """Convert Gorgon's `(B, L)` document-id tensor into 1D `cu_seqlens` offsets (#531, #617)."""
+    cu_i32, _, _ = _build_varlen_metadata(seg_ids)
+    return cu_i32.to(torch.long)
+
+
+def _varlen_attention_cuda(
+    q_cd: Array,
+    k_cd: Array,
+    v_cd: Array,
+    seg_ids: Array,
+    *,
+    scale: float,
+    n_rep: int,
+) -> Optional[Array]:
+    """Zero-`O(L^2)`-mask packed attention on CUDA via `flash_attn_varlen_func` or `flex_attention` (#617).
+
+    Inputs are `(B, H, L, Dh)` / `(B, H_kv, L, Dh)`. Returns `(B, H, L, Dh)` on hit or
+    `None` to fall back to dense block-diagonal SDPA.
+    """
+    if q_cd.device.type != "cuda":
+        return None
+    B, H, L, Dh = q_cd.shape
+    H_kv = k_cd.shape[1]
+    fa_varlen = _flash_attn_varlen_fn()
+    if fa_varlen is not None and q_cd.dtype in (torch.float16, torch.bfloat16):
+        cu_seqlens, max_seqlen, _ = _build_varlen_metadata(seg_ids)
+        q_flat = q_cd.transpose(1, 2).reshape(B * L, H, Dh).contiguous()
+        k_flat = k_cd.transpose(1, 2).reshape(B * L, H_kv, Dh).contiguous()
+        v_flat = v_cd.transpose(1, 2).reshape(B * L, H_kv, Dh).contiguous()
+        out_flat = fa_varlen(
+            q_flat,
+            k_flat,
+            v_flat,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            softmax_scale=scale,
+            causal=True,
+        )
+        return out_flat.reshape(B, L, H, Dh).transpose(1, 2)
+
+    flex_fns = _flex_attention_fns()
+    if flex_fns is not None and q_cd.dtype in (torch.float16, torch.bfloat16):
+        flex_attention, create_block_mask = flex_fns
+
+        def _doc_causal_mask(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (seg_ids[b, q_idx] == seg_ids[b, kv_idx])
+
+        block_mask = create_block_mask(_doc_causal_mask, B=B, H=None, Q_LEN=L, KV_LEN=L, device=q_cd.device)
+        return flex_attention(
+            q_cd, k_cd, v_cd, block_mask=block_mask, scale=scale, enable_gqa=(n_rep > 1)
+        )
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1982,13 +2114,29 @@ class MambaBlock(nn.Module):
             return _silu(y[:, :x_main.shape[1]])
         return y
 
-    def _conv_seq_seg(self, x_main: Array, cd, seg: Array) -> Array:
-        """Boundary-aware causal depthwise conv (#68) — torch port. Taps reaching into a
+    def _conv_seq_seg(self, x_main: Array, cd, seg: Array, *, fused_silu: bool = False) -> Array:
+        """Boundary-aware causal depthwise conv (#68, #617) — torch port. Taps reaching into a
         previous document are zeroed, so the conv window can't bleed across a packed
         boundary (the conv is part of the per-doc recurrent state). `seg` is (B, L).
         Returns length L, matching the full conv exactly within a single document."""
         c = self.conv
         K = self.config.d_conv
+        if (
+            _CAUSAL_CONV1D is not None
+            and _causal_conv1d_supports_seq_idx()
+            and x_main.device.type == "cuda"
+            and 2 <= K <= 4
+        ):
+            _, _, seq_idx = _build_varlen_metadata(seg)
+            w = c.weight.to(cd).squeeze(1)
+            y = _call_causal_conv1d(
+                x_main.transpose(1, 2).to(cd),
+                w,
+                c.bias.to(cd),
+                activation=("silu" if fused_silu else None),
+                seq_idx=seq_idx,
+            )
+            return y.transpose(1, 2)
         B_, L, _ = x_main.shape
         x = x_main.to(cd)
         w = c.weight.to(cd)                         # (d_inner, 1, K) torch Conv1d layout
@@ -2009,7 +2157,8 @@ class MambaBlock(nn.Module):
             acc = term if acc is None else acc + term
         if acc is None:                             # K > L: all taps reach before the start
             acc = torch.zeros((B_, L, x.shape[-1]), dtype=cd, device=x.device)
-        return acc + c.bias.to(cd)
+        out = acc + c.bias.to(cd)
+        return _silu(out) if fused_silu else out
 
     def forward(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         L = x.shape[1]
@@ -2021,7 +2170,7 @@ class MambaBlock(nn.Module):
         if seg_ids is None:
             xc = self._conv_seq(x_main, cd, fused_silu=True)[:, :L]
         else:
-            xc = _silu(self._conv_seq_seg(x_main, cd, seg_ids))
+            xc = self._conv_seq_seg(x_main, cd, seg_ids, fused_silu=True)
         if _is_cuda_tensor(xc) and _fused_scan() is not None and _fla_mamba2_scan() is None:
             y = self.ssm.parallel(xc, seg_ids, z=z)
         else:
@@ -3025,18 +3174,23 @@ class AttentionBlock(nn.Module):
                     q_cd, k_cd, v_cd, is_causal=True, scale=scale,
                 )
         else:
-            k_attn = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
-            v_attn = v_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cd
+            out = _varlen_attention_cuda(
+                q_cd, k_cd, v_cd, seg_ids, scale=scale, n_rep=self.n_rep
+            )
             if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
-                self._record_qk_max(q_cd, k_attn, scale, seg_ids=seg_ids)
-            # Block-diagonal: a token only attends within its own document (#68). Exact for
-            # arbitrary boundaries (attention needs no chunk-alignment, unlike the SSM scan).
-            # The causal diagonal keeps each row's self-key, so no row is fully masked (no NaN).
-            causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=x.device))
-            same = seg_ids[:, :, None] == seg_ids[:, None, :]        # (B,L,L)
-            allow = causal[None] & same                             # (B,L,L)
-            out = F.scaled_dot_product_attention(
-                q_cd, k_attn, v_attn, attn_mask=allow[:, None], scale=scale)  # (B,H,L,Dh)
+                k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
+                self._record_qk_max(q_cd, k_max, scale, seg_ids=seg_ids)
+            if out is None:
+                k_attn = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
+                v_attn = v_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cd
+                # Block-diagonal: a token only attends within its own document (#68). Exact for
+                # arbitrary boundaries (attention needs no chunk-alignment, unlike the SSM scan).
+                # The causal diagonal keeps each row's self-key, so no row is fully masked (no NaN).
+                causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=x.device))
+                same = seg_ids[:, :, None] == seg_ids[:, None, :]        # (B,L,L)
+                allow = causal[None] & same                             # (B,L,L)
+                out = F.scaled_dot_product_attention(
+                    q_cd, k_attn, v_attn, attn_mask=allow[:, None], scale=scale)  # (B,H,L,Dh)
         out = out.permute(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
@@ -4293,6 +4447,16 @@ class EngramBlock(nn.Module):
     def _conv_seq_seg(self, x_in: Array, cd, seg: Array) -> Array:
         c = self.conv
         K = self.conv_width
+        if (
+            _CAUSAL_CONV1D is not None
+            and _causal_conv1d_supports_seq_idx()
+            and x_in.device.type == "cuda"
+            and K in (2, 3, 4)
+        ):
+            _, _, seq_idx = _build_varlen_metadata(seg)
+            w = c.weight.to(cd).squeeze(1)
+            y = _call_causal_conv1d(x_in.transpose(1, 2).to(cd), w, c.bias.to(cd), seq_idx=seq_idx)
+            return y.transpose(1, 2)
         B_, L, _ = x_in.shape
         x = x_in.to(cd)
         w = c.weight.to(cd)

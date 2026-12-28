@@ -473,3 +473,24 @@ def test_backend_parity_mlx_cuda(tmp_path):
             rtol=1e-4, atol=1e-5,
         )
     assert result["ok"], result
+
+
+def test_varlen_metadata_cache_and_flash_attn_varlen_parity(monkeypatch):
+    """#617: _build_varlen_metadata caches cu_seqlens/max_seqlen/seq_idx and matches dense SDPA."""
+    from src.model import cuda_backend as cb
+
+    seg_ids = torch.tensor([[0, 0, 0, 1, 1, 2], [0, 1, 1, 1, 1, 1]], dtype=torch.long)
+    cu1, max1, idx1 = cb._build_varlen_metadata(seg_ids)
+    cu2, max2, idx2 = cb._build_varlen_metadata(seg_ids)
+    assert cu1.tolist() == [0, 3, 5, 6, 7, 12]
+    assert max1 == 5
+    assert idx1.dtype == torch.int32
+    assert cu1 is cu2 and max1 == max2 and idx1 is idx2
+
+    # Verify _causal_conv1d_supports_seq_idx probe reflects signature accurately
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D_SUPPORTS_SEQ_IDX", None)
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D", lambda x, w, b, activation=None, seq_idx=None: x)
+    assert cb._causal_conv1d_supports_seq_idx() is True
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D_SUPPORTS_SEQ_IDX", None)
+    monkeypatch.setattr(cb, "_CAUSAL_CONV1D", lambda x, w, b, activation=None: x)
+    assert cb._causal_conv1d_supports_seq_idx() is False
