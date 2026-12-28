@@ -202,6 +202,77 @@ truncates the HF streaming reader early, which leaves the process hanging at int
 
 ---
 
+## Available compute resources & hosting providers
+
+Because all Gorgon artifacts (cleaned corpora, `uint16` shards, checkpoints, and `metrics_snapshot/`
+bundles) live in **Cloudflare R2** (`s3://gorgon-training/`), compute hosts are stateless and
+interchangeable. Choose the cheapest host that satisfies the stage's VRAM, interconnect, and
+sandbox constraints:
+
+| Provider | Billing & Access | GPU Tiers | Multi-GPU / NCCL | Docker Sandboxes | Automation Status | Best-Fit Gorgon Stages |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **RunPod** | On-demand Community (`~30–60%` cheaper) & Secure Cloud (`RUNPOD_API_KEY`) | `1×` RTX 4090 / A40 / L40S / A100 / H100; `4×–8×` A100 / H100 SXM | Yes (`4×–8×` NVLink) | Yes (on VM/supported pods) | **Native CLI** (`scripts/cloud_pod.py`, REST v2 `#587`) | Stage 3 `30B` pretraining (`8× H100`), multi-GPU NCCL validation, data offload pods |
+| **Shadeform** | Unified multi-cloud marketplace (`SHADEFORM_API_KEY`, `api.shadeform.ai/v1`) aggregating Lambda, Nebius, Crusoe, Hyperstack, Scaleway, etc. | `1×–8×` L40S, A100, H100, H200 across underlying clouds | Yes (`4×–8×` NVLink) | Yes | **Scoped (`#614`)** — manual REST/UI until refactor lands | Multi-provider H100/A100 stock fallback when RunPod lacks `8×` capacity |
+| **Vast.ai** | Interruptible & on-demand marketplace (`VAST_API_KEY`, `console.vast.ai/api/v0`) | `1×–8×` RTX 4090, A40, L40S, A100, H100 | Yes (verify host NVLink & reliability) | Partial (Docker-in-Docker host-dependent) | **Scoped (`#614`)** — manual REST/`vastai` CLI until refactor lands | Low-cost `1×` SFT/DPO, small-rung ablations, interruptible `4×–8×` runs with R2 sync |
+| **SkyPilot** | Multi-cloud Managed Jobs orchestrator (`deploy/skypilot/*.yaml`) over RunPod, Lambda, GCP, AWS | Any cloud-backed `1×–8×` A100/H100 | Yes | Cloud-dependent | **Native YAML** (`sky jobs launch`, `#534`) | Automated spot `FAILOVER` recovery across clouds/regions |
+| **Google Colab** | Included subscription (**2,000 Compute Units / month**, background execution up to **24h/session**) | **Single-GPU only:** `1×` L4 (24 GB), `1×` A100 (40/80 GB), `1×` H100 (80 GB, priority-based) | **No** (1 GPU max) | **No** (no nested Docker/Podman) | **Scoped (`#614`)** — notebook/bootstrap generator | Stage 2 / T3 CUDA & FP8 verification, small-rung ablations, Stage 4.1–4.2 SFT/DPO, Stage 6 eval & quantization |
+
+### Stage-to-provider routing
+
+| Gorgon Stage | Primary Resource | Secondary / Fallback | Do Not Use |
+| :--- | :--- | :--- | :--- |
+| **Stage 2 / T3 CUDA & Kernel Gates** (`smoke_test.py --backend cuda`, `bench_cuda_train_step.py`, `test_cuda_fp8.py`, small-rung MoE ablations) | **Google Colab** (`1× L4`/`A100`/`H100`, `$0` marginal cost) | Vast.ai (`1×` RTX 4090 / A40) or RunPod | Multi-GPU `8× H100` pods |
+| **Stage 3 Full `0.1.0` Pretraining** (`config/gorgon-0.1.0.yaml`, `5.11B` total / `1.14B` active, `30B` tokens) | **RunPod** (`8× H100 SXM` Community) or **Shadeform** (`8× H100`) | SkyPilot (`FAILOVER`) or verified Vast.ai `8× H100` | **Google Colab** (single-GPU VRAM ceiling + CU budget) |
+| **Stage 4.1–4.2 SFT & Pre-RLVR DPO** (`scripts/mvp_sft.py`, `scripts/mvp_dpo.py`) | **Google Colab** (`1× A100 80GB` / `1× H100`) | RunPod / Vast.ai / Shadeform (`1× L40S` or `1× A100`) | `8× H100` |
+| **Stage 4.3 RLVR** (`scripts/mvp_rlvr.py`, `scripts/azr_sdpo.py`) | **RunPod / Shadeform** (`1×–2× H100` or `2×–4× L40S`) + separate high-CPU Docker verifier host | Colab GPU paired with an external CPU Docker verifier via the async queue | Colab standalone for Docker-sandboxed multi-file repos (`SWE-rebench-V2`, `SWE-Gym`) |
+| **Stage 6 Quantization & Eval** (`quantize_checkpoint.py`, `code_needle.py`, `EvalPlus`, `lm-eval`) | **Google Colab** (`1× L4`/`A100`/`H100`) | RunPod / Vast.ai `1× L40S` | Multi-GPU pods |
+
+### Google Colab operational notes (2,000 CU / month)
+
+- **Approximate monthly capacity** (rates fluctuate dynamically; check *View resources* in Colab):
+  - `1× L4 (24 GB)`: ~3–5 CU/hr (~400–650 hrs/month)
+  - `1× A100 (40/80 GB)`: ~10–13 CU/hr (~150–200 hrs/month)
+  - `1× H100 (80 GB)`: ~18+ CU/hr (~110 hrs/month)
+- **Why full `0.1.0` pretraining stays off Colab:** `config/gorgon-0.1.0.yaml` (`5.11B` total params)
+  plus Muon/AdamW optimizer states and `8k → 64k` activations exceed a single 80 GB card (requiring
+  FSDP2 + Expert Parallelism across `4×–8×` GPUs), and `30B` tokens at ~`125k` tok/s per H100
+  (~67–100+ H100-hours) would exhaust the monthly CU pool across multiple 24-hour disconnects.
+- **Durability & quota hygiene:**
+  - Store `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT_URL_S3`, and `HF_TOKEN` in
+    Colab Secrets (`google.colab.userdata`) — never in notebook cells.
+  - Stream shards into `/tmp/gorgon-cache` (`--stream-r2-shards`) and sync checkpoints to R2 every
+    15–20 minutes (`--ckpt-every-minutes 15 --r2-ckpt-uri ...`) so 24-hour background disconnects
+    lose minimal work.
+  - Wrap long background cells in `try ... finally: from google.colab import runtime; runtime.unassign()`
+    so idle runtimes release immediately instead of burning Compute Units.
+- **Kernel wheel matching:** Check `torch.__version__` and `torch.version.cuda` on the assigned
+  Colab runtime before installing `.[cuda-fast]` (`mamba-ssm`, `causal-conv1d`) or `.[cuda-fp8]`
+  (`transformer-engine`) to avoid slow C++ source builds. Pure-Triton `.[cuda-fla]`
+  (`flash-linear-attention`) installs cleanly without native compilation.
+
+### Shadeform & Vast.ai operational notes
+
+- **Shadeform (`SHADEFORM_API_KEY`, `https://api.shadeform.ai/v1`):** Exposes a single REST API
+  (`GET /instances/types`, `POST /instances/create`, `GET /instances/{id}/info`,
+  `POST /instances/{id}/delete`) over multiple underlying GPU clouds (Lambda, Nebius, Crusoe,
+  Hyperstack, Scaleway, etc.). Use it as the primary `8× H100` / `8× A100` stock fallback when
+  RunPod Community Cloud lacks capacity; pass the pre-baked `ghcr.io/travisgalloway/gorgon-cuda:0.1.0`
+  image and stateless R2 streaming flags so instances remain disposable.
+- **Vast.ai (`VAST_API_KEY`, `https://console.vast.ai/api/v0`):** Marketplace REST API
+  (`GET /bundles/?q=...`, `PUT /asks/{offer_id}/` with `onstart`, `DELETE /instances/{id}/`).
+  Always filter for verified hosts with high reliability and sufficient disk for `/tmp/gorgon-cache`,
+  and enable `--ckpt-every-minutes 15 --r2-ckpt-uri ...` on interruptible offers.
+
+> **Multi-provider VM refactor (`#614`):** `scripts/cloud_pod.py` currently implements RunPod
+> directly (`RunPodClient`, REST v2 `#587`). Issue [#614](https://github.com/travisgalloway/gorgon/issues/614)
+> scopes extracting a portable `ComputeProvider` abstraction above the hardware seam covering
+> **RunPod**, **Shadeform**, **Vast.ai**, **SkyPilot**, and **Google Colab** (bootstrap/notebook
+> generator with single-GPU/Docker guardrails and `runtime.unassign()` teardown), unified
+> `LifecycleTracker`, cross-provider `prices --provider all`, and provider-agnostic
+> `build_self_terminating_command()`.
+
+---
+
 ## RunPod specifics
 
 RunPod provides the on-demand compute. Two roles, kept separate:
