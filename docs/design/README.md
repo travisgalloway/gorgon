@@ -11,7 +11,7 @@ see topic 13 below. (The earlier M10 distillation program, #65, was dropped 2026
 under [`../reserve/`](../reserve/10-distillation.md).) For the
 project overview, see the root [`README.md`](../../README.md); for end-to-end commands
 (install → data → train → serve/chat → eval) see [`../usage.md`](../usage.md), for the
-cloud (R2 + RunPod) runbook see [`../infrastructure.md`](../infrastructure.md), and for the
+cloud (R2 + multi-provider RunPod / Shadeform / Vast.ai / SkyPilot / Colab) runbook see [`../infrastructure.md`](../infrastructure.md), and for the
 local dev loop (one-command validation, small training configs) see
 [`../local-development.md`](../local-development.md).
 
