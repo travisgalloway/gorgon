@@ -31,6 +31,7 @@ class ParallelConfig:
     world_size: int
     ep_size: int = 1
     n_experts: Optional[int] = None
+    decoupled_dp: bool = False
 
     def __post_init__(self):
         if self.world_size < 1:
@@ -54,6 +55,22 @@ class ParallelConfig:
     @property
     def dp_size(self) -> int:
         return self.world_size // self.ep_size
+
+    @property
+    def dense_dp_size(self) -> int:
+        """Data-parallel degree for non-MoE layers (`world_size` when `decoupled_dp=True`, #619)."""
+        return self.world_size if self.decoupled_dp else self.dp_size
+
+    @property
+    def moe_dp_size(self) -> int:
+        """Data-parallel replica count across expert-parallel groups (`world_size // ep_size`)."""
+        return self.dp_size
+
+    def dense_dp_rank(self, rank: int) -> int:
+        """Data-parallel shard index for `rank` on non-MoE layers / dataloader."""
+        if not (0 <= rank < self.world_size):
+            raise ValueError(f"rank {rank} out of range [0, {self.world_size})")
+        return rank if self.decoupled_dp else (rank // self.ep_size)
 
 
 def expert_partition(n_experts: int, ep_size: int) -> List[List[int]]:

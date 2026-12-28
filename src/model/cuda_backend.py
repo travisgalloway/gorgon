@@ -477,6 +477,38 @@ def _grouped_mm_fn():
 
 
 _FP8_E4M3_MAX = 448.0
+_FP8_WEIGHT_CACHE: dict[tuple[int, int, tuple[int, ...], str, torch.dtype], tuple[Array, Array]] = {}
+_FP8_WEIGHT_CACHE_MAX = 256
+_DEEPGEMM_GROUPED_MM_FN = None
+_FLASH_ATTN_3_FN = None
+
+
+def _deepgemm_grouped_mm_fn():
+    """Lazily probe Hopper `deep_gemm.m_grouped_gemm_nt_contiguous` (#619)."""
+    global _DEEPGEMM_GROUPED_MM_FN
+    if _DEEPGEMM_GROUPED_MM_FN is not None:
+        return _DEEPGEMM_GROUPED_MM_FN if _DEEPGEMM_GROUPED_MM_FN else None
+    try:
+        import deep_gemm  # type: ignore[import-not-found]
+        fn = getattr(deep_gemm, "m_grouped_gemm_nt_contiguous", None)
+        _DEEPGEMM_GROUPED_MM_FN = fn if fn is not None else False
+    except Exception:
+        _DEEPGEMM_GROUPED_MM_FN = False
+    return _DEEPGEMM_GROUPED_MM_FN if _DEEPGEMM_GROUPED_MM_FN else None
+
+
+def _flash_attn_3_fn():
+    """Lazily probe Hopper `flash_attn_interface.flash_attn_func` (FA3, #619)."""
+    global _FLASH_ATTN_3_FN
+    if _FLASH_ATTN_3_FN is not None:
+        return _FLASH_ATTN_3_FN if _FLASH_ATTN_3_FN else None
+    try:
+        import flash_attn_interface  # type: ignore[import-not-found]
+        fn = getattr(flash_attn_interface, "flash_attn_func", None)
+        _FLASH_ATTN_3_FN = fn if fn is not None else False
+    except Exception:
+        _FLASH_ATTN_3_FN = False
+    return _FLASH_ATTN_3_FN if _FLASH_ATTN_3_FN else None
 
 
 def _quantize_fp8_e4m3_rowwise(x: Array) -> tuple[Array, Array]:
@@ -487,18 +519,43 @@ def _quantize_fp8_e4m3_rowwise(x: Array) -> tuple[Array, Array]:
     return q, scale.squeeze(-1)
 
 
+def _quantize_fp8_weight_cached(b: Array, compute_dtype: torch.dtype) -> tuple[Array, Array]:
+    """Cache transposed E4M3 quantized expert weights across `grad_accum` micro-batches (#619).
+
+    Keyed by `(id(b), b._version, b.shape, device, compute_dtype)` so `optimizer.step()`
+    in-place weight updates invalidate the cached entry automatically.
+    """
+    use_cache = not torch.compiler.is_compiling() and not (
+        b.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    )
+    key = (id(b), int(b._version), tuple(b.shape), str(b.device), compute_dtype)
+    if use_cache:
+        cached = _FP8_WEIGHT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    with torch.inference_mode(False), torch.no_grad():
+        b_c = b if b.dtype == compute_dtype else b.to(compute_dtype)
+        b_t = b_c.transpose(1, 2).contiguous()                    # (E, N, K)
+        b_q_t, scale_b = _quantize_fp8_e4m3_rowwise(b_t)          # (E, N, K), (E, N)
+        b_q = b_q_t.transpose(1, 2)                               # (E, K, N) col-major K-contig
+    result = (b_q, scale_b)
+    if use_cache:
+        if len(_FP8_WEIGHT_CACHE) >= _FP8_WEIGHT_CACHE_MAX:
+            _FP8_WEIGHT_CACHE.clear()
+        _FP8_WEIGHT_CACHE[key] = result
+    return result
+
+
 class _Fp8RowwiseGroupedMM(torch.autograd.Function):
-    """Hopper SM 9.0+ dynamic rowwise FP8 forward (`torch._scaled_grouped_mm`) with exact
-    BF16 grouped-GEMM backward for stable MoE weight-gradient accumulation."""
+    """Hopper SM 9.0+ dynamic rowwise FP8 forward (`torch._scaled_grouped_mm`) with
+    per-step cached weight quantization and exact BF16 grouped-GEMM backward (#619)."""
 
     @staticmethod
     def forward(ctx, a: Array, b: Array, offs: Array) -> Array:
         a_c = a.contiguous()
         b_c = b if b.dtype == a_c.dtype else b.to(a_c.dtype)
-        b_t = b_c.transpose(1, 2).contiguous()                    # (E, N, K)
         a_q, scale_a = _quantize_fp8_e4m3_rowwise(a_c)            # (TotalM, K), (TotalM,)
-        b_q_t, scale_b = _quantize_fp8_e4m3_rowwise(b_t)          # (E, N, K), (E, N)
-        b_q = b_q_t.transpose(1, 2)                               # (E, K, N) col-major K-contig
+        b_q, scale_b = _quantize_fp8_weight_cached(b, a_c.dtype)  # cached across grad_accum
         offs_c = offs.to(torch.int32).contiguous()
         y = torch._scaled_grouped_mm(
             a_q, b_q, scale_a, scale_b, offs=offs_c, out_dtype=a_c.dtype,
@@ -3187,7 +3244,17 @@ class AttentionBlock(nn.Module):
             if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
                 k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
                 self._record_qk_max(q_cd, k_max, scale, seg_ids=None)
-            if self.n_rep > 1:
+            fa3 = _flash_attn_3_fn() if (q_cd.device.type == "cuda" and q_cd.dtype in (torch.float16, torch.bfloat16)) else None
+            if fa3 is not None:
+                fa3_out = fa3(
+                    q_cd.transpose(1, 2),
+                    k_cd.transpose(1, 2),
+                    v_cd.transpose(1, 2),
+                    softmax_scale=scale,
+                    causal=True,
+                )
+                out = (fa3_out[0] if isinstance(fa3_out, tuple) else fa3_out).transpose(1, 2)
+            elif self.n_rep > 1:
                 out = F.scaled_dot_product_attention(
                     q_cd, k_cd, v_cd, is_causal=True, scale=scale, enable_gqa=True,
                 )

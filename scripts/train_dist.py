@@ -46,6 +46,9 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--ep-size", type=int, default=1,
                     help="expert-parallel degree; must divide both --nproc_per_node "
                          "and the config's n_experts")
+    ap.add_argument("--ep-decoupled-dp", action="store_true",
+                    help="2D DeviceMesh mode: keep non-MoE layers data-parallel across all "
+                         "world_size ranks while sharding MoE experts across --ep-size (#619)")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--total-steps", type=int)
     g.add_argument("--total-tokens", type=int)
@@ -483,8 +486,9 @@ def main() -> None:
         if args.compile_mode is not None:
             cfg.torch_compile_mode = args.compile_mode
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
-                              n_experts=cfg.n_experts if cfg.n_moe_layers else None)
-        dp_rank = rank // pcfg.ep_size
+                              n_experts=cfg.n_experts if cfg.n_moe_layers else None,
+                              decoupled_dp=args.ep_decoupled_dp)
+        dp_rank = pcfg.dense_dp_rank(rank)
 
         out = args.out
         if is_primary():

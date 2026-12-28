@@ -486,6 +486,35 @@ def test_grad_checkpoint_layers_partial_parity_and_validation():
         wrap_backbone(dut, mesh=None, reduce_dtype="fp16")
 
 
+def test_hopper_fp8_weight_cache_probes_and_decoupled_2d_ep():
+    """#619: FP8 weight cache invalidates on version bump, Hopper probes degrade cleanly, and ParallelConfig.decoupled_dp decouples dense DP."""
+    from src.model import cuda_backend as cb
+    from src.train.parallel import ParallelConfig
+
+    # 1. ParallelConfig decoupled 2D DP x EP
+    p_coupled = ParallelConfig(world_size=8, ep_size=4, n_experts=32, decoupled_dp=False)
+    assert p_coupled.dense_dp_size == 2 and p_coupled.moe_dp_size == 2
+    assert [p_coupled.dense_dp_rank(r) for r in range(8)] == [0, 0, 0, 0, 1, 1, 1, 1]
+
+    p_decoupled = ParallelConfig(world_size=8, ep_size=4, n_experts=32, decoupled_dp=True)
+    assert p_decoupled.dense_dp_size == 8 and p_decoupled.moe_dp_size == 2
+    assert [p_decoupled.dense_dp_rank(r) for r in range(8)] == list(range(8))
+
+    # 2. Per-version FP8 expert weight quantization cache
+    if hasattr(torch, "float8_e4m3fn"):
+        w = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+        q1, s1 = cb._quantize_fp8_weight_cached(w, torch.bfloat16)
+        q2, s2 = cb._quantize_fp8_weight_cached(w, torch.bfloat16)
+        assert q1 is q2 and s1 is s2
+        w.add_(0.5)
+        q3, s3 = cb._quantize_fp8_weight_cached(w, torch.bfloat16)
+        assert q3 is not q1 and s3 is not s1
+
+    # 3. Lazy Hopper probes degrade cleanly when optional packages are absent
+    assert cb._deepgemm_grouped_mm_fn() is None or callable(cb._deepgemm_grouped_mm_fn())
+    assert cb._flash_attn_3_fn() is None or callable(cb._flash_attn_3_fn())
+
+
 def test_moe_fused_3d_portable_roundtrip_parity_and_muon():
     """Fused 3D expert weights round-trip identical portable safetensors keys, match ModuleDict
     forward/backward parity, and step cleanly under Muon."""
