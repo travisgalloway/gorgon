@@ -1223,9 +1223,29 @@ def _ddp_muon_sharded_worker(rank, world_size, tmp_path):
 
 
 def test_ddp_muon_sharded_parity_and_sm80_tile_config(tmp_path):
-    """#618: DP-sharded plain-DDP Muon matches single-rank Muon; SM80 tile selector picks 128x128x64."""
+    """#618: DP-sharded plain-DDP Muon matches single-rank Muon; SM80 tile selector respects smem/dtype."""
     from src.model.cuda_backend import _triton_gmm_tile_config
+    from src.model.cuda_distributed import AsyncDCPCheckpointer
 
-    assert _triton_gmm_tile_config(1536, 2048) == (128, 128, 64, 8)
-    assert _triton_gmm_tile_config(32, 64) == (64, 64, 64, 4)
+    assert _triton_gmm_tile_config(1536, 2048, dtype=torch.bfloat16, is_wgrad=False, max_smem_bytes=163840) == (128, 128, 64, 8, 3)
+    assert _triton_gmm_tile_config(1536, 2048, dtype=torch.float32, is_wgrad=False, max_smem_bytes=163840) == (64, 64, 64, 4, 2)
+    assert _triton_gmm_tile_config(1536, 2048, dtype=torch.bfloat16, is_wgrad=True, max_smem_bytes=101376) == (64, 128, 64, 4, 2)
+    assert _triton_gmm_tile_config(32, 64, dtype=torch.bfloat16, is_wgrad=False, max_smem_bytes=163840) == (64, 64, 64, 4, 2)
+
+    # Failed async DCP future must clear _pending_commit so subsequent drain() never commits corrupt slot.
+    saver = AsyncDCPCheckpointer(async_save=True, double_buffer=True)
+    committed = []
+
+    class _FailFuture:
+        def result(self):
+            raise OSError("disk full")
+
+    saver._pending_future = _FailFuture()
+    saver._pending_commit = (str(tmp_path), str(tmp_path / "dcp-slot-a"), {"step": 1}, lambda: committed.append(1))
+    with pytest.raises(OSError, match="disk full"):
+        saver.wait()
+    saver.drain()
+    assert committed == []
+    assert not (tmp_path / "DCP_LATEST").exists()
+
     _spawn_gloo(_ddp_muon_sharded_worker, world_size=2, tmp_path=tmp_path)

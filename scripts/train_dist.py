@@ -485,6 +485,12 @@ def main() -> None:
             cfg.chunk_size = args.chunk_size
         if args.compile_mode is not None:
             cfg.torch_compile_mode = args.compile_mode
+        if args.ep_decoupled_dp and args.ep_size > 1:
+            raise ValueError(
+                "--ep-decoupled-dp with --ep-size > 1 requires full 2D DeviceMesh dense/MoE "
+                "wrap_backbone sharding (gated on #619 live Hopper --profile-steps 5 trace); "
+                "use --ep-size 1 for single-node 5.11B runs."
+            )
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
                               n_experts=cfg.n_experts if cfg.n_moe_layers else None,
                               decoupled_dp=args.ep_decoupled_dp)
@@ -748,8 +754,8 @@ def main() -> None:
 
         def on_checkpoint(step: int, data_state=None) -> None:
             sync_err: BaseException | None = None
-            if bg_sync is not None and not args.dcp_double_buffer:
-                # Ensure no in-flight background upload is reading the single DCP directory before save.
+            if bg_sync is not None:
+                # Wait for any in-flight R2 upload before mutating resume_root (portable weights + DCP).
                 try:
                     bg_sync.wait_idle()
                 except BaseException as exc:  # noqa: BLE001
@@ -868,18 +874,18 @@ def main() -> None:
                 ldr.close()
             except Exception:
                 pass
-        if logger is not None and hasattr(logger, "close"):
-            try:
-                logger.close()
-            except Exception:
-                pass
         try:
-            if dcp_saver is not None:
+            drain_err: BaseException | None = None
+            if dcp_saver is not None and not had_error:
                 try:
                     dcp_saver.drain()
                 except BaseException as exc:  # noqa: BLE001
-                    if not had_error:
-                        raise exc
+                    drain_err = exc
+            if logger is not None and hasattr(logger, "close"):
+                try:
+                    logger.close()
+                except Exception:
+                    pass
             close_err: BaseException | None = None
             if bg_sync is not None:
                 try:
@@ -887,10 +893,12 @@ def main() -> None:
                 except BaseException as exc:  # noqa: BLE001
                     close_err = exc
             if not had_error:
-                if _dist_flag_any(close_err is not None):
+                if _dist_flag_any(drain_err is not None or close_err is not None):
+                    if drain_err is not None:
+                        raise drain_err
                     if close_err is not None:
                         raise close_err
-                    raise RuntimeError("Rank 0 final background checkpoint sync failed")
+                    raise RuntimeError("Rank 0 final checkpoint drain or R2 sync failed")
                 if is_primary() and stop_guard is not None and final_step is not None:
                     stop_guard.heartbeat(
                         step=final_step,

@@ -449,17 +449,40 @@ def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
             by_key.setdefault((g.device, g.dtype), []).append(g)
 
     pending: list[tuple[Any, list[torch.Tensor], Optional[torch.Tensor]]] = []
+    max_in_flight = 2
+
+    def _drain_one() -> None:
+        work, items, flat = pending.pop(0)
+        if work is not None:
+            work.wait()
+        if flat is None:
+            items[0].mul_(inv)
+        else:
+            flat.mul_(inv)
+            offset = 0
+            for g in items:
+                n = g.numel()
+                g.copy_(flat[offset:offset + n].view_as(g))
+                offset += n
+
+    def _call_all_reduce(tensor: torch.Tensor):
+        try:
+            return dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=dp_group, async_op=True)
+        except TypeError:
+            return dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=dp_group)
 
     def _submit(items: list[torch.Tensor]) -> None:
         if not items:
             return
+        while len(pending) >= max_in_flight:
+            _drain_one()
         if len(items) == 1:
             g0 = items[0]
-            work = dist.all_reduce(g0, op=dist.ReduceOp.SUM, group=dp_group, async_op=True)
+            work = _call_all_reduce(g0)
             pending.append((work, items, None))
             return
         flat = torch.cat([g.reshape(-1) for g in items])
-        work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group, async_op=True)
+        work = _call_all_reduce(flat)
         pending.append((work, items, flat))
 
     for grads in by_key.values():
@@ -481,18 +504,8 @@ def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
             bucket_bytes += g_bytes
         _submit(bucket)
 
-    for work, items, flat in pending:
-        if work is not None:
-            work.wait()
-        if flat is None:
-            items[0].mul_(inv)
-        else:
-            flat.mul_(inv)
-            offset = 0
-            for g in items:
-                n = g.numel()
-                g.copy_(flat[offset:offset + n].view_as(g))
-                offset += n
+    while pending:
+        _drain_one()
 
 
 # --------------------------------------------------------------------------- #
@@ -698,12 +711,27 @@ class AsyncDCPCheckpointer:
         if on_committed is not None:
             on_committed()
 
+    def poll(self) -> bool:
+        """Non-blocking check: if the in-flight async DCP future finished, commit metadata now."""
+        if self._pending_future is None:
+            return False
+        done_fn = getattr(self._pending_future, "done", None)
+        if callable(done_fn) and done_fn():
+            self.wait()
+            return True
+        return False
+
     def wait(self) -> None:
         """Wait for any in-flight async DCP future and atomically commit its metadata."""
         if self._pending_future is not None:
             fut = self._pending_future
             self._pending_future = None
-            fut.result()
+            try:
+                fut.result()
+            except BaseException:
+                # Never commit dcp_meta.json / DCP_LATEST for a failed save.
+                self._pending_commit = None
+                raise
         self._commit_pending_metadata()
 
     def drain(self) -> None:

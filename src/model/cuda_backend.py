@@ -277,6 +277,7 @@ def _get_triton_gmm_kernels():
 
 
 _SM_COUNT_CACHE: dict[str, int] = {}
+_SMEM_BYTES_CACHE: dict[str, int] = {}
 
 
 def _get_sm_count(device: torch.device) -> int:
@@ -289,11 +290,38 @@ def _get_sm_count(device: torch.device) -> int:
     return count
 
 
-def _triton_gmm_tile_config(k_dim: int, n_dim: int) -> tuple[int, int, int, int]:
-    """Return `(BLOCK_M, BLOCK_N, BLOCK_K, num_warps)` for SM80+ Triton grouped GEMM (#618)."""
+def _get_max_smem_bytes(device: torch.device) -> int:
+    key = str(device)
+    cached = _SMEM_BYTES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(device)
+    smem = int(getattr(props, "shared_memory_per_block_optin", 0) or getattr(props, "shared_memory_per_block", 49152))
+    _SMEM_BYTES_CACHE[key] = smem
+    return smem
+
+
+def _triton_gmm_tile_config(
+    k_dim: int,
+    n_dim: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    is_wgrad: bool = False,
+    max_smem_bytes: int = 163840,
+) -> tuple[int, int, int, int, int]:
+    """Return `(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)` within GPU smem limits (#618)."""
+    if dtype == torch.float32:
+        return (64, 64, 64, 4, 2)
+    if is_wgrad:
+        if k_dim >= 128 and n_dim >= 128 and max_smem_bytes >= 100_000:
+            return (64, 128, 64, 4, 2)
+        return (64, 64, 64, 4, 2)
     if k_dim >= 128 and n_dim >= 128:
-        return (128, 128, 64, 8)
-    return (64, 64, 64, 4)
+        if max_smem_bytes >= 160_000:
+            return (128, 128, 64, 8, 3)
+        if max_smem_bytes >= 100_000:
+            return (128, 64, 64, 4, 2)
+    return (64, 64, 64, 4, 2)
 
 
 def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = False) -> Array:
@@ -316,7 +344,10 @@ def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = 
     if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
         y = torch.empty((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
         num_ctas = 2 * _get_sm_count(a_c.device)
-        bm, bn, bk, n_warps = _triton_gmm_tile_config(k_dim, n_dim)
+        bm, bn, bk, n_warps, n_stages = _triton_gmm_tile_config(
+            k_dim, n_dim, dtype=a_c.dtype, is_wgrad=False,
+            max_smem_bytes=_get_max_smem_bytes(a_c.device),
+        )
         in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
         fwd_kernel[(num_ctas,)](
             a_c, b_c, y, offs_c,
@@ -326,7 +357,7 @@ def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = 
             y.stride(0), y.stride(1),
             NUM_CTAS=num_ctas, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
             INPUT_PRECISION=in_prec,
-            num_warps=n_warps, num_stages=3,
+            num_warps=n_warps, num_stages=n_stages,
         )
         return y
     return torch.zeros((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
@@ -346,7 +377,10 @@ def _launch_triton_gmm_db(a: Array, dy: Array, offs: Array) -> Array:
     in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
     if n_experts > 0 and total_m > 0 and k_dim > 0 and n_dim > 0:
         db = torch.empty((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
-        bm, bn, bk, n_warps = _triton_gmm_tile_config(k_dim, n_dim)
+        bm, bn, bk, n_warps, n_stages = _triton_gmm_tile_config(
+            k_dim, n_dim, dtype=a_c.dtype, is_wgrad=True,
+            max_smem_bytes=_get_max_smem_bytes(a_c.device),
+        )
         grid_kn = ((k_dim + bk - 1) // bk) * ((n_dim + bn - 1) // bn)
         wgrad_kernel[(grid_kn, n_experts)](
             a_c, dy_c, db, offs_c,
@@ -356,7 +390,7 @@ def _launch_triton_gmm_db(a: Array, dy: Array, offs: Array) -> Array:
             db.stride(0), db.stride(1), db.stride(2),
             BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
             INPUT_PRECISION=in_prec,
-            num_warps=n_warps, num_stages=3,
+            num_warps=n_warps, num_stages=n_stages,
         )
         return db
     return torch.zeros((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
@@ -477,7 +511,9 @@ def _grouped_mm_fn():
 
 
 _FP8_E4M3_MAX = 448.0
-_FP8_WEIGHT_CACHE: dict[tuple[int, int, tuple[int, ...], str, torch.dtype], tuple[Array, Array]] = {}
+# Keyed by `id(b)` -> `(weakref.ref(b), version, shape, device_str, compute_dtype, (b_q, scale_b))`
+# with `weakref.finalize` eviction so address reuse (ABA) and stale versions can never poison or leak VRAM.
+_FP8_WEIGHT_CACHE: dict[int, tuple[Any, int, tuple[int, ...], str, torch.dtype, tuple[Array, Array]]] = {}
 _FP8_WEIGHT_CACHE_MAX = 256
 _DEEPGEMM_GROUPED_MM_FN = None
 _FLASH_ATTN_3_FN = None
@@ -522,17 +558,25 @@ def _quantize_fp8_e4m3_rowwise(x: Array) -> tuple[Array, Array]:
 def _quantize_fp8_weight_cached(b: Array, compute_dtype: torch.dtype) -> tuple[Array, Array]:
     """Cache transposed E4M3 quantized expert weights across `grad_accum` micro-batches (#619).
 
-    Keyed by `(id(b), b._version, b.shape, device, compute_dtype)` so `optimizer.step()`
-    in-place weight updates invalidate the cached entry automatically.
+    Uses weakref identity + `b._version` + `weakref.finalize` eviction so freed FSDP2
+    all-gather tensors can never cause `id()` ABA collisions and superseded versions
+    are evicted immediately on `optimizer.step()`.
     """
+    import weakref
+
     use_cache = not torch.compiler.is_compiling() and not (
         b.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
     )
-    key = (id(b), int(b._version), tuple(b.shape), str(b.device), compute_dtype)
+    tid = id(b)
+    ver = int(b._version)
+    shape = tuple(b.shape)
+    dev_str = str(b.device)
     if use_cache:
-        cached = _FP8_WEIGHT_CACHE.get(key)
-        if cached is not None:
-            return cached
+        entry = _FP8_WEIGHT_CACHE.get(tid)
+        if entry is not None:
+            ref, c_ver, c_shape, c_dev, c_dt, val = entry
+            if ref() is b and c_ver == ver and c_shape == shape and c_dev == dev_str and c_dt == compute_dtype:
+                return val
     with torch.inference_mode(False), torch.no_grad():
         b_c = b if b.dtype == compute_dtype else b.to(compute_dtype)
         b_t = b_c.transpose(1, 2).contiguous()                    # (E, N, K)
@@ -540,9 +584,14 @@ def _quantize_fp8_weight_cached(b: Array, compute_dtype: torch.dtype) -> tuple[A
         b_q = b_q_t.transpose(1, 2)                               # (E, K, N) col-major K-contig
     result = (b_q, scale_b)
     if use_cache:
-        if len(_FP8_WEIGHT_CACHE) >= _FP8_WEIGHT_CACHE_MAX:
+        if len(_FP8_WEIGHT_CACHE) >= _FP8_WEIGHT_CACHE_MAX and tid not in _FP8_WEIGHT_CACHE:
             _FP8_WEIGHT_CACHE.clear()
-        _FP8_WEIGHT_CACHE[key] = result
+        try:
+            ref = weakref.ref(b)
+            _FP8_WEIGHT_CACHE[tid] = (ref, ver, shape, dev_str, compute_dtype, result)
+            weakref.finalize(b, _FP8_WEIGHT_CACHE.pop, tid, None)
+        except TypeError:
+            pass
     return result
 
 
@@ -1430,7 +1479,9 @@ def _report_fla_status_once(device: "torch.device", recurrent_mixer: str = "mamb
 
 _FLASH_ATTN_VARLEN_FN = None
 _FLEX_ATTN_FNS = None
-_VARLEN_META_CACHE: dict[tuple[int, int, tuple[int, ...], str], tuple[torch.Tensor, int, torch.Tensor]] = {}
+# Keyed by `id(seg_ids)` -> `(weakref.ref(seg_ids), version, shape, dev_str, result)` with
+# `weakref.finalize` eviction so transient per-batch `seg_ids` tensors never suffer ABA hits.
+_VARLEN_META_CACHE: dict[int, tuple[Any, int, tuple[int, ...], str, tuple[torch.Tensor, int, torch.Tensor]]] = {}
 _VARLEN_META_CACHE_MAX = 32
 
 
@@ -1475,14 +1526,21 @@ def _build_varlen_metadata(seg_ids: torch.Tensor) -> tuple[torch.Tensor, int, to
         empty_idx = torch.zeros((B, L), dtype=torch.int32, device=dev)
         return empty_cu, 0, empty_idx
 
-    cache_key = None
-    if not torch.compiler.is_compiling() and not (
+    import weakref
+
+    use_cache = not torch.compiler.is_compiling() and not (
         dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    ):
-        cache_key = (id(seg_ids), int(seg_ids._version), (B, L), str(dev))
-        cached = _VARLEN_META_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+    )
+    tid = id(seg_ids)
+    ver = int(seg_ids._version)
+    shape = (B, L)
+    dev_str = str(dev)
+    if use_cache:
+        entry = _VARLEN_META_CACHE.get(tid)
+        if entry is not None:
+            ref, c_ver, c_shape, c_dev, val = entry
+            if ref() is seg_ids and c_ver == ver and c_shape == shape and c_dev == dev_str:
+                return val
 
     with torch.inference_mode(False), torch.no_grad():
         is_start = torch.ones((B, L), dtype=torch.bool, device=dev)
@@ -1496,10 +1554,15 @@ def _build_varlen_metadata(seg_ids: torch.Tensor) -> tuple[torch.Tensor, int, to
         seq_idx = seg_ids.to(torch.int32).contiguous()
 
     result = (cu_seqlens, max_seqlen, seq_idx)
-    if cache_key is not None:
-        if len(_VARLEN_META_CACHE) >= _VARLEN_META_CACHE_MAX:
+    if use_cache:
+        if len(_VARLEN_META_CACHE) >= _VARLEN_META_CACHE_MAX and tid not in _VARLEN_META_CACHE:
             _VARLEN_META_CACHE.clear()
-        _VARLEN_META_CACHE[cache_key] = result
+        try:
+            ref = weakref.ref(seg_ids)
+            _VARLEN_META_CACHE[tid] = (ref, ver, shape, dev_str, result)
+            weakref.finalize(seg_ids, _VARLEN_META_CACHE.pop, tid, None)
+        except TypeError:
+            pass
     return result
 
 
@@ -1547,7 +1610,13 @@ def _varlen_attention_cuda(
         return out_flat.reshape(B, L, H, Dh).transpose(1, 2)
 
     flex_fns = _flex_attention_fns()
-    if flex_fns is not None and q_cd.dtype in (torch.float16, torch.bfloat16):
+    # Gate `flex_attention` on `torch.compiler.is_compiling()` so eager mode never
+    # executes uncompiled `flex_attention` or allocates uncached per-layer BlockMasks.
+    if (
+        flex_fns is not None
+        and torch.compiler.is_compiling()
+        and q_cd.dtype in (torch.float16, torch.bfloat16)
+    ):
         flex_attention, create_block_mask = flex_fns
 
         def _doc_causal_mask(b, h, q_idx, kv_idx):
@@ -3244,7 +3313,15 @@ class AttentionBlock(nn.Module):
             if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
                 k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
                 self._record_qk_max(q_cd, k_max, scale, seg_ids=None)
-            fa3 = _flash_attn_3_fn() if (q_cd.device.type == "cuda" and q_cd.dtype in (torch.float16, torch.bfloat16)) else None
+            fa3 = (
+                _flash_attn_3_fn()
+                if (
+                    q_cd.device.type == "cuda"
+                    and q_cd.dtype in (torch.float16, torch.bfloat16)
+                    and torch.cuda.get_device_capability(q_cd.device)[0] >= 9
+                )
+                else None
+            )
             if fa3 is not None:
                 fa3_out = fa3(
                     q_cd.transpose(1, 2),
