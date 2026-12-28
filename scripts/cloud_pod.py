@@ -31,6 +31,24 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.ops.cloud import (  # noqa: E402
+    API_PRICE_PROVIDERS,
+    PROVIDER_API_KEY_ENV,
+    VALID_PROVIDERS,
+    ColabProvider,
+    ComputeProvider,
+    GpuOffer,
+    InstanceInfo,
+    InstanceSpec,
+    build_runpod_self_terminate_hook,
+    get_provider,
+    list_configured_providers,
+    normalize_provider_name,
+)
+
 DEFAULT_TRACKER_FILE = REPO_ROOT / "runs" / "cloud_pod_tracker.json"
 PREBAKED_SPOT_IMAGE = os.environ.get(
     "GORGON_PREBAKED_IMAGE",
@@ -225,14 +243,44 @@ class LifecycleTracker:
             try:
                 data = json.loads(self.tracker_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return data
+                    migrated: dict[str, dict[str, Any]] = {}
+                    for key, rec in data.items():
+                        if isinstance(rec, dict):
+                            item = dict(rec)
+                            item.setdefault("provider", "runpod")
+                            item.setdefault("pod_id", str(key))
+                            item.setdefault("instance_id", str(item.get("pod_id") or key))
+                            migrated[str(key)] = item
+                    return migrated
             except Exception:
                 return {}
         return {}
 
     def save(self) -> None:
         self.tracker_file.parent.mkdir(parents=True, exist_ok=True)
-        self.tracker_file.write_text(json.dumps(self.records, indent=2), encoding="utf-8")
+        tmp_path = self.tracker_file.with_name(f".{self.tracker_file.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(self.records, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.tracker_file)
+
+    def _resolve_key(self, pod_id: str, provider: str | None = None) -> str:
+        """Resolve storage key for `(pod_id, provider)`, avoiding cross-provider collisions."""
+        norm_prov = normalize_provider_name(provider) if provider is not None else None
+        if norm_prov is not None:
+            scoped = f"{norm_prov}:{pod_id}"
+            if scoped in self.records:
+                return scoped
+            existing = self.records.get(pod_id)
+            if existing is None:
+                return pod_id
+            if str(existing.get("provider") or "runpod") == norm_prov:
+                return pod_id
+            return scoped
+        if pod_id in self.records:
+            return pod_id
+        for key, rec in self.records.items():
+            if rec.get("pod_id") == pod_id or rec.get("instance_id") == pod_id:
+                return key
+        return pod_id
 
     def track_pod(
         self,
@@ -245,17 +293,27 @@ class LifecycleTracker:
         max_budget_usd: float = 0.0,
         idle_timeout_seconds: float = 0.0,
         auto_action: str = "terminate",
+        provider: str | None = None,
     ) -> dict[str, Any]:
+        self.records = self._load()
         now = time.time()
-        record = self.records.get(pod_id, {})
+        key = self._resolve_key(pod_id, provider=provider)
+        record = dict(self.records.get(key, {}))
         resolved_gpu_count = (
             int(gpu_count)
             if (gpu_count is not None and int(gpu_count) >= 1)
             else int(record.get("gpu_count", 1))
         )
+        resolved_provider = (
+            normalize_provider_name(provider)
+            if provider is not None
+            else str(record.get("provider") or "runpod")
+        )
         record.update(
             {
                 "pod_id": pod_id,
+                "instance_id": pod_id,
+                "provider": resolved_provider,
                 "name": name or record.get("name", ""),
                 "gpu": gpu or record.get("gpu", ""),
                 "gpu_count": resolved_gpu_count,
@@ -278,21 +336,31 @@ class LifecycleTracker:
                 "total_runtime_seconds": record.get("total_runtime_seconds", 0.0),
             }
         )
-        self.records[pod_id] = record
+        self.records[key] = record
         self.save()
         return record
 
-    def record_heartbeat(self, pod_id: str, timestamp: float | None = None) -> bool:
+    def record_heartbeat(
+        self,
+        pod_id: str,
+        timestamp: float | None = None,
+        *,
+        provider: str | None = None,
+    ) -> bool:
+        self.records = self._load()
         now = timestamp if timestamp is not None else time.time()
-        if pod_id not in self.records:
-            self.track_pod(pod_id)
-        self.records[pod_id]["last_heartbeat"] = now
+        key = self._resolve_key(pod_id, provider=provider)
+        if key not in self.records:
+            self.track_pod(pod_id, provider=provider)
+            key = self._resolve_key(pod_id, provider=provider)
+        self.records[key]["last_heartbeat"] = now
         self.save()
         return True
 
-    def get_pod(self, pod_id: str) -> dict[str, Any] | None:
+    def get_pod(self, pod_id: str, *, provider: str | None = None) -> dict[str, Any] | None:
         self.records = self._load()
-        return self.records.get(pod_id)
+        key = self._resolve_key(pod_id, provider=provider)
+        return self.records.get(key)
 
     def update_status(
         self,
@@ -301,10 +369,15 @@ class LifecycleTracker:
         action_taken: str | None = None,
         spend: float | None = None,
         runtime: float | None = None,
+        *,
+        provider: str | None = None,
     ) -> None:
-        if pod_id not in self.records:
-            self.track_pod(pod_id)
-        rec = self.records[pod_id]
+        self.records = self._load()
+        key = self._resolve_key(pod_id, provider=provider)
+        if key not in self.records:
+            self.track_pod(pod_id, provider=provider)
+            key = self._resolve_key(pod_id, provider=provider)
+        rec = self.records[key]
         rec["status"] = status
         if action_taken is not None:
             rec["action_taken"] = action_taken
@@ -1231,12 +1304,14 @@ def build_self_terminating_command(
     idle_timeout_seconds: int = 1800,
     max_runtime_seconds: int = 0,
     verify_terminated: bool = True,
+    provider: ComputeProvider | None = None,
 ) -> str:
-    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle/runtime watchdog (#576, #570).
+    """Wrap `command` with an in-pod EXIT/TERM/INT trap and internal idle/runtime watchdog (#576, #570, #614).
 
-    Ensures the pod flushes pending atomic R2 checkpoint syncs and terminates itself via
-    `runpodctl pod delete "$RUNPOD_POD_ID"` with a RunPod REST API v2
-    (`DELETE /v2/pods/{id}` + `GET /v2/pods/{id}`) fallback even if the initiating workstation sleeps or disconnects.
+    Ensures the instance flushes pending atomic R2 checkpoint syncs and terminates itself via
+    `provider.build_self_terminate_hook(...)` (defaulting to RunPod's `runpodctl` + REST API v2
+    `DELETE /v2/pods/{id}` hook when `provider` is omitted) even if the initiating workstation
+    sleeps or disconnects.
 
     `heartbeat_mode`:
       - `"file"` (default): monitors `heartbeat_file` mtime (for training pods).
@@ -1256,6 +1331,12 @@ def build_self_terminating_command(
         raise ValueError(f"max_runtime_seconds must be >= 0, got {max_runtime_seconds}")
     if heartbeat_mode not in ("file", "process"):
         raise ValueError(f"heartbeat_mode must be 'file' or 'process', got {heartbeat_mode!r}")
+
+    teardown_hook = (
+        provider.build_self_terminate_hook(verify_terminated=verify_terminated)
+        if provider is not None
+        else build_runpod_self_terminate_hook(verify_terminated=verify_terminated)
+    )
 
     r2_uri = (r2_ckpt_uri or "").strip()
     verify_flag = "1" if verify_terminated else "0"
@@ -1282,46 +1363,7 @@ def build_self_terminating_command(
         "}",
         "",
         "_gorgon_terminate_pod() {",
-        '  if [ -z "${RUNPOD_POD_ID:-}" ]; then',
-        "    return 0",
-        "  fi",
-        "  _gorgon_ctl_ok=0",
-        "  if command -v runpodctl >/dev/null 2>&1; then",
-        '    if runpodctl pod delete "$RUNPOD_POD_ID" || runpodctl remove pod "$RUNPOD_POD_ID"; then _gorgon_ctl_ok=1; fi',
-        "  fi",
-        '  if [ -n "${RUNPOD_API_KEY:-}" ]; then',
-        '    GORGON_CTL_OK="${_gorgon_ctl_ok}" python3 - <<\'PYEOF\' || true',
-        "import json, os, sys, urllib.error, urllib.parse, urllib.request",
-        'pod_id = os.environ.get("RUNPOD_POD_ID", "").strip()',
-        'api_key = os.environ.get("RUNPOD_API_KEY", "").strip()',
-        'verify = os.environ.get("GORGON_VERIFY_TERMINATED", "1") == "1"',
-        'ctl_ok = os.environ.get("GORGON_CTL_OK", "0") == "1"',
-        "if pod_id and api_key:",
-        '    base_url = "https://api.runpod.io/v2"',
-        '    quoted_id = urllib.parse.quote(pod_id, safe="")',
-        '    def _rest(path, method="GET"):',
-        '        req = urllib.request.Request(f"{base_url}/{path}", headers={"Content-Type": "application/json", "User-Agent": "gorgon-cloud-pod/1.0", "Authorization": f"Bearer {api_key}"}, method=method)',
-        "        try:",
-        "            with urllib.request.urlopen(req, timeout=20) as resp:",
-        '                raw = resp.read().decode("utf-8")',
-        "                return json.loads(raw) if raw else {}",
-        "        except urllib.error.HTTPError as exc:",
-        '            if exc.code == 404 and method in ("GET", "DELETE"):',
-        '                return None if method == "GET" else {}',
-        '            print(f"[gorgon-teardown] REST v2 HTTP error status={exc.code}", file=sys.stderr)',
-        "            raise",
-        "        except urllib.error.URLError as exc:",
-        '            print(f"[gorgon-teardown] REST v2 transport error: {type(exc.reason).__name__}", file=sys.stderr)',
-        "            raise",
-        "    if not ctl_ok:",
-        '        _rest(f"pods/{quoted_id}", method="DELETE")',
-        "    if verify:",
-        '        res = _rest(f"pods/{quoted_id}", method="GET")',
-        '        pod = res.get("pod", res) if isinstance(res, dict) else None',
-        '        status = str((pod or {}).get("status") or (pod or {}).get("desiredStatus") or "TERMINATED").upper()',
-        '        print(f"[gorgon-teardown] pod={pod_id} status={status}")',
-        "PYEOF",
-        "  fi",
+        teardown_hook,
         "}",
         "",
         "_gorgon_on_exit() {",
@@ -1735,6 +1777,7 @@ def watch_pod(
     once: bool = False,
     dry_run: bool = False,
     heartbeat_uri: str | None = None,
+    provider: str | None = None,
 ) -> int:
     """Watch a pod and enforce lifecycle limits (max runtime, budget cap, idle timeout).
 
@@ -1743,9 +1786,9 @@ def watch_pod(
         1 if pod not found or API error
         2 if limit breached and action executed
     """
-    record = tracker.get_pod(pod_id)
+    record = tracker.get_pod(pod_id, provider=provider)
     if record is None:
-        record = tracker.track_pod(pod_id)
+        record = tracker.track_pod(pod_id, provider=provider)
 
     if max_runtime_hours is not None:
         record["max_runtime_seconds"] = max_runtime_hours * 3600.0
@@ -1766,17 +1809,17 @@ def watch_pod(
 
         if not info:
             print(f"Pod {pod_id} not found on RunPod.")
-            tracker.update_status(pod_id, "NOT_FOUND")
+            tracker.update_status(pod_id, "NOT_FOUND", provider=provider)
             return 1
 
         desired_status = _pod_status(info)
         if desired_status in ("TERMINATED", "EXITED"):
             print(f"Pod {pod_id} has terminated ({desired_status}).")
-            tracker.update_status(pod_id, desired_status)
+            tracker.update_status(pod_id, desired_status, provider=provider)
             return 0
         if desired_status == "STOPPED" and record.get("auto_action") == "stop":
             print(f"Pod {pod_id} is stopped.")
-            tracker.update_status(pod_id, "STOPPED")
+            tracker.update_status(pod_id, "STOPPED", provider=provider)
             return 0
 
         runtime_dict = info.get("runtime") or {}
@@ -1817,8 +1860,8 @@ def watch_pod(
                             record.get("last_heartbeat") or record.get("started_at") or 0.0
                         )
                         if remote_ts > 0.0 and remote_ts > baseline_ts:
-                            tracker.record_heartbeat(pod_id, timestamp=remote_ts)
-                            record = tracker.get_pod(pod_id) or record
+                            tracker.record_heartbeat(pod_id, timestamp=remote_ts, provider=provider)
+                            record = tracker.get_pod(pod_id, provider=provider) or record
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"[warn] Failed to read remote heartbeat {heartbeat_uri}: {exc}",
@@ -1839,7 +1882,9 @@ def watch_pod(
                     client.stop_pod(pod_id)
                 else:
                     client.terminate_pod(pod_id)
-                tracker.update_status(pod_id, reason, action_taken=action, spend=spend, runtime=uptime)
+                tracker.update_status(
+                    pod_id, reason, action_taken=action, spend=spend, runtime=uptime, provider=provider
+                )
             else:
                 tracker.update_status(
                     pod_id,
@@ -1847,6 +1892,7 @@ def watch_pod(
                     action_taken=f"DRY_RUN_{action}",
                     spend=spend,
                     runtime=uptime,
+                    provider=provider,
                 )
             return 2
 
@@ -1873,12 +1919,176 @@ def watch_pod(
         time.sleep(poll_interval)
 
 
+class _ProviderClientAdapter:
+    """Adapt a `ComputeProvider` to the minimal pod-client interface expected by `watch_pod()`."""
+
+    def __init__(self, provider: ComputeProvider) -> None:
+        self.provider = provider
+
+    def get_pod(self, pod_id: str) -> dict[str, Any] | None:
+        info = self.provider.get_instance(pod_id)
+        if info is None:
+            return None
+        ports = []
+        if info.ssh_host and info.ssh_port:
+            ports.append({"privatePort": 22, "publicPort": info.ssh_port, "ip": info.ssh_host})
+        cost_per_hr = info.cost_per_hr if info.cost_per_hr > 0 else None
+        uptime_seconds = info.uptime_seconds if info.uptime_seconds > 0 else None
+        return {
+            "id": info.instance_id,
+            "name": info.name,
+            "status": info.status,
+            "desiredStatus": info.status,
+            "costPerHr": cost_per_hr,
+            "uptimeSeconds": uptime_seconds,
+            "gpuDisplayName": info.gpu,
+            "gpuCount": info.gpu_count,
+            "runtime": {"uptimeInSeconds": uptime_seconds, "ports": ports},
+        }
+
+    def stop_pod(self, pod_id: str) -> dict[str, Any]:
+        return self.provider.stop_instance(pod_id)
+
+    def terminate_pod(self, pod_id: str) -> dict[str, Any]:
+        return self.provider.terminate_instance(pod_id)
+
+
+def _print_offers_table(offers: list[GpuOffer], *, gpu_count: int = 1) -> None:
+    if not offers:
+        print("No matching GPU offers found.")
+        return
+    print(
+        f"{'Provider':<11} {'GPU':<24} {'ID':<22} {'GPUs':<5} {'VRAM':<7} "
+        f"{'Rate/hr':<10} {'Tier':<10} {'Stock':<10} {'Region'}"
+    )
+    print("-" * 116)
+    for o in offers:
+        vram_str = f"{o.vram_gb}GB" if o.vram_gb is not None else "-"
+        stock_str = o.stock_status or ("Yes" if o.in_stock else "-")
+        region_str = o.region or "-"
+        print(
+            f"{o.provider:<11} {o.gpu_type[:24]:<24} {o.gpu_id[:22]:<22} "
+            f"{f'{o.gpu_count}x':<5} {vram_str:<7} ${o.hourly_rate_usd:<9.2f} "
+            f"{o.cloud_type:<10} {stock_str:<10} {region_str}"
+        )
+
+
+def select_in_stock_provider_candidate(
+    provider_names: list[str],
+    candidates: list[dict[str, Any]],
+    *,
+    env: dict[str, str],
+    cloud_type: str = "ALL",
+    provider_factory: Any = None,
+) -> tuple[tuple[str, ComputeProvider, dict[str, Any], GpuOffer] | None, list[dict[str, Any]]]:
+    """Try `(provider, candidate)` pairs in provider-first order, returning the first in-stock match."""
+    factory = provider_factory or get_provider
+    checked: list[dict[str, Any]] = []
+    for pname in provider_names:
+        norm_name = normalize_provider_name(pname)
+        env_var = PROVIDER_API_KEY_ENV.get(norm_name)
+        if env_var and not (env.get(env_var) or "").strip():
+            checked.append(
+                {
+                    "provider": norm_name,
+                    "template": None,
+                    "gpu": None,
+                    "gpu_count": None,
+                    "in_stock": False,
+                    "reason": f"missing {env_var}",
+                }
+            )
+            continue
+        try:
+            provider = factory(norm_name, env=env)
+        except Exception as exc:
+            checked.append(
+                {
+                    "provider": norm_name,
+                    "template": None,
+                    "gpu": None,
+                    "gpu_count": None,
+                    "in_stock": False,
+                    "reason": f"error: {exc}",
+                }
+            )
+            continue
+        if not provider.capabilities.supports_api_provision:
+            checked.append(
+                {
+                    "provider": norm_name,
+                    "template": None,
+                    "gpu": None,
+                    "gpu_count": None,
+                    "in_stock": False,
+                    "reason": "provider does not support API provisioning",
+                }
+            )
+            continue
+        for cand in candidates:
+            cnt = int(cand["gpu_count"])
+            gpu_id = str(cand["gpu"])
+            cand_cloud = str(cand.get("cloud_type") or cloud_type)
+            try:
+                offers = provider.list_prices(
+                    gpu_filter=gpu_id,
+                    gpu_count=cnt,
+                    cloud_type=cand_cloud,
+                    in_stock_only=True,
+                )
+            except Exception as exc:
+                checked.append(
+                    {
+                        "provider": norm_name,
+                        "template": cand.get("template"),
+                        "gpu": gpu_id,
+                        "gpu_count": cnt,
+                        "cloud_type": cand_cloud,
+                        "in_stock": False,
+                        "hourly_rate_usd": None,
+                        "reason": f"error: {exc}",
+                    }
+                )
+                break
+            in_stock = bool(offers)
+            best = offers[0] if offers else None
+            checked.append(
+                {
+                    "provider": norm_name,
+                    "template": cand.get("template"),
+                    "gpu": gpu_id,
+                    "gpu_count": cnt,
+                    "cloud_type": cand_cloud,
+                    "in_stock": in_stock,
+                    "hourly_rate_usd": best.hourly_rate_usd if best else None,
+                    "reason": None if in_stock else "out of stock",
+                }
+            )
+            if best is not None:
+                selected = dict(cand)
+                selected["approx_hourly_cost"] = best.hourly_rate_usd
+                selected["stock_status"] = best.stock_status or "Available"
+                return (norm_name, provider, selected, best), checked
+    return None, checked
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="command", required=True)
 
     # Launch
-    p_launch = sub.add_parser("launch", help="Launch a RunPod instance")
+    p_launch = sub.add_parser("launch", help="Launch a cloud GPU instance")
+    p_launch.add_argument(
+        "--provider",
+        choices=VALID_PROVIDERS,
+        default="runpod",
+        help="Compute provider (default: runpod)",
+    )
+    p_launch.add_argument(
+        "--fallback-providers",
+        default=None,
+        help="Comma-separated providers to try in order if the primary provider is out of stock (e.g. 'runpod,shadeform,vast')",
+    )
     p_launch.add_argument("--template", choices=list(POD_TEMPLATES.keys()), help="Hardware template preset")
     p_launch.add_argument("--name", help="Pod name (default from RUNPOD_POD_NAME or 'gorgon-cuda-poc')")
     p_launch.add_argument("--gpu", help="GPU type ID (default from RUNPOD_GPU_TYPE or template)")
@@ -1914,13 +2124,14 @@ def main() -> None:
         "--check-stock",
         action="store_true",
         default=False,
-        help="Verify live RunPod stock before calling create_pod() (fail fast if out of stock)",
+        help="Verify live stock before provisioning (fail fast if out of stock)",
     )
     p_launch.add_argument(
         "--fallback-templates",
         default=None,
         help="Comma-separated hardware template keys to try in order if the primary template/GPU is out of stock (e.g. '8x-a100-sxm4,4x-a100-sxm4')",
     )
+    p_launch.add_argument("--recipe", default=None, help="Optional SkyPilot YAML recipe path (for --provider skypilot)")
     p_launch.add_argument("--max-runtime-hours", type=float, help="Max runtime in hours before auto stop/terminate")
     p_launch.add_argument(
         "--max-runtime-seconds",
@@ -1961,22 +2172,26 @@ def main() -> None:
     )
 
     # List
-    p_list = sub.add_parser("list", help="List active pods")
+    p_list = sub.add_parser("list", help="List active instances")
+    p_list.add_argument("--provider", choices=VALID_PROVIDERS, default="runpod", help="Compute provider (default: runpod)")
     p_list.add_argument("--json", action="store_true", help="Output raw JSON")
 
     # Status
-    p_status = sub.add_parser("status", help="Get pod status and lifecycle limits")
-    p_status.add_argument("pod_id", help="Pod ID")
+    p_status = sub.add_parser("status", help="Get instance status and lifecycle limits")
+    p_status.add_argument("pod_id", help="Instance / Pod ID")
+    p_status.add_argument("--provider", choices=VALID_PROVIDERS, default=None, help="Compute provider (default: tracked provider or runpod)")
     p_status.add_argument("--json", action="store_true", help="Output raw JSON")
 
     # Heartbeat
     p_hb = sub.add_parser("heartbeat", help="Record activity heartbeat for pod")
     p_hb.add_argument("pod_id", help="Pod ID")
+    p_hb.add_argument("--provider", choices=VALID_PROVIDERS, default=None, help="Compute provider (default: tracked provider or runpod)")
     p_hb.add_argument("--timestamp", type=float, default=None, help="Explicit epoch timestamp")
 
     # Watch
-    p_watch = sub.add_parser("watch", help="Watch pod and enforce automated lifecycle limits")
-    p_watch.add_argument("pod_id", help="Pod ID")
+    p_watch = sub.add_parser("watch", help="Watch instance and enforce automated lifecycle limits")
+    p_watch.add_argument("pod_id", help="Instance / Pod ID")
+    p_watch.add_argument("--provider", choices=VALID_PROVIDERS, default=None, help="Compute provider (default: tracked provider or runpod)")
     p_watch.add_argument("--max-runtime-hours", type=float, help="Max runtime in hours")
     p_watch.add_argument("--max-budget", type=float, help="Max budget in USD")
     p_watch.add_argument("--idle-timeout", type=float, help="Idle timeout in minutes")
@@ -2002,19 +2217,27 @@ def main() -> None:
     )
 
     # Stop
-    p_stop = sub.add_parser("stop", help="Stop pod (preserves disk, pauses compute billing)")
-    p_stop.add_argument("pod_id", help="Pod ID")
+    p_stop = sub.add_parser("stop", help="Stop instance (preserves disk, pauses compute billing)")
+    p_stop.add_argument("pod_id", help="Instance / Pod ID")
+    p_stop.add_argument("--provider", choices=VALID_PROVIDERS, default=None, help="Compute provider (default: tracked provider or runpod)")
 
     # Terminate
-    p_term = sub.add_parser("terminate", help="Terminate pod (ceases all billing)")
-    p_term.add_argument("pod_id", help="Pod ID")
+    p_term = sub.add_parser("terminate", help="Terminate instance (ceases all billing)")
+    p_term.add_argument("pod_id", help="Instance / Pod ID")
+    p_term.add_argument("--provider", choices=VALID_PROVIDERS, default=None, help="Compute provider (default: tracked provider or runpod)")
 
     # Templates
     p_tmpl = sub.add_parser("templates", help="List formalized hardware templates")
     p_tmpl.add_argument("--json", action="store_true", help="Output JSON")
 
     # Prices
-    p_prices = sub.add_parser("prices", help="Query live RunPod Community vs. Secure GPU pricing and stock")
+    p_prices = sub.add_parser("prices", help="Query live GPU pricing and stock across providers")
+    p_prices.add_argument(
+        "--provider",
+        choices=("runpod", "shadeform", "vast", "all"),
+        default="runpod",
+        help="Compute provider or 'all' to compare all configured providers (default: runpod)",
+    )
     p_prices.add_argument("--filter", dest="gpu_filter", help="Case-insensitive substring filter on GPU name or ID")
     p_prices.add_argument("--gpu-count", type=int, default=1, help="GPU count for stock and multi-GPU rate check (default: 1)")
     p_prices.add_argument(
@@ -2030,6 +2253,23 @@ def main() -> None:
         help="Down-select to only GPUs currently in stock for --gpu-count and --cloud-type",
     )
     p_prices.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    # Colab Bootstrap
+    p_colab = sub.add_parser(
+        "colab-bootstrap",
+        help="Generate a reproducible single-GPU Google Colab .ipynb notebook or .sh bootstrap script",
+    )
+    p_colab.add_argument("--config", default="config/code-small-poc.yaml", help="Model YAML config path")
+    p_colab.add_argument("--gpu-count", type=int, default=1, help="GPU count (Colab only supports 1)")
+    p_colab.add_argument(
+        "--workload",
+        choices=("poc", "sft", "dpo", "eval", "rlvr"),
+        default="poc",
+        help="Workload type (rlvr is rejected because Colab lacks Docker)",
+    )
+    p_colab.add_argument("--r2-ckpt-uri", default=None, help="Optional R2 checkpoint URI for resume/sync")
+    p_colab.add_argument("--format", dest="fmt", choices=("ipynb", "sh"), default="ipynb", help="Output format (default: ipynb)")
+    p_colab.add_argument("--out", type=Path, default=None, help="Output file path (prints to stdout if omitted)")
 
     args = ap.parse_args()
 
@@ -2053,26 +2293,114 @@ def main() -> None:
             )
         return
 
+    # Colab bootstrap requires no API credentials
+    if args.command == "colab-bootstrap":
+        colab = ColabProvider()
+        try:
+            rendered = colab.generate_bootstrap(
+                config_path=args.config,
+                gpu_count=args.gpu_count,
+                workload=args.workload,
+                r2_ckpt_uri=args.r2_ckpt_uri,
+                fmt=args.fmt,
+            )
+        except ValueError as exc:
+            print(f"Colab validation error: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(rendered, encoding="utf-8")
+            print(f"Wrote Google Colab bootstrap ({args.fmt}) to {args.out}")
+        else:
+            print(rendered, end="")
+        return
+
     tracker = LifecycleTracker()
 
     # Heartbeat command requires no API credentials
     if args.command == "heartbeat":
-        tracker.record_heartbeat(args.pod_id, timestamp=args.timestamp)
+        tracker.record_heartbeat(args.pod_id, timestamp=args.timestamp, provider=args.provider)
         print(f"Recorded activity heartbeat for pod {args.pod_id}.")
         return
 
     env = load_env()
-    api_key = env.get("RUNPOD_API_KEY")
-    if not api_key:
-        sys.exit("RUNPOD_API_KEY not found in .env or environment.")
 
-    api_mode = (env.get("RUNPOD_API_MODE") or "rest").strip().lower()
-    api_url = (env.get("RUNPOD_API_BASE_URL") or "https://api.runpod.io").strip()
-    client = RunPodClient(api_key=api_key, api_url=api_url, api_mode=api_mode)
+    def _make_runpod_client() -> RunPodClient:
+        api_key = env.get("RUNPOD_API_KEY")
+        if not api_key:
+            sys.exit("RUNPOD_API_KEY not found in .env or environment.")
+        api_mode = (env.get("RUNPOD_API_MODE") or "rest").strip().lower()
+        api_url = (env.get("RUNPOD_API_BASE_URL") or "https://api.runpod.io").strip()
+        return RunPodClient(api_key=api_key, api_url=api_url, api_mode=api_mode)
+
+    def _resolve_pod_provider(explicit_provider: str | None, pod_id: str | None = None) -> str:
+        if explicit_provider:
+            return normalize_provider_name(explicit_provider)
+        if pod_id:
+            rec = tracker.get_pod(pod_id)
+            if rec and rec.get("provider"):
+                return normalize_provider_name(str(rec["provider"]))
+        return "runpod"
 
     if args.command == "prices":
         if args.gpu_count < 1:
             ap.error(f"--gpu-count must be >= 1, got {args.gpu_count}")
+
+        if args.provider == "all":
+            configured = list_configured_providers(env=env, candidates=API_PRICE_PROVIDERS)
+            skipped = [p for p in API_PRICE_PROVIDERS if p not in configured]
+            if skipped and not args.json:
+                for sp in skipped:
+                    env_var = PROVIDER_API_KEY_ENV.get(sp, "")
+                    print(f"[skip] {sp}: {env_var} not set", file=sys.stderr)
+            if not configured:
+                sys.exit(
+                    "No cloud provider API keys configured. Set at least one of: "
+                    + ", ".join(PROVIDER_API_KEY_ENV.values())
+                )
+            all_offers: list[GpuOffer] = []
+            failed_providers: list[str] = []
+            for pname in configured:
+                try:
+                    prov = get_provider(pname, env=env)
+                    all_offers.extend(
+                        prov.list_prices(
+                            gpu_filter=args.gpu_filter,
+                            gpu_count=args.gpu_count,
+                            cloud_type=args.cloud_type,
+                            in_stock_only=args.in_stock,
+                        )
+                    )
+                except Exception as exc:
+                    failed_providers.append(f"{pname}: {exc}")
+                    print(f"[warn] {pname}: {exc}", file=sys.stderr)
+            if failed_providers and len(failed_providers) == len(configured):
+                sys.exit("All configured cloud providers failed to return pricing: " + "; ".join(failed_providers))
+            all_offers.sort(key=lambda o: (o.hourly_rate_usd, o.provider, o.gpu_type))
+            if args.json:
+                print(json.dumps([o.to_dict() for o in all_offers], indent=2))
+                return
+            _print_offers_table(all_offers, gpu_count=args.gpu_count)
+            return
+
+        if args.provider != "runpod":
+            try:
+                prov = get_provider(args.provider, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            offers = prov.list_prices(
+                gpu_filter=args.gpu_filter,
+                gpu_count=args.gpu_count,
+                cloud_type=args.cloud_type,
+                in_stock_only=args.in_stock,
+            )
+            if args.json:
+                print(json.dumps([o.to_dict() for o in offers], indent=2))
+                return
+            _print_offers_table(offers, gpu_count=args.gpu_count)
+            return
+
+        client = _make_runpod_client()
         gpus = client.get_gpu_prices(
             gpu_filter=args.gpu_filter,
             gpu_count=args.gpu_count,
@@ -2123,6 +2451,31 @@ def main() -> None:
         return
 
     if args.command == "list":
+        provider_name = _resolve_pod_provider(args.provider)
+        if provider_name != "runpod":
+            try:
+                prov = get_provider(provider_name, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            instances = prov.list_instances()
+            if args.json:
+                print(json.dumps([i.to_dict() for i in instances], indent=2))
+                return
+            print(f"Active {provider_name} instances ({len(instances)}):")
+            for inst in instances:
+                rec = tracker.get_pod(inst.instance_id, provider=provider_name)
+                extra = ""
+                if rec:
+                    spend = rec.get("total_spend_usd", 0.0)
+                    limit = rec.get("max_budget_usd", 0.0)
+                    extra = f" | Tracked Spend: ${spend:.2f} (Cap: ${limit:.2f})"
+                print(
+                    f"  - ID: {inst.instance_id} | Name: {inst.name} | "
+                    f"Status: {inst.status} | GPU: {inst.gpu_count}x {inst.gpu}{extra}"
+                )
+            return
+
+        client = _make_runpod_client()
         pods = client.get_pods()
         if args.json:
             print(json.dumps(pods, indent=2))
@@ -2145,6 +2498,35 @@ def main() -> None:
         return
 
     if args.command == "status":
+        provider_name = _resolve_pod_provider(args.provider, args.pod_id)
+        if provider_name != "runpod":
+            try:
+                prov = get_provider(provider_name, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            inst = prov.get_instance(args.pod_id)
+            if not inst:
+                sys.exit(f"Instance {args.pod_id} not found on {provider_name}.")
+            if args.json:
+                print(json.dumps(inst.to_dict(), indent=2))
+                return
+            rec = tracker.get_pod(args.pod_id, provider=provider_name) or {}
+            rate = inst.cost_per_hr or float(rec.get("cost_per_hr", 0.0))
+            spend = (float(inst.uptime_seconds) / 3600.0) * float(rate)
+            print(f"=== {provider_name.title()} Instance Status ===")
+            print(f"Instance ID:        {inst.instance_id}")
+            print(f"Provider:           {inst.provider}")
+            print(f"Name:               {inst.name}")
+            print(f"Status:             {inst.status}")
+            print(f"GPU:                {inst.gpu_count}x {inst.gpu}")
+            print(f"Hourly Rate:        ${float(rate):.2f}/hr")
+            print(f"Uptime:             {inst.uptime_seconds:.0f}s ({inst.uptime_seconds / 3600.0:.2f}h)")
+            print(f"Estimated Spend:    ${spend:.2f}")
+            if inst.ssh_host and inst.ssh_port:
+                print(f"SSH:                ssh {inst.ssh_user}@{inst.ssh_host} -p {inst.ssh_port}")
+            return
+
+        client = _make_runpod_client()
         pod = client.get_pod(args.pod_id)
         if not pod:
             sys.exit(f"Pod {args.pod_id} not found.")
@@ -2181,6 +2563,18 @@ def main() -> None:
         return
 
     if args.command == "stop":
+        provider_name = _resolve_pod_provider(args.provider, args.pod_id)
+        if provider_name != "runpod":
+            try:
+                prov = get_provider(provider_name, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            print(f"Stopping {provider_name} instance {args.pod_id}...")
+            res = prov.stop_instance(args.pod_id)
+            tracker.update_status(args.pod_id, "STOPPED", action_taken="stop", provider=provider_name)
+            print("Result:", res)
+            return
+        client = _make_runpod_client()
         print(f"Stopping pod {args.pod_id}...")
         res = client.stop_pod(args.pod_id)
         tracker.update_status(args.pod_id, "STOPPED", action_taken="stop")
@@ -2188,6 +2582,18 @@ def main() -> None:
         return
 
     if args.command == "terminate":
+        provider_name = _resolve_pod_provider(args.provider, args.pod_id)
+        if provider_name != "runpod":
+            try:
+                prov = get_provider(provider_name, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            print(f"Terminating {provider_name} instance {args.pod_id}...")
+            res = prov.terminate_instance(args.pod_id)
+            tracker.update_status(args.pod_id, "TERMINATED", action_taken="terminate", provider=provider_name)
+            print("Result:", res)
+            return
+        client = _make_runpod_client()
         print(f"Terminating pod {args.pod_id}...")
         res = client.terminate_pod(args.pod_id)
         tracker.update_status(args.pod_id, "TERMINATED", action_taken="terminate")
@@ -2195,8 +2601,17 @@ def main() -> None:
         return
 
     if args.command == "watch":
+        provider_name = _resolve_pod_provider(args.provider, args.pod_id)
+        if provider_name != "runpod":
+            try:
+                prov = get_provider(provider_name, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            watch_client: Any = _ProviderClientAdapter(prov)
+        else:
+            watch_client = _make_runpod_client()
         code = watch_pod(
-            client=client,
+            client=watch_client,
             tracker=tracker,
             pod_id=args.pod_id,
             max_runtime_hours=args.max_runtime_hours,
@@ -2207,6 +2622,7 @@ def main() -> None:
             once=args.once,
             dry_run=args.dry_run,
             heartbeat_uri=args.heartbeat_uri,
+            provider=provider_name,
         )
         sys.exit(code)
 
@@ -2266,6 +2682,247 @@ def main() -> None:
         )
         auto_action = args.auto_action or env.get("RUNPOD_AUTO_ACTION") or "terminate"
 
+        raw_fallback_providers = getattr(args, "fallback_providers", None) or ""
+        fallback_provider_list = [p.strip().lower() for p in raw_fallback_providers.split(",") if p.strip()]
+        for fp in fallback_provider_list:
+            if fp not in VALID_PROVIDERS:
+                ap.error(f"Unknown provider {fp!r} in --fallback-providers; expected one of: {', '.join(VALID_PROVIDERS)}")
+
+        raw_fallbacks = getattr(args, "fallback_templates", None) or ""
+        fallback_keys = [k.strip() for k in raw_fallbacks.split(",") if k.strip()]
+        for fk in fallback_keys:
+            if fk not in POD_TEMPLATES:
+                valid = ", ".join(sorted(POD_TEMPLATES))
+                ap.error(f"Unknown template {fk!r} in --fallback-templates; expected one of: {valid}")
+
+        selected_provider_name = normalize_provider_name(getattr(args, "provider", "runpod"))
+        selected_provider_obj: ComputeProvider | None = None
+        selected_offer: GpuOffer | None = None
+
+        provider_search_list: list[str] = []
+        if fallback_provider_list:
+            provider_search_list = fallback_provider_list
+        elif (
+            selected_provider_name in API_PRICE_PROVIDERS
+            and selected_provider_name != "runpod"
+            and (getattr(args, "check_stock", False) or fallback_keys)
+        ):
+            provider_search_list = [selected_provider_name]
+
+        if provider_search_list:
+            candidates: list[dict[str, Any]] = [
+                {
+                    "template": tmpl_key,
+                    "gpu": gpu,
+                    "gpu_count": gpu_count,
+                    "cloud_type": cloud_type,
+                    "disk_gb": disk_gb,
+                    "volume_gb": volume_gb,
+                    "image": image,
+                    "approx_hourly_cost": estimated_hourly_rate,
+                }
+            ]
+            for fk in fallback_keys:
+                ft = POD_TEMPLATES[fk]
+                candidates.append(
+                    {
+                        "template": fk,
+                        "gpu": ft["gpu"],
+                        "gpu_count": int(ft.get("gpu_count", 1)),
+                        "cloud_type": cloud_type,
+                        "disk_gb": args.disk_gb if args.disk_gb is not None else int(ft.get("disk_gb", 50)),
+                        "volume_gb": args.volume_gb if args.volume_gb is not None else int(ft.get("volume_gb", 0)),
+                        "image": (
+                            args.image
+                            or (PREBAKED_SPOT_IMAGE if getattr(args, "prebaked_image", False) else None)
+                            or env.get("RUNPOD_IMAGE_NAME")
+                            or ft.get("image")
+                            or image
+                        ),
+                        "approx_hourly_cost": float(ft.get("approx_hourly_cost", estimated_hourly_rate)),
+                    }
+                )
+            match, checked_log = select_in_stock_provider_candidate(
+                provider_search_list,
+                candidates,
+                env=env,
+                cloud_type=cloud_type,
+            )
+            for chk in checked_log:
+                if not chk["in_stock"]:
+                    label = chk.get("template") or chk.get("gpu") or "provider"
+                    reason = chk.get("reason") or "out of stock"
+                    print(f"Skipping {chk['provider']} ({label}): {reason}.")
+            if match is None:
+                summary = ", ".join(
+                    f"{c['provider']}:{c.get('template') or c.get('gpu') or 'n/a'} ({c.get('reason') or 'out of stock'})"
+                    for c in checked_log
+                )
+                if fallback_provider_list:
+                    sys.exit(f"No in-stock GPU found across fallback providers: {summary}")
+                sys.exit(f"No in-stock GPU found on {selected_provider_name}: {summary}")
+            selected_provider_name, selected_provider_obj, selected_cand, selected_offer = match
+            tmpl_key = selected_cand.get("template")
+            gpu = str(selected_cand["gpu"])
+            gpu_count = int(selected_cand["gpu_count"])
+            disk_gb = int(selected_cand["disk_gb"])
+            volume_gb = int(selected_cand["volume_gb"])
+            image = str(selected_cand["image"])
+            estimated_hourly_rate = float(selected_cand["approx_hourly_cost"])
+            print(
+                f"Selected provider '{selected_provider_name}' ({tmpl_key or gpu}): "
+                f"{gpu_count}x {gpu} (est=${estimated_hourly_rate:.2f}/hr)."
+            )
+
+        if selected_provider_name != "runpod":
+            try:
+                prov = selected_provider_obj or get_provider(selected_provider_name, env=env)
+            except ValueError as exc:
+                sys.exit(str(exc))
+
+            if not prov.capabilities.supports_api_provision:
+                try:
+                    prov.create_instance(InstanceSpec(name=name, gpu_type=gpu, gpu_count=gpu_count))
+                except (NotImplementedError, ValueError) as exc:
+                    print(f"Provider error: {exc}", file=sys.stderr)
+                    sys.exit(2)
+
+            existing_inst = None if args.force_new else prov.find_active_by_name(name)
+            if existing_inst is not None:
+                pod_id = existing_inst.instance_id
+                rate = existing_inst.cost_per_hr or estimated_hourly_rate
+                if tracker.get_pod(pod_id, provider=selected_provider_name) is None:
+                    tracker.track_pod(
+                        pod_id=pod_id,
+                        name=name,
+                        gpu=existing_inst.gpu or gpu,
+                        gpu_count=existing_inst.gpu_count or gpu_count,
+                        cost_per_hr=rate,
+                        max_runtime_seconds=max_runtime_hours * 3600.0,
+                        max_budget_usd=max_budget,
+                        idle_timeout_seconds=idle_timeout_min * 60.0,
+                        auto_action=auto_action,
+                        provider=selected_provider_name,
+                    )
+                print(
+                    f"Reusing existing active {selected_provider_name} instance '{name}'! ID: {pod_id} "
+                    f"(status: {existing_inst.status}, estimated rate: ${rate:.2f}/hr)."
+                )
+            else:
+                pub_key = get_ssh_key()
+                pod_env = {
+                    "PUBLIC_KEY": pub_key,
+                    "SSH_PUBLIC_KEY": pub_key,
+                    "GORGON_GPU_COUNT": str(gpu_count),
+                    "GORGON_HOURLY_RATE_USD": f"{estimated_hourly_rate:.2f}",
+                    "R2_ACCESS_KEY_ID": env.get("R2_ACCESS_KEY_ID", ""),
+                    "R2_SECRET_ACCESS_KEY": env.get("R2_SECRET_ACCESS_KEY", ""),
+                    "R2_ENDPOINT_URL_S3": env.get("R2_ENDPOINT_URL_S3", ""),
+                    "R2_DEFAULT_REGION": env.get("R2_DEFAULT_REGION", "auto"),
+                    "R2_BUCKET": env.get("R2_BUCKET", "gorgon-training"),
+                    "HF_TOKEN": env.get("HF_TOKEN", ""),
+                }
+                if gpu_count > 1:
+                    pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+                docker_args: str | None = None
+                if getattr(args, "wrap_command", None):
+                    key_var = PROVIDER_API_KEY_ENV.get(selected_provider_name)
+                    if key_var and env.get(key_var):
+                        pod_env[key_var] = env[key_var]
+                    hb_mode = getattr(args, "heartbeat_mode", "file")
+                    raw_max_rt_s = getattr(args, "max_runtime_seconds", None)
+                    if raw_max_rt_s is not None:
+                        wrap_max_runtime_seconds = int(raw_max_rt_s)
+                    elif max_runtime_hours > 0:
+                        wrap_max_runtime_seconds = int(max_runtime_hours * 3600.0)
+                    elif hb_mode == "process":
+                        wrap_max_runtime_seconds = 21600
+                    else:
+                        wrap_max_runtime_seconds = 0
+                    wrapped = build_self_terminating_command(
+                        args.wrap_command,
+                        r2_ckpt_uri=getattr(args, "r2_ckpt_uri", None),
+                        heartbeat_mode=hb_mode,
+                        idle_timeout_seconds=int(idle_timeout_min * 60.0) if idle_timeout_min > 0 else 1800,
+                        max_runtime_seconds=wrap_max_runtime_seconds,
+                        provider=prov,
+                    )
+                    docker_args = f"bash -c {shlex.quote(wrapped)}"
+
+                extra: dict[str, Any] = {}
+                if selected_offer is not None:
+                    if selected_offer.cloud_provider:
+                        extra["cloud"] = selected_offer.cloud_provider
+                    if selected_offer.region:
+                        extra["region"] = selected_offer.region
+
+                spec = InstanceSpec(
+                    name=name,
+                    gpu_type=gpu,
+                    gpu_count=gpu_count,
+                    image=image,
+                    cloud_type=cloud_type,
+                    disk_gb=disk_gb,
+                    volume_gb=volume_gb,
+                    env=pod_env,
+                    docker_args=docker_args,
+                    region=selected_offer.region if selected_offer else None,
+                    offer_id=selected_offer.gpu_id if selected_offer else None,
+                    recipe_path=getattr(args, "recipe", None),
+                    extra=extra,
+                )
+                print(
+                    f"Launching {selected_provider_name} instance '{name}' with {gpu_count}x GPU '{gpu}' "
+                    f"(template: {tmpl_key or 'custom'})..."
+                )
+                inst = prov.create_instance(spec)
+                pod_id = inst.instance_id
+                rate = inst.cost_per_hr or estimated_hourly_rate
+                tracker.track_pod(
+                    pod_id=pod_id,
+                    name=name,
+                    gpu=inst.gpu or gpu,
+                    gpu_count=inst.gpu_count or gpu_count,
+                    cost_per_hr=rate,
+                    max_runtime_seconds=max_runtime_hours * 3600.0,
+                    max_budget_usd=max_budget,
+                    idle_timeout_seconds=idle_timeout_min * 60.0,
+                    auto_action=auto_action,
+                    provider=selected_provider_name,
+                )
+                print(f"Instance created on {selected_provider_name}! ID: {pod_id} (estimated rate: ${rate:.2f}/hr)")
+
+            if args.wait or args.watch:
+                print(f"Waiting for {selected_provider_name} instance {pod_id} to be RUNNING...")
+                for _ in range(60):
+                    time.sleep(5)
+                    info = prov.get_instance(pod_id)
+                    if not info:
+                        continue
+                    if info.ssh_host and info.ssh_port:
+                        print(f"\n=== {selected_provider_name.upper()} INSTANCE IS READY ===")
+                        print(f"Instance ID: {pod_id}")
+                        print(f"SSH Command: ssh {info.ssh_user}@{info.ssh_host} -p {info.ssh_port}")
+                        break
+                    if info.status == "RUNNING":
+                        break
+                    print(f"  Current status: {info.status} ...")
+            if args.watch:
+                sys.exit(
+                    watch_pod(
+                        client=_ProviderClientAdapter(prov),
+                        tracker=tracker,
+                        pod_id=pod_id,
+                        max_runtime_hours=max_runtime_hours,
+                        max_budget=max_budget,
+                        idle_timeout_minutes=idle_timeout_min,
+                        auto_action=auto_action,
+                        provider=selected_provider_name,
+                    )
+                )
+            return
+
+        client = _make_runpod_client()
         existing = None if args.force_new else find_active_pod_by_name(client, name)
         if existing is not None:
             pod = existing
@@ -2289,6 +2946,7 @@ def main() -> None:
                     max_budget_usd=max_budget,
                     idle_timeout_seconds=idle_timeout_min * 60.0,
                     auto_action=auto_action,
+                    provider="runpod",
                 )
             print(
                 f"Reusing existing active pod '{name}'! ID: {pod_id} "
@@ -2296,15 +2954,8 @@ def main() -> None:
                 "Pass --force-new to provision a duplicate pod."
             )
         else:
-            raw_fallbacks = getattr(args, "fallback_templates", None) or ""
-            fallback_keys = [k.strip() for k in raw_fallbacks.split(",") if k.strip()]
-            for fk in fallback_keys:
-                if fk not in POD_TEMPLATES:
-                    valid = ", ".join(sorted(POD_TEMPLATES))
-                    ap.error(f"Unknown template {fk!r} in --fallback-templates; expected one of: {valid}")
-
-            if getattr(args, "check_stock", False) or fallback_keys:
-                candidates: list[dict[str, Any]] = [
+            if (getattr(args, "check_stock", False) or fallback_keys) and not fallback_provider_list:
+                candidates = [
                     {
                         "template": tmpl_key,
                         "gpu": gpu,
@@ -2387,7 +3038,7 @@ def main() -> None:
                 pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
             docker_args: str | None = None
             if getattr(args, "wrap_command", None):
-                pod_env["RUNPOD_API_KEY"] = api_key
+                pod_env["RUNPOD_API_KEY"] = env.get("RUNPOD_API_KEY", "")
                 hb_mode = getattr(args, "heartbeat_mode", "file")
                 raw_max_rt_s = getattr(args, "max_runtime_seconds", None)
                 if raw_max_rt_s is not None:
@@ -2449,6 +3100,7 @@ def main() -> None:
                 max_budget_usd=max_budget,
                 idle_timeout_seconds=idle_timeout_min * 60.0,
                 auto_action=auto_action,
+                provider="runpod",
             )
             print(f"Pod created! ID: {pod_id} (estimated rate: ${rate:.2f}/hr)")
         if max_budget > 0:
@@ -2499,6 +3151,7 @@ def main() -> None:
                     max_budget=max_budget,
                     idle_timeout_minutes=idle_timeout_min,
                     auto_action=auto_action,
+                    provider="runpod",
                 )
             )
 

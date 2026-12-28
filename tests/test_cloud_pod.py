@@ -2789,5 +2789,1060 @@ def test_rest_v2_adversarial_edge_cases(tmp_path: Path, capsys: pytest.CaptureFi
     assert "Status:             RUNNING" in capsys.readouterr().out
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Multi-Provider Compute Abstraction & CLI Integration (#614)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class _FakeHTTPResp:
+    def __init__(self, payload: object, status: int = 200) -> None:
+        self._raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> "_FakeHTTPResp":
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def test_cloud_models_and_http_redaction() -> None:
+    """Normalized models, GPU matching, and redacted HTTP error/404 handling (#614)."""
+    import io
+    import urllib.error
+    from src.ops.cloud import (
+        CloudHTTPError,
+        GpuOffer,
+        InstanceInfo,
+        InstanceSpec,
+        ProviderCapabilities,
+        gpu_matches_filter,
+        normalize_status,
+        request_json,
+    )
+
+    offer = GpuOffer(provider="shadeform", gpu_type="H100_80GB", gpu_id="h100_sxm5", gpu_count=4, hourly_rate_usd=12.0)
+    assert offer.per_gpu_hourly_rate_usd == 3.0
+    assert offer.to_dict()["per_gpu_hourly_rate_usd"] == 3.0
+
+    inst = InstanceInfo(provider="vast", instance_id="42", name="job", status="active")
+    assert inst.status == "RUNNING"
+    assert normalize_status("deleted") == "TERMINATED"
+
+    assert gpu_matches_filter("NVIDIA H100 80GB HBM3", "H100_80GB")
+    assert gpu_matches_filter("H100 SXM", "NVIDIA H100 80GB HBM3")
+    assert not gpu_matches_filter("NVIDIA L40S", "L4")
+    assert not gpu_matches_filter("NVIDIA A100-PCIE-80GB", "A100-SXM4-80GB")
+
+    caps = ProviderCapabilities()
+    assert caps.supports_multi_gpu and caps.supports_api_provision
+
+    with pytest.raises(ValueError, match="gpu_count"):
+        InstanceSpec(name="x", gpu_type="H100", gpu_count=0)
+
+    # HTTP 404 returns None when allow_404=True
+    def _opener_404(req: object, timeout: float = 30.0) -> object:
+        raise urllib.error.HTTPError("https://api.example.com/v1/x", 404, "Not Found", {}, io.BytesIO(b"missing"))
+
+    assert request_json("https://api.example.com/v1/x", allow_404=True, opener=_opener_404) is None
+
+    # HTTP 401 redacts API secret from error message
+    secret = "super_secret_api_key_999"
+
+    def _opener_401(req: object, timeout: float = 30.0) -> object:
+        raise urllib.error.HTTPError(
+            f"https://api.example.com/v1/x?api_key={secret}",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(f"Invalid Bearer {secret}".encode("utf-8")),
+        )
+
+    with pytest.raises(CloudHTTPError) as exc_info:
+        request_json(
+            f"https://api.example.com/v1/x?api_key={secret}",
+            provider="testcloud",
+            secrets_to_redact=(secret,),
+            opener=_opener_401,
+        )
+    assert exc_info.value.status_code == 401
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_runpod_provider_adapter() -> None:
+    """RunPodProvider implements ComputeProvider over REST v2 with mocked HTTP (#614)."""
+    from src.ops.cloud import ComputeProvider, InstanceSpec, RunPodProvider
+
+    seen: list[tuple[str, str, dict[str, str], object]] = []
+
+    def _opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        url = req.full_url  # type: ignore[attr-defined]
+        method = req.get_method()  # type: ignore[attr-defined]
+        headers = dict(req.header_items())  # type: ignore[attr-defined]
+        raw_body = getattr(req, "data", None)
+        parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+        seen.append((method, url, headers, parsed_body))
+        if method == "GET" and "/catalog/gpus" in url:
+            return _FakeHTTPResp(
+                {
+                    "gpus": [
+                        {
+                            "id": "NVIDIA H100 80GB HBM3",
+                            "displayName": "H100 SXM",
+                            "memoryInGb": 80,
+                            "communityPrice": 2.69,
+                            "securePrice": 3.89,
+                            "communityLowest": {"stockStatus": "High"},
+                            "secureLowest": {"stockStatus": "Medium"},
+                        }
+                    ]
+                }
+            )
+        if method == "POST" and url.endswith("/pods"):
+            return _FakeHTTPResp({"id": "rp-1", "name": "train", "status": "RUNNING", "gpuCount": 4, "costPerHr": 10.76})
+        if method == "GET" and url.endswith("/pods"):
+            return _FakeHTTPResp({"pods": [{"id": "rp-1", "name": "train", "status": "RUNNING", "gpuCount": 4}]})
+        if method == "GET" and url.endswith("/pods/rp-1"):
+            return _FakeHTTPResp({"id": "rp-1", "name": "train", "status": "RUNNING", "gpuCount": 4})
+        if method == "POST" and url.endswith("/pods/rp-1/action"):
+            assert parsed_body == {"action": "stop"}
+            return _FakeHTTPResp({"id": "rp-1", "status": "STOPPED"})
+        if method == "DELETE" and url.endswith("/pods/rp-1"):
+            return _FakeHTTPResp({"id": "rp-1", "status": "TERMINATED"})
+        return _FakeHTTPResp({})
+
+    prov = RunPodProvider(api_key="rp_secret_key", opener=_opener)
+    assert isinstance(prov, ComputeProvider)
+
+    offers = prov.list_prices(gpu_filter="H100", gpu_count=4, cloud_type="COMMUNITY", in_stock_only=True)
+    assert len(offers) == 1
+    assert offers[0].provider == "runpod"
+    assert offers[0].hourly_rate_usd == pytest.approx(10.76)
+    assert offers[0].in_stock is True
+
+    inst = prov.create_instance(InstanceSpec(name="train", gpu_type="NVIDIA H100 80GB HBM3", gpu_count=4))
+    assert inst.instance_id == "rp-1"
+    assert prov.find_active_by_name("train") is not None
+    assert prov.get_instance("rp-1") is not None
+    assert prov.stop_instance("rp-1")["status"] == "STOPPED"
+    assert any(
+        m == "POST" and u.endswith("/pods/rp-1/action") and b == {"action": "stop"}
+        for m, u, _h, b in seen
+    )
+    assert prov.terminate_instance("rp-1")["status"] == "TERMINATED"
+
+    hook = prov.build_self_terminate_hook(verify_terminated=True)
+    assert "runpodctl pod delete" in hook
+    assert "https://api.runpod.io/v2" in hook
+    assert "rp_secret_key" not in hook
+
+
+def test_shadeform_provider_adapter() -> None:
+    """ShadeformProvider queries /v1/instances/types, provisions, terminates, and builds teardown hook (#614)."""
+    from src.ops.cloud import ComputeProvider, InstanceSpec, ShadeformProvider
+
+    seen_headers: list[dict[str, str]] = []
+
+    def _opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        url = req.full_url  # type: ignore[attr-defined]
+        method = req.get_method()  # type: ignore[attr-defined]
+        seen_headers.append(dict(req.header_items()))  # type: ignore[attr-defined]
+        if method == "GET" and "/instances/types" in url:
+            return _FakeHTTPResp(
+                {
+                    "instance_types": [
+                        {
+                            "cloud": "nebius",
+                            "shade_instance_type": "H100_sxm5_4x",
+                            "hourly_price": 1240,  # cents -> $12.40/hr
+                            "configuration": {"gpu_type": "H100", "num_gpus": 4, "vram_per_gpu_in_gb": 80},
+                            "availability": [{"region": "eu-north1", "available": True}],
+                        },
+                        {
+                            "cloud": "lambda",
+                            "shade_instance_type": "H100_sxm5_4x_oos",
+                            "hourly_price_usd": 11.00,
+                            "configuration": {"gpu_type": "H100", "num_gpus": 4, "vram_per_gpu_in_gb": 80},
+                            "availability": [{"region": "us-west-1", "available": False}],
+                        },
+                    ]
+                }
+            )
+        if method == "POST" and url.endswith("/instances/create"):
+            return _FakeHTTPResp({"id": "sf-99", "status": "pending", "hourly_price": 1240})
+        if method == "GET" and url.endswith("/instances/sf-99/info"):
+            return _FakeHTTPResp(
+                {
+                    "id": "sf-99",
+                    "name": "gorgon-sf",
+                    "status": "active",
+                    "ip": "10.0.0.5",
+                    "ssh_port": 22,
+                    "hourly_price": 1240,
+                    "configuration": {"gpu_type": "H100", "num_gpus": 4},
+                }
+            )
+        if method == "GET" and url.endswith("/instances"):
+            return _FakeHTTPResp({"instances": [{"id": "sf-99", "name": "gorgon-sf", "status": "active"}]})
+        if method == "POST" and url.endswith("/instances/sf-99/delete"):
+            return _FakeHTTPResp({"id": "sf-99", "status": "deleted"})
+        return _FakeHTTPResp({})
+
+    prov = ShadeformProvider(api_key="sf_secret_key", opener=_opener)
+    assert isinstance(prov, ComputeProvider)
+
+    offers = prov.list_prices(gpu_filter="NVIDIA H100 80GB HBM3", gpu_count=4, in_stock_only=True)
+    assert len(offers) == 1
+    assert offers[0].hourly_rate_usd == pytest.approx(12.40)
+    assert offers[0].region == "eu-north1"
+    assert any(h.get("X-api-key") == "sf_secret_key" for h in seen_headers)
+
+    inst = prov.create_instance(InstanceSpec(name="gorgon-sf", gpu_type="NVIDIA H100 80GB HBM3", gpu_count=4))
+    assert inst.instance_id == "sf-99"
+    info = prov.get_instance("sf-99")
+    assert info is not None and info.status == "RUNNING" and info.ssh_host == "10.0.0.5"
+    assert prov.find_active_by_name("gorgon-sf") is not None
+    assert prov.terminate_instance("sf-99")["status"] == "deleted"
+
+    hook = prov.build_self_terminate_hook()
+    assert "https://api.shadeform.ai/v1" in hook
+    assert "SHADEFORM_INSTANCE_ID" in hook
+    assert "sf_secret_key" not in hook
+
+
+def test_vast_provider_adapter() -> None:
+    """VastProvider searches /bundles/, accepts /asks/{id}/, lists/deletes /instances/, and builds hook (#614)."""
+    from src.ops.cloud import ComputeProvider, InstanceSpec, VastProvider
+
+    def _opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        url = req.full_url  # type: ignore[attr-defined]
+        method = req.get_method()  # type: ignore[attr-defined]
+        if method == "GET" and "/bundles/" in url:
+            assert "q=" in url
+            return _FakeHTTPResp(
+                {
+                    "offers": [
+                        {
+                            "id": 777,
+                            "gpu_name": "RTX 4090",
+                            "num_gpus": 1,
+                            "dph_total": 0.31,
+                            "gpu_ram": 24576,
+                            "geolocation": "US",
+                            "rentable": True,
+                            "rented": False,
+                        }
+                    ]
+                }
+            )
+        if method == "PUT" and "/asks/777/" in url:
+            return _FakeHTTPResp({"new_contract": 8888, "success": True})
+        if method == "GET" and url.endswith("/instances/"):
+            return _FakeHTTPResp(
+                {
+                    "instances": [
+                        {
+                            "id": 8888,
+                            "label": "vast-poc",
+                            "actual_status": "running",
+                            "gpu_name": "RTX 4090",
+                            "num_gpus": 1,
+                            "dph_total": 0.31,
+                            "ssh_host": "ssh5.vast.ai",
+                            "ssh_port": 12345,
+                        }
+                    ]
+                }
+            )
+        if method == "DELETE" and url.endswith("/instances/8888/"):
+            return _FakeHTTPResp({"success": True})
+        return _FakeHTTPResp({})
+
+    prov = VastProvider(api_key="vast_secret_key", opener=_opener)
+    assert isinstance(prov, ComputeProvider)
+
+    offers = prov.list_prices(gpu_filter="NVIDIA GeForce RTX 4090", gpu_count=1, in_stock_only=True)
+    assert len(offers) == 1
+    assert offers[0].hourly_rate_usd == pytest.approx(0.31)
+    assert offers[0].vram_gb == 24
+
+    inst = prov.create_instance(InstanceSpec(name="vast-poc", gpu_type="RTX 4090", gpu_count=1))
+    assert inst.instance_id == "8888"
+    fetched = prov.get_instance("8888")
+    assert fetched is not None and fetched.status == "RUNNING" and fetched.ssh_port == 12345
+    assert prov.terminate_instance("8888")["success"] is True
+
+    hook = prov.build_self_terminate_hook()
+    assert "https://console.vast.ai/api/v0/instances/" in hook
+    assert "VAST_CONTAINERLABEL" in hook
+    assert "vast_secret_key" not in hook
+
+
+def test_skypilot_provider_adapter() -> None:
+    """SkyPilotProvider wraps `sky jobs` CLI commands and fails cleanly when `sky` is absent (#614)."""
+    import subprocess
+    from src.ops.cloud import ComputeProvider, InstanceSpec, SkyPilotProvider
+
+    calls: list[list[str]] = []
+
+    def _fake_runner(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[1:3] == ["jobs", "launch"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="Managed job ID: 42\n", stderr="")
+        if argv[1:3] == ["jobs", "queue"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout="ID  NAME       RESOURCES  STATUS\n42  gorgon-sky 4xH100     RUNNING\n",
+                stderr="",
+            )
+        if argv[1:3] == ["jobs", "cancel"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="Cancelled 42\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    prov = SkyPilotProvider(runner=_fake_runner)
+    assert isinstance(prov, ComputeProvider)
+
+    with mock.patch("shutil.which", return_value="/usr/local/bin/sky"):
+        inst = prov.create_instance(InstanceSpec(name="gorgon-sky", gpu_type="H100", gpu_count=4))
+        assert inst.instance_id == "42"
+        listed = prov.list_instances()
+        assert len(listed) == 1 and listed[0].status == "RUNNING"
+        assert prov.terminate_instance("42")["status"] == "TERMINATED"
+        assert calls[0][:3] == ["/usr/local/bin/sky", "jobs", "launch"]
+        assert calls[2][:3] == ["/usr/local/bin/sky", "jobs", "cancel"]
+
+    with mock.patch("shutil.which", return_value=None):
+        with pytest.raises(RuntimeError, match="SkyPilot CLI"):
+            prov.list_instances()
+
+
+def test_colab_provider_and_bootstrap_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """ColabProvider enforces capability guardrails and generates clean .ipynb / .sh bootstraps (#614)."""
+    from src.ops.cloud import ColabProvider, ComputeProvider, InstanceSpec
+
+    colab = ColabProvider()
+    assert isinstance(colab, ComputeProvider)
+    assert colab.capabilities.supports_api_provision is False
+    assert colab.capabilities.supports_multi_gpu is False
+    assert colab.capabilities.supports_docker is False
+    assert colab.capabilities.supports_self_terminate is False
+    assert colab.capabilities.max_session_hours == 24.0
+
+    # Valid .ipynb and .sh generation with zero hardcoded secrets
+    out_nb = tmp_path / "poc.ipynb"
+    with mock.patch(
+        "sys.argv",
+        ["cloud_pod.py", "colab-bootstrap", "--config", "config/code-small-poc.yaml", "--out", str(out_nb)],
+    ):
+        main()
+    nb = json.loads(out_nb.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    joined = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "google.colab" in joined and "userdata" in joined and "runtime.unassign()" in joined
+    assert "config/code-small-poc.yaml" in joined
+
+    sh_script = colab.generate_bootstrap(config_path="config/code-small-poc.yaml", fmt="sh")
+    assert "#!/usr/bin/env bash" in sh_script
+    assert "R2_ACCESS_KEY_ID:?" in sh_script
+
+    # Reject unsupported workloads & API provisioning
+    with pytest.raises(ValueError, match="single GPU"):
+        colab.validate_workload(gpu_count=4)
+    with pytest.raises(ValueError, match="gorgon-0.1.0.yaml"):
+        colab.validate_workload(config_path="config/gorgon-0.1.0.yaml")
+    with pytest.raises(ValueError, match="Docker"):
+        colab.validate_workload(workload="rlvr")
+    with pytest.raises(NotImplementedError):
+        colab.create_instance(InstanceSpec(name="c", gpu_type="A100", gpu_count=1))
+    with pytest.raises(NotImplementedError):
+        colab.build_self_terminate_hook()
+
+    # CLI exits with code 2 on disallowed Colab workloads
+    for bad_args in (
+        ["cloud_pod.py", "colab-bootstrap", "--config", "config/gorgon-0.1.0.yaml"],
+        ["cloud_pod.py", "colab-bootstrap", "--workload", "rlvr"],
+        ["cloud_pod.py", "colab-bootstrap", "--gpu-count", "4"],
+    ):
+        with mock.patch("sys.argv", bad_args):
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 2
+
+
+def test_cloud_provider_registry() -> None:
+    """Registry resolves all 5 providers, skips unconfigured keys, and exposes static capabilities (#614)."""
+    from src.ops.cloud import (
+        VALID_PROVIDERS,
+        get_provider,
+        get_provider_capabilities,
+        list_configured_providers,
+    )
+
+    assert VALID_PROVIDERS == ("runpod", "shadeform", "vast", "skypilot", "colab")
+    assert get_provider_capabilities("colab").supports_multi_gpu is False
+    assert get_provider_capabilities("shadeform").supports_multi_gpu is True
+
+    env = {"RUNPOD_API_KEY": "rk", "VAST_API_KEY": "vk"}
+    assert list_configured_providers(env=env) == ["runpod", "vast"]
+    assert get_provider("runpod", env=env).name == "runpod"
+    assert get_provider("vast", env=env).name == "vast"
+    assert get_provider("colab", env={}).name == "colab"
+    assert get_provider("skypilot", env={}).name == "skypilot"
+
+    with pytest.raises(ValueError, match="SHADEFORM_API_KEY"):
+        get_provider("shadeform", env=env)
+    with pytest.raises(ValueError, match="Unknown compute provider"):
+        get_provider("unknown-cloud", env=env)
+
+
+def test_self_terminating_command_provider_delegation() -> None:
+    """build_self_terminating_command delegates teardown hook to selected provider (#614)."""
+    from scripts.cloud_pod import build_self_terminating_command
+    from src.ops.cloud import ShadeformProvider, VastProvider
+
+    rp_script = build_self_terminating_command("python train.py")
+    assert "runpodctl pod delete" in rp_script
+    assert "https://api.runpod.io/v2" in rp_script
+
+    sf_script = build_self_terminating_command("python train.py", provider=ShadeformProvider(api_key="sf_k"))
+    assert "_gorgon_flush_r2" in sf_script
+    assert "trap '_gorgon_on_exit' EXIT TERM INT" in sf_script
+    assert "https://api.shadeform.ai/v1" in sf_script
+    assert "runpodctl" not in sf_script
+
+    vast_script = build_self_terminating_command("python train.py", provider=VastProvider(api_key="vast_k"))
+    assert "_gorgon_flush_r2" in vast_script
+    assert "https://console.vast.ai/api/v0/instances/" in vast_script
+    assert "runpodctl" not in vast_script
+
+
+def test_lifecycle_tracker_legacy_migration_and_multi_provider(tmp_path: Path) -> None:
+    """LifecycleTracker auto-migrates legacy records to 'runpod' and stores explicit provider (#614)."""
+    tracker_path = tmp_path / "tracker.json"
+    legacy = {
+        "pod-legacy-1": {
+            "pod_id": "pod-legacy-1",
+            "name": "old-run",
+            "cost_per_hr": 1.89,
+            "max_budget_usd": 50.0,
+            "status": "RUNNING",
+        }
+    }
+    tracker_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    tracker = LifecycleTracker(tracker_path)
+    rec = tracker.get_pod("pod-legacy-1")
+    assert rec is not None
+    assert rec["provider"] == "runpod"
+    assert rec["instance_id"] == "pod-legacy-1"
+    assert rec["max_budget_usd"] == 50.0
+
+    tracker.track_pod(pod_id="sf-123", name="sf-run", gpu="H100", gpu_count=4, cost_per_hr=12.40, provider="shadeform")
+    persisted = json.loads(tracker_path.read_text(encoding="utf-8"))
+    assert persisted["sf-123"]["provider"] == "shadeform"
+    assert persisted["sf-123"]["pod_id"] == "sf-123"
+    assert persisted["sf-123"]["instance_id"] == "sf-123"
+
+
+def test_cli_prices_all_and_fallback_providers(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """prices --provider all skips unconfigured keys; launch --fallback-providers fails over to Shadeform (#614)."""
+    import scripts.cloud_pod as cloud_pod
+    from src.ops.cloud import GpuOffer, InstanceInfo, ProviderCapabilities
+
+    class _StubProvider:
+        capabilities = ProviderCapabilities()
+
+        def __init__(self, name: str, offers: list[GpuOffer], created_id: str = "inst-1") -> None:
+            self.name = name
+            self._offers = offers
+            self._created_id = created_id
+
+        def list_prices(self, **_kw: object) -> list[GpuOffer]:
+            return list(self._offers)
+
+        def find_active_by_name(self, _name: str) -> InstanceInfo | None:
+            return None
+
+        def create_instance(self, spec: object) -> InstanceInfo:
+            return InstanceInfo(
+                provider=self.name,
+                instance_id=self._created_id,
+                name=spec.name,  # type: ignore[attr-defined]
+                status="RUNNING",
+                gpu=spec.gpu_type,  # type: ignore[attr-defined]
+                gpu_count=spec.gpu_count,  # type: ignore[attr-defined]
+                cost_per_hr=12.0,
+            )
+
+        def build_self_terminate_hook(self, *, verify_terminated: bool = True) -> str:
+            return "  return 0"
+
+    rp_offer = GpuOffer(provider="runpod", gpu_type="H100 SXM", gpu_id="h100", gpu_count=1, hourly_rate_usd=3.89)
+    vast_offer = GpuOffer(provider="vast", gpu_type="H100 SXM", gpu_id="v1", gpu_count=1, hourly_rate_usd=2.45)
+
+    def _fake_get_provider(name: str, env: dict[str, str] | None = None) -> _StubProvider:
+        if name == "runpod":
+            return _StubProvider("runpod", [rp_offer])
+        if name == "vast":
+            return _StubProvider("vast", [vast_offer])
+        raise AssertionError(f"Unexpected provider {name}")
+
+    # 1. prices --provider all skips unconfigured Shadeform and sorts Vast ($2.45) before RunPod ($3.89)
+    with (
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk", "VAST_API_KEY": "vk"}),
+        mock.patch.object(cloud_pod, "get_provider", side_effect=_fake_get_provider),
+        mock.patch("sys.argv", ["cloud_pod.py", "prices", "--provider", "all", "--filter", "H100", "--json"]),
+    ):
+        main()
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["provider"] for r in rows] == ["vast", "runpod"]
+    assert rows[0]["hourly_rate_usd"] == pytest.approx(2.45)
+
+    # 2. launch --fallback-providers fails over from out-of-stock RunPod to in-stock Shadeform
+    sf_offer = GpuOffer(
+        provider="shadeform",
+        gpu_type="H100",
+        gpu_id="H100_sxm5",
+        gpu_count=1,
+        hourly_rate_usd=2.99,
+        region="us-east-1",
+        cloud_provider="nebius",
+    )
+
+    def _fallback_factory(name: str, env: dict[str, str] | None = None) -> _StubProvider:
+        if name == "runpod":
+            return _StubProvider("runpod", [])
+        if name == "shadeform":
+            return _StubProvider("shadeform", [sf_offer], created_id="sf-failover-1")
+        return _StubProvider("vast", [])
+
+    tracker_file = tmp_path / "fallback_tracker.json"
+    with (
+        mock.patch.object(
+            cloud_pod,
+            "load_env",
+            return_value={"RUNPOD_API_KEY": "rk", "SHADEFORM_API_KEY": "sk", "VAST_API_KEY": "vk"},
+        ),
+        mock.patch.object(cloud_pod, "get_provider", side_effect=_fallback_factory),
+        mock.patch.object(cloud_pod, "get_ssh_key", return_value="ssh-ed25519 AAAA"),
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=LifecycleTracker(tracker_file)),
+        mock.patch(
+            "sys.argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--template",
+                "h100-sxm",
+                "--fallback-providers",
+                "runpod,shadeform,vast",
+                "--name",
+                "failover-job",
+                "--no-wait",
+            ],
+        ),
+    ):
+        main()
+    out = capsys.readouterr().out
+    assert "shadeform" in out
+    assert "sf-failover-1" in out
+    saved = json.loads(tracker_file.read_text(encoding="utf-8"))
+    assert saved["sf-failover-1"]["provider"] == "shadeform"
+
+
+def test_adversarial_http_redaction_and_live_provider_schemas() -> None:
+    """Adversarial Pass A: TimeoutError/malformed JSON/X-API-KEY redaction + live RunPod v2 schema & malformed payloads (#614)."""
+    import io
+    import urllib.error
+    from src.ops.cloud import (
+        CloudHTTPError,
+        RunPodProvider,
+        ShadeformProvider,
+        VastProvider,
+        request_json,
+    )
+
+    # 1. TimeoutError, non-UTF-8/invalid JSON, URL-encoded secret & X-API-KEY header redaction
+    secret = "sf+key/with=specials_999"
+    with pytest.raises(CloudHTTPError) as exc_to:
+        request_json(
+            f"https://api.example.com/v1/x?token={secret}",
+            provider="shadeform",
+            secrets_to_redact=(secret,),
+            opener=lambda _req, timeout=30.0: (_ for _ in ()).throw(TimeoutError(f"timed out X-API-KEY: {secret}")),
+        )
+    assert secret not in str(exc_to.value)
+    assert "[REDACTED]" in str(exc_to.value)
+
+    def _opener_hdr_leak(_req: object, timeout: float = 30.0) -> object:
+        raise urllib.error.HTTPError(
+            "https://api.example.com/v1/x",
+            502,
+            "Bad Gateway",
+            {},
+            io.BytesIO(b"upstream rejected X-API-KEY: leaked_raw_token_12345"),
+        )
+
+    with pytest.raises(CloudHTTPError) as exc_502:
+        request_json("https://api.example.com/v1/x", provider="shadeform", opener=_opener_hdr_leak)
+    assert exc_502.value.status_code == 502
+    assert "leaked_raw_token_12345" not in str(exc_502.value)
+
+    class _BadBytesResp:
+        def __enter__(self) -> "_BadBytesResp":
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return b"\xff\xfe not-json"
+
+    with pytest.raises(CloudHTTPError, match="invalid JSON"):
+        request_json("https://api.example.com/v1/x", provider="vast", opener=lambda _r, timeout=30.0: _BadBytesResp())
+
+    # 2. Live RunPod REST v2 /v2/catalog/gpus schema (price/memory/community/secure/maxCount)
+    def _live_v2_opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        url = req.full_url  # type: ignore[attr-defined]
+        if "/catalog/gpus" in url:
+            return _FakeHTTPResp(
+                {
+                    "gpus": [
+                        {
+                            "id": "NVIDIA H100 80GB HBM3",
+                            "name": "H100 SXM",
+                            "memory": 80,
+                            "community": True,
+                            "secure": True,
+                            "maxCount": {"community": 1, "secure": 8},
+                            "price": {"community": 2.69, "secure": 4.39},
+                        },
+                        {
+                            "id": "NVIDIA A100-SXM4-80GB",
+                            "name": "A100 SXM",
+                            "memory": 80,
+                            "community": True,
+                            "secure": True,
+                            "maxCount": {"community": 8, "secure": 8},
+                            "price": {"community": 1.39, "secure": 2.19},
+                        },
+                    ]
+                }
+            )
+        if url.endswith("/pods"):
+            return _FakeHTTPResp({"pods": None})
+        return _FakeHTTPResp({})
+
+    rp = RunPodProvider(api_key="rk_live_test", opener=_live_v2_opener)
+    comm_4x = rp.list_prices(gpu_count=4, cloud_type="COMMUNITY", in_stock_only=True)
+    assert [o.gpu_type for o in comm_4x] == ["A100 SXM"]
+    assert comm_4x[0].vram_gb == 80
+    assert comm_4x[0].hourly_rate_usd == pytest.approx(1.39 * 4)
+    sec_4x = rp.list_prices(gpu_count=4, cloud_type="SECURE", in_stock_only=True)
+    assert [o.gpu_type for o in sec_4x] == ["A100 SXM", "H100 SXM"]
+    assert rp.list_instances() == []
+
+    # 3. Malformed numeric / non-list payloads in Shadeform and Vast do not crash
+    sf = ShadeformProvider(
+        api_key="sf_k",
+        opener=lambda req, timeout=30.0: _FakeHTTPResp(
+            {"instances": [{"id": "sf-bad", "status": "active", "ssh_port": "bad", "uptime_seconds": "NaN"}]}
+            if req.full_url.endswith("/instances")  # type: ignore[attr-defined]
+            else {"instance_types": "not-a-list"}
+        ),
+    )
+    assert sf.list_prices() == []
+    sf_insts = sf.list_instances()
+    assert len(sf_insts) == 1 and sf_insts[0].ssh_port is None and sf_insts[0].uptime_seconds == 0.0
+
+    vast = VastProvider(
+        api_key="vk_k",
+        opener=lambda req, timeout=30.0: _FakeHTTPResp(
+            {"instances": [{"id": 9, "actual_status": "running", "num_gpus": "bad", "duration": "oops"}]}
+            if req.full_url.endswith("/instances/")  # type: ignore[attr-defined]
+            else {"offers": None}
+        ),
+    )
+    assert vast.list_prices() == []
+    v_insts = vast.list_instances()
+    assert len(v_insts) == 1 and v_insts[0].gpu_count == 1 and v_insts[0].uptime_seconds == 0.0
+
+
+def test_adversarial_self_terminate_hooks_bash_syntax_and_defaults() -> None:
+    """Adversarial Pass A: Every provider's wrapped self-termination script passes `bash -n` and avoids leaks (#614)."""
+    import subprocess
+    from scripts.cloud_pod import build_self_terminating_command
+    from src.ops.cloud import (
+        DEFAULT_SKYPILOT_RECIPE,
+        RunPodProvider,
+        ShadeformProvider,
+        SkyPilotProvider,
+        VastProvider,
+    )
+
+    # SkyPilot default recipe must exist on disk
+    assert (REPO_ROOT / DEFAULT_SKYPILOT_RECIPE).exists()
+
+    providers = [
+        RunPodProvider(api_key="rp_secret_xyz"),
+        ShadeformProvider(api_key="sf_secret_xyz"),
+        VastProvider(api_key="vast_secret_xyz"),
+        SkyPilotProvider(),
+    ]
+    for prov in providers:
+        script = build_self_terminating_command(
+            "echo 'hello world' && sleep 1",
+            provider=prov,
+            heartbeat_mode="process",
+            idle_timeout_seconds=120,
+            max_runtime_seconds=600,
+            verify_terminated=False,
+        )
+        res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+        assert res.returncode == 0, f"bash -n failed for {prov.name}: {res.stderr}"
+        assert "secret_xyz" not in script
+        assert "trap '_gorgon_on_exit' EXIT TERM INT" in script
+        assert "GORGON_VERIFY_TERMINATED=0" in script
+
+    # Vast hook normalizes C.<numeric_id> container labels
+    vast_hook = VastProvider(api_key="vast_secret_xyz").build_self_terminate_hook()
+    assert 'inst_id.startswith("C.")' in vast_hook
+
+
+def test_adversarial_tracker_collision_and_concurrent_rmw(tmp_path: Path) -> None:
+    """Adversarial Pass A: Mixed-provider ID collision & concurrent read-modify-write preserve all records (#614)."""
+    tracker_path = tmp_path / "tracker.json"
+    t1 = LifecycleTracker(tracker_path)
+    t2 = LifecycleTracker(tracker_path)
+
+    t1.track_pod(pod_id="100", name="rp-job", gpu="H100", cost_per_hr=3.5, max_budget_usd=40.0, provider="runpod")
+    # Concurrent second instance adds a colliding ID on Vast without clobbering RunPod's record
+    t2.track_pod(pod_id="100", name="vast-job", gpu="RTX 4090", cost_per_hr=0.35, max_budget_usd=10.0, provider="vast")
+
+    rp_rec = t1.get_pod("100", provider="runpod")
+    vast_rec = t1.get_pod("100", provider="vast")
+    assert rp_rec is not None and rp_rec["provider"] == "runpod" and rp_rec["name"] == "rp-job"
+    assert vast_rec is not None and vast_rec["provider"] == "vast" and vast_rec["name"] == "vast-job"
+
+    t2.update_status("100", "TERMINATED", action_taken="terminate", provider="vast")
+    assert t1.get_pod("100", provider="runpod")["status"] == "RUNNING"  # type: ignore[index]
+    assert t1.get_pod("100", provider="vast")["status"] == "TERMINATED"  # type: ignore[index]
+
+
+def test_adversarial_prices_all_partial_failure_and_fallback_error_failover(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Adversarial Pass A: Partial provider errors degrade gracefully in `prices --provider all` and `--fallback-providers` (#614)."""
+    import scripts.cloud_pod as cloud_pod
+    from src.ops.cloud import CloudHTTPError, GpuOffer, ProviderCapabilities
+
+    class _FailingProvider:
+        capabilities = ProviderCapabilities()
+
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def list_prices(self, **_kw: object) -> list[GpuOffer]:
+            raise CloudHTTPError(f"{self.name} HTTP 503", provider=self.name, status_code=503)
+
+    class _HealthyProvider:
+        capabilities = ProviderCapabilities()
+
+        def __init__(self, name: str, offer: GpuOffer) -> None:
+            self.name = name
+            self._offer = offer
+
+        def list_prices(self, **_kw: object) -> list[GpuOffer]:
+            return [self._offer]
+
+    good_offer = GpuOffer(provider="vast", gpu_type="H100 SXM", gpu_id="v-1", gpu_count=1, hourly_rate_usd=2.50)
+
+    # 1. prices --provider all: RunPod 503 warns to stderr, Vast still returned
+    with (
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk", "VAST_API_KEY": "vk"}),
+        mock.patch.object(
+            cloud_pod,
+            "get_provider",
+            side_effect=lambda name, env=None: _FailingProvider(name) if name == "runpod" else _HealthyProvider(name, good_offer),
+        ),
+        mock.patch("sys.argv", ["cloud_pod.py", "prices", "--provider", "all", "--json"]),
+    ):
+        main()
+    captured = capsys.readouterr()
+    assert "[warn] runpod:" in captured.err
+    rows = json.loads(captured.out)
+    assert len(rows) == 1 and rows[0]["provider"] == "vast"
+
+    # 2. prices --provider all: all configured providers failing exits non-zero cleanly
+    with (
+        mock.patch.object(cloud_pod, "load_env", return_value={"RUNPOD_API_KEY": "rk", "VAST_API_KEY": "vk"}),
+        mock.patch.object(cloud_pod, "get_provider", side_effect=lambda name, env=None: _FailingProvider(name)),
+        mock.patch("sys.argv", ["cloud_pod.py", "prices", "--provider", "all"]),
+    ):
+        with pytest.raises(SystemExit, match="All configured cloud providers failed"):
+            main()
+
+    # 3. select_in_stock_provider_candidate fails over past provider HTTP 503 to Vast
+    match, checked = cloud_pod.select_in_stock_provider_candidate(
+        ["runpod", "vast"],
+        [{"template": "h100-sxm", "gpu": "NVIDIA H100 80GB HBM3", "gpu_count": 1}],
+        env={"RUNPOD_API_KEY": "rk", "VAST_API_KEY": "vk"},
+        provider_factory=lambda name, env=None: _FailingProvider(name) if name == "runpod" else _HealthyProvider(name, good_offer),
+    )
+    assert match is not None and match[0] == "vast"
+    assert checked[0]["provider"] == "runpod" and "error:" in str(checked[0]["reason"])
+    assert checked[1]["provider"] == "vast" and checked[1]["in_stock"] is True
+
+
+def test_adversarial_colab_try_finally_and_case_insensitive_guard() -> None:
+    """Adversarial Pass A: Colab notebook wraps unassign in try/finally, guards userdata.get, and rejects uppercase config (#614)."""
+    from src.ops.cloud import ColabProvider
+
+    colab = ColabProvider()
+    with pytest.raises(ValueError, match="gorgon-0.1.0.yaml"):
+        colab.validate_workload(config_path="config/GORGON-0.1.0.YAML")
+
+    nb = json.loads(colab.generate_bootstrap(config_path="config/code-small-poc.yaml", fmt="ipynb"))
+    code_sources = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    secrets_cell = next(src for src in code_sources if "userdata.get" in src)
+    assert "except Exception:" in secrets_cell
+    run_cell = next(src for src in code_sources if "runtime.unassign()" in src)
+    assert "try:" in run_cell and "finally:" in run_cell
+    assert run_cell.index("finally:") < run_cell.index("runtime.unassign()")
+
+
+def test_review_round1_provider_fixes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Round 1 review regressions: adapter zero fallback, watch/heartbeat provider scoping, SkyPilot redaction, non-RunPod stock/reuse, RunPod pods pagination (#614)."""
+    import subprocess
+    import scripts.cloud_pod as cloud_pod
+    from src.ops.cloud import (
+        GpuOffer,
+        InstanceInfo,
+        InstanceSpec,
+        ProviderCapabilities,
+        RunPodProvider,
+        SkyPilotProvider,
+    )
+
+    # Fix 2: _ProviderClientAdapter returns None for <=0 cost/uptime and watch_pod scopes tracker by provider
+    terminated: list[str] = []
+
+    class _ZeroMetricsProvider:
+        name = "vast"
+        capabilities = ProviderCapabilities()
+
+        def get_instance(self, instance_id: str) -> InstanceInfo:
+            return InstanceInfo(
+                provider="vast",
+                instance_id=instance_id,
+                name="vast-job",
+                status="RUNNING",
+                cost_per_hr=0.0,
+                uptime_seconds=0.0,
+            )
+
+        def stop_instance(self, instance_id: str) -> dict[str, object]:
+            return {"id": instance_id, "status": "STOPPED"}
+
+        def terminate_instance(self, instance_id: str) -> dict[str, object]:
+            terminated.append(instance_id)
+            return {"id": instance_id, "status": "TERMINATED"}
+
+    adapter = cloud_pod._ProviderClientAdapter(_ZeroMetricsProvider())  # type: ignore[arg-type]
+    pod_dict = adapter.get_pod("colliding-1")
+    assert pod_dict is not None
+    assert pod_dict["costPerHr"] is None
+    assert pod_dict["uptimeSeconds"] is None
+    assert pod_dict["runtime"]["uptimeInSeconds"] is None
+
+    tracker = LifecycleTracker(tmp_path / "watch_tracker.json")
+    tracker.track_pod(pod_id="colliding-1", name="rp-job", cost_per_hr=1.0, max_budget_usd=100.0, provider="runpod")
+    tracker.track_pod(pod_id="colliding-1", name="vast-job", cost_per_hr=10.0, max_budget_usd=5.0, provider="vast")
+    # Backdate vast started_at by 1 hour so fallback uptime=3600s -> spend=$10 >= $5 cap
+    vast_key = tracker._resolve_key("colliding-1", provider="vast")
+    tracker.records[vast_key]["started_at"] = time.time() - 3600.0
+    tracker.save()
+
+    rc = watch_pod(adapter, tracker, "colliding-1", once=True, provider="vast")  # type: ignore[arg-type]
+    assert rc == 2
+    assert terminated == ["colliding-1"]
+    assert tracker.get_pod("colliding-1", provider="vast")["status"] == "BUDGET_EXCEEDED"  # type: ignore[index]
+    assert tracker.get_pod("colliding-1", provider="runpod")["status"] == "RUNNING"  # type: ignore[index]
+
+    # Fix 3: SkyPilotProvider._run redacts --env secrets from argv and stderr
+    secret_val = "r2_super_secret_token_98765"
+
+    def _failing_sky(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout="",
+            stderr=f"auth failed with token={secret_val} and Bearer another_secret_tok",
+        )
+
+    sky = SkyPilotProvider(runner=_failing_sky)
+    with mock.patch("shutil.which", return_value="/usr/local/bin/sky"):
+        with pytest.raises(RuntimeError) as exc_sky:
+            sky.create_instance(
+                InstanceSpec(
+                    name="sky-fail",
+                    gpu_type="H100",
+                    env={"R2_SECRET_ACCESS_KEY": secret_val},
+                )
+            )
+    err_msg = str(exc_sky.value)
+    assert secret_val not in err_msg
+    assert "another_secret_tok" not in err_msg
+    assert "--env R2_SECRET_ACCESS_KEY=[REDACTED]" in err_msg
+
+    # Fix 4 & 5: Non-RunPod single-provider --check-stock/--fallback-templates & reuse provider scoping
+    sf_offers_by_filter: dict[str, list[GpuOffer]] = {
+        "NVIDIA H100 80GB HBM3": [],
+        "NVIDIA A100-SXM4-80GB": [
+            GpuOffer(
+                provider="shadeform",
+                gpu_type="A100",
+                gpu_id="a100_sxm4",
+                gpu_count=1,
+                hourly_rate_usd=1.89,
+                region="us-east-1",
+                cloud_provider="nebius",
+            )
+        ],
+    }
+
+    class _ShadeformStockAndReuse:
+        name = "shadeform"
+        capabilities = ProviderCapabilities()
+
+        def __init__(self, existing: InstanceInfo | None = None) -> None:
+            self._existing = existing
+            self.created_specs: list[InstanceSpec] = []
+
+        def list_prices(self, gpu_filter: str | None = None, **_kw: object) -> list[GpuOffer]:
+            return list(sf_offers_by_filter.get(gpu_filter or "", []))
+
+        def find_active_by_name(self, _name: str) -> InstanceInfo | None:
+            return self._existing
+
+        def create_instance(self, spec: InstanceSpec) -> InstanceInfo:
+            self.created_specs.append(spec)
+            return InstanceInfo(
+                provider="shadeform",
+                instance_id="sf-fallback-tmpl",
+                name=spec.name,
+                status="RUNNING",
+                gpu=spec.gpu_type,
+                gpu_count=spec.gpu_count,
+                cost_per_hr=1.89,
+            )
+
+        def build_self_terminate_hook(self, *, verify_terminated: bool = True) -> str:
+            return "  return 0"
+
+    sf_stock_prov = _ShadeformStockAndReuse()
+    sf_tracker_file = tmp_path / "sf_stock_tracker.json"
+    with (
+        mock.patch.object(cloud_pod, "load_env", return_value={"SHADEFORM_API_KEY": "sk"}),
+        mock.patch.object(cloud_pod, "get_provider", return_value=sf_stock_prov),
+        mock.patch.object(cloud_pod, "get_ssh_key", return_value="ssh-ed25519 AAAA"),
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=LifecycleTracker(sf_tracker_file)),
+        mock.patch(
+            "sys.argv",
+            [
+                "cloud_pod.py",
+                "launch",
+                "--provider",
+                "shadeform",
+                "--template",
+                "h100-sxm",
+                "--fallback-templates",
+                "a100-sxm4",
+                "--check-stock",
+                "--name",
+                "sf-check",
+                "--no-wait",
+            ],
+        ),
+    ):
+        main()
+    assert len(sf_stock_prov.created_specs) == 1
+    assert sf_stock_prov.created_specs[0].gpu_type == "NVIDIA A100-SXM4-80GB"
+
+    # Fix 5: Reuse path tracks colliding ID under shadeform without colliding with runpod
+    reuse_tracker_file = tmp_path / "reuse_tracker.json"
+    reuse_tracker = LifecycleTracker(reuse_tracker_file)
+    reuse_tracker.track_pod(pod_id="shared-99", name="rp-old", gpu="H100", cost_per_hr=3.0, provider="runpod")
+    sf_reuse_prov = _ShadeformStockAndReuse(
+        existing=InstanceInfo(
+            provider="shadeform",
+            instance_id="shared-99",
+            name="sf-reuse",
+            status="RUNNING",
+            gpu="A100",
+            gpu_count=1,
+            cost_per_hr=1.89,
+        )
+    )
+    with (
+        mock.patch.object(cloud_pod, "load_env", return_value={"SHADEFORM_API_KEY": "sk"}),
+        mock.patch.object(cloud_pod, "get_provider", return_value=sf_reuse_prov),
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=reuse_tracker),
+        mock.patch(
+            "sys.argv",
+            ["cloud_pod.py", "launch", "--provider", "shadeform", "--name", "sf-reuse", "--no-wait"],
+        ),
+    ):
+        main()
+    assert reuse_tracker.get_pod("shared-99", provider="runpod")["name"] == "rp-old"  # type: ignore[index]
+    assert reuse_tracker.get_pod("shared-99", provider="shadeform")["name"] == "sf-reuse"  # type: ignore[index]
+
+    # Fix 6: RunPodProvider.list_instances() paginates via pagination.nextCursor
+    seen_urls: list[str] = []
+
+    def _paginated_pods_opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        url = req.full_url  # type: ignore[attr-defined]
+        seen_urls.append(url)
+        if "cursor=page2" in url:
+            return _FakeHTTPResp(
+                {
+                    "pods": [{"id": "rp-2", "name": "two", "status": "RUNNING"}],
+                    "pagination": {"nextCursor": None},
+                }
+            )
+        return _FakeHTTPResp(
+            {
+                "pods": [{"id": "rp-1", "name": "one", "status": "RUNNING"}],
+                "pagination": {"nextCursor": "page2"},
+            }
+        )
+
+    rp_paged = RunPodProvider(api_key="rk", opener=_paginated_pods_opener)
+    listed_pods = rp_paged.list_instances()
+    assert [p.instance_id for p in listed_pods] == ["rp-1", "rp-2"]
+    assert len(seen_urls) == 2 and "cursor=page2" in seen_urls[1]
+
+    # Fix 7: heartbeat --provider targets only the specified provider record
+    hb_tracker_file = tmp_path / "hb_tracker.json"
+    hb_tracker = LifecycleTracker(hb_tracker_file)
+    hb_tracker.track_pod(pod_id="hb-1", name="rp-hb", provider="runpod")
+    hb_tracker.track_pod(pod_id="hb-1", name="vast-hb", provider="vast")
+    rp_before = hb_tracker.get_pod("hb-1", provider="runpod")["last_heartbeat"]  # type: ignore[index]
+    with (
+        mock.patch.object(cloud_pod, "LifecycleTracker", return_value=hb_tracker),
+        mock.patch("sys.argv", ["cloud_pod.py", "heartbeat", "hb-1", "--provider", "vast", "--timestamp", "1700000123"]),
+    ):
+        main()
+    assert hb_tracker.get_pod("hb-1", provider="vast")["last_heartbeat"] == 1700000123.0  # type: ignore[index]
+    assert hb_tracker.get_pod("hb-1", provider="runpod")["last_heartbeat"] == rp_before  # type: ignore[index]
+    capsys.readouterr()
+
+
+
+
 
 

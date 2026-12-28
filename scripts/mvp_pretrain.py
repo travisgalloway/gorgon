@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.data.r2_shard_stream import DEFAULT_R2_SHARDS_URI
 from src.data.r2_sync import DEFAULT_R2_CKPT_URI
+from src.ops.cloud import VALID_PROVIDERS
 from src.train.mvp_pretrain import (
     DEFAULT_MIN_TOKENS_PER_SEC,
     MAX_MVP_TOKENS,
@@ -69,6 +70,12 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--r2-cache-dir", default="/tmp/gorgon-cache", help="Ephemeral local NVMe cache directory for R2 shards")
     parser.add_argument("--no-verify-manifest", action="store_true", help="Disable per-shard SHA-256 verification")
     parser.add_argument("--network-volume-id", default=None, help="Optional RunPod network volume ID")
+    parser.add_argument(
+        "--provider",
+        choices=VALID_PROVIDERS,
+        default="runpod",
+        help="Cloud compute provider (default: runpod; 'colab' is rejected for multi-GPU 30B/MVP pretraining)",
+    )
     parser.add_argument(
         "--cloud-type",
         choices=("ALL", "COMMUNITY", "SECURE"),
@@ -124,6 +131,7 @@ def _plan_from_args(args: argparse.Namespace) -> MVPPretrainPlan:
         verify_manifest=not args.no_verify_manifest,
         network_volume_id=args.network_volume_id,
         cloud_type=args.cloud_type,
+        provider=args.provider,
         r2_ckpt_uri=None if args.no_r2_ckpt_sync else args.r2_ckpt_uri,
         ckpt_every=args.ckpt_every,
         ckpt_every_minutes=args.ckpt_every_minutes,
