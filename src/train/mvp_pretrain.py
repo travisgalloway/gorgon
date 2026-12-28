@@ -30,6 +30,7 @@ from typing import Any, Optional, Sequence
 from ..data.r2_shard_stream import DEFAULT_R2_SHARDS_URI
 from ..data.r2_sync import DEFAULT_R2_CKPT_URI
 from ..model.blocks import load_config
+from ..ops.cloud import VALID_PROVIDERS, get_provider_capabilities, normalize_provider_name
 from .curriculum import parse_curriculum_spec, parse_wsd_curriculum
 from .parallel import ParallelConfig
 
@@ -99,6 +100,7 @@ class MVPPretrainPlan:
     verify_manifest: bool = True
     network_volume_id: Optional[str] = None
     cloud_type: Optional[str] = None
+    provider: str = "runpod"
     # #431/#576 preemption/checkpoint-sync hooks (15-20 min wall-clock + step cadence)
     r2_ckpt_uri: Optional[str] = DEFAULT_R2_CKPT_URI
     ckpt_every_minutes: Optional[float] = DEFAULT_CKPT_EVERY_MINUTES
@@ -172,6 +174,15 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
     if plan.cloud_type is not None and plan.cloud_type not in ("ALL", "COMMUNITY", "SECURE"):
         raise ValueError(
             f"cloud_type must be one of ('ALL', 'COMMUNITY', 'SECURE'), got {plan.cloud_type!r}"
+        )
+    provider = normalize_provider_name(plan.provider)
+    provider_caps = get_provider_capabilities(provider)
+    if provider == "colab" or (world_size > 1 and not provider_caps.supports_multi_gpu):
+        raise ValueError(
+            f"Provider {provider!r} does not support multi-GPU 30B/MVP pretraining "
+            f"(world_size={world_size}, supports_multi_gpu={provider_caps.supports_multi_gpu}, "
+            f"max_session_hours={provider_caps.max_session_hours}). "
+            f"Choose one of: {', '.join(p for p in VALID_PROVIDERS if p != 'colab')}."
         )
     if plan.decay_shape not in ("sqrt", "cosine", "linear"):
         raise ValueError(f"decay_shape must be 'sqrt', 'cosine', or 'linear', got {plan.decay_shape!r}")
@@ -296,17 +307,22 @@ def validate_plan(plan: MVPPretrainPlan) -> ValidatedPlan:
 def build_cloud_pod_command(validated: ValidatedPlan) -> list[str]:
     """Build the `scripts/cloud_pod.py launch` command for a validated MVP plan."""
     p = validated.plan
+    provider = normalize_provider_name(p.provider)
     cmd = [
         "python",
         "scripts/cloud_pod.py",
         "launch",
+    ]
+    if provider != "runpod":
+        cmd.extend(["--provider", provider])
+    cmd.extend([
         "--template",
         p.hardware_template,
         "--gpu-count",
         str(validated.world_size),
         "--name",
         p.pod_name,
-    ]
+    ])
     if p.cloud_type:
         cmd.extend(["--cloud-type", p.cloud_type])
     if p.network_volume_id:

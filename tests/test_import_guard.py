@@ -195,6 +195,17 @@ PORTABLE_MODULES = [
     "src.serve.server",
     "src.serve.spec_decode",
     "src.serve.grammar",
+    "src.ops",
+    "src.ops.cloud",
+    "src.ops.cloud.models",
+    "src.ops.cloud.protocol",
+    "src.ops.cloud.http",
+    "src.ops.cloud.runpod",
+    "src.ops.cloud.shadeform",
+    "src.ops.cloud.vast",
+    "src.ops.cloud.skypilot",
+    "src.ops.cloud.colab",
+    "src.ops.cloud.registry",
 ]
 
 FORBIDDEN_ROOTS = ("mlx", "torch", "bitsandbytes", "fla", "triton")

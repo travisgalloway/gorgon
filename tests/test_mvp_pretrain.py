@@ -1113,3 +1113,70 @@ def test_mvp_pretrain_cloud_type_forwarding_and_validation(capsys: pytest.Captur
         cli_main(["plan", "--config", cfg_010, "--total-tokens", "30000000000", "--cloud-type", "community"])
     assert exc_info.value.code == 2
 
+
+def test_mvp_pretrain_provider_validation_and_forwarding(capsys: pytest.CaptureFixture[str]) -> None:
+    """#614: MVPPretrainPlan rejects colab with exit code 2 and forwards non-default --provider."""
+    cfg_010 = str(REPO_ROOT / "config" / "gorgon-0.1.0.yaml")
+
+    # 1. Default provider='runpod' omits --provider for backwards compatibility
+    rp_val = validate_plan(
+        MVPPretrainPlan(
+            config_path=cfg_010,
+            hardware_template="4x-h100-sxm",
+            ep_size=4,
+            total_tokens=30_000_000_000,
+        )
+    )
+    rp_cmd = build_cloud_pod_command(rp_val)
+    assert "--provider" not in rp_cmd
+
+    # 2. Shadeform and Vast forward --provider <name> to cloud_pod.py launch
+    for prov in ("shadeform", "vast", "skypilot"):
+        v = validate_plan(
+            MVPPretrainPlan(
+                config_path=cfg_010,
+                hardware_template="4x-h100-sxm",
+                ep_size=4,
+                total_tokens=30_000_000_000,
+                provider=prov,
+            )
+        )
+        cmd = build_cloud_pod_command(v)
+        assert "--provider" in cmd
+        assert cmd[cmd.index("--provider") + 1] == prov
+
+    rc_sf = cli_main([
+        "plan",
+        "--config", cfg_010,
+        "--template", "4x-h100-sxm",
+        "--total-tokens", "30000000000",
+        "--provider", "shadeform",
+        "--json",
+    ])
+    assert rc_sf == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "--provider shadeform" in payload["cloud_pod_command"]
+
+    # 3. Colab is rejected by validate_plan() and exits with code 2 from CLI
+    with pytest.raises(ValueError, match="colab"):
+        validate_plan(
+            MVPPretrainPlan(
+                config_path=cfg_010,
+                hardware_template="4x-a100-sxm4",
+                ep_size=4,
+                total_tokens=30_000_000_000,
+                provider="colab",
+            )
+        )
+
+    rc_colab = cli_main([
+        "plan",
+        "--config", cfg_010,
+        "--template", "4x-a100-sxm4",
+        "--total-tokens", "30000000000",
+        "--provider", "colab",
+    ])
+    assert rc_colab == 2
+    assert "Plan validation error:" in capsys.readouterr().err
+
+

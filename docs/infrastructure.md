@@ -211,11 +211,43 @@ sandbox constraints:
 
 | Provider | Billing & Access | GPU Tiers | Multi-GPU / NCCL | Docker Sandboxes | Automation Status | Best-Fit Gorgon Stages |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **RunPod** | On-demand Community (`~30–60%` cheaper) & Secure Cloud (`RUNPOD_API_KEY`) | `1×` RTX 4090 / A40 / L40S / A100 / H100; `4×–8×` A100 / H100 SXM | Yes (`4×–8×` NVLink) | Yes (on VM/supported pods) | **Native CLI** (`scripts/cloud_pod.py`, REST v2 `#587`) | Stage 3 `30B` pretraining (`8× H100`), multi-GPU NCCL validation, data offload pods |
-| **Shadeform** | Unified multi-cloud marketplace (`SHADEFORM_API_KEY`, `api.shadeform.ai/v1`) aggregating Lambda, Nebius, Crusoe, Hyperstack, Scaleway, etc. | `1×–8×` L40S, A100, H100, H200 across underlying clouds | Yes (`4×–8×` NVLink) | Yes | **Scoped (`#614`)** — manual REST/UI until refactor lands | Multi-provider H100/A100 stock fallback when RunPod lacks `8×` capacity |
-| **Vast.ai** | Interruptible & on-demand marketplace (`VAST_API_KEY`, `console.vast.ai/api/v0`) | `1×–8×` RTX 4090, A40, L40S, A100, H100 | Yes (verify host NVLink & reliability) | Partial (Docker-in-Docker host-dependent) | **Scoped (`#614`)** — manual REST/`vastai` CLI until refactor lands | Low-cost `1×` SFT/DPO, small-rung ablations, interruptible `4×–8×` runs with R2 sync |
-| **SkyPilot** | Multi-cloud Managed Jobs orchestrator (`deploy/skypilot/*.yaml`) over RunPod, Lambda, GCP, AWS | Any cloud-backed `1×–8×` A100/H100 | Yes | Cloud-dependent | **Native YAML** (`sky jobs launch`, `#534`) | Automated spot `FAILOVER` recovery across clouds/regions |
-| **Google Colab** | Included subscription (**2,000 Compute Units / month**, background execution up to **24h/session**) | **Single-GPU only:** `1×` L4 (24 GB), `1×` A100 (40/80 GB), `1×` H100 (80 GB, priority-based) | **No** (1 GPU max) | **No** (no nested Docker/Podman) | **Scoped (`#614`)** — notebook/bootstrap generator | Stage 2 / T3 CUDA & FP8 verification, small-rung ablations, Stage 4.1–4.2 SFT/DPO, Stage 6 eval & quantization |
+| **RunPod** | On-demand Community (`~30–60%` cheaper) & Secure Cloud (`RUNPOD_API_KEY`) | `1×` RTX 4090 / A40 / L40S / A100 / H100; `4×–8×` A100 / H100 SXM | Yes (`4×–8×` NVLink) | Yes (on VM/supported pods) | **Native CLI** (`scripts/cloud_pod.py --provider runpod`, REST v2 `#587`/`#614`) | Stage 3 `30B` pretraining (`8× H100`), multi-GPU NCCL validation, data offload pods |
+| **Shadeform** | Unified multi-cloud marketplace (`SHADEFORM_API_KEY`, `api.shadeform.ai/v1`) aggregating Lambda, Nebius, Crusoe, Hyperstack, Scaleway, etc. | `1×–8×` L40S, A100, H100, H200 across underlying clouds | Yes (`4×–8×` NVLink) | Yes | **Native CLI** (`scripts/cloud_pod.py --provider shadeform`, `#614`) | Multi-provider H100/A100 stock fallback when RunPod lacks `8×` capacity |
+| **Vast.ai** | Interruptible & on-demand marketplace (`VAST_API_KEY`, `console.vast.ai/api/v0`) | `1×–8×` RTX 4090, A40, L40S, A100, H100 | Yes (verify host NVLink & reliability) | Partial (Docker-in-Docker host-dependent) | **Native CLI** (`scripts/cloud_pod.py --provider vast`, `#614`) | Low-cost `1×` SFT/DPO, small-rung ablations, interruptible `4×–8×` runs with R2 sync |
+| **SkyPilot** | Multi-cloud Managed Jobs orchestrator (`deploy/skypilot/*.yaml`) over RunPod, Lambda, GCP, AWS | Any cloud-backed `1×–8×` A100/H100 | Yes | Cloud-dependent | **Native CLI & YAML** (`scripts/cloud_pod.py --provider skypilot` / `sky jobs launch`, `#534`/`#614`) | Automated spot `FAILOVER` recovery across clouds/regions |
+| **Google Colab** | Included subscription (**2,000 Compute Units / month**, background execution up to **24h/session**) | **Single-GPU only:** `1×` L4 (24 GB), `1×` A100 (40/80 GB), `1×` H100 (80 GB, priority-based) | **No** (1 GPU max) | **No** (no nested Docker/Podman) | **Bootstrap generator** (`scripts/cloud_pod.py colab-bootstrap`, `#614`) | Stage 2 / T3 CUDA & FP8 verification, small-rung ablations, Stage 4.1–4.2 SFT/DPO, Stage 6 eval & quantization |
+
+### Multi-provider CLI usage (`#614`)
+
+`scripts/cloud_pod.py` defaults to `--provider runpod` for 100% backwards compatibility and supports
+all five providers through `src/ops/cloud/` (`RunPodProvider`, `ShadeformProvider`, `VastProvider`,
+`SkyPilotProvider`, and `ColabProvider`). Configure `RUNPOD_API_KEY`, `SHADEFORM_API_KEY`, and/or
+`VAST_API_KEY` in `.env` (see `.env.example`):
+
+```bash
+# Compare live H100 pricing across all configured API providers (unconfigured keys are skipped):
+python scripts/cloud_pod.py prices --provider all --filter H100 --gpu-count 4 --in-stock
+
+# Launch with ordered provider fallback (RunPod -> Shadeform -> Vast):
+python scripts/cloud_pod.py launch --template 4x-h100-sxm \
+    --fallback-providers runpod,shadeform,vast --name gorgon-pretrain
+
+# Launch directly on Shadeform, Vast.ai, or SkyPilot Managed Jobs:
+python scripts/cloud_pod.py launch --provider shadeform --template 4x-h100-sxm --name gorgon-sf
+python scripts/cloud_pod.py launch --provider vast --template rtx4090 --name gorgon-vast-sft
+python scripts/cloud_pod.py launch --provider skypilot --recipe deploy/skypilot/gorgon-spot-pretrain.yaml --name gorgon-sky
+
+# Generate a single-GPU Google Colab notebook (.ipynb) or shell bootstrap (.sh):
+# (Fails fast on --gpu-count > 1, config/gorgon-0.1.0.yaml full pretraining, or --workload rlvr)
+python scripts/cloud_pod.py colab-bootstrap \
+    --config config/code-small-poc.yaml --workload poc \
+    --r2-ckpt-uri s3://gorgon-training/ckpt/colab-poc/ \
+    --out runs/colab/poc.ipynb
+
+# Plan MVP 30B/50B-70B pretraining for a specific provider (rejects --provider colab with exit code 2):
+python scripts/mvp_pretrain.py plan --config config/gorgon-0.1.0.yaml \
+    --template 4x-h100-sxm --total-tokens 30000000000 --provider shadeform
+```
 
 ### Stage-to-provider routing
 
