@@ -1249,3 +1249,696 @@ def test_ddp_muon_sharded_parity_and_sm80_tile_config(tmp_path):
     assert not (tmp_path / "DCP_LATEST").exists()
 
     _spawn_gloo(_ddp_muon_sharded_worker, world_size=2, tmp_path=tmp_path)
+
+
+def _emergency_and_compat_worker(rank, world_size, tmp_path, root_dir):
+    from pathlib import Path
+    import torch.distributed.checkpoint as dcp
+    from src.model.cuda_backend import CUDAMambaModel
+    from src.model.cuda_distributed import (
+        AsyncDCPCheckpointer,
+        build_mesh,
+        has_resume_dcp,
+        load_resume_dcp,
+        save_resume_dcp,
+        wrap_backbone,
+    )
+
+    torch.manual_seed(0)
+    cfg = _cfg(moe_every=None, n_layers=2)
+    mesh = build_mesh(dp_size=world_size, ep_size=1)
+
+    def _fresh_model_opt(seed: int):
+        torch.manual_seed(seed)
+        m = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+        wrap_backbone(m, mesh["dp"])
+        o = torch.optim.AdamW(m.parameters(), lr=1e-3)
+        for p in m.parameters():
+            p.grad = torch.zeros_like(p)
+        o.step()
+        o.zero_grad()
+        return m, o
+
+    tokens = np.random.default_rng(11).integers(0, cfg.vocab_size, size=(2, 8)).astype(np.int32)
+    model, opt = _fresh_model_opt(0)
+
+    # 1. Legacy flat bundle at step 1
+    opt.zero_grad()
+    model.forward(tokens).float().sum().backward()
+    opt.step()
+    flat_dir = str(Path(root_dir) / "flat")
+    save_resume_dcp(model, opt, flat_dir, step=1, world_size=world_size, ep_size=1)
+    emb_step1 = model.embedding.weight.detach().full_tensor().clone()
+    assert has_resume_dcp(flat_dir)
+    m_flat, o_flat = _fresh_model_opt(51)
+    meta_flat = load_resume_dcp(m_flat, o_flat, flat_dir, ep_size=1)
+    torch.testing.assert_close(m_flat.embedding.weight.detach().full_tensor(), emb_step1, rtol=0.0, atol=0.0)
+    assert meta_flat["step"] == 1
+
+    # 2. Double-buffered DCP_LATEST at step 2 + injected mid-write crash on emergency save at step 3
+    opt.zero_grad()
+    model.forward(tokens).float().sum().backward()
+    opt.step()
+    emb_step2 = model.embedding.weight.detach().full_tensor().clone()
+
+    emg_root = str(Path(root_dir) / "emg_root")
+    saver = AsyncDCPCheckpointer(async_save=False, double_buffer=True)
+    saver.save(model, opt, emg_root, step=2, world_size=world_size, ep_size=1)
+    assert has_resume_dcp(emg_root)
+
+    # Advance to step 3 and inject a mid-write crash inside dcp.save during emergency save
+    opt.zero_grad()
+    model.forward(tokens).float().sum().backward()
+    opt.step()
+    emb_step3 = model.embedding.weight.detach().full_tensor().clone()
+
+    orig_dcp_save = dcp.save
+
+    def _crashing_save(*args, **kwargs):
+        raise RuntimeError("simulated SIGKILL mid-emergency-save")
+
+    dcp.save = _crashing_save
+    crashed = False
+    try:
+        saver.save(
+            model,
+            opt,
+            emg_root,
+            step=3,
+            world_size=world_size,
+            ep_size=1,
+            commit_dir="commit-00000003-1",
+            emergency=True,
+        )
+    except RuntimeError as exc:
+        crashed = "simulated SIGKILL" in str(exc)
+    finally:
+        dcp.save = orig_dcp_save
+    assert crashed
+
+    # Prior valid local slot (step 2) MUST remain intact and loadable bit-exactly!
+    m_after_crash, o_after_crash = _fresh_model_opt(52)
+    meta_after_crash = load_resume_dcp(m_after_crash, o_after_crash, emg_root, ep_size=1)
+    assert meta_after_crash["step"] == 2
+    torch.testing.assert_close(
+        m_after_crash.embedding.weight.detach().full_tensor(), emb_step2, rtol=0.0, atol=0.0
+    )
+
+    # 3. Clean emergency save commits to immutable COMMIT_LATEST without clobbering dcp-slot-a
+    final_dir = saver.save(
+        model,
+        opt,
+        emg_root,
+        step=3,
+        world_size=world_size,
+        ep_size=1,
+        commit_dir="commit-00000003-1",
+        emergency=True,
+    )
+    assert final_dir.endswith("commit-00000003-1")
+    m_commit, o_commit = _fresh_model_opt(53)
+    meta_commit = load_resume_dcp(m_commit, o_commit, emg_root, ep_size=1)
+    assert meta_commit["step"] == 3
+    torch.testing.assert_close(
+        m_commit.embedding.weight.detach().full_tensor(), emb_step3, rtol=0.0, atol=0.0
+    )
+
+    if rank == 0:
+        torch.save(
+            {
+                "commit_latest": (Path(emg_root) / "COMMIT_LATEST").read_text(encoding="utf-8").strip(),
+                "dcp_latest": (Path(emg_root) / "DCP_LATEST").read_text(encoding="utf-8").strip(),
+                "slot_a_intact": (Path(emg_root) / "dcp-slot-a" / "dcp_meta.json").is_file(),
+            },
+            str(tmp_path / "emg_compat_result.pt"),
+        )
+
+
+def test_emergency_save_isolation_and_commit_latest_resolution(tmp_path):
+    """#621: Emergency save crash preserves prior slot; COMMIT_LATEST, DCP_LATEST, and flat all load bit-exactly."""
+    _spawn_gloo(
+        _emergency_and_compat_worker,
+        world_size=2,
+        tmp_path=tmp_path,
+        root_dir=str(tmp_path / "roots"),
+    )
+    res = torch.load(str(tmp_path / "emg_compat_result.pt"))
+    assert res["commit_latest"] == "commit-00000003-1"
+    assert res["dcp_latest"] == "dcp-slot-a"
+    assert res["slot_a_intact"] is True
+
+
+def _phase1_e2e_4x_worker(rank, world_size, tmp_path, corpus_uri, remote_r2, local_root):
+    import json
+    from pathlib import Path
+    from src.data.r2_shard_stream import R2ShardStreamLoader
+    from src.data.r2_sync import format_commit_id, publish_immutable_commit
+    from src.model.cuda_backend import CUDAMambaModel
+    from src.model.cuda_distributed import (
+        AsyncDCPCheckpointer,
+        barrier,
+        build_mesh,
+        wrap_backbone,
+    )
+    from src.ops.fleet import R2FencingLease
+    from src.train.curriculum import LengthCurriculum
+    from src.train.stream import MicroBatchStream, build_data_cursor
+
+    seq_len = 8
+    bs = 2
+    ga = 1
+    gtps = bs * seq_len * ga * world_size  # 2 * 8 * 1 * 4 = 64
+
+    torch.manual_seed(0)
+    cfg = _cfg(moe_every=None, n_layers=2)
+    model = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    mesh = build_mesh(dp_size=world_size, ep_size=1)
+    wrap_backbone(model, mesh["dp"])
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    ldr = R2ShardStreamLoader(
+        corpus_uri,
+        seq_len=seq_len,
+        batch_size=bs,
+        cache_dir=Path(tmp_path) / f"cache4x_r{rank}",
+        max_cache_shards=2,
+        shuffle=True,
+        seed=77,
+        dp_rank=rank,
+        dp_size=world_size,
+    )
+    try:
+        curr = LengthCurriculum.single(seq_len=seq_len, batch_size=bs, steps=4, grad_accum=ga)
+        stream = MicroBatchStream(curr, lambda _sl, _bs: ldr, seed=77)
+        saver = AsyncDCPCheckpointer(async_save=False, double_buffer=False)
+
+        lease_mgr = R2FencingLease(remote_r2) if rank == 0 else None
+        lease = lease_mgr.acquire("owner-4x", "host-4x", ttl_seconds=60.0, now=1000.0) if rank == 0 else None
+        token = lease.fencing_token if rank == 0 else 1
+
+        # Step 1: train 1 optimizer step and publish verified commit-00000001-1
+        x1, _ = next(stream)
+        head_chunks = [tuple(int(v) for v in row) for row in x1]
+        opt.zero_grad()
+        model.forward(x1.astype(np.int32)).float().sum().backward()
+        opt.step()
+
+        state1 = stream.state_dict()
+        cid1 = format_commit_id(1, token)
+        extra1 = {
+            "data_state": state1,
+            "global_tokens_per_step": gtps,
+            "tokens_seen": gtps,
+            "fencing_token": token,
+        }
+        saver.save(
+            model,
+            opt,
+            local_root,
+            step=1,
+            world_size=world_size,
+            ep_size=1,
+            extra=extra1,
+            commit_dir=cid1,
+        )
+        barrier()
+        emb_step1 = model.embedding.weight.detach().full_tensor().clone()
+        if rank == 0:
+            cursor1 = build_data_cursor(
+                state1, global_step=1, tokens_seen=gtps, global_tokens_per_step=gtps, batch_size=bs
+            )
+            publish_immutable_commit(
+                Path(local_root) / cid1,
+                remote_r2,
+                step=1,
+                fencing_token=token,
+                tokens_seen=gtps,
+                global_tokens_per_step=gtps,
+                data_cursor=cursor1,
+                verify_fencing_fn=lambda: lease_mgr.verify(lease.owner_id, lease.fencing_token, now=1010.0),
+                retain_commits=2,
+            )
+
+        # Step 2: publish commit-00000002-1, then simulate mid-write corruption on remote commit 2
+        x2, _ = next(stream)
+        opt.zero_grad()
+        model.forward(x2.astype(np.int32)).float().sum().backward()
+        opt.step()
+        state2 = stream.state_dict()
+        cid2 = format_commit_id(2, token)
+        saver.save(
+            model,
+            opt,
+            local_root,
+            step=2,
+            world_size=world_size,
+            ep_size=1,
+            extra={"data_state": state2, "global_tokens_per_step": gtps, "tokens_seen": 2 * gtps, "fencing_token": token},
+            commit_dir=cid2,
+        )
+        barrier()
+        if rank == 0:
+            cursor2 = build_data_cursor(
+                state2, global_step=2, tokens_seen=2 * gtps, global_tokens_per_step=gtps, batch_size=bs
+            )
+            publish_immutable_commit(
+                Path(local_root) / cid2,
+                remote_r2,
+                step=2,
+                fencing_token=token,
+                tokens_seen=2 * gtps,
+                global_tokens_per_step=gtps,
+                data_cursor=cursor2,
+                verify_fencing_fn=lambda: lease_mgr.verify(lease.owner_id, lease.fencing_token, now=1020.0),
+                retain_commits=2,
+            )
+            # Corrupt remote commit-00000002-1 so next host must automatically fall back to step 1!
+            distcp_files = sorted((Path(remote_r2) / cid2).glob("*.distcp"))
+            assert distcp_files
+            distcp_files[0].write_bytes(b"corrupted-mid-write-payload")
+
+        torch.save(
+            {"head_chunks": head_chunks, "emb_step1": emb_step1 if rank == 0 else None},
+            str(Path(tmp_path) / f"e2e_4x_r{rank}.pt"),
+        )
+    finally:
+        ldr.close()
+
+
+def _phase1_e2e_2x_resume_worker(rank, world_size, tmp_path, corpus_uri, remote_r2, local_root):
+    from pathlib import Path
+    from scripts.train_dist import _adapt_shared_data_state_for_dp_rank, _read_saved_global_tokens_per_step
+    from src.data.r2_shard_stream import R2ShardStreamLoader
+    from src.data.r2_sync import (
+        COMMIT_LATEST_FILENAME,
+        format_commit_id,
+        publish_immutable_commit,
+        restore_verified_commit,
+    )
+    from src.model.cuda_backend import CUDAMambaModel
+    from src.model.cuda_distributed import (
+        AsyncDCPCheckpointer,
+        barrier,
+        build_mesh,
+        load_resume_dcp,
+        wrap_backbone,
+    )
+    from src.ops.fleet import FencingTokenError, R2FencingLease
+    from src.train.curriculum import LengthCurriculum
+    from src.train.stream import MicroBatchStream, build_data_cursor, derive_host_batch_config
+
+    seq_len = 8
+    lease_mgr = R2FencingLease(remote_r2) if rank == 0 else None
+    lease_2x = None
+    restored = None
+    if rank == 0:
+        # Host 4x's lease expired -> Host 2x takes over with fencing_token == 2
+        lease_2x = lease_mgr.acquire("owner-2x", "host-2x", ttl_seconds=300.0, now=2000.0)
+        assert lease_2x.fencing_token == 2
+        # Self-healing startup restore automatically falls back from corrupted step 2 -> step 1
+        restored = restore_verified_commit(remote_r2, local_root)
+        assert restored is not None
+        assert restored["commit_id"] == "commit-00000001-1"
+        assert restored["fallback"] is True
+    barrier()
+
+    pinned_gtps = _read_saved_global_tokens_per_step(local_root)
+    assert pinned_gtps == 64
+    # Derive changed (batch_size=1, grad_accum=4) for dp_size=2 preserving global_tokens_per_step=64
+    eff_bs, eff_ga = derive_host_batch_config(pinned_gtps, seq_len=seq_len, dp_size=world_size, preferred_batch_size=1)
+    assert (eff_bs, eff_ga) == (1, 4)
+
+    torch.manual_seed(99)
+    cfg = _cfg(moe_every=None, n_layers=2)
+    model = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    mesh = build_mesh(dp_size=world_size, ep_size=1)
+    wrap_backbone(model, mesh["dp"])
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    for p in model.parameters():
+        p.grad = torch.zeros_like(p)
+    opt.step()
+    opt.zero_grad()
+
+    meta = load_resume_dcp(model, opt, local_root, ep_size=1)
+    assert meta["step"] == 1
+    loaded_emb = model.embedding.weight.detach().full_tensor().clone()
+
+    ldr = R2ShardStreamLoader(
+        corpus_uri,
+        seq_len=seq_len,
+        batch_size=eff_bs,
+        cache_dir=Path(tmp_path) / f"cache2x_r{rank}",
+        max_cache_shards=2,
+        shuffle=True,
+        seed=77,
+        dp_rank=rank,
+        dp_size=world_size,
+    )
+    try:
+        curr = LengthCurriculum.single(seq_len=seq_len, batch_size=eff_bs, steps=4, grad_accum=eff_ga)
+        adapted_state = _adapt_shared_data_state_for_dp_rank(
+            meta["data_state"],
+            dp_rank=rank,
+            dp_size=world_size,
+            train_loader=ldr,
+            curriculum=curr,
+            batch_size=eff_bs,
+            grad_accum=eff_ga,
+            global_tokens_per_step=pinned_gtps,
+        )
+        stream = MicroBatchStream(curr, lambda _sl, _bs: ldr, seed=77)
+        stream.load_state_dict(adapted_state)
+
+        # Consume remaining 3 optimizer steps (3 * 4 micro-batches * 1 sample * 2 ranks = 24 samples)
+        tail_chunks = []
+        for _ in range(3 * eff_ga):
+            x, _ = next(stream)
+            for row in x:
+                tail_chunks.append(tuple(int(v) for v in row))
+
+        # Publish step 4 from Host 2x (fencing_token=2)
+        saver = AsyncDCPCheckpointer(async_save=False, double_buffer=False)
+        cid4 = format_commit_id(4, 2)
+        state4 = stream.state_dict()
+        saver.save(
+            model,
+            opt,
+            local_root,
+            step=4,
+            world_size=world_size,
+            ep_size=1,
+            extra={"data_state": state4, "global_tokens_per_step": pinned_gtps, "tokens_seen": 4 * pinned_gtps, "fencing_token": 2},
+            commit_dir=cid4,
+        )
+        barrier()
+
+        stale_rejected = False
+        if rank == 0:
+            cursor4 = build_data_cursor(
+                state4, global_step=4, tokens_seen=4 * pinned_gtps, global_tokens_per_step=pinned_gtps, batch_size=eff_bs
+            )
+            publish_immutable_commit(
+                Path(local_root) / cid4,
+                remote_r2,
+                step=4,
+                fencing_token=2,
+                tokens_seen=4 * pinned_gtps,
+                global_tokens_per_step=pinned_gtps,
+                data_cursor=cursor4,
+                verify_fencing_fn=lambda: lease_mgr.verify(lease_2x.owner_id, lease_2x.fencing_token, now=2010.0),
+                retain_commits=2,
+            )
+            assert (Path(remote_r2) / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == cid4
+
+            # Zombie Host 4x with stale fencing_token=1 MUST be rejected before COMMIT_LATEST flip
+            try:
+                publish_immutable_commit(
+                    Path(local_root) / cid4,
+                    remote_r2,
+                    step=3,
+                    fencing_token=1,
+                    tokens_seen=3 * pinned_gtps,
+                    global_tokens_per_step=pinned_gtps,
+                    data_cursor=cursor4,
+                    verify_fencing_fn=lambda: lease_mgr.verify("owner-4x", 1, now=2020.0),
+                )
+            except FencingTokenError:
+                stale_rejected = True
+            assert (Path(remote_r2) / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == cid4
+
+        torch.save(
+            {
+                "tail_chunks": tail_chunks,
+                "loaded_emb": loaded_emb if rank == 0 else None,
+                "stale_rejected": stale_rejected,
+            },
+            str(Path(tmp_path) / f"e2e_2x_r{rank}.pt"),
+        )
+    finally:
+        ldr.close()
+
+
+def test_phase1_e2e_fallback_fencing_and_elastic_4x_to_2x_resume(tmp_path, monkeypatch):
+    """#621 E2E: mid-write fallback to prior commit, stale fencing rejection, and 4x->2x elastic resume."""
+    import json
+    import sys
+    from scripts.train_dist import _parse_args
+
+    # 1. Verify scripts/train_dist.py parses all new Phase 1 flags cleanly
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_dist.py",
+            "--data",
+            str(tmp_path),
+            "--total-steps",
+            "10",
+            "--r2-ckpt-uri",
+            "s3://gorgon-training/ckpt/mvp",
+            "--immutable-r2-commits",
+            "--r2-retain-commits",
+            "2",
+            "--r2-milestone-tag",
+            "0.1.0-stable-27B",
+            "--r2-lease-ttl-seconds",
+            "600",
+            "--global-tokens-per-step",
+            "524288",
+        ],
+    )
+    parsed = _parse_args()
+    assert parsed.immutable_r2_commits is True
+    assert parsed.r2_retain_commits == 2
+    assert parsed.r2_milestone_tag == "0.1.0-stable-27B"
+    assert parsed.r2_lease_ttl_seconds == 600.0
+    assert parsed.global_tokens_per_step == 524288
+
+    # 2. Build a 32-chunk sharded corpus (4 shards * 8 chunks, seq_len=8)
+    seq_len = 8
+    stride = seq_len + 1
+    corpus_dir = tmp_path / "e2e_corpus"
+    corpus_dir.mkdir()
+    shards_meta = []
+    expected_chunks = set()
+    cid = 1
+    for i in range(4):
+        name = f"part-{i:05d}"
+        rows = []
+        for _ in range(8):
+            row = np.array([(cid + j) % 64 for j in range(stride)], dtype=np.uint16)
+            row[0] = cid  # unique chunk tag in [1, 32] < vocab_size (64)
+            rows.append(row)
+            expected_chunks.add(tuple(int(v) for v in row[:-1]))
+            cid += 1
+        arr = np.concatenate(rows)
+        (corpus_dir / f"{name}.bin").write_bytes(arr.tobytes())
+        shards_meta.append({"name": name, "n_tokens": int(arr.size)})
+    (corpus_dir / "manifest.json").write_text(
+        json.dumps({"dtype": "uint16", "shards": shards_meta}),
+        encoding="utf-8",
+    )
+
+    remote_r2 = str(tmp_path / "remote_r2")
+    local_4x = str(tmp_path / "local_4x")
+    local_2x = str(tmp_path / "local_2x")
+
+    # Phase A: 4x gloo run commits step 1 (valid) and step 2 (corrupted remotely)
+    _spawn_gloo(
+        _phase1_e2e_4x_worker,
+        world_size=4,
+        tmp_path=tmp_path,
+        corpus_uri=corpus_dir.as_uri(),
+        remote_r2=remote_r2,
+        local_root=local_4x,
+    )
+    # Phase B: 2x gloo run falls back to step 1, reshards 4x->2x with (bs=1, ga=4), rejects stale token
+    _spawn_gloo(
+        _phase1_e2e_2x_resume_worker,
+        world_size=2,
+        tmp_path=tmp_path,
+        corpus_uri=corpus_dir.as_uri(),
+        remote_r2=remote_r2,
+        local_root=local_2x,
+    )
+
+    res_4x = [torch.load(str(tmp_path / f"e2e_4x_r{r}.pt")) for r in range(4)]
+    res_2x = [torch.load(str(tmp_path / f"e2e_2x_r{r}.pt")) for r in range(2)]
+
+    # Exact bit-exact weight restore from fallback step-1 commit across 4x -> 2x reshard
+    torch.testing.assert_close(res_2x[0]["loaded_emb"], res_4x[0]["emb_step1"], rtol=0.0, atol=0.0)
+    assert res_2x[0]["stale_rejected"] is True
+
+    # Zero duplicated tokens and zero skipped tokens across 4x head (8 chunks) + 2x tail (24 chunks)
+    all_seen = [c for r in res_4x for c in r["head_chunks"]] + [c for r in res_2x for c in r["tail_chunks"]]
+    assert len(all_seen) == 32
+    assert len(set(all_seen)) == 32
+    assert set(all_seen) == expected_chunks
+
+
+def _rank0_error_propagation_worker(rank, world_size, tmp_path):
+    """Verify _run_primary_collective propagates rank-0 failures to all ranks without deadlock."""
+    import torch.distributed as dist
+    from scripts.train_dist import _run_primary_collective
+    from src.ops.fleet import LeaseConflictError
+
+    def _dist_flag_any(local_flag: bool) -> bool:
+        flag = torch.tensor([1 if local_flag else 0], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(int(flag.item()) > 0)
+
+    def _failing_primary():
+        raise LeaseConflictError("lease held by another writer")
+
+    caught_type = None
+    caught_msg = ""
+    try:
+        _run_primary_collective(
+            _failing_primary,
+            is_primary_fn=lambda: rank == 0,
+            dist_flag_any_fn=_dist_flag_any,
+            context="R2 fencing lease acquire",
+        )
+    except BaseException as exc:  # noqa: BLE001
+        caught_type = type(exc).__name__
+        caught_msg = str(exc)
+
+    torch.save({"type": caught_type, "msg": caught_msg}, str(tmp_path / f"err_prop_r{rank}.pt"))
+
+
+def test_run_primary_collective_propagates_rank0_error_without_deadlock(tmp_path):
+    """#621: Rank-0 exceptions in lease acquire / restore / commit publish abort all ranks cleanly."""
+    _spawn_gloo(_rank0_error_propagation_worker, world_size=2, tmp_path=tmp_path)
+    r0 = torch.load(str(tmp_path / "err_prop_r0.pt"), weights_only=False)
+    r1 = torch.load(str(tmp_path / "err_prop_r1.pt"), weights_only=False)
+    assert r0["type"] == "LeaseConflictError"
+    assert "lease held by another writer" in r0["msg"]
+    assert r1["type"] == "RuntimeError"
+    assert "Rank 0 failed during R2 fencing lease acquire" in r1["msg"]
+
+
+def test_resolve_batch_and_curriculum_with_pinned_gtps():
+    """#621: --curriculum derives host batch config from pinned_gtps and rejects incompatible stage 0."""
+    from scripts.train_dist import _resolve_batch_and_curriculum
+
+    # Compatible curriculum: base_seq_len=128, dp_size=2, pinned_gtps=2048 -> eff_bs=4, eff_ga=2
+    # Stage 0 at seq_len=64 scales batch_size to 8 so tokens_per_step(ga=2)*dp=2 == 64*8*2*2 == 2048.
+    eff_bs, eff_ga, curriculum, total_steps, gtps = _resolve_batch_and_curriculum(
+        curriculum_spec="0.5:64,1.0:128",
+        base_seq_len=128,
+        batch_size=4,
+        grad_accum=1,
+        dp_size=2,
+        pinned_gtps=2048,
+        total_tokens=None,
+        total_steps=10,
+    )
+    assert (eff_bs, eff_ga) == (4, 2)
+    assert curriculum is not None
+    assert total_steps == 10
+    assert gtps == 2048
+    assert curriculum.stages[0].tokens_per_step(eff_ga) * 2 == 2048
+
+    # Incompatible explicit stage-0 batch_size override must fail fast with ValueError.
+    with pytest.raises(ValueError, match="disagrees with pinned global_tokens_per_step"):
+        _resolve_batch_and_curriculum(
+            curriculum_spec="0.5:64:1,1.0:128:4",
+            base_seq_len=128,
+            batch_size=4,
+            grad_accum=1,
+            dp_size=2,
+            pinned_gtps=2048,
+            total_tokens=None,
+            total_steps=10,
+        )
+
+
+def test_train_dist_final_step_commits_immutable_prefix_strictly_once_and_prunes_local(
+    tmp_path, monkeypatch
+):
+    """#621: When final_step % ckpt_every == 0, train_dist commits (step, token) strictly once with portable weights + milestone tag and prunes old local commits."""
+    import dataclasses
+    import sys
+    import yaml
+    import src.data.r2_sync as r2_sync
+    from src.data.pack import pack_ids
+    from scripts.train_dist import main as train_dist_main
+
+    # Tiny single-rank CPU config & dataset
+    cfg_path = tmp_path / "tiny.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(dataclasses.asdict(_cfg(n_layers=1, moe_every=None, seq_len=8))),
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    pack_ids(np.arange(512, dtype=np.uint16) % 64, data_dir / "train.bin")
+
+    out_dir = tmp_path / "out"
+    resume_dir = out_dir / "resume"
+    # Pre-seed an old local commit directory that should be pruned when r2_retain_commits=1.
+    stale_local = resume_dir / "commit-00000000-1"
+    stale_local.mkdir(parents=True)
+    (stale_local / "dcp_meta.json").write_text("{}", encoding="utf-8")
+
+    remote_r2 = tmp_path / "remote_r2"
+    publish_calls: list[tuple[int, int, str | None]] = []
+    real_publish = r2_sync.publish_immutable_commit
+
+    def _spy_publish(*args, **kwargs):
+        publish_calls.append((kwargs["step"], kwargs["fencing_token"], kwargs.get("milestone_tag")))
+        return real_publish(*args, **kwargs)
+
+    import socket
+    monkeypatch.setattr(r2_sync, "publish_immutable_commit", _spy_publish)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(free_port))
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_dist.py",
+            "--config",
+            str(cfg_path),
+            "--data",
+            str(data_dir),
+            "--out",
+            str(out_dir),
+            "--total-steps",
+            "2",
+            "--batch-size",
+            "2",
+            "--grad-accum",
+            "1",
+            "--ckpt-every",
+            "2",
+            "--skip-intermediate-portable",
+            "--r2-ckpt-uri",
+            str(remote_r2),
+            "--r2-retain-commits",
+            "1",
+            "--r2-milestone-tag",
+            "v0.1.0-final",
+            "--no-r2-heartbeat",
+        ],
+    )
+
+    train_dist_main()
+
+    # Strictly one immutable commit publication for step 2 with milestone tag applied.
+    assert publish_calls == [(2, 1, "v0.1.0-final")]
+    assert (remote_r2 / "COMMIT_LATEST").read_text(encoding="utf-8").strip() == "commit-00000002-1"
+    assert (remote_r2 / "commit-00000002-1" / "weights.safetensors").is_file()
+    assert r2_sync.list_milestone_tags(str(remote_r2)) == {"v0.1.0-final": "commit-00000002-1"}
+    # Stale local NVMe commit directory was pruned while current commit remains.
+    assert not stale_local.exists()
+    assert (resume_dir / "commit-00000002-1").is_dir()
+
+
+

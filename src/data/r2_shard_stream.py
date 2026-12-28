@@ -407,6 +407,8 @@ class R2ShardStreamLoader:
             return adapted
 
         adapted["dp_rank"] = int(self.dp_rank)
+        adapted["batch_size"] = int(self.batch_size)
+        adapted["rank_chunks"] = int(self.rank_chunks)
         sample_offset = adapted.get("sample_offset")
         rng_state = adapted.get("rng_state")
         if (
@@ -457,7 +459,11 @@ class R2ShardStreamLoader:
                 f"sample_offset={raw_offset!r}"
             )
         if raw_dp_size == self.dp_size:
-            return self.adapt_cursor_for_rank(cursor)
+            adapted_same = self.adapt_cursor_for_rank(cursor)
+            if isinstance(adapted_same, dict):
+                adapted_same["batch_size"] = int(self.batch_size)
+                adapted_same["rank_chunks"] = int(self.rank_chunks)
+            return adapted_same
 
         global_consumed = raw_offset * raw_dp_size
         if global_consumed % self.dp_size != 0:
@@ -469,6 +475,8 @@ class R2ShardStreamLoader:
         adapted = copy.deepcopy(cursor)
         adapted["dp_size"] = int(self.dp_size)
         adapted["dp_rank"] = int(self.dp_rank)
+        adapted["batch_size"] = int(self.batch_size)
+        adapted["rank_chunks"] = int(self.rank_chunks)
         adapted["sample_offset"] = int(new_offset)
 
         rng_state = adapted.get("rng_state")

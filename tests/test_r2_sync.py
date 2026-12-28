@@ -975,6 +975,594 @@ def test_background_sync_defaults_to_active_slot_only_and_parallel_payload(tmp_p
     assert (dst / "LATEST").read_text(encoding="utf-8").strip() == "slot-a"
 
 
+def _make_dcp_commit_dir(root, *, step: int, payload: bytes = b"distcp-bytes", include_weights: bool = False):
+    import json
+
+    root.mkdir(parents=True, exist_ok=True)
+    (root / ".metadata").write_bytes(b"dcp-metadata-" + str(step).encode())
+    (root / "__0_0.distcp").write_bytes(payload + str(step).encode())
+    (root / "dcp_meta.json").write_text(
+        json.dumps({"step": step, "world_size": 8, "ep_size": 1}),
+        encoding="utf-8",
+    )
+    if include_weights:
+        (root / "weights.safetensors").write_bytes(b"portable-weights-" + str(step).encode())
+    return root
+
+
+def _sample_cursor(step: int) -> dict:
+    return {
+        "epoch": 0,
+        "shard_idx": 1,
+        "sample_offset": step * 4,
+        "rng_state": {"bit_generator": "PCG64", "state": {"state": step}},
+        "global_step": step,
+        "tokens_seen": step * 524_288,
+    }
+
+
+def test_immutable_commit_publish_manifest_and_verify(tmp_path):
+    """Immutable commit publishes SHA-256 manifest, metadata, and COMMIT_LATEST strictly last (#621)."""
+    from src.data.r2_sync import (
+        COMMIT_LATEST_FILENAME,
+        COMMIT_MANIFEST_FILENAME,
+        format_commit_id,
+        parse_commit_id,
+        publish_immutable_commit,
+        sha256_file,
+        verify_local_commit,
+    )
+
+    assert format_commit_id(1200, 3) == "commit-00001200-3"
+    assert parse_commit_id("commit-00001200-3") == (1200, 3)
+    assert parse_commit_id("dcp-slot-a") is None
+
+    local_dir = _make_dcp_commit_dir(tmp_path / "local_1200", step=1200, include_weights=True)
+    remote_root = tmp_path / "remote_r2"
+
+    res = publish_immutable_commit(
+        local_dir,
+        str(remote_root),
+        step=1200,
+        fencing_token=3,
+        tokens_seen=1200 * 524_288,
+        global_tokens_per_step=524_288,
+        data_cursor=_sample_cursor(1200),
+    )
+
+    assert res["commit_id"] == "commit-00001200-3"
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00001200-3"
+    remote_commit = remote_root / "commit-00001200-3"
+    assert (remote_commit / COMMIT_MANIFEST_FILENAME).is_file()
+    verified = verify_local_commit(remote_commit, expected_commit_id="commit-00001200-3")
+    assert verified["global_step"] == 1200
+    assert verified["fencing_token"] == 3
+    assert verified["tokens_seen"] == 1200 * 524_288
+    assert verified["global_tokens_per_step"] == 524_288
+    assert verified["data_cursor"]["sample_offset"] == 4800
+
+    by_path = {entry["path"]: entry for entry in verified["files"]}
+    for req in (".metadata", "__0_0.distcp", "dcp_meta.json", "data_cursor.json", "weights.safetensors"):
+        assert req in by_path
+        assert by_path[req]["sha256"] == sha256_file(remote_commit / req)
+        assert by_path[req]["size_bytes"] == (remote_commit / req).stat().st_size
+
+
+def test_immutable_commit_missing_or_truncated_remote_object_blocks_latest_flip(tmp_path):
+    """Missing or truncated remote object fails verification and leaves COMMIT_LATEST untouched (#621)."""
+    from src.data.r2_sync import (
+        COMMIT_LATEST_FILENAME,
+        publish_immutable_commit,
+        upload_dir,
+    )
+
+    remote_root = tmp_path / "remote_r2"
+    c1 = _make_dcp_commit_dir(tmp_path / "c100", step=100)
+    publish_immutable_commit(
+        c1,
+        str(remote_root),
+        step=100,
+        fencing_token=1,
+        tokens_seen=100 * 1024,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(100),
+    )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000100-1"
+
+    # Case 1: missing object mid-upload
+    c2 = _make_dcp_commit_dir(tmp_path / "c200", step=200)
+
+    def _drop_distcp_upload(local_dir, dst_uri):
+        written = upload_dir(local_dir, dst_uri)
+        (remote_root / "commit-00000200-1" / "__0_0.distcp").unlink()
+        return written
+
+    with pytest.raises(FileNotFoundError, match="__0_0.distcp"):
+        publish_immutable_commit(
+            c2,
+            str(remote_root),
+            step=200,
+            fencing_token=1,
+            tokens_seen=200 * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(200),
+            upload_payload_fn=_drop_distcp_upload,
+        )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000100-1"
+
+    # Case 2: truncated object
+    c3 = _make_dcp_commit_dir(tmp_path / "c300", step=300)
+
+    def _truncate_distcp_upload(local_dir, dst_uri):
+        written = upload_dir(local_dir, dst_uri)
+        (remote_root / "commit-00000300-1" / "__0_0.distcp").write_bytes(b"short")
+        return written
+
+    with pytest.raises(ValueError, match="size mismatch"):
+        publish_immutable_commit(
+            c3,
+            str(remote_root),
+            step=300,
+            fencing_token=1,
+            tokens_seen=300 * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(300),
+            upload_payload_fn=_truncate_distcp_upload,
+        )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000100-1"
+
+
+def test_immutable_commit_stale_fencing_token_rejects_commit_latest_flip(tmp_path):
+    """Partitioned zombie host with stale fencing_token cannot clobber COMMIT_LATEST (#621)."""
+    from src.data.r2_sync import COMMIT_LATEST_FILENAME, publish_immutable_commit
+    from src.ops.fleet import FencingTokenError, R2FencingLease
+
+    now = [1000.0]
+    remote_root = tmp_path / "remote_r2"
+    lease_mgr = R2FencingLease(str(remote_root), clock=lambda: now[0])
+
+    lease_a = lease_mgr.acquire("owner-a", "host-a", ttl_seconds=60.0)
+    assert lease_a.fencing_token == 1
+
+    # Host A partitions until expiry; Host B takes over with token=2 and commits step 200.
+    now[0] += 120.0
+    lease_b = lease_mgr.acquire("owner-b", "host-b", ttl_seconds=300.0)
+    assert lease_b.fencing_token == 2
+
+    c_b = _make_dcp_commit_dir(tmp_path / "host_b_200", step=200)
+    publish_immutable_commit(
+        c_b,
+        str(remote_root),
+        step=200,
+        fencing_token=lease_b.fencing_token,
+        tokens_seen=200 * 1024,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(200),
+        verify_fencing_fn=lambda: lease_mgr.verify(lease_b.owner_id, lease_b.fencing_token),
+    )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000200-2"
+
+    # Zombie Host A attempts to publish step 150 with stale fencing_token=1.
+    c_a = _make_dcp_commit_dir(tmp_path / "host_a_150", step=150)
+    with pytest.raises(FencingTokenError):
+        publish_immutable_commit(
+            c_a,
+            str(remote_root),
+            step=150,
+            fencing_token=lease_a.fencing_token,
+            tokens_seen=150 * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(150),
+            verify_fencing_fn=lambda: lease_mgr.verify(lease_a.owner_id, lease_a.fencing_token),
+        )
+
+    # COMMIT_LATEST still points to Host B's newer commit.
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000200-2"
+
+
+def test_immutable_commit_retention_and_milestone_tag_pinning(tmp_path):
+    """Retention keeps last N=2 verified commits plus named milestone tags (0.1.0-stable-27B) (#621)."""
+    from src.data.r2_sync import (
+        list_milestone_tags,
+        list_remote_commits,
+        publish_immutable_commit,
+    )
+
+    # Without milestone tags: retain=2 prunes step 100 after steps 200 and 300.
+    remote_untagged = tmp_path / "remote_untagged"
+    for step in (100, 200, 300):
+        cdir = _make_dcp_commit_dir(tmp_path / f"u_{step}", step=step)
+        publish_immutable_commit(
+            cdir,
+            str(remote_untagged),
+            step=step,
+            fencing_token=1,
+            tokens_seen=step * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(step),
+            retain_commits=2,
+        )
+    assert list_remote_commits(str(remote_untagged)) == ["commit-00000300-1", "commit-00000200-1"]
+
+    # With milestone tag on step 100: all three remain preserved.
+    remote_tagged = tmp_path / "remote_tagged"
+    for step, tag in ((100, "0.1.0-stable-27B"), (200, None), (300, None)):
+        cdir = _make_dcp_commit_dir(tmp_path / f"t_{step}", step=step)
+        publish_immutable_commit(
+            cdir,
+            str(remote_tagged),
+            step=step,
+            fencing_token=1,
+            tokens_seen=step * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(step),
+            retain_commits=2,
+            milestone_tag=tag,
+        )
+    assert list_milestone_tags(str(remote_tagged)) == {"0.1.0-stable-27B": "commit-00000100-1"}
+    assert list_remote_commits(str(remote_tagged)) == [
+        "commit-00000300-1",
+        "commit-00000200-1",
+        "commit-00000100-1",
+    ]
+
+
+def test_restore_verified_commit_self_heals_local_and_falls_back_to_prior_remote(tmp_path):
+    """Startup restore wipes corrupted local state and falls back to prior verified R2 commit (#621)."""
+    from src.data.r2_sync import (
+        COMMIT_LATEST_FILENAME,
+        publish_immutable_commit,
+        restore_verified_commit,
+    )
+
+    remote_root = tmp_path / "remote_r2"
+    local_resume = tmp_path / "local_resume"
+
+    # Empty remote -> returns None (legacy fallback).
+    assert restore_verified_commit(str(remote_root), local_resume) is None
+
+    # Publish step 100 and step 200.
+    for step in (100, 200):
+        cdir = _make_dcp_commit_dir(tmp_path / f"src_{step}", step=step)
+        publish_immutable_commit(
+            cdir,
+            str(remote_root),
+            step=step,
+            fencing_token=1,
+            tokens_seen=step * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(step),
+            retain_commits=2,
+        )
+
+    # Fresh empty local disk -> pulls commit-00000200-1.
+    restored = restore_verified_commit(str(remote_root), local_resume)
+    assert restored is not None
+    assert restored["commit_id"] == "commit-00000200-1"
+    assert restored["from_cache"] is False
+    assert restored["fallback"] is False
+    assert (local_resume / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000200-1"
+
+    # Second restore with intact local state -> trusts local cache (from_cache=True).
+    cached = restore_verified_commit(str(remote_root), local_resume)
+    assert cached is not None
+    assert cached["from_cache"] is True
+    assert cached["commit_id"] == "commit-00000200-1"
+
+    # Corrupt a local .distcp file -> wipes local dir and heals from R2.
+    (local_resume / "commit-00000200-1" / "__0_0.distcp").write_bytes(b"corrupted-local")
+    (local_resume / "stray-garbage.bin").write_bytes(b"stale")
+    healed = restore_verified_commit(str(remote_root), local_resume)
+    assert healed is not None
+    assert healed["from_cache"] is False
+    assert healed["fallback"] is False
+    assert healed["commit_id"] == "commit-00000200-1"
+    assert not (local_resume / "stray-garbage.bin").exists()
+
+    # Now corrupt BOTH local and newest remote commit (commit-00000200-1) -> falls back to commit-00000100-1.
+    (local_resume / "commit-00000200-1" / "__0_0.distcp").write_bytes(b"bad-local")
+    (remote_root / "commit-00000200-1" / "__0_0.distcp").write_bytes(b"corrupted-remote-200")
+    fallback = restore_verified_commit(str(remote_root), local_resume)
+    assert fallback is not None
+    assert fallback["commit_id"] == "commit-00000100-1"
+    assert fallback["fallback"] is True
+    assert fallback["manifest"]["global_step"] == 100
+    assert (local_resume / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000100-1"
+
+
+def test_background_sync_submit_commit_and_fail_fast_on_fencing_error(tmp_path):
+    """BackgroundCheckpointSync.submit_commit executes callbacks and never retries FencingTokenError/LeaseConflictError (#621)."""
+    from src.data.r2_sync import BackgroundCheckpointSync
+    from src.ops.fleet import FencingTokenError, LeaseConflictError
+
+    calls = []
+    with BackgroundCheckpointSync(str(tmp_path / "dst"), max_retries=3, retry_backoff_seconds=0.0) as sync:
+        sync.submit_commit(lambda: calls.append("ok"))
+        sync.wait_idle()
+        assert calls == ["ok"]
+        assert sync.status()["completed_uploads"] == 1
+
+    for exc_cls, msg in ((FencingTokenError, "stale token"), (LeaseConflictError, "active lease")):
+        attempts = [0]
+
+        def _fail(cls=exc_cls, m=msg):
+            attempts[0] += 1
+            raise cls(m)
+
+        sync2 = BackgroundCheckpointSync(
+            str(tmp_path / f"dst_{exc_cls.__name__}"), max_retries=3, retry_backoff_seconds=0.0
+        )
+        sync2.submit_commit(_fail)
+        with pytest.raises(exc_cls, match=msg):
+            sync2.wait_idle()
+        sync2.close(drain=False, raise_on_error=False)
+        assert attempts[0] == 1  # failed fast with zero retries
+
+
+def test_verify_local_commit_rejects_partial_manifest_and_missing_metadata(tmp_path):
+    """verify_local_commit rejects manifests missing required files or resume metadata (#621)."""
+    import json
+    from src.data.r2_sync import (
+        COMMIT_MANIFEST_FILENAME,
+        publish_immutable_commit,
+        verify_local_commit,
+    )
+
+    remote_root = tmp_path / "remote"
+    cdir = _make_dcp_commit_dir(tmp_path / "src_100", step=100)
+    publish_immutable_commit(
+        cdir,
+        str(remote_root),
+        step=100,
+        fencing_token=1,
+        tokens_seen=102_400,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(100),
+    )
+    commit_dir = remote_root / "commit-00000100-1"
+    mf_path = commit_dir / COMMIT_MANIFEST_FILENAME
+    orig_mf = json.loads(mf_path.read_text(encoding="utf-8"))
+
+    # Missing *.distcp from manifest["files"]
+    no_distcp = dict(orig_mf)
+    no_distcp["files"] = [e for e in orig_mf["files"] if not e["path"].endswith(".distcp")]
+    mf_path.write_text(json.dumps(no_distcp), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\*\.distcp"):
+        verify_local_commit(commit_dir, expected_commit_id="commit-00000100-1")
+
+    # Missing required metadata (global_tokens_per_step)
+    no_gtps = dict(orig_mf)
+    no_gtps.pop("global_tokens_per_step")
+    mf_path.write_text(json.dumps(no_gtps), encoding="utf-8")
+    with pytest.raises(ValueError, match="global_tokens_per_step"):
+        verify_local_commit(commit_dir, expected_commit_id="commit-00000100-1")
+
+
+def test_prune_and_restore_ignore_uncommitted_zombie_and_truncated_commits(tmp_path):
+    """Uncommitted zombie/truncated commits never displace valid retained commits or get resurrected (#621)."""
+    from src.data.r2_sync import (
+        COMMIT_LATEST_FILENAME,
+        list_remote_commits,
+        prune_old_commits,
+        publish_immutable_commit,
+        restore_verified_commit,
+    )
+    from src.ops.fleet import FencingTokenError
+
+    remote_root = tmp_path / "remote_r2"
+    # Publish verified commits at step 100 and step 200 (token=2).
+    for step in (100, 200):
+        cdir = _make_dcp_commit_dir(tmp_path / f"v_{step}", step=step)
+        publish_immutable_commit(
+            cdir,
+            str(remote_root),
+            step=step,
+            fencing_token=2,
+            tokens_seen=step * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(step),
+            retain_commits=2,
+        )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000200-2"
+
+    # Zombie host with stale token=1 uploads a full commit at step 300, then fails fencing before flipping COMMIT_LATEST.
+    z_dir = _make_dcp_commit_dir(tmp_path / "zombie_300", step=300)
+    with pytest.raises(FencingTokenError, match="stale"):
+        publish_immutable_commit(
+            z_dir,
+            str(remote_root),
+            step=300,
+            fencing_token=1,
+            tokens_seen=300 * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(300),
+            verify_fencing_fn=lambda: (_ for _ in ()).throw(FencingTokenError("stale zombie token")),
+        )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000200-2"
+    assert (remote_root / "commit-00000300-1").is_dir()
+
+    # Corrupt step 200 in R2 -> restore_verified_commit MUST fall back to step 100 (NOT zombie step 300!).
+    (remote_root / "commit-00000200-2" / "__0_0.distcp").write_bytes(b"corrupted")
+    restored = restore_verified_commit(str(remote_root), tmp_path / "local_restore")
+    assert restored is not None
+    assert restored["commit_id"] == "commit-00000100-2"
+    assert restored["fallback"] is True
+
+    # Repair step 200 and run prune_old_commits(retain=2): zombie step 300 is pruned, steps 100 and 200 survive.
+    cdir200 = _make_dcp_commit_dir(tmp_path / "v_200_fix", step=200)
+    publish_immutable_commit(
+        cdir200,
+        str(remote_root),
+        step=200,
+        fencing_token=2,
+        tokens_seen=200 * 1024,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(200),
+        retain_commits=2,
+    )
+    assert list_remote_commits(str(remote_root)) == ["commit-00000200-2", "commit-00000100-2"]
+    assert prune_old_commits(str(remote_root), retain=2) == []
+
+
+def test_prune_old_commits_preserves_newer_fencing_token_and_rechecks_fencing(tmp_path):
+    """prune_old_commits never deletes higher-fencing-token in-flight uploads; publish re-checks fencing before prune (#621)."""
+    from src.data.r2_sync import (
+        COMMIT_LATEST_FILENAME,
+        list_remote_commits,
+        prune_old_commits,
+        publish_immutable_commit,
+    )
+    from src.ops.fleet import FencingTokenError
+
+    remote_root = tmp_path / "remote_r2"
+    c100 = _make_dcp_commit_dir(tmp_path / "c100", step=100)
+    publish_immutable_commit(
+        c100,
+        str(remote_root),
+        step=100,
+        fencing_token=1,
+        tokens_seen=100 * 1024,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(100),
+        retain_commits=1,
+    )
+    assert (remote_root / COMMIT_LATEST_FILENAME).read_text(encoding="utf-8").strip() == "commit-00000100-1"
+
+    # Simulate a newer writer (fencing_token=2) uploading an in-flight commit before flipping COMMIT_LATEST.
+    inflight_dir = remote_root / "commit-00000200-2"
+    inflight_dir.mkdir(parents=True)
+    (inflight_dir / "__0_0.distcp").write_bytes(b"in-flight-shard")
+
+    # Even with retain=1, prune_old_commits MUST NOT delete commit-00000200-2 (token 2 > latest token 1).
+    pruned = prune_old_commits(str(remote_root), retain=1)
+    assert "commit-00000200-2" not in pruned
+    assert inflight_dir.is_dir()
+
+    # publish_immutable_commit must re-check verify_fencing_fn before pruning.
+    c50 = _make_dcp_commit_dir(tmp_path / "c50", step=50)
+    publish_immutable_commit(
+        c50,
+        str(remote_root),
+        step=50,
+        fencing_token=1,
+        tokens_seen=50 * 1024,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(50),
+        retain_commits=None,
+    )
+    c150 = _make_dcp_commit_dir(tmp_path / "c150", step=150)
+    verify_calls = [0]
+
+    def _fail_on_second_verify():
+        verify_calls[0] += 1
+        if verify_calls[0] >= 2:
+            raise FencingTokenError("lease lost before prune")
+
+    with pytest.raises(FencingTokenError, match="lease lost before prune"):
+        publish_immutable_commit(
+            c150,
+            str(remote_root),
+            step=150,
+            fencing_token=1,
+            tokens_seen=150 * 1024,
+            global_tokens_per_step=1024,
+            data_cursor=_sample_cursor(150),
+            verify_fencing_fn=_fail_on_second_verify,
+            retain_commits=1,
+        )
+    assert verify_calls[0] == 2
+    # Older commits were NOT pruned because the second fencing check aborted before prune_old_commits.
+    assert "commit-00000050-1" in list_remote_commits(str(remote_root))
+
+
+def test_remote_inspection_invalidates_fsspec_cache(tmp_path, monkeypatch):
+    """Remote inspection/verification helpers invalidate fsspec cache before exists/size/ls (#621)."""
+    import src.data.r2_sync as r2_sync
+
+    remote_root = tmp_path / "remote_cache"
+    c100 = _make_dcp_commit_dir(tmp_path / "c100", step=100)
+    res = r2_sync.publish_immutable_commit(
+        c100,
+        str(remote_root),
+        step=100,
+        fencing_token=1,
+        tokens_seen=100 * 1024,
+        global_tokens_per_step=1024,
+        data_cursor=_sample_cursor(100),
+        milestone_tag="v0.1.0",
+    )
+
+    real_fs_for = r2_sync._fs_for
+    invalidated: list[tuple[str, object]] = []
+
+    class _TrackingFS:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def invalidate_cache(self, path=None):
+            invalidated.append(("invalidate_cache", path))
+            if hasattr(self._inner, "invalidate_cache"):
+                self._inner.invalidate_cache(path)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(
+        r2_sync,
+        "_fs_for",
+        lambda uri: (_TrackingFS(real_fs_for(uri)[0]), real_fs_for(uri)[1]),
+    )
+
+    invalidated.clear()
+    r2_sync.verify_remote_commit_objects(res["commit_uri"], res["manifest"])
+    assert len(invalidated) >= 1
+
+    invalidated.clear()
+    assert r2_sync.list_remote_commits(str(remote_root)) == ["commit-00000100-1"]
+    assert len(invalidated) >= 1
+
+    invalidated.clear()
+    assert r2_sync.list_milestone_tags(str(remote_root)) == {"v0.1.0": "commit-00000100-1"}
+    assert len(invalidated) >= 1
+
+    invalidated.clear()
+    assert r2_sync._read_text_if_exists(f"{remote_root}/COMMIT_LATEST").strip() == "commit-00000100-1"
+    assert len(invalidated) >= 1
+
+    invalidated.clear()
+    assert r2_sync.read_json_if_exists(f"{remote_root}/commit-00000100-1/commit_manifest.json")["global_step"] == 100
+    assert len(invalidated) >= 1
+
+
+def test_prune_local_commits_retains_newest_and_commit_latest(tmp_path):
+    """prune_local_commits prunes old NVMe commit-* dirs beyond retain while preserving COMMIT_LATEST (#621)."""
+    from src.data.r2_sync import COMMIT_LATEST_FILENAME, prune_local_commits
+
+    resume_root = tmp_path / "resume"
+    for cid in (
+        "commit-00000100-1",
+        "commit-00000200-1",
+        "commit-00000300-1",
+        "commit-00000400-1",
+    ):
+        (resume_root / cid).mkdir(parents=True)
+        (resume_root / cid / "dcp_meta.json").write_text("{}", encoding="utf-8")
+    # Non-commit directory must be untouched.
+    (resume_root / "metrics_snapshot").mkdir(parents=True)
+    # Point COMMIT_LATEST to commit-00000100-1 (older than newest 2) to verify it is always preserved.
+    (resume_root / COMMIT_LATEST_FILENAME).write_text("commit-00000100-1\n", encoding="utf-8")
+
+    pruned = prune_local_commits(resume_root, retain=2, keep_commit_id="commit-00000400-1")
+    assert pruned == ["commit-00000200-1"]
+    assert (resume_root / "commit-00000400-1").is_dir()
+    assert (resume_root / "commit-00000300-1").is_dir()
+    assert (resume_root / "commit-00000100-1").is_dir()
+    assert not (resume_root / "commit-00000200-1").exists()
+    assert (resume_root / "metrics_snapshot").is_dir()
+
+
+
+
 
 
 

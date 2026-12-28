@@ -16,8 +16,11 @@ of `scripts/train.py`, for production multi-GPU distributed pretraining.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+import socket
+import uuid
 from pathlib import Path
 
 
@@ -54,6 +57,8 @@ def _parse_args() -> argparse.Namespace:
     g.add_argument("--total-tokens", type=int)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--global-tokens-per-step", type=int, default=None,
+                    help="pinned global_tokens_per_step invariant across elastic host resumes (#621)")
     ap.add_argument("--base-lr", type=float, default=3e-4)
     ap.add_argument("--warmup-steps", type=int, default=None)
     ap.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="cosine")
@@ -115,6 +120,19 @@ def _parse_args() -> argparse.Namespace:
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
     ap.add_argument("--r2-ckpt-uri", type=str, default=None,
                     help="remote fsspec/R2 URI for startup checkpoint restore and async background sync")
+    ap.add_argument("--immutable-r2-commits", action=argparse.BooleanOptionalAction, default=None,
+                    help="publish immutable SHA-256 commit-<step>-<token> dirs with lease fencing "
+                         "(default: enabled when --r2-ckpt-uri is set, #621)")
+    ap.add_argument("--r2-retain-commits", type=int, default=2,
+                    help="number of recent verified immutable R2 commits to retain (default: 2)")
+    ap.add_argument("--r2-milestone-tag", type=str, default=None,
+                    help="optional named milestone tag to pin on the final commit (e.g. 0.1.0-stable-27B)")
+    ap.add_argument("--r2-lease-ttl-seconds", type=float, default=600.0,
+                    help="TTL in seconds for the single-writer R2 fencing lease (default: 600.0)")
+    ap.add_argument("--r2-owner-id", type=str, default=None,
+                    help="optional single-writer lease owner_id override (default: generated run-<uuid>)")
+    ap.add_argument("--r2-host-id", type=str, default=None,
+                    help="optional single-writer lease host_id override (default: socket.gethostname())")
     ap.add_argument("--r2-heartbeat-uri", type=str, default=None,
                     help="remote fsspec/R2 URI for lifecycle heartbeat mirroring (default: <r2-ckpt-uri>/heartbeat.json)")
     ap.add_argument("--no-r2-heartbeat", action="store_true",
@@ -149,6 +167,12 @@ def _parse_args() -> argparse.Namespace:
         ap.error(f"--r2-sync-retries must be >= 0, got {args.r2_sync_retries}")
     if not math.isfinite(args.r2_sync_backoff) or args.r2_sync_backoff < 0.0:
         ap.error(f"--r2-sync-backoff must be finite and >= 0, got {args.r2_sync_backoff}")
+    if args.r2_retain_commits < 1:
+        ap.error(f"--r2-retain-commits must be >= 1, got {args.r2_retain_commits}")
+    if not math.isfinite(args.r2_lease_ttl_seconds) or args.r2_lease_ttl_seconds <= 0.0:
+        ap.error(f"--r2-lease-ttl-seconds must be finite and > 0, got {args.r2_lease_ttl_seconds}")
+    if args.global_tokens_per_step is not None and args.global_tokens_per_step < 1:
+        ap.error(f"--global-tokens-per-step must be >= 1, got {args.global_tokens_per_step}")
     if args.max_runtime_hours is not None and args.max_runtime_seconds is not None:
         ap.error("--max-runtime-hours and --max-runtime-seconds are mutually exclusive")
     if args.max_runtime_hours is not None:
@@ -292,29 +316,41 @@ def _adapt_shared_data_state_for_dp_rank(
     train_loader,
     curriculum=None,
     loader_factory=None,
+    batch_size: int | None = None,
+    grad_accum: int | None = None,
+    global_tokens_per_step: int | None = None,
 ) -> dict | None:
-    """Adapt rank-0's shared `data_state['shard_cursor']` for a local non-zero `dp_rank`.
+    """Adapt rank-0's shared `data_state` for a local `dp_rank` and optional host topology change.
 
     `save_resume_dcp` writes a single shared `dcp_meta.json` from rank 0 (`dp_rank=0`).
-    On multi-DP resume (`dp_size > 1`), non-zero DP ranks adapt the shared cursor to
-    their local `dp_rank` and recompute `shard_idx` at `sample_offset` while preserving
-    all other cursor fields (`sample_offset`, `rng_state`, `dp_size`, `n_shards`,
-    `n_chunks`, `seq_len`, `corpus_fingerprint`).
+    On multi-DP resume (`dp_size > 1`) or host topology change (`dp_size`, `batch_size`,
+    `grad_accum`), adapts the shared stream counters and `shard_cursor` cleanly while
+    preserving `global_tokens_per_step` with zero duplicated or skipped tokens.
     """
     if not isinstance(data_state, dict):
         return data_state
 
     cursor = data_state.get("shard_cursor")
-    if not isinstance(cursor, dict):
-        return data_state
+    fp = data_state.get("fingerprint") if isinstance(data_state.get("fingerprint"), dict) else {}
+    saved_dp_size = cursor.get("dp_size") if isinstance(cursor, dict) else fp.get("dp_size")
+    saved_grad_accum = fp.get("grad_accum")
+    saved_stages = fp.get("stage_shapes") or fp.get("stages") or data_state.get("stages_at_save")
+    saved_batch_size = None
+    if isinstance(saved_stages, list) and saved_stages:
+        raw_sidx = int(data_state.get("stage_idx", 0))
+        if 0 <= raw_sidx < len(saved_stages) and len(saved_stages[raw_sidx]) >= 2:
+            saved_batch_size = int(saved_stages[raw_sidx][1])
 
-    saved_dp_size = cursor.get("dp_size")
     world_size_changed = (
         isinstance(saved_dp_size, int)
         and not isinstance(saved_dp_size, bool)
         and saved_dp_size != dp_size
     )
-    if not world_size_changed and (dp_size <= 1 or dp_rank <= 0):
+    bs_ga_changed = (
+        (batch_size is not None and saved_batch_size is not None and int(batch_size) != saved_batch_size)
+        or (grad_accum is not None and isinstance(saved_grad_accum, int) and int(grad_accum) != saved_grad_accum)
+    )
+    if not world_size_changed and not bs_ga_changed and (dp_size <= 1 or dp_rank <= 0):
         return data_state
 
     target_loader = train_loader
@@ -332,6 +368,24 @@ def _adapt_shared_data_state_for_dp_rank(
                     created_temp_loader = True
 
     try:
+        if bs_ga_changed or (world_size_changed and batch_size is not None and grad_accum is not None):
+            from src.train.stream import adapt_state_dict_for_host
+
+            eff_bs = int(batch_size) if batch_size is not None else int(getattr(target_loader, "batch_size", saved_batch_size or 1))
+            eff_ga = int(grad_accum) if grad_accum is not None else int(saved_grad_accum or 1)
+            return adapt_state_dict_for_host(
+                data_state,
+                new_batch_size=eff_bs,
+                new_grad_accum=eff_ga,
+                new_dp_size=dp_size,
+                loader=target_loader,
+                old_dp_size=saved_dp_size if isinstance(saved_dp_size, int) else None,
+                global_tokens_per_step=global_tokens_per_step,
+            )
+
+        if not isinstance(cursor, dict):
+            return data_state
+
         if world_size_changed:
             adapt_fn = getattr(target_loader, "adapt_cursor_for_world_size", None)
         else:
@@ -345,6 +399,132 @@ def _adapt_shared_data_state_for_dp_rank(
     finally:
         if created_temp_loader and hasattr(target_loader, "close"):
             target_loader.close()
+
+
+def _read_saved_global_tokens_per_step(resume_root: Path | str) -> int | None:
+    """Inspect restored `commit_manifest.json` or `dcp_meta.json` for a pinned `global_tokens_per_step`."""
+    root = Path(resume_root)
+    candidates: list[Path] = []
+    commit_latest = root / "COMMIT_LATEST"
+    if commit_latest.is_file():
+        cid = commit_latest.read_text(encoding="utf-8").strip()
+        if cid and "/" not in cid and "\\" not in cid and cid not in (".", ".."):
+            candidates.append(root / cid / "commit_manifest.json")
+            candidates.append(root / cid / "dcp_meta.json")
+    dcp_latest = root / "DCP_LATEST"
+    if dcp_latest.is_file():
+        slot = dcp_latest.read_text(encoding="utf-8").strip()
+        if slot in ("dcp-slot-a", "dcp-slot-b"):
+            candidates.append(root / slot / "dcp_meta.json")
+    candidates.append(root / "dcp_meta.json")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            val = data.get("global_tokens_per_step")
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return val
+    return None
+
+
+def _run_primary_collective(
+    fn,
+    *,
+    is_primary_fn,
+    dist_flag_any_fn,
+    context: str,
+):
+    """Execute `fn` on rank 0 and propagate any failure across all ranks via `dist_flag_any_fn`."""
+    err: BaseException | None = None
+    result_val = None
+    if is_primary_fn():
+        try:
+            result_val = fn()
+        except BaseException as exc:  # noqa: BLE001
+            err = exc
+    if dist_flag_any_fn(err is not None):
+        if err is not None:
+            raise err
+        raise RuntimeError(f"Rank 0 failed during {context}")
+    return result_val
+
+
+def _resolve_batch_and_curriculum(
+    *,
+    curriculum_spec: str | None,
+    base_seq_len: int,
+    batch_size: int,
+    grad_accum: int,
+    dp_size: int,
+    pinned_gtps: int | None,
+    total_tokens: int | None,
+    total_steps: int | None,
+):
+    """Resolve `(eff_batch_size, eff_grad_accum, curriculum, total_steps, global_tokens_per_step)`.
+
+    When `pinned_gtps` is set, derives `(eff_batch_size, eff_grad_accum)` via
+    `derive_host_batch_config()` before building any curriculum and fails fast if
+    stage 0's `tokens_per_step * dp_size` disagrees with `pinned_gtps`.
+    """
+    from src.train.curriculum import build_curriculum
+    from src.train.stream import derive_host_batch_config
+
+    eff_batch_size = int(batch_size)
+    eff_grad_accum = int(grad_accum)
+    if pinned_gtps is not None:
+        eff_batch_size, eff_grad_accum = derive_host_batch_config(
+            int(pinned_gtps),
+            seq_len=int(base_seq_len),
+            dp_size=int(dp_size),
+            preferred_batch_size=int(batch_size),
+        )
+
+    curriculum = None
+    if curriculum_spec:
+        per_dp_tokens = (
+            max(1, int(total_tokens) // int(dp_size))
+            if total_tokens is not None else None
+        )
+        curriculum = build_curriculum(
+            curriculum_spec,
+            base_seq_len=int(base_seq_len),
+            base_batch_size=eff_batch_size,
+            grad_accum=eff_grad_accum,
+            total_tokens=per_dp_tokens,
+            total_steps=total_steps,
+        )
+        stage0_gtps = int(curriculum.stages[0].tokens_per_step(eff_grad_accum)) * int(dp_size)
+        if pinned_gtps is not None and stage0_gtps != int(pinned_gtps):
+            raise ValueError(
+                f"--curriculum stage 0 tokens_per_step * dp_size ({stage0_gtps}) "
+                f"disagrees with pinned global_tokens_per_step ({pinned_gtps})"
+            )
+        resolved_total_steps = int(curriculum.total_steps)
+        global_tokens_per_step = int(pinned_gtps) if pinned_gtps is not None else stage0_gtps
+    else:
+        global_tokens_per_step = (
+            int(pinned_gtps)
+            if pinned_gtps is not None
+            else eff_batch_size * int(base_seq_len) * eff_grad_accum * int(dp_size)
+        )
+        resolved_total_steps = (
+            int(total_steps)
+            if total_steps is not None
+            else max(1, int(total_tokens) // global_tokens_per_step)
+        )
+
+    return (
+        eff_batch_size,
+        eff_grad_accum,
+        curriculum,
+        resolved_total_steps,
+        global_tokens_per_step,
+    )
 
 
 def _wrap_profiled_train_step(
@@ -434,12 +614,17 @@ def main() -> None:
     from src.data.r2_sync import (
         BackgroundCheckpointSync,
         download_dir_if_exists,
+        format_commit_id,
+        prune_local_commits,
+        publish_immutable_commit,
+        restore_verified_commit,
         verify_shard_manifest,
     )
+    from src.ops.fleet import LeaseRecord, R2FencingLease
     from src.train.parallel import ParallelConfig
     from src.train.moe_balance import attach_balancer, balancer_for_config
-    from src.train.curriculum import build_curriculum
     from src.train.replay import build_replay_loader_factory
+    from src.train.stream import build_data_cursor
     from src.train.loop import TrainConfig, train
     from src.train.logging import create_logger, restore_trackio_db_from_snapshot
     from src.train.checkpoint import (
@@ -455,9 +640,13 @@ def main() -> None:
     bg_sync: BackgroundCheckpointSync | None = None
     dcp_saver: AsyncDCPCheckpointer | None = None
     stop_guard: PreemptionGuard | None = None
+    lease_mgr: R2FencingLease | None = None
+    active_lease: LeaseRecord | None = None
+    fencing_token: int = 1
     logger = None
     final_step: int | None = None
     final_tokens_seen: int = 0
+    last_final_committed_step: int | None = None
     stopped_early: bool = False
     created_loaders: list = []
     had_error = False
@@ -524,12 +713,67 @@ def main() -> None:
             _resolve_heartbeat_uri(args.r2_ckpt_uri, args.r2_heartbeat_uri, args.no_r2_heartbeat)
             if is_primary() else None
         )
+        use_immutable_r2 = bool(
+            args.r2_ckpt_uri
+            and (args.immutable_r2_commits if args.immutable_r2_commits is not None else True)
+        )
         resume_root = str(args.resume) if args.resume is not None else str(out / "resume")
-        if is_primary() and args.r2_ckpt_uri and not has_resume_dcp(resume_root):
-            restored = download_dir_if_exists(args.r2_ckpt_uri, resume_root)
-            if restored:
-                _prune_restored_heartbeat(resume_root, args.r2_ckpt_uri, resolved_hb_uri)
-                print(f"[resume] pulled {len(restored)} file(s) from {args.r2_ckpt_uri} -> {resume_root}")
+        if use_immutable_r2:
+            def _acquire_lease() -> int:
+                nonlocal lease_mgr, active_lease
+                owner_id = args.r2_owner_id or f"run-{uuid.uuid4().hex[:12]}"
+                host_id = args.r2_host_id or socket.gethostname()
+                lease_mgr = R2FencingLease(args.r2_ckpt_uri)
+                active_lease = lease_mgr.acquire(
+                    owner_id=owner_id,
+                    host_id=host_id,
+                    ttl_seconds=args.r2_lease_ttl_seconds,
+                )
+                tok = int(active_lease.fencing_token)
+                print(
+                    f"[lease] acquired single-writer lease at {lease_mgr.lease_uri} "
+                    f"(owner={owner_id}, host={host_id}, fencing_token={tok})"
+                )
+                return tok
+
+            acquired_tok = _run_primary_collective(
+                _acquire_lease,
+                is_primary_fn=is_primary,
+                dist_flag_any_fn=_dist_flag_any,
+                context="R2 fencing lease acquire",
+            )
+            if is_primary():
+                fencing_token = int(acquired_tok)
+            if world_size > 1 and dist.is_initialized():
+                tok_box = [fencing_token]
+                dist.broadcast_object_list(tok_box, src=0)
+                fencing_token = int(tok_box[0])
+
+        if args.r2_ckpt_uri:
+            def _restore_from_r2() -> None:
+                restored_commit = (
+                    restore_verified_commit(args.r2_ckpt_uri, resume_root)
+                    if use_immutable_r2
+                    else None
+                )
+                if restored_commit is not None:
+                    print(
+                        f"[resume] verified immutable commit {restored_commit['commit_id']} "
+                        f"(from_cache={restored_commit['from_cache']}, "
+                        f"fallback={restored_commit['fallback']}) -> {resume_root}"
+                    )
+                elif not has_resume_dcp(resume_root):
+                    restored = download_dir_if_exists(args.r2_ckpt_uri, resume_root)
+                    if restored:
+                        _prune_restored_heartbeat(resume_root, args.r2_ckpt_uri, resolved_hb_uri)
+                        print(f"[resume] pulled {len(restored)} file(s) from {args.r2_ckpt_uri} -> {resume_root}")
+
+            _run_primary_collective(
+                _restore_from_r2,
+                is_primary_fn=is_primary,
+                dist_flag_any_fn=_dist_flag_any,
+                context="R2 checkpoint restore",
+            )
         barrier()
 
         torch.manual_seed(args.seed)   # identical seed on every rank: same init pre-shard
@@ -654,24 +898,46 @@ def main() -> None:
             created_loaders=created_loaders,
         )
 
-        curriculum = None
-        if args.curriculum:
-            per_dp_tokens = (
-                max(1, args.total_tokens // pcfg.dp_size)
-                if args.total_tokens is not None else None
+        saved_gtps = _read_saved_global_tokens_per_step(resume_root) if resuming else None
+        if (
+            args.global_tokens_per_step is not None
+            and saved_gtps is not None
+            and int(args.global_tokens_per_step) != int(saved_gtps)
+        ):
+            raise ValueError(
+                f"--global-tokens-per-step={args.global_tokens_per_step} disagrees with "
+                f"checkpoint pinned global_tokens_per_step={saved_gtps}"
             )
-            curriculum = build_curriculum(
-                args.curriculum, base_seq_len=cfg.seq_len, base_batch_size=args.batch_size,
-                grad_accum=args.grad_accum, total_tokens=per_dp_tokens,
-                total_steps=args.total_steps,
+        pinned_gtps: int | None = args.global_tokens_per_step or saved_gtps
+
+        (
+            eff_batch_size,
+            eff_grad_accum,
+            curriculum,
+            total_steps,
+            global_tokens_per_step,
+        ) = _resolve_batch_and_curriculum(
+            curriculum_spec=args.curriculum,
+            base_seq_len=cfg.seq_len,
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            dp_size=pcfg.dp_size,
+            pinned_gtps=pinned_gtps,
+            total_tokens=args.total_tokens,
+            total_steps=args.total_steps,
+        )
+        if pinned_gtps is not None and is_primary() and (
+            eff_batch_size != args.batch_size or eff_grad_accum != args.grad_accum
+        ):
+            print(
+                f"[resume] derived host batch config for dp_size={pcfg.dp_size}: "
+                f"batch_size={eff_batch_size}, grad_accum={eff_grad_accum} "
+                f"(pinned global_tokens_per_step={global_tokens_per_step})"
             )
-            total_steps = curriculum.total_steps
+        if curriculum is not None:
             train_loader = loader_factory(curriculum.stages[0].seq_len, curriculum.stages[0].batch_size)
         else:
-            train_loader = loader_factory(cfg.seq_len, args.batch_size)
-            global_tokens_per_step = args.batch_size * cfg.seq_len * args.grad_accum * pcfg.dp_size
-            total_steps = (args.total_steps if args.total_steps is not None
-                           else max(1, args.total_tokens // global_tokens_per_step))
+            train_loader = loader_factory(cfg.seq_len, eff_batch_size)
 
         replay_loader_factory = None
         if args.replay_data_dir is not None:
@@ -685,7 +951,7 @@ def main() -> None:
         val_eval = None
         if args.eval_every:
             from src.eval.val_loss import evaluate
-            val_loader = PackedLoader(args.data / "val.bin", cfg.seq_len, args.batch_size,
+            val_loader = PackedLoader(args.data / "val.bin", cfg.seq_len, eff_batch_size,
                                       shuffle=False, drop_last=False)
             np_to = lambda a: a.detach().to("cpu").numpy()   # noqa: E731
             val_eval = lambda m: evaluate(m, val_loader, to_numpy=np_to)   # noqa: E731
@@ -707,6 +973,9 @@ def main() -> None:
                     train_loader=train_loader,
                     curriculum=curriculum,
                     loader_factory=loader_factory,
+                    batch_size=eff_batch_size,
+                    grad_accum=eff_grad_accum,
+                    global_tokens_per_step=global_tokens_per_step,
                 )
             if is_primary():
                 print(f"[resume] from step {start_step} (world_size={world_size}, "
@@ -748,13 +1017,20 @@ def main() -> None:
             },
         )
 
-        if args.async_dcp or args.dcp_double_buffer:
+        if args.async_dcp or args.dcp_double_buffer or use_immutable_r2:
             dcp_saver = AsyncDCPCheckpointer(
                 async_save=args.async_dcp,
-                double_buffer=args.dcp_double_buffer,
+                double_buffer=(args.dcp_double_buffer and not use_immutable_r2),
             )
 
-        def on_checkpoint(step: int, data_state=None, *, export_portable: bool | None = None) -> None:
+        def on_checkpoint(
+            step: int,
+            data_state=None,
+            *,
+            export_portable: bool | None = None,
+            is_final: bool = False,
+        ) -> None:
+            nonlocal active_lease, last_final_committed_step
             sync_err: BaseException | None = None
             if bg_sync is not None:
                 # Wait for any in-flight R2 upload before mutating resume_root (portable weights + DCP).
@@ -767,7 +1043,119 @@ def main() -> None:
                     raise sync_err
                 raise RuntimeError("Rank 0 background checkpoint sync failed before checkpointing")
             barrier()
-            do_portable = (not args.skip_intermediate_portable) if export_portable is None else export_portable
+            is_emergency = bool(stop_guard is not None and stop_guard.should_stop())
+            effective_is_final = bool(is_final or (not is_emergency and int(step) == int(total_steps)))
+            if effective_is_final:
+                do_portable = True
+            else:
+                do_portable = (not args.skip_intermediate_portable) if export_portable is None else export_portable
+            tokens_at_step = (
+                curriculum.tokens_before(step) * pcfg.dp_size
+                if curriculum is not None
+                else int(step) * int(global_tokens_per_step)
+            )
+            extra_meta = {
+                "data_state": data_state,
+                "global_tokens_per_step": int(global_tokens_per_step),
+                "tokens_seen": int(tokens_at_step),
+                "fencing_token": int(fencing_token),
+            }
+
+            if use_immutable_r2:
+                assert dcp_saver is not None
+                commit_id = format_commit_id(int(step), int(fencing_token))
+                commit_path = Path(resume_root) / commit_id
+                cursor_payload = build_data_cursor(
+                    data_state,
+                    global_step=int(step),
+                    tokens_seen=int(tokens_at_step),
+                    global_tokens_per_step=int(global_tokens_per_step),
+                    batch_size=eff_batch_size,
+                )
+
+                def _publish_commit_on_primary() -> None:
+                    def _primary_publish() -> None:
+                        nonlocal active_lease
+                        if hasattr(logger, "snapshot_metrics"):
+                            logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
+                        if lease_mgr is not None and active_lease is not None:
+                            active_lease = lease_mgr.renew(
+                                active_lease,
+                                ttl_seconds=args.r2_lease_ttl_seconds,
+                            )
+                        cur_lease = active_lease
+                        tag_to_apply = (
+                            args.r2_milestone_tag
+                            if (effective_is_final and args.r2_milestone_tag)
+                            else None
+                        )
+
+                        def _do_publish() -> None:
+                            publish_immutable_commit(
+                                commit_path,
+                                args.r2_ckpt_uri,
+                                step=int(step),
+                                fencing_token=int(fencing_token),
+                                tokens_seen=int(tokens_at_step),
+                                global_tokens_per_step=int(global_tokens_per_step),
+                                data_cursor=cursor_payload,
+                                verify_fencing_fn=(
+                                    (lambda: lease_mgr.verify(cur_lease.owner_id, cur_lease.fencing_token))
+                                    if (lease_mgr is not None and cur_lease is not None)
+                                    else None
+                                ),
+                                retain_commits=args.r2_retain_commits,
+                                milestone_tag=tag_to_apply,
+                            )
+                            prune_local_commits(
+                                resume_root,
+                                retain=args.r2_retain_commits,
+                                keep_commit_id=commit_id,
+                            )
+
+                        if bg_sync is not None and not is_emergency:
+                            bg_sync.submit_commit(_do_publish)
+                        else:
+                            _do_publish()
+
+                    _run_primary_collective(
+                        _primary_publish,
+                        is_primary_fn=is_primary,
+                        dist_flag_any_fn=_dist_flag_any,
+                        context=f"immutable commit publication ({commit_id})",
+                    )
+                    if stop_guard is not None:
+                        stop_guard.mark_lease_renewed()
+
+                if do_portable:
+                    # Synchronous DCP + portable weights inside commit_path before manifest hashing.
+                    dcp_saver.save(
+                        model, opt, resume_root, step=step, world_size=world_size,
+                        ep_size=pcfg.ep_size, extra=extra_meta,
+                        commit_dir=commit_id, emergency=is_emergency,
+                    )
+                    dcp_saver.wait()
+                    sd = gather_portable_state_dict(model, ep_process_group=(
+                        ep_group(mesh) if pcfg.ep_size > 1 else None))
+                    _run_primary_collective(
+                        lambda: save_weights(sd, str(commit_path / "weights.safetensors"), config=cfg),
+                        is_primary_fn=is_primary,
+                        dist_flag_any_fn=_dist_flag_any,
+                        context=f"portable weights export ({commit_id})",
+                    )
+                    barrier()
+                    _publish_commit_on_primary()
+                else:
+                    dcp_saver.save(
+                        model, opt, resume_root, step=step, world_size=world_size,
+                        ep_size=pcfg.ep_size, extra=extra_meta,
+                        commit_dir=commit_id, emergency=is_emergency,
+                        on_committed=_publish_commit_on_primary,
+                    )
+                if effective_is_final:
+                    last_final_committed_step = int(step)
+                return
+
             if dcp_saver is not None:
                 def _post_dcp_commit() -> None:
                     if not do_portable and is_primary():
@@ -781,13 +1169,14 @@ def main() -> None:
 
                 dcp_saver.save(
                     model, opt, resume_root, step=step, world_size=world_size,
-                    ep_size=pcfg.ep_size, extra={"data_state": data_state},
+                    ep_size=pcfg.ep_size, extra=extra_meta,
+                    emergency=is_emergency,
                     on_committed=_post_dcp_commit,
                 )
             else:
                 save_resume_dcp(
                     model, opt, resume_root, step=step, world_size=world_size,
-                    ep_size=pcfg.ep_size, extra={"data_state": data_state},
+                    ep_size=pcfg.ep_size, extra=extra_meta,
                 )
             if do_portable:
                 sd = gather_portable_state_dict(model, ep_process_group=(
@@ -809,11 +1198,13 @@ def main() -> None:
                     logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
                 if bg_sync is not None:
                     bg_sync.submit(resume_root)
+            if effective_is_final:
+                last_final_committed_step = int(step)
 
         hb_path = (args.heartbeat_file or (out / "heartbeat.json")) if is_primary() else None
         tcfg = TrainConfig(
             total_steps=total_steps, base_lr=base_lr, warmup_steps=warmup,
-            grad_accum=args.grad_accum, grad_clip=args.grad_clip,
+            grad_accum=eff_grad_accum, grad_clip=args.grad_clip,
             log_every=args.log_every, eval_every=(args.eval_every or total_steps + 1),
             ckpt_every=args.ckpt_every, ckpt_every_minutes=args.ckpt_every_minutes,
             out_dir=str(out), seed=args.seed,
@@ -841,6 +1232,15 @@ def main() -> None:
                     export_trace=args.profile_trace,
                 )
 
+        def _periodic_lease_renew_on_primary() -> None:
+            nonlocal active_lease
+            if not is_primary() or lease_mgr is None or active_lease is None:
+                return
+            active_lease = lease_mgr.renew(
+                active_lease,
+                ttl_seconds=args.r2_lease_ttl_seconds,
+            )
+
         with PreemptionGuard(
             heartbeat_path=hb_path,
             heartbeat_uri=resolved_hb_uri,
@@ -849,6 +1249,10 @@ def main() -> None:
             hourly_rate_usd=args.hourly_rate_usd,
             max_runtime_seconds=args.max_runtime_seconds,
             ckpt_every_minutes=args.ckpt_every_minutes,
+            lease_renew_fn=(_periodic_lease_renew_on_primary if use_immutable_r2 else None),
+            lease_renew_interval_seconds=(
+                (float(args.r2_lease_ttl_seconds) / 3.0) if use_immutable_r2 else None
+            ),
             distributed_reduce=_dist_flag_any,
         ) as guard:
             stop_guard = guard
@@ -872,11 +1276,12 @@ def main() -> None:
         final_step = int(result["step"])
         final_tokens_seen = int(result["tokens_seen"])
         stopped_early = bool(result.get("stopped_early"))
-        if not stopped_early and (
+        if not stopped_early and final_step != last_final_committed_step and (
             (tcfg.ckpt_every > 0 and final_step % tcfg.ckpt_every != 0)
             or args.skip_intermediate_portable
+            or args.r2_milestone_tag
         ):
-            on_checkpoint(final_step, result.get("data_state"), export_portable=True)
+            on_checkpoint(final_step, result.get("data_state"), export_portable=True, is_final=True)
         if is_primary():
             status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"
             print(f"[{status}] step={final_step} tokens={final_tokens_seen} "
@@ -921,6 +1326,11 @@ def main() -> None:
                         tokens_seen=final_tokens_seen,
                         status="preempted" if stopped_early else "completed",
                     )
+                if is_primary() and lease_mgr is not None and active_lease is not None:
+                    try:
+                        lease_mgr.release(active_lease.owner_id, active_lease.fencing_token)
+                    except Exception:
+                        pass
                 barrier()
         finally:
             shutdown()

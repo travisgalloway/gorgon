@@ -1475,4 +1475,86 @@ def test_wall_clock_checkpoint_cadence_and_sigterm_flush(tmp_path: Path) -> None
     assert hb["stop_reason"] == "signal:SIGTERM"
 
 
+def test_preemption_guard_periodic_lease_renewal_and_collective_fencing_error(tmp_path):
+    """#621: PreemptionGuard renews fencing lease at ttl/3 and propagates FencingTokenError across ranks."""
+    from src.ops.fleet import FencingTokenError
+
+    for bad in (0.0, -10.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="lease_renew_interval_seconds"):
+            PreemptionGuard(lease_renew_interval_seconds=bad, install_signals=False)
+
+    now = [1000.0]
+    renew_calls: list[float] = []
+
+    def _renew_ok():
+        renew_calls.append(now[0])
+
+    guard = PreemptionGuard(
+        heartbeat_path=tmp_path / "hb.json",
+        lease_renew_fn=_renew_ok,
+        lease_renew_interval_seconds=200.0,  # ttl=600 / 3
+        install_signals=False,
+        clock=lambda: now[0],
+    )
+
+    # Before ttl/3: neither heartbeat nor should_stop renews.
+    now[0] += 199.0
+    guard.heartbeat(step=1, tokens_seen=100, status="running")
+    assert guard.should_stop() is False
+    assert renew_calls == []
+
+    # Reaching ttl/3 via running heartbeat renews once and resets timer.
+    now[0] += 1.0
+    guard.heartbeat(step=2, tokens_seen=200, status="running")
+    assert renew_calls == [1200.0]
+    assert guard.should_stop() is False
+    assert renew_calls == [1200.0]
+
+    # mark_lease_renewed() resets the interval (e.g. after checkpoint-time renewal).
+    now[0] += 150.0
+    guard.mark_lease_renewed()
+    now[0] += 150.0
+    assert guard.should_stop() is False
+    assert renew_calls == [1200.0]
+
+    # Reaching ttl/3 via should_stop() also renews even without a heartbeat.
+    now[0] += 50.0
+    assert guard.should_stop() is False
+    assert renew_calls == [1200.0, 1550.0]
+
+    # Non-running heartbeat (e.g. completed on primary in finally) never invokes collective renewal.
+    now[0] += 500.0
+    guard.heartbeat(step=3, tokens_seen=300, status="completed")
+    assert renew_calls == [1200.0, 1550.0]
+
+    # Collective FencingTokenError propagation: rank 0 raises FencingTokenError, peer raises RuntimeError.
+    now_err = [2000.0]
+
+    def _renew_fail():
+        raise FencingTokenError("lease stolen by host-b")
+
+    guard_r0 = PreemptionGuard(
+        lease_renew_fn=_renew_fail,
+        lease_renew_interval_seconds=100.0,
+        install_signals=False,
+        clock=lambda: now_err[0],
+        distributed_reduce=lambda flag: flag,
+    )
+    now_err[0] += 100.0
+    with pytest.raises(FencingTokenError, match="lease stolen"):
+        guard_r0.maybe_renew_lease()
+
+    # Peer rank sees distributed_reduce return True for both due and error flags.
+    guard_r1 = PreemptionGuard(
+        lease_renew_fn=lambda: None,
+        lease_renew_interval_seconds=100.0,
+        install_signals=False,
+        clock=lambda: now_err[0],
+        distributed_reduce=lambda _flag: True,
+    )
+    with pytest.raises(RuntimeError, match="periodic fencing lease renewal failed"):
+        guard_r1.maybe_renew_lease()
+
+
+
 

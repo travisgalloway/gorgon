@@ -31,6 +31,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
 import tempfile
 import threading
 import time
@@ -40,6 +42,15 @@ from typing import Any, Callable, List, Optional
 #: Default Cloudflare R2 prefix for MVP pretraining checkpoints (#431).
 DEFAULT_R2_CKPT_URI = "s3://gorgon-training/ckpt/mvp/"
 
+#: Immutable commit constants (#621).
+COMMIT_MANIFEST_VERSION = 1
+COMMIT_MANIFEST_FILENAME = "commit_manifest.json"
+COMMIT_LATEST_FILENAME = "COMMIT_LATEST"
+DATA_CURSOR_FILENAME = "data_cursor.json"
+COMMIT_TAGS_DIR = "tags"
+DEFAULT_RETAIN_COMMITS = 2
+_COMMIT_ID_RE = re.compile(r"^commit-(\d+)-(\d+)$")
+
 #: Environment variables that hold the R2 S3 endpoint, in precedence order.
 #: `R2_*` variables take priority so `AWS_*` remains isolated for AWS S3 (Software Heritage).
 _R2_ENDPOINT_ENV = ("R2_ENDPOINT_URL_S3", "R2_ENDPOINT")
@@ -47,13 +58,16 @@ _AWS_ENDPOINT_ENV = ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL")
 _ENDPOINT_ENV = _R2_ENDPOINT_ENV + _AWS_ENDPOINT_ENV
 
 #: Basenames treated as commit/pointer markers and uploaded only after all payload files succeed.
-#: Ordered by publication precedence so `LATEST` is always written very last (#440).
+#: Ordered by publication precedence so `LATEST` / `COMMIT_LATEST` is always written very last (#440, #621).
 _POINTER_FILENAMES = (
     "manifest.json",
     "consolidation_manifest.json",
     "dcp_meta.json",
+    "data_cursor.json",
+    "commit_manifest.json",
     "COMMIT",
     "LATEST",
+    "COMMIT_LATEST",
 )
 
 
@@ -420,9 +434,24 @@ def upload_json_atomic(payload: dict[str, Any], dst_uri: str) -> str:
             pass
 
 
+def _invalidate_fs_cache(fs: Any, path: Optional[str] = None) -> None:
+    """Clear fsspec directory/object listing caches before remote inspection."""
+    invalidate = getattr(fs, "invalidate_cache", None)
+    if not callable(invalidate):
+        return
+    if path is not None:
+        try:
+            invalidate(path)
+            return
+        except TypeError:
+            pass
+    invalidate()
+
+
 def read_json_if_exists(src_uri: str) -> Optional[dict[str, Any]]:
     """Read and parse a JSON object from `src_uri`, returning `None` if absent."""
     fs, remote = _fs_for(src_uri)
+    _invalidate_fs_cache(fs, remote)
     if not fs.exists(remote):
         return None
     try:
@@ -450,6 +479,661 @@ def _atomic_write_text_local(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _upload_text_atomic(text: str, dst_uri: str) -> str:
+    """Write `text` to a local temporary file and upload it atomically to `dst_uri`."""
+    fs, remote = _fs_for(dst_uri)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-r2txt-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        if "/" in remote:
+            parent = remote.rsplit("/", 1)[0]
+            if parent:
+                fs.makedirs(parent, exist_ok=True)
+        fs.put_file(tmp_path, remote)
+        return remote
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _read_text_if_exists(src_uri: str) -> Optional[str]:
+    """Read UTF-8 text from `src_uri`, returning `None` if absent."""
+    fs, remote = _fs_for(src_uri)
+    _invalidate_fs_cache(fs, remote)
+    if not fs.exists(remote):
+        return None
+    try:
+        with fs.open(remote, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def format_commit_id(step: int, fencing_token: int) -> str:
+    """Format an immutable checkpoint commit directory name `commit-<step:08d>-<token>`."""
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ValueError(f"step must be an int >= 0, got {step!r}")
+    if isinstance(fencing_token, bool) or not isinstance(fencing_token, int) or fencing_token < 1:
+        raise ValueError(f"fencing_token must be an int >= 1, got {fencing_token!r}")
+    return f"commit-{step:08d}-{fencing_token}"
+
+
+def parse_commit_id(commit_id: str) -> Optional[tuple[int, int]]:
+    """Parse `commit-<step>-<fencing_token>` into `(step, fencing_token)` or `None`."""
+    if not isinstance(commit_id, str):
+        return None
+    m = _COMMIT_ID_RE.match(commit_id.strip())
+    if m is None:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def build_commit_manifest(
+    local_commit_dir: Path | str,
+    *,
+    commit_id: str,
+    global_step: int,
+    fencing_token: int,
+    tokens_seen: int,
+    global_tokens_per_step: int,
+    data_cursor: dict[str, Any],
+    created_at: Optional[float] = None,
+    require_dcp: bool = True,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Build a SHA-256 `commit_manifest.json` payload for an immutable checkpoint commit (#621)."""
+    root = Path(local_commit_dir)
+    if not root.is_dir():
+        raise NotADirectoryError(f"{root} is not a directory")
+    if parse_commit_id(commit_id) is None:
+        raise ValueError(f"invalid commit_id {commit_id!r}; expected commit-<step:08d>-<token>")
+    if isinstance(global_step, bool) or not isinstance(global_step, int) or global_step < 0:
+        raise ValueError(f"global_step must be an int >= 0, got {global_step!r}")
+    if isinstance(fencing_token, bool) or not isinstance(fencing_token, int) or fencing_token < 1:
+        raise ValueError(f"fencing_token must be an int >= 1, got {fencing_token!r}")
+    if isinstance(tokens_seen, bool) or not isinstance(tokens_seen, int) or tokens_seen < 0:
+        raise ValueError(f"tokens_seen must be an int >= 0, got {tokens_seen!r}")
+    if (
+        isinstance(global_tokens_per_step, bool)
+        or not isinstance(global_tokens_per_step, int)
+        or global_tokens_per_step < 1
+    ):
+        raise ValueError(
+            f"global_tokens_per_step must be an int >= 1, got {global_tokens_per_step!r}"
+        )
+    if not isinstance(data_cursor, dict):
+        raise ValueError(f"data_cursor must be a dict, got {type(data_cursor).__name__}")
+
+    files = sorted(
+        (
+            p
+            for p in root.rglob("*")
+            if p.is_file()
+            and p.name != COMMIT_MANIFEST_FILENAME
+            and not any(part.startswith(".tmp-") for part in p.relative_to(root).parts)
+        ),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    rel_names = {p.relative_to(root).as_posix() for p in files}
+
+    if "dcp_meta.json" not in rel_names:
+        raise FileNotFoundError(f"Commit directory {root} is missing required dcp_meta.json")
+    if DATA_CURSOR_FILENAME not in rel_names:
+        raise FileNotFoundError(
+            f"Commit directory {root} is missing required {DATA_CURSOR_FILENAME}"
+        )
+    if require_dcp:
+        has_metadata = ".metadata" in rel_names
+        has_distcp = any(name.endswith(".distcp") for name in rel_names)
+        if not has_metadata:
+            raise FileNotFoundError(f"Commit directory {root} is missing required DCP .metadata")
+        if not has_distcp:
+            raise FileNotFoundError(f"Commit directory {root} is missing required *.distcp shards")
+
+    def _entry_for(p: Path) -> dict[str, Any]:
+        return {
+            "path": p.relative_to(root).as_posix(),
+            "size_bytes": int(p.stat().st_size),
+            "sha256": sha256_file(p),
+        }
+
+    if len(files) > 1 and max_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(files))) as pool:
+            entries = list(pool.map(_entry_for, files))
+    else:
+        entries = [_entry_for(p) for p in files]
+
+    return {
+        "version": COMMIT_MANIFEST_VERSION,
+        "commit_id": commit_id,
+        "global_step": int(global_step),
+        "fencing_token": int(fencing_token),
+        "tokens_seen": int(tokens_seen),
+        "global_tokens_per_step": int(global_tokens_per_step),
+        "created_at": float(time.time() if created_at is None else created_at),
+        "data_cursor": data_cursor,
+        "files": entries,
+    }
+
+
+def verify_local_commit(
+    local_commit_dir: Path | str,
+    *,
+    expected_commit_id: Optional[str] = None,
+    require_dcp: bool = True,
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Verify every artifact in `local_commit_dir` against `commit_manifest.json` size & SHA-256."""
+    root = Path(local_commit_dir).resolve()
+    manifest_path = root / COMMIT_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing commit manifest: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Corrupted commit_manifest.json at {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"commit_manifest.json at {manifest_path} must be a JSON object")
+    if manifest.get("version") != COMMIT_MANIFEST_VERSION:
+        raise ValueError(
+            f"Unsupported commit_manifest version {manifest.get('version')!r} at {manifest_path}"
+        )
+    cid = manifest.get("commit_id")
+    if not isinstance(cid, str) or parse_commit_id(cid) is None:
+        raise ValueError(f"Invalid commit_id {cid!r} in {manifest_path}")
+    if expected_commit_id is not None and cid != expected_commit_id:
+        raise ValueError(
+            f"Commit ID mismatch in {manifest_path}: expected {expected_commit_id!r}, got {cid!r}"
+        )
+    for key, min_val in (
+        ("global_step", 0),
+        ("fencing_token", 1),
+        ("tokens_seen", 0),
+        ("global_tokens_per_step", 1),
+    ):
+        val = manifest.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+            raise ValueError(f"Invalid or missing {key} ({val!r}) in {manifest_path}")
+    if not isinstance(manifest.get("data_cursor"), dict):
+        raise ValueError(f"Missing or invalid data_cursor in {manifest_path}")
+
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError(f"commit_manifest.json at {manifest_path} contains no file entries")
+
+    seen_paths: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid file entry in {manifest_path}: {entry!r}")
+        rel = entry.get("path")
+        if not isinstance(rel, str) or not rel:
+            raise ValueError(f"Unsafe manifest file path {rel!r} in {manifest_path}")
+        if rel in seen_paths:
+            raise ValueError(f"Duplicate manifest file entry {rel!r} in {manifest_path}")
+        seen_paths.add(rel)
+
+    if "dcp_meta.json" not in seen_paths:
+        raise ValueError(f"commit_manifest.json at {manifest_path} is missing required dcp_meta.json")
+    if DATA_CURSOR_FILENAME not in seen_paths:
+        raise ValueError(
+            f"commit_manifest.json at {manifest_path} is missing required {DATA_CURSOR_FILENAME}"
+        )
+    if require_dcp:
+        if ".metadata" not in seen_paths:
+            raise ValueError(
+                f"commit_manifest.json at {manifest_path} is missing required DCP .metadata"
+            )
+        if not any(p.endswith(".distcp") for p in seen_paths):
+            raise ValueError(
+                f"commit_manifest.json at {manifest_path} is missing required *.distcp shards"
+            )
+
+    def _verify_entry(entry: Any) -> None:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid file entry in {manifest_path}: {entry!r}")
+        rel = entry.get("path")
+        expected_size = entry.get("size_bytes")
+        expected_sha = entry.get("sha256")
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            raise ValueError(f"Unsafe manifest file path {rel!r} in {manifest_path}")
+        if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0:
+            raise ValueError(f"Invalid size_bytes for {rel!r}: {expected_size!r}")
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            raise ValueError(f"Invalid sha256 for {rel!r}: {expected_sha!r}")
+
+        target = (root / rel).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Manifest path escapes commit root: {rel!r}") from exc
+        if not target.is_file():
+            raise FileNotFoundError(f"Missing commit artifact: {target}")
+        actual_size = int(target.stat().st_size)
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Commit artifact {rel!r} size mismatch: expected {expected_size}, got {actual_size}"
+            )
+        actual_sha = sha256_file(target)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"Commit artifact {rel!r} SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            )
+
+    if len(files) > 1 and max_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(files))) as pool:
+            list(pool.map(_verify_entry, files))
+    else:
+        for entry in files:
+            _verify_entry(entry)
+
+    return manifest
+
+
+def verify_remote_commit_objects(
+    commit_uri: str,
+    manifest: dict[str, Any],
+    *,
+    manifest_size_bytes: Optional[int] = None,
+) -> None:
+    """Verify every manifest object (and `commit_manifest.json`) exists in remote storage with matching size."""
+    fs, root = _fs_for(commit_uri)
+    root = root.rstrip("/")
+    _invalidate_fs_cache(fs, root)
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("manifest contains no file entries")
+
+    for entry in files:
+        rel = entry["path"]
+        expected_size = int(entry["size_bytes"])
+        remote = f"{root}/{rel}"
+        if not fs.exists(remote):
+            raise FileNotFoundError(f"Missing remote commit object: {remote}")
+        actual_size = int(fs.size(remote))
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Remote commit object {remote} size mismatch: "
+                f"expected {expected_size} bytes, got {actual_size}"
+            )
+
+    remote_manifest = f"{root}/{COMMIT_MANIFEST_FILENAME}"
+    if not fs.exists(remote_manifest):
+        raise FileNotFoundError(f"Missing remote commit manifest: {remote_manifest}")
+    if manifest_size_bytes is not None:
+        actual_mf_size = int(fs.size(remote_manifest))
+        if actual_mf_size != int(manifest_size_bytes):
+            raise ValueError(
+                f"Remote commit manifest {remote_manifest} size mismatch: "
+                f"expected {manifest_size_bytes} bytes, got {actual_mf_size}"
+            )
+
+
+def list_remote_commits(dst_uri: str) -> list[str]:
+    """List immutable `commit-<step>-<token>` prefixes under `dst_uri`, sorted newest-first."""
+    fs, root = _fs_for(dst_uri)
+    root = root.rstrip("/")
+    _invalidate_fs_cache(fs, root)
+    if not fs.exists(root):
+        return []
+    try:
+        entries = fs.ls(root, detail=False)
+    except FileNotFoundError:
+        return []
+    commits: list[tuple[tuple[int, int], str]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        name = _relpath(str(entry).rstrip("/"), root)
+        if "/" in name or not name or name in seen:
+            continue
+        parsed = parse_commit_id(name)
+        if parsed is not None:
+            seen.add(name)
+            commits.append((parsed, name))
+    commits.sort(key=lambda item: item[0], reverse=True)
+    return [cid for _, cid in commits]
+
+
+def tag_commit_milestone(dst_uri: str, tag_name: str, commit_id: str) -> str:
+    """Pin an immutable commit under `<dst_uri>/tags/<tag_name>` so retention never prunes it."""
+    if (
+        not isinstance(tag_name, str)
+        or not tag_name.strip()
+        or "/" in tag_name
+        or "\\" in tag_name
+        or tag_name in (".", "..")
+    ):
+        raise ValueError(f"invalid milestone tag_name: {tag_name!r}")
+    if parse_commit_id(commit_id) is None:
+        raise ValueError(f"invalid commit_id for milestone tag: {commit_id!r}")
+    tag_uri = f"{str(dst_uri).rstrip('/')}/{COMMIT_TAGS_DIR}/{tag_name.strip()}"
+    return _upload_text_atomic(f"{commit_id.strip()}\n", tag_uri)
+
+
+def list_milestone_tags(dst_uri: str) -> dict[str, str]:
+    """Return `{tag_name: commit_id}` for all milestone tags under `<dst_uri>/tags/`."""
+    fs, root = _fs_for(dst_uri)
+    root = root.rstrip("/")
+    tags_root = f"{root}/{COMMIT_TAGS_DIR}"
+    _invalidate_fs_cache(fs, tags_root)
+    if not fs.exists(tags_root):
+        return {}
+    try:
+        entries = fs.ls(tags_root, detail=False)
+    except FileNotFoundError:
+        return {}
+    tags: dict[str, str] = {}
+    for entry in sorted(entries):
+        name = _relpath(str(entry).rstrip("/"), tags_root)
+        if not name or "/" in name:
+            continue
+        try:
+            with fs.open(entry, "r", encoding="utf-8") as f:
+                cid = f.read().strip()
+        except (FileNotFoundError, IsADirectoryError, OSError):
+            continue
+        if parse_commit_id(cid) is not None:
+            tags[name] = cid
+    return tags
+
+
+def prune_old_commits(dst_uri: str, *, retain: int = DEFAULT_RETAIN_COMMITS) -> list[str]:
+    """Retain the newest `retain` verified commits, `COMMIT_LATEST`, and all `tags/*`; prune older prefixes."""
+    if isinstance(retain, bool) or not isinstance(retain, int) or retain < 1:
+        raise ValueError(f"retain must be an int >= 1, got {retain!r}")
+
+    fs, root = _fs_for(dst_uri)
+    root = root.rstrip("/")
+    all_commits = list_remote_commits(dst_uri)
+    if not all_commits:
+        return []
+
+    base_uri = str(dst_uri).rstrip("/")
+    protected: set[str] = set(list_milestone_tags(dst_uri).values())
+    latest_text = _read_text_if_exists(f"{base_uri}/{COMMIT_LATEST_FILENAME}")
+    latest_parsed: Optional[tuple[int, int]] = None
+    if latest_text is not None:
+        latest_cid = latest_text.strip()
+        latest_parsed = parse_commit_id(latest_cid)
+        if latest_parsed is not None:
+            protected.add(latest_cid)
+
+    # Protect the newest `retain` verified commits (skipping incomplete/corrupt uploads
+    # and uncommitted higher-step zombie prefixes that never flipped COMMIT_LATEST).
+    retained_verified = 0
+    for cid in all_commits:
+        if retained_verified >= retain:
+            break
+        parsed = parse_commit_id(cid)
+        if latest_parsed is not None and parsed is not None and parsed[0] > latest_parsed[0]:
+            continue
+        manifest = read_json_if_exists(f"{base_uri}/{cid}/{COMMIT_MANIFEST_FILENAME}")
+        if not isinstance(manifest, dict):
+            continue
+        try:
+            verify_remote_commit_objects(f"{base_uri}/{cid}", manifest)
+        except (FileNotFoundError, ValueError, KeyError, TypeError, OSError):
+            continue
+        protected.add(cid)
+        retained_verified += 1
+
+    pruned: list[str] = []
+    for cid in all_commits:
+        if cid in protected:
+            continue
+        parsed = parse_commit_id(cid)
+        if latest_parsed is not None and parsed is not None and parsed[1] > latest_parsed[1]:
+            # Never prune an in-flight upload belonging to a strictly newer fencing token.
+            continue
+        remote_dir = f"{root}/{cid}"
+        try:
+            fs.rm(remote_dir, recursive=True)
+            pruned.append(cid)
+        except FileNotFoundError:
+            pass
+    return pruned
+
+
+def prune_local_commits(
+    local_resume_root: Path | str,
+    *,
+    retain: int = DEFAULT_RETAIN_COMMITS,
+    keep_commit_id: Optional[str] = None,
+) -> list[str]:
+    """Prune local NVMe `commit-*` directories beyond the newest `retain`, preserving `COMMIT_LATEST`."""
+    if isinstance(retain, bool) or not isinstance(retain, int) or retain < 1:
+        raise ValueError(f"retain must be an int >= 1, got {retain!r}")
+
+    root = Path(local_resume_root)
+    if not root.is_dir():
+        return []
+
+    commits: list[tuple[tuple[int, int], Path]] = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.is_symlink():
+            continue
+        parsed = parse_commit_id(child.name)
+        if parsed is not None:
+            commits.append((parsed, child))
+    if not commits:
+        return []
+
+    commits.sort(key=lambda item: item[0], reverse=True)
+    protected: set[str] = {child.name for _, child in commits[:retain]}
+    if keep_commit_id is not None and parse_commit_id(keep_commit_id) is not None:
+        protected.add(keep_commit_id.strip())
+    latest_file = root / COMMIT_LATEST_FILENAME
+    if latest_file.is_file():
+        try:
+            latest_cid = latest_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            latest_cid = ""
+        if parse_commit_id(latest_cid) is not None:
+            protected.add(latest_cid)
+
+    pruned: list[str] = []
+    for _, child in commits:
+        if child.name in protected:
+            continue
+        try:
+            shutil.rmtree(child)
+            pruned.append(child.name)
+        except FileNotFoundError:
+            pass
+    return pruned
+
+
+def publish_immutable_commit(
+    local_commit_dir: Path | str,
+    dst_uri: str,
+    *,
+    step: int,
+    fencing_token: int,
+    tokens_seen: int,
+    global_tokens_per_step: int,
+    data_cursor: dict[str, Any],
+    verify_fencing_fn: Optional[Callable[[], Any]] = None,
+    retain_commits: Optional[int] = DEFAULT_RETAIN_COMMITS,
+    milestone_tag: Optional[str] = None,
+    require_dcp: bool = True,
+    max_workers: int = 8,
+    upload_payload_fn: Optional[Callable[[Path, str], List[str]]] = None,
+) -> dict[str, Any]:
+    """Publish a local checkpoint directory to an immutable R2 commit prefix (#621).
+
+    Strict publication order:
+      1. Atomically write `data_cursor.json` and SHA-256 `commit_manifest.json` locally.
+      2. Upload all payload files + `commit_manifest.json` to `<dst_uri>/<commit_id>/`.
+      3. Verify every manifest object exists remotely with matching `size_bytes`.
+      4. Re-validate active writer fencing token (`verify_fencing_fn`) immediately before flip.
+      5. Write `<dst_uri>/COMMIT_LATEST` strictly last.
+      6. Apply optional milestone tag and prune unpinned commits beyond `retain_commits`.
+    """
+    local_dir = Path(local_commit_dir)
+    if not local_dir.is_dir():
+        raise NotADirectoryError(f"{local_dir} is not a directory")
+    commit_id = format_commit_id(step, fencing_token)
+
+    _atomic_write_text_local(
+        local_dir / DATA_CURSOR_FILENAME,
+        json.dumps(data_cursor, indent=2, sort_keys=True),
+    )
+    manifest = build_commit_manifest(
+        local_dir,
+        commit_id=commit_id,
+        global_step=step,
+        fencing_token=fencing_token,
+        tokens_seen=tokens_seen,
+        global_tokens_per_step=global_tokens_per_step,
+        data_cursor=data_cursor,
+        require_dcp=require_dcp,
+        max_workers=max_workers,
+    )
+    manifest_path = local_dir / COMMIT_MANIFEST_FILENAME
+    _atomic_write_text_local(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
+    manifest_size = int(manifest_path.stat().st_size)
+
+    base_uri = str(dst_uri).rstrip("/")
+    commit_uri = f"{base_uri}/{commit_id}"
+    if upload_payload_fn is not None:
+        upload_payload_fn(local_dir, commit_uri)
+    else:
+        upload_dir(local_dir, commit_uri, max_workers=max_workers)
+
+    verify_remote_commit_objects(commit_uri, manifest, manifest_size_bytes=manifest_size)
+
+    if verify_fencing_fn is not None:
+        verify_fencing_fn()
+
+    _upload_text_atomic(f"{commit_id}\n", f"{base_uri}/{COMMIT_LATEST_FILENAME}")
+
+    if milestone_tag:
+        tag_commit_milestone(base_uri, milestone_tag, commit_id)
+
+    pruned: list[str] = []
+    if retain_commits is not None:
+        if verify_fencing_fn is not None:
+            verify_fencing_fn()
+        pruned = prune_old_commits(base_uri, retain=retain_commits)
+
+    return {
+        "commit_id": commit_id,
+        "commit_uri": commit_uri,
+        "manifest": manifest,
+        "pruned_commits": pruned,
+    }
+
+
+def _wipe_directory_contents(root: Path) -> None:
+    """Remove all files and subdirectories under `root`, creating `root` if needed."""
+    root.mkdir(parents=True, exist_ok=True)
+    for child in list(root.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def restore_verified_commit(
+    src_uri: str,
+    local_resume_root: Path | str,
+    *,
+    max_workers: int = 8,
+) -> Optional[dict[str, Any]]:
+    """Self-healing startup restore for immutable R2 commits (#621).
+
+    Returns `None` when `<src_uri>/COMMIT_LATEST` does not exist (allowing callers to fall
+    back to legacy `DCP_LATEST` or flat bundles). Otherwise:
+      1. If local `<local_resume_root>/COMMIT_LATEST` matches remote `COMMIT_LATEST` and
+         `verify_local_commit` passes all SHA-256 checks, trusts local state with 0 downloads.
+      2. On any local mismatch, staleness, or corruption, wipes `<local_resume_root>` and
+         pulls `COMMIT_LATEST`, automatically falling back to previous commits in descending
+         `(step, fencing_token)` order if manifest or SHA-256 verification fails.
+    """
+    base_uri = str(src_uri).rstrip("/")
+    latest_text = _read_text_if_exists(f"{base_uri}/{COMMIT_LATEST_FILENAME}")
+    if latest_text is None:
+        return None
+    latest_cid = latest_text.strip()
+
+    local_root = Path(local_resume_root)
+    local_latest_path = local_root / COMMIT_LATEST_FILENAME
+    if parse_commit_id(latest_cid) is not None and local_latest_path.is_file():
+        try:
+            local_cid = local_latest_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            local_cid = ""
+        if local_cid == latest_cid:
+            try:
+                manifest = verify_local_commit(
+                    local_root / latest_cid,
+                    expected_commit_id=latest_cid,
+                    max_workers=max_workers,
+                )
+                return {
+                    "commit_id": latest_cid,
+                    "commit_dir": str(local_root / latest_cid),
+                    "manifest": manifest,
+                    "from_cache": True,
+                    "fallback": False,
+                }
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+
+    candidates: list[str] = []
+    latest_parsed = parse_commit_id(latest_cid)
+    if latest_parsed is not None:
+        candidates.append(latest_cid)
+    for cid in list_remote_commits(base_uri):
+        if cid in candidates:
+            continue
+        cid_parsed = parse_commit_id(cid)
+        if latest_parsed is not None and cid_parsed is not None and cid_parsed[0] > latest_parsed[0]:
+            # Never resurrect an uncommitted higher-step orphan/zombie upload above COMMIT_LATEST.
+            continue
+        candidates.append(cid)
+
+    if not candidates:
+        raise RuntimeError(
+            f"Remote {base_uri}/{COMMIT_LATEST_FILENAME} references {latest_cid!r}, "
+            f"but no valid commit-* directories exist under {base_uri}"
+        )
+
+    _wipe_directory_contents(local_root)
+    failures: list[str] = []
+    for cid in candidates:
+        target_dir = local_root / cid
+        try:
+            got = download_dir_if_exists(f"{base_uri}/{cid}", target_dir)
+            if not got:
+                raise FileNotFoundError(f"Remote commit prefix {base_uri}/{cid} is empty")
+            manifest = verify_local_commit(
+                target_dir,
+                expected_commit_id=cid,
+                max_workers=max_workers,
+            )
+            _atomic_write_text_local(local_latest_path, f"{cid}\n")
+            return {
+                "commit_id": cid,
+                "commit_dir": str(target_dir),
+                "manifest": manifest,
+                "from_cache": False,
+                "fallback": (cid != latest_cid),
+            }
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{cid}: {type(exc).__name__}: {exc}")
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+
+    raise RuntimeError(
+        f"No verified immutable R2 commit found under {base_uri}; attempted "
+        f"{len(candidates)} candidate(s): {'; '.join(failures)}"
+    )
 
 
 def inspect_remote_checkpoint(ckpt_uri: str) -> dict[str, Any]:
@@ -752,6 +1436,7 @@ class BackgroundCheckpointSync:
         self._wall_clock = wall_clock
         self._cond = threading.Condition()
         self._pending: Optional[Path] = None
+        self._pending_task: Optional[Callable[[], Any]] = None
         self._in_flight: bool = False
         self._closed: bool = False
         self._drain: bool = True
@@ -771,18 +1456,23 @@ class BackgroundCheckpointSync:
     def _worker(self) -> None:
         while True:
             with self._cond:
-                while self._pending is None and not self._closed:
+                while self._pending is None and self._pending_task is None and not self._closed:
                     self._cond.wait()
-                if self._pending is None and self._closed:
+                if self._pending is None and self._pending_task is None and self._closed:
                     return
+                task = self._pending_task
                 target = self._pending
+                self._pending_task = None
                 self._pending = None
                 self._in_flight = True
             try:
-                assert target is not None
                 for attempt in range(self.max_retries + 1):
                     try:
-                        self._upload_fn(target, self.dst_uri)
+                        if task is not None:
+                            task()
+                        else:
+                            assert target is not None
+                            self._upload_fn(target, self.dst_uri)
                         with self._cond:
                             self.completed_uploads += 1
                             self.last_sync_timestamp = self._wall_clock()
@@ -790,8 +1480,12 @@ class BackgroundCheckpointSync:
                                 self.last_error = None
                         break
                     except BaseException as exc:  # noqa: BLE001
+                        non_retryable = any(
+                            cls.__name__ in ("FencingTokenError", "LeaseConflictError")
+                            for cls in type(exc).__mro__
+                        )
                         with self._cond:
-                            abort_now = self._closed and not self._drain
+                            abort_now = (self._closed and not self._drain) or non_retryable
                             if attempt < self.max_retries and not abort_now:
                                 self.retry_count += 1
                                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -841,7 +1535,7 @@ class BackgroundCheckpointSync:
                 "failed_uploads": self.failed_uploads,
                 "retry_count": self.retry_count,
                 "in_flight": self._in_flight,
-                "has_pending": self._pending is not None,
+                "has_pending": (self._pending is not None or self._pending_task is not None),
                 "last_sync_timestamp": self.last_sync_timestamp,
                 "last_error": self.last_error,
             }
@@ -856,7 +1550,7 @@ class BackgroundCheckpointSync:
     def wait_idle(self) -> None:
         """Block until any in-flight and pending uploads finish, then propagate errors."""
         with self._cond:
-            while self._in_flight or self._pending is not None:
+            while self._in_flight or self._pending is not None or self._pending_task is not None:
                 self._cond.wait()
             err = self._error
         if err is not None:
@@ -869,7 +1563,19 @@ class BackgroundCheckpointSync:
                 raise self._error
             if self._closed:
                 raise RuntimeError("BackgroundCheckpointSync is already closed")
+            self._pending_task = None
             self._pending = Path(local_dir)
+            self._cond.notify_all()
+
+    def submit_commit(self, publish_fn: Callable[[], Any]) -> None:
+        """Schedule an immutable commit publication callback on the background worker."""
+        with self._cond:
+            if self._error is not None:
+                raise self._error
+            if self._closed:
+                raise RuntimeError("BackgroundCheckpointSync is already closed")
+            self._pending = None
+            self._pending_task = publish_fn
             self._cond.notify_all()
 
     def close(self, *, drain: bool = True, raise_on_error: bool = True) -> None:
@@ -877,6 +1583,7 @@ class BackgroundCheckpointSync:
         with self._cond:
             if not drain:
                 self._pending = None
+                self._pending_task = None
                 self._drain = False
             self._closed = True
             self._cond.notify_all()

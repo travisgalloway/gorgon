@@ -33,6 +33,210 @@ STATE_VERSION = 1
 LoaderFactory = Callable[[int, int], Any]
 
 
+def derive_host_batch_config(
+    global_tokens_per_step: int,
+    seq_len: int,
+    dp_size: int,
+    preferred_batch_size: int,
+) -> tuple[int, int]:
+    """Derive per-host `(batch_size, grad_accum)` preserving `global_tokens_per_step` (#621).
+
+    Fails fast with `ValueError` if `global_tokens_per_step` is not evenly divisible by
+    `seq_len * dp_size`. Picks the largest `batch_size <= preferred_batch_size` that divides
+    `global_tokens_per_step // (seq_len * dp_size)` and sets `grad_accum` accordingly so
+    `batch_size * seq_len * grad_accum * dp_size == global_tokens_per_step`.
+    """
+    for name, val in (
+        ("global_tokens_per_step", global_tokens_per_step),
+        ("seq_len", seq_len),
+        ("dp_size", dp_size),
+        ("preferred_batch_size", preferred_batch_size),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"{name} must be an int >= 1, got {val!r}")
+
+    unit = seq_len * dp_size
+    if global_tokens_per_step % unit != 0:
+        raise ValueError(
+            f"global_tokens_per_step={global_tokens_per_step} is not evenly divisible by "
+            f"seq_len * dp_size ({seq_len} * {dp_size} = {unit}); cannot preserve exact "
+            "global batch invariant on this host topology."
+        )
+
+    samples_per_rank_per_step = global_tokens_per_step // unit
+    max_bs = min(preferred_batch_size, samples_per_rank_per_step)
+    batch_size = 1
+    for candidate in range(max_bs, 0, -1):
+        if samples_per_rank_per_step % candidate == 0:
+            batch_size = candidate
+            break
+    grad_accum = samples_per_rank_per_step // batch_size
+    assert batch_size * seq_len * grad_accum * dp_size == global_tokens_per_step
+    return batch_size, grad_accum
+
+
+def build_data_cursor(
+    data_state: Optional[dict],
+    *,
+    global_step: int,
+    tokens_seen: int,
+    global_tokens_per_step: int,
+    batch_size: int = 1,
+) -> dict[str, Any]:
+    """Build a canonical JSON-serializable `data_cursor` record for `commit_manifest.json` (#621)."""
+    state = data_state if isinstance(data_state, dict) else {}
+    shard_cursor = state.get("shard_cursor") if isinstance(state.get("shard_cursor"), dict) else None
+    epoch = int(state.get("epoch_idx", 0))
+    if shard_cursor is not None:
+        shard_idx = int(shard_cursor.get("shard_idx", 0))
+        sample_offset = int(shard_cursor.get("sample_offset", 0))
+        rng_state = shard_cursor.get("rng_state")
+    else:
+        shard_idx = 0
+        sample_offset = int(state.get("batches_into_epoch", 0)) * max(1, int(batch_size))
+        rng_state = state.get("rng_state")
+
+    cursor: dict[str, Any] = {
+        "epoch": epoch,
+        "shard_idx": shard_idx,
+        "sample_offset": sample_offset,
+        "rng_state": _jsonable(rng_state),
+        "global_step": int(global_step),
+        "tokens_seen": int(tokens_seen),
+        "global_tokens_per_step": int(global_tokens_per_step),
+    }
+    if shard_cursor is not None:
+        cursor["shard_cursor"] = _jsonable(shard_cursor)
+    if state:
+        cursor["data_state"] = _jsonable(state)
+    return cursor
+
+
+def adapt_state_dict_for_host(
+    state: dict,
+    *,
+    new_batch_size: int,
+    new_grad_accum: int,
+    new_dp_size: int,
+    loader: Optional[Any] = None,
+    old_dp_size: Optional[int] = None,
+    global_tokens_per_step: Optional[int] = None,
+) -> dict:
+    """Adapt a saved `MicroBatchStream.state_dict()` across host `(dp_size, batch_size, grad_accum)` changes (#621).
+
+    Preserves exact `global_tokens_per_step` and adapts stream micro-batch counters plus
+    elastic `shard_cursor` so resumed ranks continue with zero duplicated or skipped tokens.
+    """
+    if not isinstance(state, dict):
+        raise ValueError(f"data_state must be a dict, got {type(state).__name__}")
+    fp = state.get("fingerprint")
+    if not isinstance(fp, dict):
+        raise ValueError("data_state is missing fingerprint; cannot adapt host topology safely")
+
+    old_grad_accum = int(fp.get("grad_accum", 0))
+    if old_grad_accum < 1:
+        raise ValueError(f"invalid saved grad_accum {old_grad_accum!r} in data_state fingerprint")
+
+    stages = fp.get("stage_shapes") or fp.get("stages") or state.get("stages_at_save")
+    if not isinstance(stages, list) or not stages:
+        raise ValueError("data_state is missing stages metadata")
+    stage_idx = int(state.get("stage_idx", 0))
+    if not (0 <= stage_idx < len(stages)):
+        raise ValueError(f"saved stage_idx {stage_idx} out of range for {len(stages)} stages")
+
+    old_stage = stages[stage_idx]
+    old_seq_len, old_batch_size = int(old_stage[0]), int(old_stage[1])
+
+    saved_cursor = state.get("shard_cursor") if isinstance(state.get("shard_cursor"), dict) else None
+    if old_dp_size is None:
+        if saved_cursor is not None and isinstance(saved_cursor.get("dp_size"), int):
+            old_dp_size = int(saved_cursor["dp_size"])
+        elif isinstance(fp.get("dp_size"), int):
+            old_dp_size = int(fp["dp_size"])
+        else:
+            old_dp_size = 1
+
+    old_gtps = old_batch_size * old_seq_len * old_grad_accum * int(old_dp_size)
+    new_gtps = int(new_batch_size) * old_seq_len * int(new_grad_accum) * int(new_dp_size)
+    if old_gtps != new_gtps:
+        raise ValueError(
+            f"global_tokens_per_step mismatch on host topology change: "
+            f"saved={old_gtps} (bs={old_batch_size}, ga={old_grad_accum}, dp={old_dp_size}, seq={old_seq_len}) "
+            f"!= current={new_gtps} (bs={new_batch_size}, ga={new_grad_accum}, dp={new_dp_size}, seq={old_seq_len})"
+        )
+    if global_tokens_per_step is not None and new_gtps != int(global_tokens_per_step):
+        raise ValueError(
+            f"derived global_tokens_per_step={new_gtps} != pinned global_tokens_per_step={global_tokens_per_step}"
+        )
+
+    old_global_micro = int(state.get("global_micro", 0))
+    old_micro_in_stage = int(state.get("micro_in_stage", 0))
+    if old_global_micro % old_grad_accum != 0 or old_micro_in_stage % old_grad_accum != 0:
+        raise ValueError(
+            f"cannot adapt mid-step checkpoint across grad_accum change: "
+            f"global_micro={old_global_micro}, micro_in_stage={old_micro_in_stage}, "
+            f"old_grad_accum={old_grad_accum}"
+        )
+
+    completed_steps = old_global_micro // old_grad_accum
+    stage_steps_done = old_micro_in_stage // old_grad_accum
+
+    adapted = copy.deepcopy(state)
+    adapted["global_micro"] = completed_steps * int(new_grad_accum)
+    adapted["micro_in_stage"] = stage_steps_done * int(new_grad_accum)
+
+    if saved_cursor is not None:
+        if loader is not None and callable(getattr(loader, "adapt_cursor_for_world_size", None)):
+            adapted_cursor = loader.adapt_cursor_for_world_size(saved_cursor)
+        else:
+            global_consumed = int(saved_cursor["sample_offset"]) * int(old_dp_size)
+            if global_consumed % int(new_dp_size) != 0:
+                raise ValueError(
+                    f"global_consumed={global_consumed} not divisible by new_dp_size={new_dp_size}"
+                )
+            adapted_cursor = copy.deepcopy(saved_cursor)
+            adapted_cursor["dp_size"] = int(new_dp_size)
+            adapted_cursor["batch_size"] = int(new_batch_size)
+            adapted_cursor["sample_offset"] = global_consumed // int(new_dp_size)
+        new_offset = int(adapted_cursor["sample_offset"])
+        if new_offset % int(new_batch_size) != 0:
+            raise ValueError(
+                f"adapted sample_offset={new_offset} is not divisible by new_batch_size={new_batch_size}"
+            )
+        adapted["shard_cursor"] = adapted_cursor
+        adapted["batches_into_epoch"] = new_offset // int(new_batch_size)
+    else:
+        old_batches = int(state.get("batches_into_epoch", 0))
+        global_samples_in_epoch = old_batches * old_batch_size * int(old_dp_size)
+        denom = int(new_dp_size) * int(new_batch_size)
+        if global_samples_in_epoch % denom != 0:
+            raise ValueError(
+                f"global_samples_in_epoch={global_samples_in_epoch} is not divisible by "
+                f"new_dp_size * new_batch_size ({denom})"
+            )
+        adapted["batches_into_epoch"] = global_samples_in_epoch // denom
+
+    new_fp = copy.deepcopy(fp)
+    new_fp["grad_accum"] = int(new_grad_accum)
+    for stages_key in ("stage_shapes", "stages"):
+        if isinstance(new_fp.get(stages_key), list):
+            new_stages = []
+            for idx, st in enumerate(new_fp[stages_key]):
+                st_list = list(st)
+                if idx == stage_idx and len(st_list) >= 2:
+                    st_list[1] = int(new_batch_size)
+                elif old_batch_size > 0 and len(st_list) >= 2:
+                    st_list[1] = (
+                        int(new_batch_size) if int(st_list[1]) == old_batch_size else int(st_list[1])
+                    )
+                new_stages.append(st_list)
+            new_fp[stages_key] = new_stages
+    if "dp_size" in new_fp:
+        new_fp["dp_size"] = int(new_dp_size)
+    adapted["fingerprint"] = new_fp
+    return adapted
+
+
 class MicroBatchStream:
     """Infinite stream of `(inputs, targets)` that walks a `LengthCurriculum`.
 
@@ -434,11 +638,21 @@ class MicroBatchStream:
             d["decay_micro"] = self.decay_micro
         return d
 
-    def load_state_dict(self, state: dict, *, strict: bool = True) -> None:
+    def load_state_dict(
+        self,
+        state: dict,
+        *,
+        strict: bool = True,
+        allow_host_topology_change: bool = False,
+        dp_size: Optional[int] = None,
+        global_tokens_per_step: Optional[int] = None,
+    ) -> None:
         """Restore an exact position. Raises on any mismatch — never resumes approximately.
 
         `strict=False` skips the fingerprint check; the version check always applies,
         because a state we cannot parse is not a state we can approximate.
+        When `allow_host_topology_change=True`, adapts `(batch_size, grad_accum, dp_size)`
+        if and only if `global_tokens_per_step` and `seed`/`seq_len` match.
         """
         if not isinstance(state, dict):
             raise ValueError(f"data_state must be a dict, got {type(state).__name__}")
@@ -448,6 +662,37 @@ class MicroBatchStream:
                 f"dataloader state version {version!r} != {STATE_VERSION} — this bundle "
                 "was written by a different version of src/train/stream.py. Pass "
                 "--ignore-data-state to discard it and restart the data stream.")
+
+        if allow_host_topology_change:
+            want, got = self.fingerprint(), state.get("fingerprint")
+            saved_cursor = state.get("shard_cursor")
+            saved_cursor_dp = (
+                saved_cursor.get("dp_size")
+                if isinstance(saved_cursor, dict) and isinstance(saved_cursor.get("dp_size"), int)
+                else None
+            )
+            stage_idx_tmp = int(state.get("stage_idx", 0))
+            if not 0 <= stage_idx_tmp < len(self.curriculum.stages):
+                raise ValueError(
+                    f"saved stage_idx {stage_idx_tmp} is outside this curriculum's "
+                    f"{len(self.curriculum.stages)} stages"
+                )
+            target_loader = self.loader(stage_idx_tmp)
+            eff_dp = (
+                int(dp_size)
+                if dp_size is not None
+                else int(getattr(target_loader, "dp_size", 1))
+            )
+            if got != want or (saved_cursor_dp is not None and saved_cursor_dp != eff_dp):
+                target_stage = self.curriculum.stages[stage_idx_tmp]
+                state = adapt_state_dict_for_host(
+                    state,
+                    new_batch_size=target_stage.batch_size,
+                    new_grad_accum=self.curriculum.grad_accum,
+                    new_dp_size=eff_dp,
+                    loader=target_loader,
+                    global_tokens_per_step=global_tokens_per_step,
+                )
 
         if strict:
             want, got = self.fingerprint(), state.get("fingerprint")
