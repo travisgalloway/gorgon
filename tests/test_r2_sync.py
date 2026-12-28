@@ -943,6 +943,39 @@ def test_gorgon_io_s3_fault_injection_propagates_before_latest(tmp_path, monkeyp
     assert not published
 
 
+def test_background_sync_defaults_to_active_slot_only_and_parallel_payload(tmp_path):
+    """BackgroundCheckpointSync defaults to active_slot_only=True and parallel upload_dir keeps LATEST last."""
+    from src.data.r2_sync import BackgroundCheckpointSync, upload_dir
+
+    src = tmp_path / "ckpt_slots"
+    (src / "slot-a").mkdir(parents=True)
+    (src / "slot-b").mkdir(parents=True)
+    (src / "slot-a" / "weights.safetensors").write_bytes(b"active-weights")
+    (src / "slot-b" / "weights.safetensors").write_bytes(b"stale-weights")
+    (src / "__0_0.distcp").write_bytes(b"shard-0")
+    (src / "__1_0.distcp").write_bytes(b"shard-1")
+    (src / "dcp_meta.json").write_text('{"step": 100}\n', encoding="utf-8")
+    (src / "LATEST").write_text("slot-a\n", encoding="utf-8")
+
+    # 1. Parallel fsspec upload_dir with active_slot_only=True skips slot-b and writes pointers last
+    written = upload_dir(src, "memory://parallel-active-slot", active_slot_only=True, max_workers=4)
+    rels = [w.split("parallel-active-slot/", 1)[1] for w in written]
+    assert "slot-a/weights.safetensors" in rels
+    assert "slot-b/weights.safetensors" not in rels
+    assert "__0_0.distcp" in rels and "__1_0.distcp" in rels
+    assert rels[-2:] == ["dcp_meta.json", "LATEST"]
+
+    # 2. BackgroundCheckpointSync defaults to active_slot_only=True when upload_fn is not overridden
+    dst = tmp_path / "bg_dst"
+    with BackgroundCheckpointSync(str(dst)) as sync:
+        sync.submit(src)
+        sync.wait_idle()
+    assert (dst / "slot-a" / "weights.safetensors").is_file()
+    assert not (dst / "slot-b" / "weights.safetensors").exists()
+    assert (dst / "LATEST").read_text(encoding="utf-8").strip() == "slot-a"
+
+
+
 
 
 

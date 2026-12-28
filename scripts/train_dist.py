@@ -78,6 +78,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-every", type=int, default=10)
     ap.add_argument("--ckpt-every-minutes", type=float, default=None,
                     help="optional wall-clock atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
+    ap.add_argument("--skip-intermediate-portable", action="store_true",
+                    help="skip gather_portable_state_dict + weights.safetensors export on intermediate checkpoints (still saves full DCP + final portable weights)")
     ap.add_argument("--async-dcp", action=argparse.BooleanOptionalAction, default=False,
                     help="use asynchronous PyTorch DCP saving (dcp.async_save + cached plans, #616)")
     ap.add_argument("--dcp-double-buffer", action=argparse.BooleanOptionalAction, default=False,
@@ -752,7 +754,7 @@ def main() -> None:
                 double_buffer=args.dcp_double_buffer,
             )
 
-        def on_checkpoint(step: int, data_state=None) -> None:
+        def on_checkpoint(step: int, data_state=None, *, export_portable: bool | None = None) -> None:
             sync_err: BaseException | None = None
             if bg_sync is not None:
                 # Wait for any in-flight R2 upload before mutating resume_root (portable weights + DCP).
@@ -765,8 +767,13 @@ def main() -> None:
                     raise sync_err
                 raise RuntimeError("Rank 0 background checkpoint sync failed before checkpointing")
             barrier()
+            do_portable = (not args.skip_intermediate_portable) if export_portable is None else export_portable
             if dcp_saver is not None:
                 def _post_dcp_commit() -> None:
+                    if not do_portable and is_primary():
+                        latest_path = Path(resume_root) / "LATEST"
+                        latest_text = latest_path.read_text(encoding="utf-8").strip() if latest_path.is_file() else "dcp"
+                        latest_path.write_text(f"{latest_text}\n", encoding="utf-8")
                     if is_primary() and hasattr(logger, "snapshot_metrics"):
                         logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
                     if bg_sync is not None:
@@ -782,15 +789,21 @@ def main() -> None:
                     model, opt, resume_root, step=step, world_size=world_size,
                     ep_size=pcfg.ep_size, extra={"data_state": data_state},
                 )
-            sd = gather_portable_state_dict(model, ep_process_group=(
-                ep_group(mesh) if pcfg.ep_size > 1 else None))
-            store.save(
-                step=step, loss_scale_state=None,
-                weights_serializer=lambda p: save_weights(sd, p, config=cfg),
-                optimizer_serializer=lambda p: None,   # optimizer state lives in DCP above
-                data_state=data_state,
-                is_primary=is_primary(), barrier=barrier, rank=rank,
-            )
+            if do_portable:
+                sd = gather_portable_state_dict(model, ep_process_group=(
+                    ep_group(mesh) if pcfg.ep_size > 1 else None))
+                store.save(
+                    step=step, loss_scale_state=None,
+                    weights_serializer=lambda p: save_weights(sd, p, config=cfg),
+                    optimizer_serializer=lambda p: None,   # optimizer state lives in DCP above
+                    data_state=data_state,
+                    is_primary=is_primary(), barrier=barrier, rank=rank,
+                )
+            elif dcp_saver is None and is_primary():
+                # Keep an updated LATEST marker for atomic R2 sync even when skipping portable export.
+                latest_path = Path(resume_root) / "LATEST"
+                latest_text = latest_path.read_text(encoding="utf-8").strip() if latest_path.is_file() else "dcp"
+                latest_path.write_text(f"{latest_text}\n", encoding="utf-8")
             if dcp_saver is None:
                 if is_primary() and hasattr(logger, "snapshot_metrics"):
                     logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
@@ -859,8 +872,11 @@ def main() -> None:
         final_step = int(result["step"])
         final_tokens_seen = int(result["tokens_seen"])
         stopped_early = bool(result.get("stopped_early"))
-        if not stopped_early and tcfg.ckpt_every > 0 and final_step % tcfg.ckpt_every != 0:
-            on_checkpoint(final_step, result.get("data_state"))
+        if not stopped_early and (
+            (tcfg.ckpt_every > 0 and final_step % tcfg.ckpt_every != 0)
+            or args.skip_intermediate_portable
+        ):
+            on_checkpoint(final_step, result.get("data_state"), export_portable=True)
         if is_primary():
             status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"
             print(f"[{status}] step={final_step} tokens={final_tokens_seen} "

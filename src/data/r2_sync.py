@@ -26,6 +26,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -195,7 +196,13 @@ def _relpath(remote: str, root: str) -> str:
     return rel.lstrip("/")
 
 
-def upload_dir(local_dir, dst_uri, *, active_slot_only: bool = False) -> List[str]:
+def upload_dir(
+    local_dir,
+    dst_uri,
+    *,
+    active_slot_only: bool = False,
+    max_workers: int = 8,
+) -> List[str]:
     """Mirror every file under local `local_dir` to `dst_uri` (a directory prefix on any fsspec
     backend), preserving the relative tree. Returns the destination paths written, in order.
 
@@ -248,13 +255,29 @@ def upload_dir(local_dir, dst_uri, *, active_slot_only: bool = False) -> List[st
         ),
     )
 
-    written: List[str] = []
-    for p in payload_files + pointer_files:
+    # Pre-create parent directories once before parallel payload upload.
+    parent_dirs = sorted(
+        {f"{root}/{p.relative_to(local_dir).as_posix()}".rsplit("/", 1)[0] for p in payload_files + pointer_files}
+    )
+    for parent in parent_dirs:
+        fs.makedirs(parent, exist_ok=True)
+
+    def _put_one(p: Path) -> str:
         rel = p.relative_to(local_dir).as_posix()
         remote = f"{root}/{rel}"
-        fs.makedirs(remote.rsplit("/", 1)[0], exist_ok=True)
         fs.put_file(str(p), remote)
-        written.append(remote)
+        return remote
+
+    written: List[str] = []
+    if len(payload_files) > 1 and max_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(payload_files))) as pool:
+            written.extend(pool.map(_put_one, payload_files))
+    else:
+        for p in payload_files:
+            written.append(_put_one(p))
+
+    for p in pointer_files:
+        written.append(_put_one(p))
     return written
 
 
@@ -698,7 +721,8 @@ class BackgroundCheckpointSync:
         self,
         dst_uri: str,
         *,
-        upload_fn: Callable[[Path | str, str], List[str]] = upload_dir,
+        upload_fn: Optional[Callable[[Path | str, str], List[str]]] = None,
+        active_slot_only: bool = True,
         max_retries: int = 3,
         retry_backoff_seconds: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -717,7 +741,11 @@ class BackgroundCheckpointSync:
             )
 
         self.dst_uri = str(dst_uri)
-        self._upload_fn = upload_fn
+        self._upload_fn = (
+            upload_fn
+            if upload_fn is not None
+            else (lambda src, dst: upload_dir(src, dst, active_slot_only=active_slot_only))
+        )
         self.max_retries = max_retries
         self.retry_backoff_seconds = float(retry_backoff_seconds)
         self._sleep_fn = sleep_fn
