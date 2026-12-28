@@ -208,6 +208,7 @@ PORTABLE_MODULES = [
     "src.ops.cloud.registry",
     "src.ops.fleet",
     "src.ops.fleet.lease",
+    "src.ops.fleet.preflight",
 ]
 
 FORBIDDEN_ROOTS = ("mlx", "torch", "bitsandbytes", "fla", "triton")
