@@ -115,6 +115,11 @@ class MambaConfig:
     #   "moe_only" checkpoint MoE sublayers only (keep Mamba-2/GQA mixer activations).
     #   "none"     disable checkpointing regardless of `grad_checkpoint`.
     grad_checkpoint_mode: str = "full"
+    # Optional partial layer checkpointing (0..n_layers): when set (and grad_checkpoint=True
+    # with mode != "none"), checkpoints only the first `grad_checkpoint_layers` layers so spare
+    # VRAM headroom (e.g. ~12.6 GiB on A100 80GB or ~70 GiB on H200 141GB) converts directly
+    # into higher training throughput.
+    grad_checkpoint_layers: Optional[int] = None
 
     # CUDA-only (#145, #239): compile the student forward with torch.compile (inductor) to
     # fuse the SSD scan + hybrid forward's many small ops (~1.3-2x on GPU). Tri-state:
@@ -325,6 +330,16 @@ class MambaConfig:
                 f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
                 "'full', 'every_2', 'moe_only', 'sac', 'none'"
             )
+        if self.grad_checkpoint_layers is not None:
+            if (
+                not isinstance(self.grad_checkpoint_layers, int)
+                or isinstance(self.grad_checkpoint_layers, bool)
+                or not (0 <= self.grad_checkpoint_layers <= self.n_layers)
+            ):
+                raise ValueError(
+                    f"grad_checkpoint_layers={self.grad_checkpoint_layers!r} must be an int "
+                    f"in [0, {self.n_layers}]"
+                )
         if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
             raise ValueError(
                 f"torch_compile_mode={self.torch_compile_mode!r} must be one of "
@@ -993,6 +1008,16 @@ class MambaConfig:
                 f"grad_checkpoint_mode={self.grad_checkpoint_mode!r} must be one of "
                 "'full', 'every_2', 'moe_only', 'sac', 'none'"
             )
+        if self.grad_checkpoint_layers is not None:
+            if (
+                not isinstance(self.grad_checkpoint_layers, int)
+                or isinstance(self.grad_checkpoint_layers, bool)
+                or not (0 <= self.grad_checkpoint_layers <= self.n_layers)
+            ):
+                raise ValueError(
+                    f"grad_checkpoint_layers={self.grad_checkpoint_layers!r} must be an int "
+                    f"in [0, {self.n_layers}]"
+                )
         if self.torch_compile_mode not in ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
             raise ValueError(
                 f"torch_compile_mode={self.torch_compile_mode!r} must be one of "

@@ -304,6 +304,7 @@ def _cuda_backend() -> Backend:
                 ns_steps=cfg.muon_ns_steps,
                 weight_decay=cfg.muon_weight_decay,
                 rms_scale=cfg.muon_rms_scale,
+                bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()),
             ) if muon_params else None
             return HybridOptimizer(adam, muon)
         raise ValueError(f"unknown optimizer {cfg.optimizer!r}")

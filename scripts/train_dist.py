@@ -34,7 +34,12 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--r2-cache-dir", type=Path, default=None,
                     help="local cache directory for --stream-r2-shards (default: <out>/shard_cache/rank_<rank>)")
     ap.add_argument("--r2-cache-max-shards", type=int, default=2,
-                    help="maximum cached shard .bin files per rank when streaming from R2 (default: 2)")
+                    help="maximum cached shard .bin files when streaming from R2 (default: 2)")
+    ap.add_argument("--r2-prefetch-workers", type=int, default=2,
+                    help="background prefetch threads for --stream-r2-shards (default: 2)")
+    ap.add_argument("--r2-cache-shared", action=argparse.BooleanOptionalAction, default=False,
+                    help="share one node-level NVMe shard cache across local ranks with flock dedup "
+                         "(default: False for per-rank rank_<rank> dirs; pass --r2-cache-shared on multi-GPU nodes)")
     ap.add_argument("--verify-manifest", action="store_true",
                     help="verify shard manifest.json SHA-256 checksums (on rank 0 upfront or per-shard when streaming)")
     ap.add_argument("--out", type=Path, default=Path("runs/dist"))
@@ -78,6 +83,10 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "sac", "none"),
                     default=None,
                     help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | sac | none")
+    ap.add_argument("--grad-checkpoint-layers", type=int, default=None,
+                    help="checkpoint only the first K layers (0..n_layers) to trade spare VRAM for throughput")
+    ap.add_argument("--fsdp-reduce-dtype", choices=("fp32", "bf16"), default="fp32",
+                    help="FSDP2 reduce_scatter gradient dtype (default: fp32; bf16 halves MoE comm bytes)")
     ap.add_argument("--moe-fused-3d", action="store_true",
                     help="enable pre-stacked 3D MoE expert weights for zero-copy grouped_mm and zero-comm FSDP2 Muon")
     ap.add_argument("--fp8", action="store_true",
@@ -224,7 +233,9 @@ def _build_train_loader_factory(
         from src.data.r2_shard_stream import R2ShardStreamLoader
 
         cache_base = args.r2_cache_dir if args.r2_cache_dir is not None else Path("/tmp/gorgon-cache")
-        rank_cache = cache_base / f"rank_{rank}"
+        shared_cache = bool(getattr(args, "r2_cache_shared", False))
+        prefetch_workers = int(getattr(args, "r2_prefetch_workers", 2))
+        rank_cache = (cache_base / "shared") if shared_cache else (cache_base / f"rank_{rank}")
 
         def _stream_factory(seq_len: int, batch_size: int) -> R2ShardStreamLoader:
             loader = R2ShardStreamLoader(
@@ -238,6 +249,8 @@ def _build_train_loader_factory(
                 seed=args.seed,
                 dp_rank=dp_rank,
                 dp_size=dp_size,
+                prefetch_workers=prefetch_workers,
+                shared_cache=shared_cache,
             )
             if created_loaders is not None:
                 created_loaders.append(loader)
@@ -451,6 +464,9 @@ def main() -> None:
         if args.grad_checkpoint_mode is not None:
             cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
             cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
+        if args.grad_checkpoint_layers is not None:
+            cfg.grad_checkpoint_layers = args.grad_checkpoint_layers
+            cfg.validate()
         if args.moe_fused_3d:
             cfg.moe_fused_3d = True
         if args.fp8:
@@ -533,6 +549,7 @@ def main() -> None:
             mesh["dp"],
             reshard_after_forward=args.reshard_after_forward,
             dp_mode=args.dp_mode,
+            reduce_dtype=args.fsdp_reduce_dtype,
         )
         if pcfg.ep_size > 1:
             model.set_ep_group(ep_group(mesh))

@@ -63,7 +63,8 @@ tie_embeddings: true
 
 # Precision & pretraining compute-cost optimizations (#576)
 precision: bf16
-chunk_size: null
+chunk_size: 128
+moe_fused_3d: true
 grad_checkpoint: true
 fused_cross_entropy: true
 torch_compile_regional: true

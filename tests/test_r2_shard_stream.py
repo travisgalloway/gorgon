@@ -1364,5 +1364,59 @@ def test_gorgon_io_s3_bridge_and_kill_switch(
         assert np.array_equal(i1, i2) and np.array_equal(t1, t2)
 
 
+def test_shared_node_cache_and_multi_worker_prefetch(tmp_path: Path) -> None:
+    """Shared node-level cache with flock dedup + prefetch_workers=2 yields disjoint DP parity."""
+    corpus_dir = tmp_path / "corpus"
+    seq_len, batch_size = 8, 2
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=6, seq_len=seq_len)
+
+    local_loader = PackedLoader(corpus_dir, seq_len=seq_len, batch_size=batch_size, shuffle=False, drop_last=False)
+    expected = set(_batch_chunks(list(local_loader.epoch())))
+    local_loader.close()
+
+    with pytest.raises(ValueError, match="prefetch_workers"):
+        R2ShardStreamLoader(corpus_dir.as_uri(), seq_len=seq_len, batch_size=batch_size, prefetch_workers=0)
+
+    shared_dir = tmp_path / "shared_cache"
+    with (
+        R2ShardStreamLoader(
+            corpus_dir.as_uri(),
+            seq_len=seq_len,
+            batch_size=batch_size,
+            cache_dir=shared_dir,
+            max_cache_shards=4,
+            verify_checksums=True,
+            shuffle=True,
+            seed=99,
+            drop_last=False,
+            dp_rank=0,
+            dp_size=2,
+            prefetch_workers=2,
+            shared_cache=True,
+        ) as r0,
+        R2ShardStreamLoader(
+            corpus_dir.as_uri(),
+            seq_len=seq_len,
+            batch_size=batch_size,
+            cache_dir=shared_dir,
+            max_cache_shards=4,
+            verify_checksums=True,
+            shuffle=True,
+            seed=99,
+            drop_last=False,
+            dp_rank=1,
+            dp_size=2,
+            prefetch_workers=2,
+            shared_cache=True,
+        ) as r1,
+    ):
+        b0 = _batch_chunks(list(r0.epoch()))
+        b1 = _batch_chunks(list(r1.epoch()))
+
+    assert set(b0).isdisjoint(set(b1))
+    assert set(b0) | set(b1) == expected
+
+
+
 
 

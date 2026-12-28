@@ -1053,9 +1053,15 @@ def _triton_moe_unperm_bwd(ctx, dy):
 _op_triton_moe_unperm.register_autograd(_triton_moe_unperm_bwd, setup_context=_triton_moe_unperm_setup)
 
 
+_SAC_CONTEXT_FN_CACHE = None
+
+
 def _sac_context_fn():
-    """Return a PyTorch op-level SAC `context_fn` saving heavy matmuls while recomputing
-    memory-heavy pointwise, norm, and gather/unpermute ops."""
+    """Return a cached PyTorch op-level SAC `context_fn` saving heavy matmuls (including
+    grouped MoE GEMMs) while recomputing memory-heavy pointwise, norm, and gather/unpermute ops."""
+    global _SAC_CONTEXT_FN_CACHE
+    if _SAC_CONTEXT_FN_CACHE is not None:
+        return _SAC_CONTEXT_FN_CACHE
     import functools
     from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
@@ -1064,11 +1070,16 @@ def _sac_context_fn():
         torch.ops.aten.bmm.default,
         torch.ops.aten.addmm.default,
     }
+    if hasattr(torch.ops, "gorgon") and hasattr(torch.ops.gorgon, "triton_grouped_mm"):
+        save_ops.add(torch.ops.gorgon.triton_grouped_mm.default)
+    if hasattr(torch.ops.aten, "_grouped_mm"):
+        save_ops.add(torch.ops.aten._grouped_mm.default)
 
     def _policy(ctx, op, *args, **kwargs):
         return CheckpointPolicy.MUST_SAVE if op in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
 
-    return functools.partial(create_selective_checkpoint_contexts, _policy)
+    _SAC_CONTEXT_FN_CACHE = functools.partial(create_selective_checkpoint_contexts, _policy)
+    return _SAC_CONTEXT_FN_CACHE
 
 
 @_dynamo_disable
@@ -2089,6 +2100,10 @@ class MambaBlock(nn.Module):
 # --------------------------------------------------------------------------- #
 # Hybrid attention (#67): causal MHA with RoPE — torch port of the MLX block.
 # --------------------------------------------------------------------------- #
+_ROPE_RANGE_CACHE: dict[tuple[int, int, float, str], Tuple[Array, Array]] = {}
+_ROPE_RANGE_CACHE_MAX = 64
+
+
 def _rope_cos_sin(positions: Array, head_dim: int, base: float = 10000.0) -> Tuple[Array, Array]:
     """RoPE cos/sin for absolute `positions` (fp32). Computed on the fly (no buffer),
     so the parameter set matches MLX exactly. Returns (T, head_dim) each."""
@@ -2100,6 +2115,24 @@ def _rope_cos_sin(positions: Array, head_dim: int, base: float = 10000.0) -> Tup
     cos = torch.cat([torch.cos(ang), torch.cos(ang)], dim=-1)         # (T, head_dim)
     sin = torch.cat([torch.sin(ang), torch.sin(ang)], dim=-1)
     return cos, sin
+
+
+def _rope_cos_sin_range(
+    length: int, head_dim: int, device: torch.device, base: float = 10000.0
+) -> Tuple[Array, Array]:
+    """Cached RoPE (cos, sin) for `positions = 0..length-1` (fp32, no nn.Module buffer)."""
+    if torch.compiler.is_compiling():
+        return _rope_cos_sin(torch.arange(length, device=device), head_dim, base=base)
+    key = (int(length), int(head_dim), float(base), str(device))
+    cached = _ROPE_RANGE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.no_grad():
+        val = _rope_cos_sin(torch.arange(length, device=device), head_dim, base=base)
+    if len(_ROPE_RANGE_CACHE) >= _ROPE_RANGE_CACHE_MAX:
+        _ROPE_RANGE_CACHE.clear()
+    _ROPE_RANGE_CACHE[key] = val
+    return val
 
 
 def _rotate_half(x: Array) -> Array:
@@ -2819,7 +2852,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).permute(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr, base=self.rope_base)
+        cos, sin = _rope_cos_sin_range(L, self.dr, x.device, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
@@ -2966,7 +2999,7 @@ class AttentionBlock(nn.Module):
         L = x.shape[1]
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh, base=self.rope_base)
+        cos, sin = _rope_cos_sin_range(L, self.Dh, x.device, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
@@ -4587,6 +4620,9 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         mode = self._ckpt_mode()
         if mode == "none":
             return False
+        k = getattr(self.config, "grad_checkpoint_layers", None)
+        if k is not None:
+            return layer_idx < int(k)
         if mode == "every_2":
             return (layer_idx % 2) == 0
         return True

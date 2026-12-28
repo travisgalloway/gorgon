@@ -195,6 +195,7 @@ def wrap_backbone(
     reshard_after_forward: bool = True,
     resident_ep_experts: bool = True,
     dp_mode: str = "fsdp2",
+    reduce_dtype: str = "fp32",
 ) -> Any:
     """Wrap `model`'s layers + remaining top-level leaves with FSDP2 (`fully_shard`) —
     ZeRO-2 (`reshard_after_forward=False`, keep params materialized after forward, less
@@ -235,6 +236,8 @@ def wrap_backbone(
 
     if dp_mode not in ("fsdp2", "ddp"):
         raise ValueError(f"dp_mode={dp_mode!r} must be one of 'fsdp2', 'ddp'")
+    if reduce_dtype not in ("fp32", "bf16"):
+        raise ValueError(f"reduce_dtype={reduce_dtype!r} must be one of 'fp32', 'bf16'")
     model._dp_mode = dp_mode
     model._fsdp_reshard_after_forward = bool(reshard_after_forward)
 
@@ -269,8 +272,9 @@ def wrap_backbone(
         getattr(getattr(model, "config", None), "precision", "fp32") == "bf16"
         and mesh.device_type == "cuda"
     )
+    torch_reduce_dtype = torch.bfloat16 if reduce_dtype == "bf16" else torch.float32
     mp_policy = (
-        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch_reduce_dtype)
         if use_bf16_mp
         else None
     )
@@ -509,22 +513,23 @@ def all_reduce_loads(loads: List[List[float]], *, group=None) -> List[List[float
     # `torch.cuda.is_available()` — so this keeps working under gloo-on-a-CUDA-box (the
     # `[GLOO-SIM]` tests) as well as a real NCCL run.
     device = "cuda" if dist.get_backend(group) == "nccl" else "cpu"
-    flat = torch.tensor([v for row in loads for v in row], dtype=torch.float32, device=device)
-    if flat.numel() and float(flat.abs().max()) >= _MAX_EXACT_FP32_SUM:
+    flat_vals = [v for row in loads for v in row]
+    if flat_vals and max(abs(v) for v in flat_vals) >= _MAX_EXACT_FP32_SUM:
         raise ValueError(
             f"a per-expert load count already exceeds the fp32-exact-sum bound "
             f"({_MAX_EXACT_FP32_SUM}) BEFORE reducing — the all_reduce below can no "
             "longer guarantee a bit-identical sum across ranks."
         )
+    flat = torch.tensor(flat_vals, dtype=torch.float32, device=device)
     dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=group)
-    if float(flat.abs().max()) >= _MAX_EXACT_FP32_SUM:
+    out = flat.tolist()
+    if out and max(abs(v) for v in out) >= _MAX_EXACT_FP32_SUM:
         raise ValueError(
             f"reduced per-expert load count exceeds the fp32-exact-sum bound "
             f"({_MAX_EXACT_FP32_SUM}) — every rank's bias update is no longer "
             "guaranteed to agree bit-for-bit; lower the log/diagnostic cadence or "
             "shrink the effective batch."
         )
-    out = flat.tolist()
     return [out[i * n_experts:(i + 1) * n_experts] for i in range(n_layers)]
 
 
