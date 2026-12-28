@@ -195,6 +195,7 @@ def wrap_backbone(
     reshard_after_forward: bool = True,
     resident_ep_experts: bool = True,
     dp_mode: str = "fsdp2",
+    reduce_dtype: str = "fp32",
 ) -> Any:
     """Wrap `model`'s layers + remaining top-level leaves with FSDP2 (`fully_shard`) —
     ZeRO-2 (`reshard_after_forward=False`, keep params materialized after forward, less
@@ -235,6 +236,8 @@ def wrap_backbone(
 
     if dp_mode not in ("fsdp2", "ddp"):
         raise ValueError(f"dp_mode={dp_mode!r} must be one of 'fsdp2', 'ddp'")
+    if reduce_dtype not in ("fp32", "bf16"):
+        raise ValueError(f"reduce_dtype={reduce_dtype!r} must be one of 'fp32', 'bf16'")
     model._dp_mode = dp_mode
     model._fsdp_reshard_after_forward = bool(reshard_after_forward)
 
@@ -269,8 +272,9 @@ def wrap_backbone(
         getattr(getattr(model, "config", None), "precision", "fp32") == "bf16"
         and mesh.device_type == "cuda"
     )
+    torch_reduce_dtype = torch.bfloat16 if reduce_dtype == "bf16" else torch.float32
     mp_policy = (
-        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch_reduce_dtype)
         if use_bf16_mp
         else None
     )
@@ -428,7 +432,7 @@ def wrap_backbone(
 
 
 def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
-    """Coalesced bucketed DP gradient average for unsharded/DDP params after final microbatch."""
+    """Async-pipelined coalesced bucketed DP gradient average for unsharded/DDP params (#618)."""
     info = getattr(model, "_unsharded_dp_sync", None)
     if info is None or not is_distributed():
         return
@@ -444,20 +448,16 @@ def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
             g = p.grad
             by_key.setdefault((g.device, g.dtype), []).append(g)
 
-    for grads in by_key.values():
-        bucket: list[torch.Tensor] = []
-        bucket_bytes = 0
+    pending: list[tuple[Any, list[torch.Tensor], Optional[torch.Tensor]]] = []
+    max_in_flight = 2
 
-        def _flush(items: list[torch.Tensor]) -> None:
-            if not items:
-                return
-            if len(items) == 1:
-                g0 = items[0]
-                dist.all_reduce(g0, op=dist.ReduceOp.SUM, group=dp_group)
-                g0.mul_(inv)
-                return
-            flat = torch.cat([g.reshape(-1) for g in items])
-            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group)
+    def _drain_one() -> None:
+        work, items, flat = pending.pop(0)
+        if work is not None:
+            work.wait()
+        if flat is None:
+            items[0].mul_(inv)
+        else:
             flat.mul_(inv)
             offset = 0
             for g in items:
@@ -465,21 +465,47 @@ def sync_unsharded_dp_grads(model, *, bucket_mb: int = 64) -> None:
                 g.copy_(flat[offset:offset + n].view_as(g))
                 offset += n
 
+    def _call_all_reduce(tensor: torch.Tensor):
+        try:
+            return dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=dp_group, async_op=True)
+        except TypeError:
+            return dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=dp_group)
+
+    def _submit(items: list[torch.Tensor]) -> None:
+        if not items:
+            return
+        while len(pending) >= max_in_flight:
+            _drain_one()
+        if len(items) == 1:
+            g0 = items[0]
+            work = _call_all_reduce(g0)
+            pending.append((work, items, None))
+            return
+        flat = torch.cat([g.reshape(-1) for g in items])
+        work = _call_all_reduce(flat)
+        pending.append((work, items, flat))
+
+    for grads in by_key.values():
+        bucket: list[torch.Tensor] = []
+        bucket_bytes = 0
         for g in grads:
             g_bytes = g.numel() * g.element_size()
             if g_bytes >= max_bytes:
-                _flush(bucket)
+                _submit(bucket)
                 bucket = []
                 bucket_bytes = 0
-                _flush([g])
+                _submit([g])
                 continue
             if bucket and bucket_bytes + g_bytes > max_bytes:
-                _flush(bucket)
+                _submit(bucket)
                 bucket = []
                 bucket_bytes = 0
             bucket.append(g)
             bucket_bytes += g_bytes
-        _flush(bucket)
+        _submit(bucket)
+
+    while pending:
+        _drain_one()
 
 
 # --------------------------------------------------------------------------- #
@@ -509,22 +535,23 @@ def all_reduce_loads(loads: List[List[float]], *, group=None) -> List[List[float
     # `torch.cuda.is_available()` — so this keeps working under gloo-on-a-CUDA-box (the
     # `[GLOO-SIM]` tests) as well as a real NCCL run.
     device = "cuda" if dist.get_backend(group) == "nccl" else "cpu"
-    flat = torch.tensor([v for row in loads for v in row], dtype=torch.float32, device=device)
-    if flat.numel() and float(flat.abs().max()) >= _MAX_EXACT_FP32_SUM:
+    flat_vals = [v for row in loads for v in row]
+    if flat_vals and max(abs(v) for v in flat_vals) >= _MAX_EXACT_FP32_SUM:
         raise ValueError(
             f"a per-expert load count already exceeds the fp32-exact-sum bound "
             f"({_MAX_EXACT_FP32_SUM}) BEFORE reducing — the all_reduce below can no "
             "longer guarantee a bit-identical sum across ranks."
         )
+    flat = torch.tensor(flat_vals, dtype=torch.float32, device=device)
     dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=group)
-    if float(flat.abs().max()) >= _MAX_EXACT_FP32_SUM:
+    out = flat.tolist()
+    if out and max(abs(v) for v in out) >= _MAX_EXACT_FP32_SUM:
         raise ValueError(
             f"reduced per-expert load count exceeds the fp32-exact-sum bound "
             f"({_MAX_EXACT_FP32_SUM}) — every rank's bias update is no longer "
             "guaranteed to agree bit-for-bit; lower the log/diagnostic cadence or "
             "shrink the effective batch."
         )
-    out = flat.tolist()
     return [out[i * n_experts:(i + 1) * n_experts] for i in range(n_layers)]
 
 
@@ -582,8 +609,189 @@ def _real_optimizers(optimizer) -> List[torch.optim.Optimizer]:
     return real() if real is not None else [optimizer]
 
 
+_DCP_LATEST_FILENAME = "DCP_LATEST"
+_DCP_SLOTS = ("dcp-slot-a", "dcp-slot-b")
+
+
 def _meta_path(path: str) -> str:
     return os.path.join(str(path), "dcp_meta.json")
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    parent = os.path.dirname(str(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _resolve_dcp_slot(path: str) -> str:
+    """Resolve active double-buffered DCP slot via `DCP_LATEST`, or fall back to flat `path`."""
+    latest_file = os.path.join(str(path), _DCP_LATEST_FILENAME)
+    if os.path.isfile(latest_file):
+        try:
+            slot_name = open(latest_file, encoding="utf-8").read().strip()
+        except OSError:
+            slot_name = ""
+        if slot_name in _DCP_SLOTS:
+            candidate = os.path.join(str(path), slot_name)
+            if os.path.isfile(_meta_path(candidate)):
+                return candidate
+    return str(path)
+
+
+def _make_cached_save_planner():
+    """Return a `DefaultSavePlanner(enable_plan_caching=True)` when supported by PyTorch."""
+    import inspect
+    import torch.distributed.checkpoint as dcp
+
+    planner_cls = getattr(dcp, "DefaultSavePlanner", None)
+    if planner_cls is None:
+        return None
+    try:
+        sig = inspect.signature(planner_cls.__init__)
+        if "enable_plan_caching" in sig.parameters:
+            return planner_cls(enable_plan_caching=True)
+    except (TypeError, ValueError):
+        pass
+    return planner_cls()
+
+
+class AsyncDCPCheckpointer:
+    """Asynchronous, double-buffered PyTorch DCP checkpointer (#616).
+
+    Overlaps DCP disk serialization with training via `dcp.async_save` and cached
+    save plans, optionally rotating between `dcp-slot-a` and `dcp-slot-b` with an
+    atomic `DCP_LATEST` commit pointer so background R2 uploads never race with the
+    next checkpoint write.
+    """
+
+    def __init__(self, *, async_save: bool = True, double_buffer: bool = True) -> None:
+        self.async_save = bool(async_save)
+        self.double_buffer = bool(double_buffer)
+        self._pending_future: Any = None
+        self._pending_commit: Optional[tuple[str, str, dict, Optional[Callable[[], None]]]] = None
+        self._next_slot_idx: int = 0
+        self._planner: Any = None
+        self._async_pg: Any = None
+
+    def _select_target_dir(self, resume_root: str) -> tuple[str, Optional[str]]:
+        if not self.double_buffer:
+            return str(resume_root), None
+        # If resuming into an existing double-buffered directory, write into the INACTIVE slot.
+        latest_file = os.path.join(str(resume_root), _DCP_LATEST_FILENAME)
+        if self._next_slot_idx == 0 and os.path.isfile(latest_file):
+            try:
+                active = open(latest_file, encoding="utf-8").read().strip()
+                if active == _DCP_SLOTS[0]:
+                    self._next_slot_idx = 1
+            except OSError:
+                pass
+        slot_name = _DCP_SLOTS[self._next_slot_idx % len(_DCP_SLOTS)]
+        self._next_slot_idx += 1
+        return os.path.join(str(resume_root), slot_name), slot_name
+
+    def _commit_pending_metadata(self) -> None:
+        if self._pending_commit is None:
+            return
+        resume_root, target_dir, meta, on_committed = self._pending_commit
+        self._pending_commit = None
+        if is_primary():
+            os.makedirs(target_dir, exist_ok=True)
+            _atomic_write_text(_meta_path(target_dir), json.dumps(meta))
+            if self.double_buffer:
+                slot_name = os.path.basename(target_dir)
+                _atomic_write_text(
+                    os.path.join(resume_root, _DCP_LATEST_FILENAME), f"{slot_name}\n"
+                )
+        if on_committed is not None:
+            on_committed()
+
+    def poll(self) -> bool:
+        """Non-blocking check: if the in-flight async DCP future finished, commit metadata now."""
+        if self._pending_future is None:
+            return False
+        done_fn = getattr(self._pending_future, "done", None)
+        if callable(done_fn) and done_fn():
+            self.wait()
+            return True
+        return False
+
+    def wait(self) -> None:
+        """Wait for any in-flight async DCP future and atomically commit its metadata."""
+        if self._pending_future is not None:
+            fut = self._pending_future
+            self._pending_future = None
+            try:
+                fut.result()
+            except BaseException:
+                # Never commit dcp_meta.json / DCP_LATEST for a failed save.
+                self._pending_commit = None
+                raise
+        self._commit_pending_metadata()
+
+    def drain(self) -> None:
+        """Alias for `wait()` used during teardown/preemption."""
+        self.wait()
+
+    def save(
+        self,
+        model,
+        optimizer,
+        path: str,
+        *,
+        step: int,
+        world_size: int,
+        ep_size: int,
+        extra: Optional[dict] = None,
+        on_committed: Optional[Callable[[], None]] = None,
+    ) -> str:
+        """Save model + optimizer state asynchronously (when supported) into the next slot."""
+        import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint.state_dict import get_state_dict
+
+        # Always finish and commit any previous async save before reusing state/slots.
+        self.wait()
+
+        target_dir, _slot_name = self._select_target_dir(str(path))
+        os.makedirs(target_dir, exist_ok=True)
+        optims = _real_optimizers(optimizer)
+        model_sd, optim_sd = get_state_dict(model, optims)
+        state = {"model": model_sd, "optim": optim_sd}
+
+        meta = {"step": int(step), "world_size": int(world_size), "ep_size": int(ep_size)}
+        if extra:
+            meta.update(extra)
+
+        if self._planner is None:
+            self._planner = _make_cached_save_planner()
+        save_kw: dict[str, Any] = {"checkpoint_id": target_dir}
+        if self._planner is not None:
+            save_kw["planner"] = self._planner
+
+        use_async = (
+            self.async_save
+            and hasattr(dcp, "async_save")
+            and dist.is_initialized()
+        )
+        if use_async:
+            # PyTorch `dcp.async_save` requires a dedicated gloo process group so
+            # background checkpoint collectives never race with training collectives on
+            # the default ProcessGroup.
+            if self._async_pg is None:
+                self._async_pg = dist.new_group(backend="gloo")
+            save_kw["process_group"] = self._async_pg
+            self._pending_future = dcp.async_save(state, **save_kw)
+            self._pending_commit = (str(path), target_dir, meta, on_committed)
+        else:
+            dcp.save(state, **save_kw)
+            self._pending_commit = (str(path), target_dir, meta, on_committed)
+            self._commit_pending_metadata()
+        return target_dir
 
 
 def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
@@ -597,31 +805,29 @@ def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
 
     optims = _real_optimizers(optimizer)
     model_sd, optim_sd = get_state_dict(model, optims)
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
     dcp.save({"model": model_sd, "optim": optim_sd}, checkpoint_id=str(path))
     if is_primary():
         meta = {"step": int(step), "world_size": int(world_size), "ep_size": int(ep_size)}
         if extra:
             meta.update(extra)
         os.makedirs(str(path), exist_ok=True)
-        with open(_meta_path(path), "w") as f:
-            json.dump(meta, f)
+        _atomic_write_text(_meta_path(path), json.dumps(meta))
 
 
 def load_resume_dcp(model, optimizer, path: str, *, ep_size: int) -> dict:
-    """Load a DCP resume bundle written by `save_resume_dcp`, resharding model/optimizer
-    DTensor state to THIS run's (possibly different) world size for free. Raises before
-    touching any collective if the bundle's `ep_size` differs from this run's — EP
-    reshard is unsupported (see module docstring), and DCP would otherwise silently
-    load whatever FQNs happen to match, which is exactly the silent-drop/duplicate
-    failure #271 forbids."""
-    with open(_meta_path(path)) as f:
+    """Load a DCP resume bundle written by `save_resume_dcp` or `AsyncDCPCheckpointer`,
+    resharding model/optimizer DTensor state to THIS run's (possibly different) world
+    size for free. Raises before touching any collective if the bundle's `ep_size`
+    differs from this run's — EP reshard is unsupported (see module docstring), and DCP
+    would otherwise silently load whatever FQNs happen to match, which is exactly the
+    silent-drop/duplicate failure #271 forbids."""
+    slot_dir = _resolve_dcp_slot(str(path))
+    with open(_meta_path(slot_dir)) as f:
         meta = json.load(f)
     saved_ep = int(meta.get("ep_size", 1))
     if saved_ep != ep_size:
         raise ValueError(
-            f"resume bundle at {path!r} was saved at ep_size={saved_ep}, this run has "
+            f"resume bundle at {slot_dir!r} was saved at ep_size={saved_ep}, this run has "
             f"ep_size={ep_size}. Expert-parallel state is sharded by RANK (distinct "
             "parameters per rank, not shards of one tensor), so it cannot be "
             "automatically resharded across a changed EP degree — resume with the same "
@@ -633,10 +839,10 @@ def load_resume_dcp(model, optimizer, path: str, *, ep_size: int) -> dict:
     optims = _real_optimizers(optimizer)
     model_sd, optim_sd = get_state_dict(model, optims)
     state = {"model": model_sd, "optim": optim_sd}
-    dcp.load(state, checkpoint_id=str(path))
+    dcp.load(state, checkpoint_id=str(slot_dir))
     set_state_dict(model, optims, model_state_dict=state["model"], optim_state_dict=state["optim"])
     return meta
 
 
 def has_resume_dcp(path: str) -> bool:
-    return os.path.exists(_meta_path(path))
+    return os.path.exists(_meta_path(_resolve_dcp_slot(str(path))))

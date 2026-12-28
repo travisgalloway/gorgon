@@ -91,8 +91,30 @@ except Exception:
     _CAUSAL_CONV1D = None
 
 
+_CAUSAL_CONV1D_SUPPORTS_SEQ_IDX: Optional[bool] = None
+
+
+def _causal_conv1d_supports_seq_idx() -> bool:
+    """Return True if the installed `causal_conv1d_fn` accepts a `seq_idx` kwarg (#617)."""
+    global _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX
+    if _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX is not None:
+        return _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX
+    if _CAUSAL_CONV1D is None:
+        _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX = False
+        return False
+    import inspect
+    try:
+        sig = inspect.signature(_CAUSAL_CONV1D)
+        _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX = "seq_idx" in sig.parameters
+    except (TypeError, ValueError):
+        _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX = False
+    return _CAUSAL_CONV1D_SUPPORTS_SEQ_IDX
+
+
 @_dynamo_disable
-def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None):
+def _call_causal_conv1d(x_t, w, bias, activation: Optional[str] = None, seq_idx: Optional[Array] = None):
+    if seq_idx is not None:
+        return _CAUSAL_CONV1D(x_t, w, bias, activation=activation, seq_idx=seq_idx)
     return _CAUSAL_CONV1D(x_t, w, bias, activation=activation)
 
 
@@ -254,6 +276,54 @@ def _get_triton_gmm_kernels():
     return _TRITON_GMM_KERNELS if _TRITON_GMM_KERNELS else None
 
 
+_SM_COUNT_CACHE: dict[str, int] = {}
+_SMEM_BYTES_CACHE: dict[str, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    key = str(device)
+    cached = _SM_COUNT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    _SM_COUNT_CACHE[key] = count
+    return count
+
+
+def _get_max_smem_bytes(device: torch.device) -> int:
+    key = str(device)
+    cached = _SMEM_BYTES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(device)
+    smem = int(getattr(props, "shared_memory_per_block_optin", 0) or getattr(props, "shared_memory_per_block", 49152))
+    _SMEM_BYTES_CACHE[key] = smem
+    return smem
+
+
+def _triton_gmm_tile_config(
+    k_dim: int,
+    n_dim: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    is_wgrad: bool = False,
+    max_smem_bytes: int = 163840,
+) -> tuple[int, int, int, int, int]:
+    """Return `(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)` within GPU smem limits (#618)."""
+    if dtype == torch.float32:
+        return (64, 64, 64, 4, 2)
+    if is_wgrad:
+        if k_dim >= 128 and n_dim >= 128 and max_smem_bytes >= 100_000:
+            return (64, 128, 64, 4, 2)
+        return (64, 64, 64, 4, 2)
+    if k_dim >= 128 and n_dim >= 128:
+        if max_smem_bytes >= 160_000:
+            return (128, 128, 64, 8, 3)
+        if max_smem_bytes >= 100_000:
+            return (128, 64, 64, 4, 2)
+    return (64, 64, 64, 4, 2)
+
+
 def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = False) -> Array:
     kernels = _get_triton_gmm_kernels()
     if kernels is None:
@@ -273,7 +343,11 @@ def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = 
         raise ValueError(f"_triton_grouped_mm K mismatch: a={a_c.shape}, b={b_c.shape}")
     if total_m > 0 and n_experts > 0 and k_dim > 0 and n_dim > 0:
         y = torch.empty((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
-        num_ctas = 2 * int(torch.cuda.get_device_properties(a_c.device).multi_processor_count)
+        num_ctas = 2 * _get_sm_count(a_c.device)
+        bm, bn, bk, n_warps, n_stages = _triton_gmm_tile_config(
+            k_dim, n_dim, dtype=a_c.dtype, is_wgrad=False,
+            max_smem_bytes=_get_max_smem_bytes(a_c.device),
+        )
         in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
         fwd_kernel[(num_ctas,)](
             a_c, b_c, y, offs_c,
@@ -281,9 +355,9 @@ def _launch_triton_gmm_fwd(a: Array, b: Array, offs: Array, transpose_b: bool = 
             a_c.stride(0), a_c.stride(1),
             b_c.stride(0), stride_bk, stride_bn,
             y.stride(0), y.stride(1),
-            NUM_CTAS=num_ctas, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+            NUM_CTAS=num_ctas, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
             INPUT_PRECISION=in_prec,
-            num_warps=4, num_stages=3,
+            num_warps=n_warps, num_stages=n_stages,
         )
         return y
     return torch.zeros((total_m, n_dim), device=a_c.device, dtype=a_c.dtype)
@@ -303,16 +377,20 @@ def _launch_triton_gmm_db(a: Array, dy: Array, offs: Array) -> Array:
     in_prec = "ieee" if a_c.dtype == torch.float32 else "tf32"
     if n_experts > 0 and total_m > 0 and k_dim > 0 and n_dim > 0:
         db = torch.empty((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
-        grid_kn = ((k_dim + 63) // 64) * ((n_dim + 63) // 64)
+        bm, bn, bk, n_warps, n_stages = _triton_gmm_tile_config(
+            k_dim, n_dim, dtype=a_c.dtype, is_wgrad=True,
+            max_smem_bytes=_get_max_smem_bytes(a_c.device),
+        )
+        grid_kn = ((k_dim + bk - 1) // bk) * ((n_dim + bn - 1) // bn)
         wgrad_kernel[(grid_kn, n_experts)](
             a_c, dy_c, db, offs_c,
             k_dim, n_dim,
             a_c.stride(0), a_c.stride(1),
             dy_c.stride(0), dy_c.stride(1),
             db.stride(0), db.stride(1), db.stride(2),
-            BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
             INPUT_PRECISION=in_prec,
-            num_warps=4, num_stages=3,
+            num_warps=n_warps, num_stages=n_stages,
         )
         return db
     return torch.zeros((n_experts, k_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
@@ -433,6 +511,40 @@ def _grouped_mm_fn():
 
 
 _FP8_E4M3_MAX = 448.0
+# Keyed by `id(b)` -> `(weakref.ref(b), version, shape, device_str, compute_dtype, (b_q, scale_b))`
+# with `weakref.finalize` eviction so address reuse (ABA) and stale versions can never poison or leak VRAM.
+_FP8_WEIGHT_CACHE: dict[int, tuple[Any, int, tuple[int, ...], str, torch.dtype, tuple[Array, Array]]] = {}
+_FP8_WEIGHT_CACHE_MAX = 256
+_DEEPGEMM_GROUPED_MM_FN = None
+_FLASH_ATTN_3_FN = None
+
+
+def _deepgemm_grouped_mm_fn():
+    """Lazily probe Hopper `deep_gemm.m_grouped_gemm_nt_contiguous` (#619)."""
+    global _DEEPGEMM_GROUPED_MM_FN
+    if _DEEPGEMM_GROUPED_MM_FN is not None:
+        return _DEEPGEMM_GROUPED_MM_FN if _DEEPGEMM_GROUPED_MM_FN else None
+    try:
+        import deep_gemm  # type: ignore[import-not-found]
+        fn = getattr(deep_gemm, "m_grouped_gemm_nt_contiguous", None)
+        _DEEPGEMM_GROUPED_MM_FN = fn if fn is not None else False
+    except Exception:
+        _DEEPGEMM_GROUPED_MM_FN = False
+    return _DEEPGEMM_GROUPED_MM_FN if _DEEPGEMM_GROUPED_MM_FN else None
+
+
+def _flash_attn_3_fn():
+    """Lazily probe Hopper `flash_attn_interface.flash_attn_func` (FA3, #619)."""
+    global _FLASH_ATTN_3_FN
+    if _FLASH_ATTN_3_FN is not None:
+        return _FLASH_ATTN_3_FN if _FLASH_ATTN_3_FN else None
+    try:
+        import flash_attn_interface  # type: ignore[import-not-found]
+        fn = getattr(flash_attn_interface, "flash_attn_func", None)
+        _FLASH_ATTN_3_FN = fn if fn is not None else False
+    except Exception:
+        _FLASH_ATTN_3_FN = False
+    return _FLASH_ATTN_3_FN if _FLASH_ATTN_3_FN else None
 
 
 def _quantize_fp8_e4m3_rowwise(x: Array) -> tuple[Array, Array]:
@@ -443,18 +555,56 @@ def _quantize_fp8_e4m3_rowwise(x: Array) -> tuple[Array, Array]:
     return q, scale.squeeze(-1)
 
 
+def _quantize_fp8_weight_cached(b: Array, compute_dtype: torch.dtype) -> tuple[Array, Array]:
+    """Cache transposed E4M3 quantized expert weights across `grad_accum` micro-batches (#619).
+
+    Uses weakref identity + `b._version` + `weakref.finalize` eviction so freed FSDP2
+    all-gather tensors can never cause `id()` ABA collisions and superseded versions
+    are evicted immediately on `optimizer.step()`.
+    """
+    import weakref
+
+    use_cache = not torch.compiler.is_compiling() and not (
+        b.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    )
+    tid = id(b)
+    ver = int(b._version)
+    shape = tuple(b.shape)
+    dev_str = str(b.device)
+    if use_cache:
+        entry = _FP8_WEIGHT_CACHE.get(tid)
+        if entry is not None:
+            ref, c_ver, c_shape, c_dev, c_dt, val = entry
+            if ref() is b and c_ver == ver and c_shape == shape and c_dev == dev_str and c_dt == compute_dtype:
+                return val
+    with torch.inference_mode(False), torch.no_grad():
+        b_c = b if b.dtype == compute_dtype else b.to(compute_dtype)
+        b_t = b_c.transpose(1, 2).contiguous()                    # (E, N, K)
+        b_q_t, scale_b = _quantize_fp8_e4m3_rowwise(b_t)          # (E, N, K), (E, N)
+        b_q = b_q_t.transpose(1, 2)                               # (E, K, N) col-major K-contig
+    result = (b_q, scale_b)
+    if use_cache:
+        if len(_FP8_WEIGHT_CACHE) >= _FP8_WEIGHT_CACHE_MAX and tid not in _FP8_WEIGHT_CACHE:
+            _FP8_WEIGHT_CACHE.clear()
+        try:
+            ref = weakref.ref(b)
+            _FP8_WEIGHT_CACHE[tid] = (ref, ver, shape, dev_str, compute_dtype, result)
+            weakref.finalize(b, _FP8_WEIGHT_CACHE.pop, tid, None)
+        except TypeError:
+            pass
+    return result
+
+
 class _Fp8RowwiseGroupedMM(torch.autograd.Function):
-    """Hopper SM 9.0+ dynamic rowwise FP8 forward (`torch._scaled_grouped_mm`) with exact
-    BF16 grouped-GEMM backward for stable MoE weight-gradient accumulation."""
+    """Hopper SM 9.0+ dynamic rowwise FP8 forward (`torch._scaled_grouped_mm`) with
+    per-step cached weight quantization and exact BF16 grouped-GEMM backward (#619)."""
 
     @staticmethod
     def forward(ctx, a: Array, b: Array, offs: Array) -> Array:
         a_c = a.contiguous()
         b_c = b if b.dtype == a_c.dtype else b.to(a_c.dtype)
-        b_t = b_c.transpose(1, 2).contiguous()                    # (E, N, K)
         a_q, scale_a = _quantize_fp8_e4m3_rowwise(a_c)            # (TotalM, K), (TotalM,)
-        b_q_t, scale_b = _quantize_fp8_e4m3_rowwise(b_t)          # (E, N, K), (E, N)
-        b_q = b_q_t.transpose(1, 2)                               # (E, K, N) col-major K-contig
+        b_q, scale_b = _quantize_fp8_weight_cached(b, a_c.dtype)  # cached across grad_accum
         offs_c = offs.to(torch.int32).contiguous()
         y = torch._scaled_grouped_mm(
             a_q, b_q, scale_a, scale_b, offs=offs_c, out_dtype=a_c.dtype,
@@ -1053,9 +1203,15 @@ def _triton_moe_unperm_bwd(ctx, dy):
 _op_triton_moe_unperm.register_autograd(_triton_moe_unperm_bwd, setup_context=_triton_moe_unperm_setup)
 
 
+_SAC_CONTEXT_FN_CACHE = None
+
+
 def _sac_context_fn():
-    """Return a PyTorch op-level SAC `context_fn` saving heavy matmuls while recomputing
-    memory-heavy pointwise, norm, and gather/unpermute ops."""
+    """Return a cached PyTorch op-level SAC `context_fn` saving heavy matmuls (including
+    grouped MoE GEMMs) while recomputing memory-heavy pointwise, norm, and gather/unpermute ops."""
+    global _SAC_CONTEXT_FN_CACHE
+    if _SAC_CONTEXT_FN_CACHE is not None:
+        return _SAC_CONTEXT_FN_CACHE
     import functools
     from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
@@ -1064,11 +1220,18 @@ def _sac_context_fn():
         torch.ops.aten.bmm.default,
         torch.ops.aten.addmm.default,
     }
+    if hasattr(torch.ops, "gorgon") and hasattr(torch.ops.gorgon, "triton_grouped_mm"):
+        save_ops.add(torch.ops.gorgon.triton_grouped_mm.default)
+    if hasattr(torch.ops.aten, "_grouped_mm"):
+        save_ops.add(torch.ops.aten._grouped_mm.default)
+    if hasattr(torch.ops.aten, "_scaled_grouped_mm"):
+        save_ops.add(torch.ops.aten._scaled_grouped_mm.default)
 
     def _policy(ctx, op, *args, **kwargs):
         return CheckpointPolicy.MUST_SAVE if op in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
 
-    return functools.partial(create_selective_checkpoint_contexts, _policy)
+    _SAC_CONTEXT_FN_CACHE = functools.partial(create_selective_checkpoint_contexts, _policy)
+    return _SAC_CONTEXT_FN_CACHE
 
 
 @_dynamo_disable
@@ -1314,26 +1477,156 @@ def _report_fla_status_once(device: "torch.device", recurrent_mixer: str = "mamb
         print("[cuda] FLA Triton Mamba-2 kernel ACTIVE.")
 
 
-def _seg_ids_to_cu_seqlens(seg_ids: torch.Tensor) -> torch.Tensor:
-    """Convert Gorgon's `(B, L)` document-id tensor into 1D `cu_seqlens` offsets (#531).
+_FLASH_ATTN_VARLEN_FN = None
+_FLEX_ATTN_FNS = None
+# Keyed by `id(seg_ids)` -> `(weakref.ref(seg_ids), version, shape, dev_str, result)` with
+# `weakref.finalize` eviction so transient per-batch `seg_ids` tensors never suffer ABA hits.
+_VARLEN_META_CACHE: dict[int, tuple[Any, int, tuple[int, ...], str, tuple[torch.Tensor, int, torch.Tensor]]] = {}
+_VARLEN_META_CACHE_MAX = 32
 
-    Flattens `(B, L)` into a single packed sequence of length `B * L` and places a
-    segment boundary at every batch-row start (`b * L`) and every adjacent transition
-    `seg_ids[b, t] != seg_ids[b, t - 1]`, plus the terminal offset `B * L`.
-    Supports chunk-aligned, arbitrary mid-chunk unaligned, and single-token segments.
+
+def _flash_attn_varlen_fn():
+    """Lazily probe `flash_attn.flash_attn_varlen_func` (#617)."""
+    global _FLASH_ATTN_VARLEN_FN
+    if _FLASH_ATTN_VARLEN_FN is not None:
+        return _FLASH_ATTN_VARLEN_FN if _FLASH_ATTN_VARLEN_FN else None
+    try:
+        from flash_attn import flash_attn_varlen_func  # type: ignore[import-not-found]
+        _FLASH_ATTN_VARLEN_FN = flash_attn_varlen_func
+    except Exception:
+        _FLASH_ATTN_VARLEN_FN = False
+    return _FLASH_ATTN_VARLEN_FN if _FLASH_ATTN_VARLEN_FN else None
+
+
+def _flex_attention_fns():
+    """Lazily probe PyTorch `flex_attention` + `create_block_mask` (#617)."""
+    global _FLEX_ATTN_FNS
+    if _FLEX_ATTN_FNS is not None:
+        return _FLEX_ATTN_FNS if _FLEX_ATTN_FNS else None
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+        _FLEX_ATTN_FNS = (flex_attention, create_block_mask)
+    except Exception:
+        _FLEX_ATTN_FNS = False
+    return _FLEX_ATTN_FNS if _FLEX_ATTN_FNS else None
+
+
+def _build_varlen_metadata(seg_ids: torch.Tensor) -> tuple[torch.Tensor, int, torch.Tensor]:
+    """Build cached `(cu_seqlens_i32, max_seqlen, seq_idx_i32)` from `(B, L)` `seg_ids` (#617).
+
+    Computes document boundaries once per `(seg_ids, version)` across all layers so
+    Mamba-2, Attention, and Engram share a single `cu_seqlens` / `seq_idx` computation.
     """
     if seg_ids.ndim != 2:
         raise ValueError(f"seg_ids must be 2D (B, L), got shape {tuple(seg_ids.shape)}")
     B, L = seg_ids.shape
     dev = seg_ids.device
     if B == 0 or L == 0:
-        return torch.zeros((1,), dtype=torch.long, device=dev)
-    is_start = torch.ones((B, L), dtype=torch.bool, device=dev)
-    if L > 1:
-        is_start[:, 1:] = seg_ids[:, 1:] != seg_ids[:, :-1]
-    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.long)
-    end = torch.tensor([B * L], dtype=torch.long, device=dev)
-    return torch.cat([starts, end], dim=0)
+        empty_cu = torch.zeros((1,), dtype=torch.int32, device=dev)
+        empty_idx = torch.zeros((B, L), dtype=torch.int32, device=dev)
+        return empty_cu, 0, empty_idx
+
+    import weakref
+
+    use_cache = not torch.compiler.is_compiling() and not (
+        dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    )
+    tid = id(seg_ids)
+    ver = int(seg_ids._version)
+    shape = (B, L)
+    dev_str = str(dev)
+    if use_cache:
+        entry = _VARLEN_META_CACHE.get(tid)
+        if entry is not None:
+            ref, c_ver, c_shape, c_dev, val = entry
+            if ref() is seg_ids and c_ver == ver and c_shape == shape and c_dev == dev_str:
+                return val
+
+    with torch.inference_mode(False), torch.no_grad():
+        is_start = torch.ones((B, L), dtype=torch.bool, device=dev)
+        if L > 1:
+            is_start[:, 1:] = seg_ids[:, 1:] != seg_ids[:, :-1]
+        starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
+        end = torch.tensor([B * L], dtype=torch.int32, device=dev)
+        cu_seqlens = torch.cat([starts, end], dim=0)
+        lens = cu_seqlens[1:] - cu_seqlens[:-1]
+        max_seqlen = int(lens.max().item()) if lens.numel() else 0
+        seq_idx = seg_ids.to(torch.int32).contiguous()
+
+    result = (cu_seqlens, max_seqlen, seq_idx)
+    if use_cache:
+        if len(_VARLEN_META_CACHE) >= _VARLEN_META_CACHE_MAX and tid not in _VARLEN_META_CACHE:
+            _VARLEN_META_CACHE.clear()
+        try:
+            ref = weakref.ref(seg_ids)
+            _VARLEN_META_CACHE[tid] = (ref, ver, shape, dev_str, result)
+            weakref.finalize(seg_ids, _VARLEN_META_CACHE.pop, tid, None)
+        except TypeError:
+            pass
+    return result
+
+
+def _seg_ids_to_cu_seqlens(seg_ids: torch.Tensor) -> torch.Tensor:
+    """Convert Gorgon's `(B, L)` document-id tensor into 1D `cu_seqlens` offsets (#531, #617)."""
+    cu_i32, _, _ = _build_varlen_metadata(seg_ids)
+    return cu_i32.to(torch.long)
+
+
+def _varlen_attention_cuda(
+    q_cd: Array,
+    k_cd: Array,
+    v_cd: Array,
+    seg_ids: Array,
+    *,
+    scale: float,
+    n_rep: int,
+) -> Optional[Array]:
+    """Zero-`O(L^2)`-mask packed attention on CUDA via `flash_attn_varlen_func` or `flex_attention` (#617).
+
+    Inputs are `(B, H, L, Dh)` / `(B, H_kv, L, Dh)`. Returns `(B, H, L, Dh)` on hit or
+    `None` to fall back to dense block-diagonal SDPA.
+    """
+    if q_cd.device.type != "cuda":
+        return None
+    B, H, L, Dh = q_cd.shape
+    H_kv = k_cd.shape[1]
+    fa_varlen = _flash_attn_varlen_fn()
+    if fa_varlen is not None and q_cd.dtype in (torch.float16, torch.bfloat16):
+        cu_seqlens, max_seqlen, _ = _build_varlen_metadata(seg_ids)
+        q_flat = q_cd.transpose(1, 2).reshape(B * L, H, Dh).contiguous()
+        k_flat = k_cd.transpose(1, 2).reshape(B * L, H_kv, Dh).contiguous()
+        v_flat = v_cd.transpose(1, 2).reshape(B * L, H_kv, Dh).contiguous()
+        out_flat = fa_varlen(
+            q_flat,
+            k_flat,
+            v_flat,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            softmax_scale=scale,
+            causal=True,
+        )
+        return out_flat.reshape(B, L, H, Dh).transpose(1, 2)
+
+    flex_fns = _flex_attention_fns()
+    # Gate `flex_attention` on `torch.compiler.is_compiling()` so eager mode never
+    # executes uncompiled `flex_attention` or allocates uncached per-layer BlockMasks.
+    if (
+        flex_fns is not None
+        and torch.compiler.is_compiling()
+        and q_cd.dtype in (torch.float16, torch.bfloat16)
+    ):
+        flex_attention, create_block_mask = flex_fns
+
+        def _doc_causal_mask(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (seg_ids[b, q_idx] == seg_ids[b, kv_idx])
+
+        block_mask = create_block_mask(_doc_causal_mask, B=B, H=None, Q_LEN=L, KV_LEN=L, device=q_cd.device)
+        return flex_attention(
+            q_cd, k_cd, v_cd, block_mask=block_mask, scale=scale, enable_gqa=(n_rep > 1)
+        )
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1969,13 +2262,29 @@ class MambaBlock(nn.Module):
             return _silu(y[:, :x_main.shape[1]])
         return y
 
-    def _conv_seq_seg(self, x_main: Array, cd, seg: Array) -> Array:
-        """Boundary-aware causal depthwise conv (#68) — torch port. Taps reaching into a
+    def _conv_seq_seg(self, x_main: Array, cd, seg: Array, *, fused_silu: bool = False) -> Array:
+        """Boundary-aware causal depthwise conv (#68, #617) — torch port. Taps reaching into a
         previous document are zeroed, so the conv window can't bleed across a packed
         boundary (the conv is part of the per-doc recurrent state). `seg` is (B, L).
         Returns length L, matching the full conv exactly within a single document."""
         c = self.conv
         K = self.config.d_conv
+        if (
+            _CAUSAL_CONV1D is not None
+            and _causal_conv1d_supports_seq_idx()
+            and x_main.device.type == "cuda"
+            and 2 <= K <= 4
+        ):
+            _, _, seq_idx = _build_varlen_metadata(seg)
+            w = c.weight.to(cd).squeeze(1)
+            y = _call_causal_conv1d(
+                x_main.transpose(1, 2).to(cd),
+                w,
+                c.bias.to(cd),
+                activation=("silu" if fused_silu else None),
+                seq_idx=seq_idx,
+            )
+            return y.transpose(1, 2)
         B_, L, _ = x_main.shape
         x = x_main.to(cd)
         w = c.weight.to(cd)                         # (d_inner, 1, K) torch Conv1d layout
@@ -1996,7 +2305,8 @@ class MambaBlock(nn.Module):
             acc = term if acc is None else acc + term
         if acc is None:                             # K > L: all taps reach before the start
             acc = torch.zeros((B_, L, x.shape[-1]), dtype=cd, device=x.device)
-        return acc + c.bias.to(cd)
+        out = acc + c.bias.to(cd)
+        return _silu(out) if fused_silu else out
 
     def forward(self, x: Array, seg_ids: Array = None, *, return_delta: bool = False) -> Array:
         L = x.shape[1]
@@ -2008,7 +2318,7 @@ class MambaBlock(nn.Module):
         if seg_ids is None:
             xc = self._conv_seq(x_main, cd, fused_silu=True)[:, :L]
         else:
-            xc = _silu(self._conv_seq_seg(x_main, cd, seg_ids))
+            xc = self._conv_seq_seg(x_main, cd, seg_ids, fused_silu=True)
         if _is_cuda_tensor(xc) and _fused_scan() is not None and _fla_mamba2_scan() is None:
             y = self.ssm.parallel(xc, seg_ids, z=z)
         else:
@@ -2089,6 +2399,10 @@ class MambaBlock(nn.Module):
 # --------------------------------------------------------------------------- #
 # Hybrid attention (#67): causal MHA with RoPE — torch port of the MLX block.
 # --------------------------------------------------------------------------- #
+_ROPE_RANGE_CACHE: dict[tuple[int, int, float, str], Tuple[Array, Array]] = {}
+_ROPE_RANGE_CACHE_MAX = 64
+
+
 def _rope_cos_sin(positions: Array, head_dim: int, base: float = 10000.0) -> Tuple[Array, Array]:
     """RoPE cos/sin for absolute `positions` (fp32). Computed on the fly (no buffer),
     so the parameter set matches MLX exactly. Returns (T, head_dim) each."""
@@ -2100,6 +2414,26 @@ def _rope_cos_sin(positions: Array, head_dim: int, base: float = 10000.0) -> Tup
     cos = torch.cat([torch.cos(ang), torch.cos(ang)], dim=-1)         # (T, head_dim)
     sin = torch.cat([torch.sin(ang), torch.sin(ang)], dim=-1)
     return cos, sin
+
+
+def _rope_cos_sin_range(
+    length: int, head_dim: int, device: torch.device, base: float = 10000.0
+) -> Tuple[Array, Array]:
+    """Cached RoPE (cos, sin) for `positions = 0..length-1` (fp32, no nn.Module buffer)."""
+    if torch.compiler.is_compiling() or (
+        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    ):
+        return _rope_cos_sin(torch.arange(length, device=device), head_dim, base=base)
+    key = (int(length), int(head_dim), float(base), str(device))
+    cached = _ROPE_RANGE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.inference_mode(False), torch.no_grad():
+        val = _rope_cos_sin(torch.arange(length, device=device), head_dim, base=base)
+    if len(_ROPE_RANGE_CACHE) >= _ROPE_RANGE_CACHE_MAX:
+        _ROPE_RANGE_CACHE.clear()
+    _ROPE_RANGE_CACHE[key] = val
+    return val
 
 
 def _rotate_half(x: Array) -> Array:
@@ -2819,7 +3153,7 @@ class AttentionBlock(nn.Module):
         qc = _f32(qc).reshape(B, L, self.H, self.Dh).permute(0, 2, 1, 3)
         qr = _linear(self.q_rope_proj, xn, cd)
         qr = _f32(qr).reshape(B, L, self.H, self.dr).permute(0, 2, 1, 3)
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.dr, base=self.rope_base)
+        cos, sin = _rope_cos_sin_range(L, self.dr, x.device, base=self.rope_base)
         qr = _apply_rope(qr, cos, sin)
 
         c_kv = _linear(self.w_dkv, xn, cd)
@@ -2966,7 +3300,7 @@ class AttentionBlock(nn.Module):
         L = x.shape[1]
         xn = self.norm(x)
         q, k, v = self._qkv(xn, cd)                          # q:(B,H,L,Dh), k/v:(B,H_kv,L,Dh) fp32
-        cos, sin = _rope_cos_sin(torch.arange(L, device=x.device), self.Dh, base=self.rope_base)
+        cos, sin = _rope_cos_sin_range(L, self.Dh, x.device, base=self.rope_base)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
         if self.kv_cache_bits == 8:
             k, v = _quantize_kv8(k), _quantize_kv8(v)
@@ -2979,7 +3313,25 @@ class AttentionBlock(nn.Module):
             if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
                 k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
                 self._record_qk_max(q_cd, k_max, scale, seg_ids=None)
-            if self.n_rep > 1:
+            fa3 = (
+                _flash_attn_3_fn()
+                if (
+                    q_cd.device.type == "cuda"
+                    and q_cd.dtype in (torch.float16, torch.bfloat16)
+                    and torch.cuda.get_device_capability(q_cd.device)[0] >= 9
+                )
+                else None
+            )
+            if fa3 is not None:
+                fa3_out = fa3(
+                    q_cd.transpose(1, 2),
+                    k_cd.transpose(1, 2),
+                    v_cd.transpose(1, 2),
+                    softmax_scale=scale,
+                    causal=True,
+                )
+                out = (fa3_out[0] if isinstance(fa3_out, tuple) else fa3_out).transpose(1, 2)
+            elif self.n_rep > 1:
                 out = F.scaled_dot_product_attention(
                     q_cd, k_cd, v_cd, is_causal=True, scale=scale, enable_gqa=True,
                 )
@@ -2988,18 +3340,23 @@ class AttentionBlock(nn.Module):
                     q_cd, k_cd, v_cd, is_causal=True, scale=scale,
                 )
         else:
-            k_attn = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
-            v_attn = v_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cd
+            out = _varlen_attention_cuda(
+                q_cd, k_cd, v_cd, seg_ids, scale=scale, n_rep=self.n_rep
+            )
             if self._track_qk_max and getattr(self, "_track_qk_max_now", True) and self.training:
-                self._record_qk_max(q_cd, k_attn, scale, seg_ids=seg_ids)
-            # Block-diagonal: a token only attends within its own document (#68). Exact for
-            # arbitrary boundaries (attention needs no chunk-alignment, unlike the SSM scan).
-            # The causal diagonal keeps each row's self-key, so no row is fully masked (no NaN).
-            causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=x.device))
-            same = seg_ids[:, :, None] == seg_ids[:, None, :]        # (B,L,L)
-            allow = causal[None] & same                             # (B,L,L)
-            out = F.scaled_dot_product_attention(
-                q_cd, k_attn, v_attn, attn_mask=allow[:, None], scale=scale)  # (B,H,L,Dh)
+                k_max = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
+                self._record_qk_max(q_cd, k_max, scale, seg_ids=seg_ids)
+            if out is None:
+                k_attn = k_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_cd
+                v_attn = v_cd.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_cd
+                # Block-diagonal: a token only attends within its own document (#68). Exact for
+                # arbitrary boundaries (attention needs no chunk-alignment, unlike the SSM scan).
+                # The causal diagonal keeps each row's self-key, so no row is fully masked (no NaN).
+                causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=x.device))
+                same = seg_ids[:, :, None] == seg_ids[:, None, :]        # (B,L,L)
+                allow = causal[None] & same                             # (B,L,L)
+                out = F.scaled_dot_product_attention(
+                    q_cd, k_attn, v_attn, attn_mask=allow[:, None], scale=scale)  # (B,H,L,Dh)
         out = out.permute(0, 2, 1, 3).reshape(x.shape[0], L, self.H * self.Dh)
         out = self._apply_output_gate(out, xn, cd)
         delta = _linear(self.o_proj, _cast(out, cd), cd)
@@ -4256,6 +4613,16 @@ class EngramBlock(nn.Module):
     def _conv_seq_seg(self, x_in: Array, cd, seg: Array) -> Array:
         c = self.conv
         K = self.conv_width
+        if (
+            _CAUSAL_CONV1D is not None
+            and _causal_conv1d_supports_seq_idx()
+            and x_in.device.type == "cuda"
+            and K in (2, 3, 4)
+        ):
+            _, _, seq_idx = _build_varlen_metadata(seg)
+            w = c.weight.to(cd).squeeze(1)
+            y = _call_causal_conv1d(x_in.transpose(1, 2).to(cd), w, c.bias.to(cd), seq_idx=seq_idx)
+            return y.transpose(1, 2)
         B_, L, _ = x_in.shape
         x = x_in.to(cd)
         w = c.weight.to(cd)
@@ -4586,6 +4953,9 @@ class CUDAMambaModel(ModelInterface, nn.Module):
     def _should_ckpt_layer(self, layer_idx: int) -> bool:
         mode = self._ckpt_mode()
         if mode == "none":
+            return False
+        k = getattr(self.config, "grad_checkpoint_layers", None)
+        if k is not None and layer_idx >= int(k):
             return False
         if mode == "every_2":
             return (layer_idx % 2) == 0

@@ -34,13 +34,21 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--r2-cache-dir", type=Path, default=None,
                     help="local cache directory for --stream-r2-shards (default: <out>/shard_cache/rank_<rank>)")
     ap.add_argument("--r2-cache-max-shards", type=int, default=2,
-                    help="maximum cached shard .bin files per rank when streaming from R2 (default: 2)")
+                    help="maximum cached shard .bin files when streaming from R2 (default: 2)")
+    ap.add_argument("--r2-prefetch-workers", type=int, default=2,
+                    help="background prefetch threads for --stream-r2-shards (default: 2)")
+    ap.add_argument("--r2-cache-shared", action=argparse.BooleanOptionalAction, default=False,
+                    help="share one node-level NVMe shard cache across local ranks with flock dedup "
+                         "(default: False for per-rank rank_<rank> dirs; pass --r2-cache-shared on multi-GPU nodes)")
     ap.add_argument("--verify-manifest", action="store_true",
                     help="verify shard manifest.json SHA-256 checksums (on rank 0 upfront or per-shard when streaming)")
     ap.add_argument("--out", type=Path, default=Path("runs/dist"))
     ap.add_argument("--ep-size", type=int, default=1,
                     help="expert-parallel degree; must divide both --nproc_per_node "
                          "and the config's n_experts")
+    ap.add_argument("--ep-decoupled-dp", action="store_true",
+                    help="2D DeviceMesh mode: keep non-MoE layers data-parallel across all "
+                         "world_size ranks while sharding MoE experts across --ep-size (#619)")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--total-steps", type=int)
     g.add_argument("--total-tokens", type=int)
@@ -70,6 +78,10 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-every", type=int, default=10)
     ap.add_argument("--ckpt-every-minutes", type=float, default=None,
                     help="optional wall-clock atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
+    ap.add_argument("--async-dcp", action=argparse.BooleanOptionalAction, default=False,
+                    help="use asynchronous PyTorch DCP saving (dcp.async_save + cached plans, #616)")
+    ap.add_argument("--dcp-double-buffer", action=argparse.BooleanOptionalAction, default=False,
+                    help="rotate DCP checkpoints between dcp-slot-a/dcp-slot-b with atomic DCP_LATEST (#616)")
     ap.add_argument("--dp-mode", choices=("fsdp2", "ddp"), default="fsdp2",
                     help="data-parallel strategy: fsdp2 (default, sharded) or ddp (replicated, zero all-gather)")
     ap.add_argument("--reshard-after-forward", action="store_true",
@@ -78,6 +90,10 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-checkpoint-mode", choices=("full", "every_2", "moe_only", "sac", "none"),
                     default=None,
                     help="override config grad_checkpoint_mode (SAC): full | every_2 | moe_only | sac | none")
+    ap.add_argument("--grad-checkpoint-layers", type=int, default=None,
+                    help="checkpoint only the first K layers (0..n_layers) to trade spare VRAM for throughput")
+    ap.add_argument("--fsdp-reduce-dtype", choices=("fp32", "bf16"), default="fp32",
+                    help="FSDP2 reduce_scatter gradient dtype (default: fp32; bf16 halves MoE comm bytes)")
     ap.add_argument("--moe-fused-3d", action="store_true",
                     help="enable pre-stacked 3D MoE expert weights for zero-copy grouped_mm and zero-comm FSDP2 Muon")
     ap.add_argument("--fp8", action="store_true",
@@ -224,7 +240,9 @@ def _build_train_loader_factory(
         from src.data.r2_shard_stream import R2ShardStreamLoader
 
         cache_base = args.r2_cache_dir if args.r2_cache_dir is not None else Path("/tmp/gorgon-cache")
-        rank_cache = cache_base / f"rank_{rank}"
+        shared_cache = bool(getattr(args, "r2_cache_shared", False))
+        prefetch_workers = int(getattr(args, "r2_prefetch_workers", 2))
+        rank_cache = (cache_base / "shared") if shared_cache else (cache_base / f"rank_{rank}")
 
         def _stream_factory(seq_len: int, batch_size: int) -> R2ShardStreamLoader:
             loader = R2ShardStreamLoader(
@@ -238,6 +256,8 @@ def _build_train_loader_factory(
                 seed=args.seed,
                 dp_rank=dp_rank,
                 dp_size=dp_size,
+                prefetch_workers=prefetch_workers,
+                shared_cache=shared_cache,
             )
             if created_loaders is not None:
                 created_loaders.append(loader)
@@ -403,6 +423,7 @@ def main() -> None:
     from src.model.cuda_muon import HybridOptimizer, Muon
     from src.model.cuda_train_step import make_train_step
     from src.model.cuda_distributed import (
+        AsyncDCPCheckpointer,
         init_distributed, shutdown, barrier, is_primary, get_rank, get_world_size,
         build_mesh, wrap_backbone, apply_fp8_training, ep_group, make_load_reduce_fn,
         gather_portable_state_dict, save_resume_dcp, load_resume_dcp, has_resume_dcp,
@@ -430,6 +451,7 @@ def main() -> None:
     init_distributed()
     rank, world_size = get_rank(), get_world_size()
     bg_sync: BackgroundCheckpointSync | None = None
+    dcp_saver: AsyncDCPCheckpointer | None = None
     stop_guard: PreemptionGuard | None = None
     logger = None
     final_step: int | None = None
@@ -451,6 +473,9 @@ def main() -> None:
         if args.grad_checkpoint_mode is not None:
             cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
             cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
+        if args.grad_checkpoint_layers is not None:
+            cfg.grad_checkpoint_layers = args.grad_checkpoint_layers
+            cfg.validate()
         if args.moe_fused_3d:
             cfg.moe_fused_3d = True
         if args.fp8:
@@ -460,9 +485,16 @@ def main() -> None:
             cfg.chunk_size = args.chunk_size
         if args.compile_mode is not None:
             cfg.torch_compile_mode = args.compile_mode
+        if args.ep_decoupled_dp and args.ep_size > 1:
+            raise ValueError(
+                "--ep-decoupled-dp with --ep-size > 1 requires full 2D DeviceMesh dense/MoE "
+                "wrap_backbone sharding (gated on #619 live Hopper --profile-steps 5 trace); "
+                "use --ep-size 1 for single-node 5.11B runs."
+            )
         pcfg = ParallelConfig(world_size=world_size, ep_size=args.ep_size,
-                              n_experts=cfg.n_experts if cfg.n_moe_layers else None)
-        dp_rank = rank // pcfg.ep_size
+                              n_experts=cfg.n_experts if cfg.n_moe_layers else None,
+                              decoupled_dp=args.ep_decoupled_dp)
+        dp_rank = pcfg.dense_dp_rank(rank)
 
         out = args.out
         if is_primary():
@@ -533,6 +565,7 @@ def main() -> None:
             mesh["dp"],
             reshard_after_forward=args.reshard_after_forward,
             dp_mode=args.dp_mode,
+            reduce_dtype=args.fsdp_reduce_dtype,
         )
         if pcfg.ep_size > 1:
             model.set_ep_group(ep_group(mesh))
@@ -592,11 +625,13 @@ def main() -> None:
                     adam_named.append((name, p))
             muon_lr = cfg.muon_lr if cfg.muon_lr is not None else base_lr
             adam = _make_adamw(_adamw_groups(adam_named), base_lr) if adam_named else None
+            muon_dp_group = mesh["dp"].get_group() if (args.dp_mode == "ddp" and pcfg.dp_size > 1) else None
             muon = (Muon(muon_params, lr=base_lr, lr_scale=muon_lr / base_lr,
                          momentum=cfg.muon_momentum, ns_steps=cfg.muon_ns_steps,
                          weight_decay=cfg.muon_weight_decay,
                          rms_scale=cfg.muon_rms_scale,
-                         bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()))
+                         bf16_ns=(cfg.precision == "bf16" and torch.cuda.is_available()),
+                         dp_group=muon_dp_group)
                    if muon_params else None)
             opt = HybridOptimizer(adam, muon)
         else:
@@ -711,10 +746,16 @@ def main() -> None:
             },
         )
 
+        if args.async_dcp or args.dcp_double_buffer:
+            dcp_saver = AsyncDCPCheckpointer(
+                async_save=args.async_dcp,
+                double_buffer=args.dcp_double_buffer,
+            )
+
         def on_checkpoint(step: int, data_state=None) -> None:
             sync_err: BaseException | None = None
             if bg_sync is not None:
-                # Ensure no in-flight background upload is reading the inactive slot before save.
+                # Wait for any in-flight R2 upload before mutating resume_root (portable weights + DCP).
                 try:
                     bg_sync.wait_idle()
                 except BaseException as exc:  # noqa: BLE001
@@ -724,10 +765,23 @@ def main() -> None:
                     raise sync_err
                 raise RuntimeError("Rank 0 background checkpoint sync failed before checkpointing")
             barrier()
-            save_resume_dcp(
-                model, opt, resume_root, step=step, world_size=world_size,
-                ep_size=pcfg.ep_size, extra={"data_state": data_state},
-            )
+            if dcp_saver is not None:
+                def _post_dcp_commit() -> None:
+                    if is_primary() and hasattr(logger, "snapshot_metrics"):
+                        logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
+                    if bg_sync is not None:
+                        bg_sync.submit(resume_root)
+
+                dcp_saver.save(
+                    model, opt, resume_root, step=step, world_size=world_size,
+                    ep_size=pcfg.ep_size, extra={"data_state": data_state},
+                    on_committed=_post_dcp_commit,
+                )
+            else:
+                save_resume_dcp(
+                    model, opt, resume_root, step=step, world_size=world_size,
+                    ep_size=pcfg.ep_size, extra={"data_state": data_state},
+                )
             sd = gather_portable_state_dict(model, ep_process_group=(
                 ep_group(mesh) if pcfg.ep_size > 1 else None))
             store.save(
@@ -737,10 +791,11 @@ def main() -> None:
                 data_state=data_state,
                 is_primary=is_primary(), barrier=barrier, rank=rank,
             )
-            if is_primary() and hasattr(logger, "snapshot_metrics"):
-                logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
-            if bg_sync is not None:
-                bg_sync.submit(resume_root)
+            if dcp_saver is None:
+                if is_primary() and hasattr(logger, "snapshot_metrics"):
+                    logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
+                if bg_sync is not None:
+                    bg_sync.submit(resume_root)
 
         hb_path = (args.heartbeat_file or (out / "heartbeat.json")) if is_primary() else None
         tcfg = TrainConfig(
@@ -819,12 +874,18 @@ def main() -> None:
                 ldr.close()
             except Exception:
                 pass
-        if logger is not None and hasattr(logger, "close"):
-            try:
-                logger.close()
-            except Exception:
-                pass
         try:
+            drain_err: BaseException | None = None
+            if dcp_saver is not None and not had_error:
+                try:
+                    dcp_saver.drain()
+                except BaseException as exc:  # noqa: BLE001
+                    drain_err = exc
+            if logger is not None and hasattr(logger, "close"):
+                try:
+                    logger.close()
+                except Exception:
+                    pass
             close_err: BaseException | None = None
             if bg_sync is not None:
                 try:
@@ -832,10 +893,12 @@ def main() -> None:
                 except BaseException as exc:  # noqa: BLE001
                     close_err = exc
             if not had_error:
-                if _dist_flag_any(close_err is not None):
+                if _dist_flag_any(drain_err is not None or close_err is not None):
+                    if drain_err is not None:
+                        raise drain_err
                     if close_err is not None:
                         raise close_err
-                    raise RuntimeError("Rank 0 final background checkpoint sync failed")
+                    raise RuntimeError("Rank 0 final checkpoint drain or R2 sync failed")
                 if is_primary() and stop_guard is not None and final_step is not None:
                     stop_guard.heartbeat(
                         step=final_step,

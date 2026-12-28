@@ -423,6 +423,98 @@ def test_grad_checkpoint_modes_gradient_parity(mode: str):
             )
 
 
+def test_grad_checkpoint_layers_partial_parity_and_validation():
+    """Partial layer checkpointing (`grad_checkpoint_layers=K`) validates bounds and matches fp32 grads."""
+    from src.model.blocks import MambaConfig, load_config
+    from src.model.cuda_backend import CUDAMambaModel
+
+    # Tier 0 config defaults on 0.1.0 production YAML
+    cfg_010 = load_config("config/gorgon-0.1.0.yaml")
+    assert cfg_010.moe_fused_3d is True
+    assert cfg_010.chunk_size == 128
+
+    base_kw = dict(
+        block_mode="paired",
+        d_model=32,
+        n_layers=2,
+        d_state=8,
+        head_dim=16,
+        attn_every=2,
+        n_attn_heads=2,
+        n_experts=4,
+        top_k=2,
+        n_shared_experts=1,
+        moe_d_ff=32,
+        vocab_size=64,
+        seq_len=16,
+        precision="fp32",
+        torch_compile=False,
+    )
+    for bad in (-1, 3, True):
+        with pytest.raises(ValueError, match="grad_checkpoint_layers"):
+            MambaConfig(**base_kw, grad_checkpoint=True, grad_checkpoint_layers=bad)
+
+    torch.manual_seed(11)
+    ref = CUDAMambaModel(MambaConfig(**base_kw, grad_checkpoint=False))
+    torch.manual_seed(11)
+    dut = CUDAMambaModel(MambaConfig(**base_kw, grad_checkpoint=True, grad_checkpoint_layers=1))
+    assert dut._should_ckpt_layer(0) is True
+    assert dut._should_ckpt_layer(1) is False
+
+    # every_2 + grad_checkpoint_layers composes cleanly (cap, not override)
+    dut_e2 = CUDAMambaModel(
+        MambaConfig(**base_kw, grad_checkpoint=True, grad_checkpoint_mode="every_2", grad_checkpoint_layers=2)
+    )
+    assert dut_e2._should_ckpt_layer(0) is True
+    assert dut_e2._should_ckpt_layer(1) is False
+
+    # RoPE range cache populated under inference_mode must not break subsequent autograd backward
+    x = torch.randint(0, 64, (2, 12))
+    y = torch.randint(0, 64, (2, 12))
+    with torch.inference_mode():
+        _ = dut.forward(x)
+    torch.nn.functional.cross_entropy(ref.forward(x).reshape(-1, 64), y.reshape(-1)).backward()
+    torch.nn.functional.cross_entropy(dut.forward(x).reshape(-1, 64), y.reshape(-1)).backward()
+    for (n1, p1), (n2, p2) in zip(ref.named_parameters(), dut.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None:
+            assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-4)
+
+    # wrap_backbone validates reduce_dtype
+    from src.model.cuda_distributed import wrap_backbone
+    with pytest.raises(ValueError, match="reduce_dtype"):
+        wrap_backbone(dut, mesh=None, reduce_dtype="fp16")
+
+
+def test_hopper_fp8_weight_cache_probes_and_decoupled_2d_ep():
+    """#619: FP8 weight cache invalidates on version bump, Hopper probes degrade cleanly, and ParallelConfig.decoupled_dp decouples dense DP."""
+    from src.model import cuda_backend as cb
+    from src.train.parallel import ParallelConfig
+
+    # 1. ParallelConfig decoupled 2D DP x EP
+    p_coupled = ParallelConfig(world_size=8, ep_size=4, n_experts=32, decoupled_dp=False)
+    assert p_coupled.dense_dp_size == 2 and p_coupled.moe_dp_size == 2
+    assert [p_coupled.dense_dp_rank(r) for r in range(8)] == [0, 0, 0, 0, 1, 1, 1, 1]
+
+    p_decoupled = ParallelConfig(world_size=8, ep_size=4, n_experts=32, decoupled_dp=True)
+    assert p_decoupled.dense_dp_size == 8 and p_decoupled.moe_dp_size == 2
+    assert [p_decoupled.dense_dp_rank(r) for r in range(8)] == list(range(8))
+
+    # 2. Per-version FP8 expert weight quantization cache
+    if hasattr(torch, "float8_e4m3fn"):
+        w = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+        q1, s1 = cb._quantize_fp8_weight_cached(w, torch.bfloat16)
+        q2, s2 = cb._quantize_fp8_weight_cached(w, torch.bfloat16)
+        assert q1 is q2 and s1 is s2
+        w.add_(0.5)
+        q3, s3 = cb._quantize_fp8_weight_cached(w, torch.bfloat16)
+        assert q3 is not q1 and s3 is not s1
+
+    # 3. Lazy Hopper probes degrade cleanly when optional packages are absent
+    assert cb._deepgemm_grouped_mm_fn() is None or callable(cb._deepgemm_grouped_mm_fn())
+    assert cb._flash_attn_3_fn() is None or callable(cb._flash_attn_3_fn())
+
+
 def test_moe_fused_3d_portable_roundtrip_parity_and_muon():
     """Fused 3D expert weights round-trip identical portable safetensors keys, match ModuleDict
     forward/backward parity, and step cleanly under Muon."""

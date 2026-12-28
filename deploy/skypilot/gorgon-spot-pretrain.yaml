@@ -55,6 +55,10 @@ envs:
   GORGON_OUT_DIR: /tmp/gorgon-spot-run
   R2_DEFAULT_REGION: auto
   TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
+  NCCL_NVLS_ENABLE: "1"
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  TORCHINDUCTOR_CACHE_DIR: "/tmp/gorgon-inductor-cache"
   # Secret placeholders — inject via `--env` / secret manager at launch time.
   R2_ACCESS_KEY_ID: ""
   R2_SECRET_ACCESS_KEY: ""
@@ -100,6 +104,8 @@ run: |
     --data-uri "${GORGON_DATA_URI}" \
     --stream-r2-shards \
     --r2-cache-dir "${GORGON_R2_CACHE_DIR}" \
+    --r2-cache-max-shards 4 \
+    --r2-cache-shared \
     --verify-manifest \
     --out "${GORGON_OUT_DIR}" \
     --ep-size "${GORGON_EP_SIZE}" \

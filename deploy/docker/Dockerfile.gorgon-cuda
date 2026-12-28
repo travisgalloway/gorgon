@@ -22,6 +22,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     TORCH_NCCL_ASYNC_ERROR_HANDLING=1 \
+    NCCL_NVLS_ENABLE=1 \
+    TORCH_NCCL_AVOID_RECORD_STREAMS=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/gorgon-inductor-cache \
     GORGON_R2_CACHE_DIR=/tmp/gorgon-cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -50,11 +54,12 @@ RUN python3 -m pip install --upgrade pip setuptools wheel \
     && python3 -m pip install --no-build-isolation \
          flash-linear-attention \
          torchao \
+         liger-kernel \
     && python3 -m pip install --no-build-isolation -e ".[data,cuda-fast,logging]" \
     && FSSPEC_VER=$(python3 -c "import fsspec; print(fsspec.__version__)") \
     && python3 -m pip install "s3fs==${FSSPEC_VER}"
 
-# Ephemeral local NVMe shard cache directory (zero region-locked volumes)
-RUN mkdir -p /tmp/gorgon-cache /tmp/gorgon-spot-run
+# Ephemeral local NVMe shard cache & persistent Inductor cache directories
+RUN mkdir -p /tmp/gorgon-cache /tmp/gorgon-spot-run /tmp/gorgon-inductor-cache
 
 CMD ["bash"]

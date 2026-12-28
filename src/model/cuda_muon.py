@@ -130,9 +130,10 @@ class Muon(torch.optim.Optimizer):
     def __init__(self, params, lr: float, lr_scale: float,
                 momentum: float = 0.95, ns_steps: int = 5,
                 weight_decay: float = 0.0, rms_scale: bool = False,
-                bf16_ns: bool = False):
+                bf16_ns: bool = False, dp_group=None):
         if weight_decay < 0.0:
             raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
+        self._dp_group = dp_group
         defaults = dict(
             lr=lr,
             lr_scale=lr_scale,
@@ -299,10 +300,17 @@ class Muon(torch.optim.Optimizer):
                 upd, scale = _ortho_3d(local_b, p)
                 local_p.add_(upd, alpha=-eff_lr * scale)
 
-            # 1. Batched plain (non-DTensor) 2D params (single GPU or resident EP experts)
+            # 1. Batched plain (non-DTensor) 2D params (single GPU, DDP, or resident EP experts)
+            use_ddp_shard = (
+                self._dp_group is not None
+                and dist.is_initialized()
+                and dist.get_world_size(self._dp_group) > 1
+            )
+            ddp_world = dist.get_world_size(self._dp_group) if use_ddp_shard else 1
+            ddp_rank = dist.get_rank(self._dp_group) if use_ddp_shard else 0
             for (shape, _, _), items in plain_buckets.items():
                 scale = _scale_for(shape)
-                if len(items) == 1:
+                if len(items) == 1 and not use_ddp_shard:
                     p, buf = items[0]
                     if use_bf16 and buf.is_cuda:
                         p.add_(_polar_express_batched(buf.unsqueeze(0), ns_steps, use_bf16=True)[0], alpha=-eff_lr * scale)
@@ -311,8 +319,27 @@ class Muon(torch.optim.Optimizer):
                     continue
                 for start in range(0, len(items), chunk_size):
                     chunk = items[start:start + chunk_size]
-                    stacked = torch.stack([b for _, b in chunk], dim=0)
-                    updates = _polar_express_batched(stacked, ns_steps, use_bf16=use_bf16)
+                    C = len(chunk)
+                    if use_ddp_shard and C >= ddp_world:
+                        # Shard Polar Express across DP ranks and all-gather updates (#618).
+                        c_per_rank = (C + ddp_world - 1) // ddp_world
+                        C_pad = c_per_rank * ddp_world
+                        r_start = ddp_rank * c_per_rank
+                        r_end = min(C, r_start + c_per_rank)
+                        owned_bufs = [chunk[i][1] for i in range(r_start, r_end)]
+                        if len(owned_bufs) < c_per_rank:
+                            pad_t = chunk[0][1].new_zeros(shape)
+                            owned_bufs.extend([pad_t] * (c_per_rank - len(owned_bufs)))
+                        owned_stack = torch.stack(owned_bufs, dim=0)
+                        owned_upd = _polar_express_batched(owned_stack, ns_steps, use_bf16=use_bf16).contiguous()
+                        gathered = torch.empty(
+                            (C_pad, *shape), dtype=owned_upd.dtype, device=owned_upd.device
+                        )
+                        dist.all_gather_into_tensor(gathered, owned_upd, group=self._dp_group)
+                        updates = gathered[:C]
+                    else:
+                        stacked = torch.stack([b for _, b in chunk], dim=0)
+                        updates = _polar_express_batched(stacked, ns_steps, use_bf16=use_bf16)
                     if chunk:
                         torch._foreach_add_(
                             [p for p, _ in chunk],

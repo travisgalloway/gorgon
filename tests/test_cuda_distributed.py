@@ -1121,3 +1121,131 @@ def test_adamw_dtensor_and_plain_tensor_split_in_train_dist():
     src_text = (Path(__file__).resolve().parents[1] / "scripts" / "train_dist.py").read_text(encoding="utf-8")
     assert "def _split_dtensor_groups" in src_text
     assert "isinstance(p, DTensor)" in src_text
+
+
+def _async_dcp_worker(rank, world_size, tmp_path, path):
+    from src.model.cuda_distributed import (
+        AsyncDCPCheckpointer,
+        build_mesh,
+        has_resume_dcp,
+        load_resume_dcp,
+        wrap_backbone,
+    )
+
+    torch.manual_seed(0)
+    cfg = _cfg(moe_every=None, n_layers=2)
+    model = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    mesh = build_mesh(dp_size=world_size, ep_size=1)
+    wrap_backbone(model, mesh["dp"])
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    for p in model.parameters():
+        p.grad = torch.zeros_like(p)
+    opt.step()
+    opt.zero_grad()
+
+    saver = AsyncDCPCheckpointer(async_save=True, double_buffer=True)
+    commits: list[int] = []
+    tokens = np.random.default_rng(7).integers(0, cfg.vocab_size, size=(2, 8)).astype(np.int32)
+    for step in (1, 2):
+        opt.zero_grad()
+        model.forward(tokens).float().sum().backward()
+        opt.step()
+        saver.save(
+            model,
+            opt,
+            path,
+            step=step,
+            world_size=world_size,
+            ep_size=1,
+            on_committed=lambda s=step: commits.append(s),
+        )
+    saver.drain()
+    assert commits == [1, 2]
+    assert has_resume_dcp(path)
+
+    # Reload into a differently-initialized model and verify bit-exact step=2 weights.
+    expected_emb = model.embedding.weight.detach().full_tensor().clone()
+    torch.manual_seed(99)
+    model2 = CUDAMambaModel(cfg, ep_size=1, ep_rank=0)
+    wrap_backbone(model2, mesh["dp"])
+    opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+    for p in model2.parameters():
+        p.grad = torch.zeros_like(p)
+    opt2.step()
+    opt2.zero_grad()
+
+    meta = load_resume_dcp(model2, opt2, path, ep_size=1)
+    loaded_emb = model2.embedding.weight.detach().full_tensor()
+    if rank == 0:
+        torch.save(
+            {
+                "step": meta["step"],
+                "expected": expected_emb,
+                "loaded": loaded_emb,
+                "latest": (tmp_path / "async_dcp" / "DCP_LATEST").read_text(encoding="utf-8").strip(),
+                "slot_a": (tmp_path / "async_dcp" / "dcp-slot-a" / "dcp_meta.json").is_file(),
+                "slot_b": (tmp_path / "async_dcp" / "dcp-slot-b" / "dcp_meta.json").is_file(),
+            },
+            str(tmp_path / "async_dcp_result.pt"),
+        )
+
+
+def test_async_dcp_double_buffered_save_drain_and_resume(tmp_path):
+    """#616: AsyncDCPCheckpointer rotates dcp-slot-a/b, updates DCP_LATEST, and resumes bit-exactly."""
+    save_path = str(tmp_path / "async_dcp")
+    _spawn_gloo(_async_dcp_worker, world_size=2, tmp_path=tmp_path, path=save_path)
+    res = torch.load(str(tmp_path / "async_dcp_result.pt"))
+    assert res["step"] == 2
+    assert res["latest"] == "dcp-slot-b"
+    assert res["slot_a"] is True and res["slot_b"] is True
+    torch.testing.assert_close(res["loaded"], res["expected"], rtol=0.0, atol=0.0)
+
+
+def _ddp_muon_sharded_worker(rank, world_size, tmp_path):
+    import torch.distributed as dist
+    from src.model.cuda_muon import Muon
+
+    torch.manual_seed(123)
+    params_ref = [torch.nn.Parameter(torch.randn(16, 16)) for _ in range(5)]
+    params_dut = [torch.nn.Parameter(p.detach().clone()) for p in params_ref]
+    grads = [torch.randn(16, 16) for _ in range(5)]
+    for p_r, p_d, g in zip(params_ref, params_dut, grads):
+        p_r.grad = g.clone()
+        p_d.grad = g.clone()
+
+    opt_ref = Muon(params_ref, lr=1e-2, lr_scale=1.0, momentum=0.95, ns_steps=5)
+    opt_dut = Muon(params_dut, lr=1e-2, lr_scale=1.0, momentum=0.95, ns_steps=5, dp_group=dist.group.WORLD)
+    opt_ref.step()
+    opt_dut.step()
+
+    for p_r, p_d in zip(params_ref, params_dut):
+        torch.testing.assert_close(p_d, p_r, rtol=1e-5, atol=1e-5)
+
+
+def test_ddp_muon_sharded_parity_and_sm80_tile_config(tmp_path):
+    """#618: DP-sharded plain-DDP Muon matches single-rank Muon; SM80 tile selector respects smem/dtype."""
+    from src.model.cuda_backend import _triton_gmm_tile_config
+    from src.model.cuda_distributed import AsyncDCPCheckpointer
+
+    assert _triton_gmm_tile_config(1536, 2048, dtype=torch.bfloat16, is_wgrad=False, max_smem_bytes=163840) == (128, 128, 64, 8, 3)
+    assert _triton_gmm_tile_config(1536, 2048, dtype=torch.float32, is_wgrad=False, max_smem_bytes=163840) == (64, 64, 64, 4, 2)
+    assert _triton_gmm_tile_config(1536, 2048, dtype=torch.bfloat16, is_wgrad=True, max_smem_bytes=101376) == (64, 128, 64, 4, 2)
+    assert _triton_gmm_tile_config(32, 64, dtype=torch.bfloat16, is_wgrad=False, max_smem_bytes=163840) == (64, 64, 64, 4, 2)
+
+    # Failed async DCP future must clear _pending_commit so subsequent drain() never commits corrupt slot.
+    saver = AsyncDCPCheckpointer(async_save=True, double_buffer=True)
+    committed = []
+
+    class _FailFuture:
+        def result(self):
+            raise OSError("disk full")
+
+    saver._pending_future = _FailFuture()
+    saver._pending_commit = (str(tmp_path), str(tmp_path / "dcp-slot-a"), {"step": 1}, lambda: committed.append(1))
+    with pytest.raises(OSError, match="disk full"):
+        saver.wait()
+    saver.drain()
+    assert committed == []
+    assert not (tmp_path / "DCP_LATEST").exists()
+
+    _spawn_gloo(_ddp_muon_sharded_worker, world_size=2, tmp_path=tmp_path)

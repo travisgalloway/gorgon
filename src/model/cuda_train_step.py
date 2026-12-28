@@ -332,9 +332,9 @@ def _accumulate_and_step(model, optimizer, params, loss_fn, micro_batches, lr,
         stats = pop()
         if stats:
             loads = [s["load"] for s in stats]
-            if load_reduce is not None:
-                loads = load_reduce(loads)      # global counts BEFORE the policy sees them
-            if balancer is not None:
+            if balancer is not None and not getattr(balancer, "frozen", False):
+                if load_reduce is not None:
+                    loads = load_reduce(loads)      # global counts BEFORE the policy sees them
                 balancer.update(loads)
                 model.set_moe_biases(balancer.biases())
             out.update(moe_routing_metrics(stats))
@@ -373,18 +373,24 @@ def fused_linear_cross_entropy(
     *,
     bias: Optional[torch.Tensor] = None,
     ignore_index: int = -100,
+    check_empty_targets: bool = True,
 ) -> torch.Tensor:
     """Compute scalar mean cross-entropy directly from post-norm hidden states (#576).
 
     Uses `Liger-Kernel` or `Cut Cross-Entropy` when installed; falls back cleanly with a
     one-time notice to fp32 PyTorch `F.cross_entropy(F.linear(...))` when neither optional
     kernel package is available, matching reference within <= 1e-4 rel in fp32.
+
+    Set `check_empty_targets=False` on dense pretraining paths where `targets` never uses
+    `ignore_index` to avoid a per-microbatch GPU->CPU `.any().item()` synchronization.
     """
     global _FUSED_CE_WARNED
     kind, kernel = _probe_fused_ce_backend()
     flat_h = hidden.reshape(-1, hidden.shape[-1])
     flat_t = targets.reshape(-1)
-    if flat_t.numel() == 0 or not bool((flat_t != ignore_index).any().item()):
+    if flat_t.numel() == 0 or (
+        check_empty_targets and not bool((flat_t != ignore_index).any().item())
+    ):
         zero = flat_h.float().sum() * 0.0 + weight.float().sum() * 0.0
         if bias is not None:
             zero = zero + bias.float().sum() * 0.0
@@ -403,7 +409,8 @@ def fused_linear_cross_entropy(
             bias=bias.to(ce_dt) if bias is not None else None,
         )
     if kind == "cce" and kernel is not None and bias is None:
-        return kernel(flat_h.float(), weight.float(), flat_t, ignore_index=ignore_index)
+        ce_dt = flat_h.dtype if flat_h.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        return kernel(flat_h.to(ce_dt), weight.to(ce_dt), flat_t, ignore_index=ignore_index)
     if not _FUSED_CE_WARNED:
         _FUSED_CE_WARNED = True
         import warnings
@@ -509,7 +516,9 @@ def make_train_step(model, optimizer, *, grad_clip: float = 1.0,
             t = torch.as_tensor(np.asarray(targets), dtype=torch.long,
                                 device=device).reshape(-1)
             lm_w, lm_b = model.lm_head_weight()
-            loss = fused_linear_cross_entropy(hidden, lm_w, t, bias=lm_b)
+            loss = fused_linear_cross_entropy(
+                hidden, lm_w, t, bias=lm_b, check_empty_targets=False
+            )
         else:
             logits = model.forward(inputs)                       # (B, L, V)
             V = logits.shape[-1]
