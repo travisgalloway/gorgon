@@ -1365,10 +1365,12 @@ def test_gorgon_io_s3_bridge_and_kill_switch(
 
 
 def test_shared_node_cache_and_multi_worker_prefetch(tmp_path: Path) -> None:
-    """Shared node-level cache with flock dedup + prefetch_workers=2 yields disjoint DP parity."""
+    """Shared node-level cache with flock leases + prefetch_workers=2 survives concurrent eviction."""
+    from concurrent.futures import ThreadPoolExecutor
+
     corpus_dir = tmp_path / "corpus"
     seq_len, batch_size = 8, 2
-    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=6, seq_len=seq_len)
+    _make_sharded_corpus(corpus_dir, n_shards=6, chunks_per_shard=6, seq_len=seq_len)
 
     local_loader = PackedLoader(corpus_dir, seq_len=seq_len, batch_size=batch_size, shuffle=False, drop_last=False)
     expected = set(_batch_chunks(list(local_loader.epoch())))
@@ -1384,7 +1386,7 @@ def test_shared_node_cache_and_multi_worker_prefetch(tmp_path: Path) -> None:
             seq_len=seq_len,
             batch_size=batch_size,
             cache_dir=shared_dir,
-            max_cache_shards=4,
+            max_cache_shards=2,
             verify_checksums=True,
             shuffle=True,
             seed=99,
@@ -1399,7 +1401,7 @@ def test_shared_node_cache_and_multi_worker_prefetch(tmp_path: Path) -> None:
             seq_len=seq_len,
             batch_size=batch_size,
             cache_dir=shared_dir,
-            max_cache_shards=4,
+            max_cache_shards=2,
             verify_checksums=True,
             shuffle=True,
             seed=99,
@@ -1410,8 +1412,11 @@ def test_shared_node_cache_and_multi_worker_prefetch(tmp_path: Path) -> None:
             shared_cache=True,
         ) as r1,
     ):
-        b0 = _batch_chunks(list(r0.epoch()))
-        b1 = _batch_chunks(list(r1.epoch()))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(lambda: _batch_chunks(list(r0.epoch())))
+            f1 = pool.submit(lambda: _batch_chunks(list(r1.epoch())))
+            b0 = f0.result()
+            b1 = f1.result()
 
     assert set(b0).isdisjoint(set(b1))
     assert set(b0) | set(b1) == expected

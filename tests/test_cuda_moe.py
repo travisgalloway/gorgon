@@ -461,14 +461,29 @@ def test_grad_checkpoint_layers_partial_parity_and_validation():
     assert dut._should_ckpt_layer(0) is True
     assert dut._should_ckpt_layer(1) is False
 
+    # every_2 + grad_checkpoint_layers composes cleanly (cap, not override)
+    dut_e2 = CUDAMambaModel(
+        MambaConfig(**base_kw, grad_checkpoint=True, grad_checkpoint_mode="every_2", grad_checkpoint_layers=2)
+    )
+    assert dut_e2._should_ckpt_layer(0) is True
+    assert dut_e2._should_ckpt_layer(1) is False
+
+    # RoPE range cache populated under inference_mode must not break subsequent autograd backward
     x = torch.randint(0, 64, (2, 12))
     y = torch.randint(0, 64, (2, 12))
+    with torch.inference_mode():
+        _ = dut.forward(x)
     torch.nn.functional.cross_entropy(ref.forward(x).reshape(-1, 64), y.reshape(-1)).backward()
     torch.nn.functional.cross_entropy(dut.forward(x).reshape(-1, 64), y.reshape(-1)).backward()
     for (n1, p1), (n2, p2) in zip(ref.named_parameters(), dut.named_parameters()):
         assert n1 == n2
         if p1.grad is not None:
             assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-4)
+
+    # wrap_backbone validates reduce_dtype
+    from src.model.cuda_distributed import wrap_backbone
+    with pytest.raises(ValueError, match="reduce_dtype"):
+        wrap_backbone(dut, mesh=None, reduce_dtype="fp16")
 
 
 def test_moe_fused_3d_portable_roundtrip_parity_and_muon():

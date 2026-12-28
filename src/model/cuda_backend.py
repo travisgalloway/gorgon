@@ -1074,6 +1074,8 @@ def _sac_context_fn():
         save_ops.add(torch.ops.gorgon.triton_grouped_mm.default)
     if hasattr(torch.ops.aten, "_grouped_mm"):
         save_ops.add(torch.ops.aten._grouped_mm.default)
+    if hasattr(torch.ops.aten, "_scaled_grouped_mm"):
+        save_ops.add(torch.ops.aten._scaled_grouped_mm.default)
 
     def _policy(ctx, op, *args, **kwargs):
         return CheckpointPolicy.MUST_SAVE if op in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
@@ -2121,13 +2123,15 @@ def _rope_cos_sin_range(
     length: int, head_dim: int, device: torch.device, base: float = 10000.0
 ) -> Tuple[Array, Array]:
     """Cached RoPE (cos, sin) for `positions = 0..length-1` (fp32, no nn.Module buffer)."""
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or (
+        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    ):
         return _rope_cos_sin(torch.arange(length, device=device), head_dim, base=base)
     key = (int(length), int(head_dim), float(base), str(device))
     cached = _ROPE_RANGE_CACHE.get(key)
     if cached is not None:
         return cached
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad():
         val = _rope_cos_sin(torch.arange(length, device=device), head_dim, base=base)
     if len(_ROPE_RANGE_CACHE) >= _ROPE_RANGE_CACHE_MAX:
         _ROPE_RANGE_CACHE.clear()
@@ -4621,8 +4625,8 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         if mode == "none":
             return False
         k = getattr(self.config, "grad_checkpoint_layers", None)
-        if k is not None:
-            return layer_idx < int(k)
+        if k is not None and layer_idx >= int(k):
+            return False
         if mode == "every_2":
             return (layer_idx % 2) == 0
         return True

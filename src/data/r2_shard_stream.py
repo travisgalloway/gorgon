@@ -240,6 +240,7 @@ class R2ShardStreamLoader:
         self._cache: OrderedDict[int, Path] = OrderedDict()
         self._mmaps: dict[int, np.memmap] = {}
         self._rust_readers: dict[int, Any] = {}
+        self._shared_leases: dict[int, Any] = {}
         self._use_rust_mmap = bool(
             self._rust_io is not None
             and hasattr(self._rust_io, "MmapShardReader")
@@ -500,6 +501,74 @@ class R2ShardStreamLoader:
         reader = self._rust_readers.pop(shard_idx, None)
         if reader is not None and hasattr(reader, "close"):
             reader.close()
+        lease_fh = self._shared_leases.pop(shard_idx, None)
+        if lease_fh is not None:
+            try:
+                import fcntl as _fcntl
+                _fcntl.flock(lease_fh.fileno(), _fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lease_fh.close()
+            except Exception:
+                pass
+
+    def _try_unlink_victim(self, shard_idx: int, path: Path) -> None:
+        """Unlink an evicted shard file, respecting cross-process shared leases."""
+        if not self.shared_cache:
+            path.unlink(missing_ok=True)
+            return
+        try:
+            import fcntl as _fcntl
+        except ImportError:
+            # Without POSIX flock, avoid unlinking out from under peer ranks in shared cache.
+            return
+        spec = self._shards[shard_idx]
+        lock_path = self.cache_dir / f".{spec.name}.lock"
+        lock_fh = None
+        try:
+            lock_fh = open(lock_path, "a+b")
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            path.unlink(missing_ok=True)
+        except BlockingIOError:
+            # Another local rank currently holds a shared lease or download lock on this shard.
+            return
+        finally:
+            if lock_fh is not None:
+                try:
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                lock_fh.close()
+
+    def _acquire_shared_lease(self, shard_idx: int) -> None:
+        """Hold a non-exclusive POSIX `LOCK_SH` lease on a shared-cache shard while mapped."""
+        if not self.shared_cache:
+            return
+        with self._lock:
+            if shard_idx in self._shared_leases:
+                return
+        try:
+            import fcntl as _fcntl
+        except ImportError:
+            return
+        spec = self._shards[shard_idx]
+        lock_path = self.cache_dir / f".{spec.name}.lock"
+        lease_fh = open(lock_path, "a+b")
+        try:
+            _fcntl.flock(lease_fh.fileno(), _fcntl.LOCK_SH)
+        except BaseException:
+            lease_fh.close()
+            raise
+        with self._lock:
+            if shard_idx in self._shared_leases:
+                try:
+                    _fcntl.flock(lease_fh.fileno(), _fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                lease_fh.close()
+            else:
+                self._shared_leases[shard_idx] = lease_fh
 
     def _cached_bytes_locked(self) -> int:
         total = 0
@@ -519,7 +588,7 @@ class R2ShardStreamLoader:
                 break
             self._close_mmap_locked(victim)
             path = self._cache.pop(victim)
-            path.unlink(missing_ok=True)
+            self._try_unlink_victim(victim, path)
 
         if self.max_cache_bytes is not None:
             while self._cache and (self._cached_bytes_locked() + incoming_bytes > self.max_cache_bytes):
@@ -528,7 +597,7 @@ class R2ShardStreamLoader:
                     break
                 self._close_mmap_locked(victim)
                 path = self._cache.pop(victim)
-                path.unlink(missing_ok=True)
+                self._try_unlink_victim(victim, path)
 
     def _verify_file(self, path: Path, spec: _ShardSpec) -> None:
         actual_size = path.stat().st_size
@@ -561,8 +630,9 @@ class R2ShardStreamLoader:
                     self._cache[shard_idx] = final_path
                     self._cache.move_to_end(shard_idx)
                 return final_path
-            except ValueError:
-                final_path.unlink(missing_ok=True)
+            except (ValueError, FileNotFoundError):
+                if not self.shared_cache:
+                    final_path.unlink(missing_ok=True)
 
         tmp_path = self.cache_dir / f".{spec.name}.{uuid.uuid4().hex}.tmp"
         lock_fh = None
@@ -623,28 +693,44 @@ class R2ShardStreamLoader:
                 lock_fh.close()
 
     def _open_rust_reader(self, shard_idx: int) -> Any:
-        path = self._ensure_cached(shard_idx)
         spec = self._shards[shard_idx]
-        with self._lock:
-            reader = self._rust_readers.get(shard_idx)
-            if reader is None:
-                reader = self._rust_io.MmapShardReader(
-                    str(path), self.dtype.name, spec.n_tokens
-                )
-                self._rust_readers[shard_idx] = reader
-            self._cache.move_to_end(shard_idx)
-            return reader
+        for _ in range(2):
+            path = self._ensure_cached(shard_idx)
+            self._acquire_shared_lease(shard_idx)
+            try:
+                with self._lock:
+                    reader = self._rust_readers.get(shard_idx)
+                    if reader is None:
+                        reader = self._rust_io.MmapShardReader(
+                            str(path), self.dtype.name, spec.n_tokens
+                        )
+                        self._rust_readers[shard_idx] = reader
+                    self._cache.move_to_end(shard_idx)
+                    return reader
+            except FileNotFoundError:
+                with self._lock:
+                    self._close_mmap_locked(shard_idx)
+                    self._cache.pop(shard_idx, None)
+        raise FileNotFoundError(f"Shard {spec.name}.bin disappeared from shared cache")
 
     def _open_shard(self, shard_idx: int) -> np.memmap:
-        path = self._ensure_cached(shard_idx)
         spec = self._shards[shard_idx]
-        with self._lock:
-            mm = self._mmaps.get(shard_idx)
-            if mm is None:
-                mm = np.memmap(path, dtype=self.dtype, mode="r", shape=(spec.n_tokens,))
-                self._mmaps[shard_idx] = mm
-            self._cache.move_to_end(shard_idx)
-            return mm
+        for _ in range(2):
+            path = self._ensure_cached(shard_idx)
+            self._acquire_shared_lease(shard_idx)
+            try:
+                with self._lock:
+                    mm = self._mmaps.get(shard_idx)
+                    if mm is None:
+                        mm = np.memmap(path, dtype=self.dtype, mode="r", shape=(spec.n_tokens,))
+                        self._mmaps[shard_idx] = mm
+                    self._cache.move_to_end(shard_idx)
+                    return mm
+            except FileNotFoundError:
+                with self._lock:
+                    self._close_mmap_locked(shard_idx)
+                    self._cache.pop(shard_idx, None)
+        raise FileNotFoundError(f"Shard {spec.name}.bin disappeared from shared cache")
 
     def _collate(self, batch: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         arr = np.stack(batch)

@@ -104,6 +104,7 @@ run: |
     --data-uri "${GORGON_DATA_URI}" \
     --stream-r2-shards \
     --r2-cache-dir "${GORGON_R2_CACHE_DIR}" \
+    --r2-cache-max-shards 4 \
     --r2-cache-shared \
     --verify-manifest \
     --out "${GORGON_OUT_DIR}" \
