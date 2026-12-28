@@ -59,6 +59,8 @@ class PreemptionGuard:
         hourly_rate_usd: float = 0.0,
         max_runtime_seconds: Optional[float] = None,
         ckpt_every_minutes: Optional[float] = None,
+        lease_renew_fn: Optional[Callable[[], Any]] = None,
+        lease_renew_interval_seconds: Optional[float] = None,
         install_signals: bool = True,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -94,6 +96,15 @@ class PreemptionGuard:
             raise ValueError(
                 f"ckpt_every_minutes must be finite and > 0, got {ckpt_every_minutes}"
             )
+        if lease_renew_interval_seconds is not None and (
+            isinstance(lease_renew_interval_seconds, bool)
+            or not math.isfinite(float(lease_renew_interval_seconds))
+            or float(lease_renew_interval_seconds) <= 0.0
+        ):
+            raise ValueError(
+                "lease_renew_interval_seconds must be finite and > 0, "
+                f"got {lease_renew_interval_seconds}"
+            )
 
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path is not None else None
         self.heartbeat_uri = str(heartbeat_uri) if heartbeat_uri else None
@@ -108,12 +119,19 @@ class PreemptionGuard:
         self.ckpt_every_minutes = (
             float(ckpt_every_minutes) if ckpt_every_minutes is not None else None
         )
+        self._lease_renew_fn = lease_renew_fn
+        self._lease_renew_interval_seconds = (
+            float(lease_renew_interval_seconds)
+            if lease_renew_interval_seconds is not None
+            else None
+        )
         self._install_signals = bool(install_signals)
         self._clock = clock
         self._wall_clock = wall_clock
         self._distributed_reduce = distributed_reduce
         self._start_mono = self._clock()
         self._last_ckpt_mono = self._start_mono
+        self._last_lease_renew_mono = self._start_mono
         self._lock = threading.Lock()
         self._stop_requested = False
         self._stop_reason: Optional[str] = None
@@ -145,6 +163,44 @@ class PreemptionGuard:
     def mark_checkpoint_committed(self) -> None:
         """Record that an atomic checkpoint was just committed."""
         self._last_ckpt_mono = self._clock()
+
+    def mark_lease_renewed(self) -> None:
+        """Record that the fencing lease was just renewed."""
+        self._last_lease_renew_mono = self._clock()
+
+    def maybe_renew_lease(self) -> bool:
+        """Renew the fencing lease when `lease_renew_interval_seconds` has elapsed.
+
+        Collective-safe across multi-rank training: reduces the due flag and any
+        rank-0 renewal error (such as `FencingTokenError`) across all ranks via
+        `distributed_reduce` so peer ranks fail fast instead of deadlocking.
+        """
+        if self._lease_renew_fn is None or self._lease_renew_interval_seconds is None:
+            return False
+        due_local = (self._clock() - self._last_lease_renew_mono) >= self._lease_renew_interval_seconds
+        due = (
+            bool(self._distributed_reduce(due_local))
+            if self._distributed_reduce is not None
+            else due_local
+        )
+        if not due:
+            return False
+        renew_err: Optional[BaseException] = None
+        try:
+            self._lease_renew_fn()
+        except BaseException as exc:  # noqa: BLE001
+            renew_err = exc
+        failed = (
+            bool(self._distributed_reduce(renew_err is not None))
+            if self._distributed_reduce is not None
+            else (renew_err is not None)
+        )
+        if failed:
+            if renew_err is not None:
+                raise renew_err
+            raise RuntimeError("Rank 0 periodic fencing lease renewal failed")
+        self._last_lease_renew_mono = self._clock()
+        return True
 
     def estimated_cost_usd(self) -> float:
         return (self.elapsed_seconds() / 3600.0) * self.hourly_rate_usd
@@ -191,6 +247,7 @@ class PreemptionGuard:
         stop flag across all ranks so every rank stops on the exact same step before
         entering collective checkpointing.
         """
+        self.maybe_renew_lease()
         sig_reason = self._signal_reason
         with self._lock:
             if not self._stop_requested and sig_reason is not None:
@@ -258,6 +315,8 @@ class PreemptionGuard:
                 self.last_remote_heartbeat_error = None
             except Exception as exc:  # noqa: BLE001
                 self.last_remote_heartbeat_error = f"{type(exc).__name__}: {exc}"
+        if status == "running":
+            self.maybe_renew_lease()
         return payload
 
     def __enter__(self) -> "PreemptionGuard":

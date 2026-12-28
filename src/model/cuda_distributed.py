@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any, Callable, List, Optional
 
 import torch
@@ -613,6 +614,7 @@ def _real_optimizers(optimizer) -> List[torch.optim.Optimizer]:
     return real() if real is not None else [optimizer]
 
 
+_COMMIT_LATEST_FILENAME = "COMMIT_LATEST"
 _DCP_LATEST_FILENAME = "DCP_LATEST"
 _DCP_SLOTS = ("dcp-slot-a", "dcp-slot-b")
 
@@ -633,8 +635,29 @@ def _atomic_write_text(path: str, content: str) -> None:
     os.replace(tmp, path)
 
 
+def _is_safe_child_name(name: str) -> bool:
+    return (
+        bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and os.path.basename(name) == name
+    )
+
+
 def _resolve_dcp_slot(path: str) -> str:
-    """Resolve active double-buffered DCP slot via `DCP_LATEST`, or fall back to flat `path`."""
+    """Resolve immutable `COMMIT_LATEST` first, then double-buffered `DCP_LATEST`, then legacy flat `path`."""
+    commit_latest_file = os.path.join(str(path), _COMMIT_LATEST_FILENAME)
+    if os.path.isfile(commit_latest_file):
+        try:
+            commit_name = open(commit_latest_file, encoding="utf-8").read().strip()
+        except OSError:
+            commit_name = ""
+        if _is_safe_child_name(commit_name):
+            candidate = os.path.join(str(path), commit_name)
+            if os.path.isfile(_meta_path(candidate)):
+                return candidate
+
     latest_file = os.path.join(str(path), _DCP_LATEST_FILENAME)
     if os.path.isfile(latest_file):
         try:
@@ -678,7 +701,7 @@ class AsyncDCPCheckpointer:
         self.async_save = bool(async_save)
         self.double_buffer = bool(double_buffer)
         self._pending_future: Any = None
-        self._pending_commit: Optional[tuple[str, str, dict, Optional[Callable[[], None]]]] = None
+        self._pending_commit: Optional[tuple] = None
         self._next_slot_idx: int = 0
         self._planner: Any = None
         self._async_pg: Any = None
@@ -702,15 +725,20 @@ class AsyncDCPCheckpointer:
     def _commit_pending_metadata(self) -> None:
         if self._pending_commit is None:
             return
-        resume_root, target_dir, meta, on_committed = self._pending_commit
+        pending = self._pending_commit
         self._pending_commit = None
+        if len(pending) == 4:
+            resume_root, target_dir, meta, on_committed = pending
+            pointer_file = _DCP_LATEST_FILENAME if self.double_buffer else None
+        else:
+            resume_root, target_dir, meta, on_committed, pointer_file = pending
         if is_primary():
             os.makedirs(target_dir, exist_ok=True)
             _atomic_write_text(_meta_path(target_dir), json.dumps(meta))
-            if self.double_buffer:
+            if pointer_file is not None:
                 slot_name = os.path.basename(target_dir)
                 _atomic_write_text(
-                    os.path.join(resume_root, _DCP_LATEST_FILENAME), f"{slot_name}\n"
+                    os.path.join(resume_root, pointer_file), f"{slot_name}\n"
                 )
         if on_committed is not None:
             on_committed()
@@ -753,16 +781,24 @@ class AsyncDCPCheckpointer:
         ep_size: int,
         extra: Optional[dict] = None,
         on_committed: Optional[Callable[[], None]] = None,
+        commit_dir: Optional[str] = None,
+        emergency: bool = False,
+        update_commit_latest: bool = True,
     ) -> str:
-        """Save model + optimizer state asynchronously (when supported) into the next slot."""
+        """Save model + optimizer state into the next slot or an immutable commit directory.
+
+        When `emergency=True` (e.g. on `SIGTERM`), writes synchronously into a fresh isolated
+        `.tmp-emergency-<step:08d>-<uid>` staging directory and atomically promotes to the
+        final commit directory only after `dcp.save` + `dcp_meta.json` complete, guaranteeing
+        that a mid-write hard kill never corrupts any existing valid local checkpoint slot.
+        """
         import torch.distributed.checkpoint as dcp
         from torch.distributed.checkpoint.state_dict import get_state_dict
 
         # Always finish and commit any previous async save before reusing state/slots.
         self.wait()
 
-        target_dir, _slot_name = self._select_target_dir(str(path))
-        os.makedirs(target_dir, exist_ok=True)
+        root_str = str(path)
         optims = _real_optimizers(optimizer)
         model_sd, optim_sd = get_state_dict(model, optims)
         state = {"model": model_sd, "optim": optim_sd}
@@ -773,7 +809,71 @@ class AsyncDCPCheckpointer:
 
         if self._planner is None:
             self._planner = _make_cached_save_planner()
-        save_kw: dict[str, Any] = {"checkpoint_id": target_dir}
+
+        if emergency:
+            uid = uuid.uuid4().hex[:12] if is_primary() else ""
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                uid_box = [uid]
+                dist.broadcast_object_list(uid_box, src=0)
+                uid = str(uid_box[0])
+            staging_dir = os.path.join(root_str, f".tmp-emergency-{int(step):08d}-{uid}")
+            if commit_dir is not None:
+                final_dir = (
+                    str(commit_dir)
+                    if os.path.isabs(str(commit_dir))
+                    else os.path.join(root_str, str(commit_dir))
+                )
+            else:
+                final_dir = os.path.join(root_str, f"commit-emergency-{int(step):08d}-{uid}")
+
+            os.makedirs(staging_dir, exist_ok=True)
+            save_kw: dict[str, Any] = {"checkpoint_id": staging_dir}
+            if self._planner is not None:
+                save_kw["planner"] = self._planner
+            dcp.save(state, **save_kw)
+            if dist.is_initialized():
+                barrier()
+            if is_primary():
+                _atomic_write_text(_meta_path(staging_dir), json.dumps(meta))
+                parent = os.path.dirname(os.path.abspath(final_dir))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                os.rename(staging_dir, final_dir)
+                if (
+                    update_commit_latest
+                    and os.path.dirname(os.path.abspath(final_dir)) == os.path.abspath(root_str)
+                ):
+                    _atomic_write_text(
+                        os.path.join(root_str, _COMMIT_LATEST_FILENAME),
+                        f"{os.path.basename(final_dir)}\n",
+                    )
+            if dist.is_initialized():
+                barrier()
+            if on_committed is not None:
+                on_committed()
+            return final_dir
+
+        pointer_file: Optional[str]
+        if commit_dir is not None:
+            target_dir = (
+                str(commit_dir)
+                if os.path.isabs(str(commit_dir))
+                else os.path.join(root_str, str(commit_dir))
+            )
+            pointer_file = (
+                _COMMIT_LATEST_FILENAME
+                if (
+                    update_commit_latest
+                    and os.path.dirname(os.path.abspath(target_dir)) == os.path.abspath(root_str)
+                )
+                else None
+            )
+        else:
+            target_dir, _slot_name = self._select_target_dir(root_str)
+            pointer_file = _DCP_LATEST_FILENAME if self.double_buffer else None
+
+        os.makedirs(target_dir, exist_ok=True)
+        save_kw = {"checkpoint_id": target_dir}
         if self._planner is not None:
             save_kw["planner"] = self._planner
 
@@ -790,10 +890,10 @@ class AsyncDCPCheckpointer:
                 self._async_pg = dist.new_group(backend="gloo")
             save_kw["process_group"] = self._async_pg
             self._pending_future = dcp.async_save(state, **save_kw)
-            self._pending_commit = (str(path), target_dir, meta, on_committed)
+            self._pending_commit = (root_str, target_dir, meta, on_committed, pointer_file)
         else:
             dcp.save(state, **save_kw)
-            self._pending_commit = (str(path), target_dir, meta, on_committed)
+            self._pending_commit = (root_str, target_dir, meta, on_committed, pointer_file)
             self._commit_pending_metadata()
         return target_dir
 

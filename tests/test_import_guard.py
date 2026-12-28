@@ -206,6 +206,8 @@ PORTABLE_MODULES = [
     "src.ops.cloud.skypilot",
     "src.ops.cloud.colab",
     "src.ops.cloud.registry",
+    "src.ops.fleet",
+    "src.ops.fleet.lease",
 ]
 
 FORBIDDEN_ROOTS = ("mlx", "torch", "bitsandbytes", "fla", "triton")

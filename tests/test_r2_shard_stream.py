@@ -1422,6 +1422,87 @@ def test_shared_node_cache_and_multi_worker_prefetch(tmp_path: Path) -> None:
     assert set(b0) | set(b1) == expected
 
 
+def test_elastic_8x_to_4x_with_changed_batch_size_and_grad_accum_zero_dups_zero_skips(
+    tmp_path: Path,
+) -> None:
+    """#621: 8x -> 4x resume with derived (batch_size, grad_accum) yields 0 duplicates and 0 skips."""
+    from src.train.curriculum import LengthCurriculum
+    from src.train.stream import MicroBatchStream, adapt_state_dict_for_host, derive_host_batch_config
+
+    seq_len = 8
+    corpus_dir = tmp_path / "elastic_8x_4x"
+    # 4 shards * 32 chunks = 128 chunks total
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=32, seq_len=seq_len)
+    uri = corpus_dir.as_uri()
+
+    # Ground-truth full epoch chunk set (1-rank)
+    with R2ShardStreamLoader(
+        uri, seq_len=seq_len, batch_size=1, cache_dir=tmp_path / "ref",
+        max_cache_shards=2, shuffle=True, seed=101, drop_last=False,
+    ) as ref_ldr:
+        expected_chunks = _batch_chunks(list(ref_ldr.epoch(reseed=101)))
+    assert len(expected_chunks) == 128
+
+    # Phase 1: 8x GPUs, bs=2, ga=2 -> 32 samples/step, gtps=256
+    gtps = 2 * seq_len * 2 * 8
+    c_8x = LengthCurriculum.single(seq_len=seq_len, batch_size=2, steps=4, grad_accum=2)
+    loaders: list[R2ShardStreamLoader] = []
+
+    def _mk(dp_rank: int, dp_size: int, tag: str):
+        def _f(sl: int, bs: int) -> R2ShardStreamLoader:
+            ldr = R2ShardStreamLoader(
+                uri, seq_len=sl, batch_size=bs, cache_dir=tmp_path / f"{tag}_{dp_rank}",
+                max_cache_shards=2, shuffle=True, seed=101, dp_rank=dp_rank, dp_size=dp_size,
+            )
+            loaders.append(ldr)
+            return ldr
+        return _f
+
+    try:
+        s8 = [MicroBatchStream(c_8x, _mk(r, 8, "p8"), seed=101) for r in range(8)]
+        head_chunks: list[tuple[int, ...]] = []
+        # 2 optimizer steps => 4 micro-batches per rank => 64 samples globally
+        for _ in range(4):
+            for s in s8:
+                head_chunks.extend(_batch_chunks([next(s)]))
+        assert len(head_chunks) == 64
+
+        saved_rank0 = json.loads(json.dumps(s8[0].state_dict()))
+
+        # Phase 2: 4x GPUs, preferred_batch_size=4 -> derives (bs=4, ga=2) preserving gtps=256
+        bs4, ga4 = derive_host_batch_config(gtps, seq_len=seq_len, dp_size=4, preferred_batch_size=4)
+        assert (bs4, ga4) == (4, 2)
+        c_4x = LengthCurriculum.single(seq_len=seq_len, batch_size=bs4, steps=4, grad_accum=ga4)
+        s4 = [MicroBatchStream(c_4x, _mk(r, 4, "p4"), seed=101) for r in range(4)]
+        for s in s4:
+            adapted = adapt_state_dict_for_host(
+                saved_rank0,
+                new_batch_size=bs4,
+                new_grad_accum=ga4,
+                new_dp_size=4,
+                loader=s.loader(),
+                global_tokens_per_step=gtps,
+            )
+            assert adapted["shard_cursor"]["batch_size"] == bs4
+            s.load_state_dict(adapted)
+
+        tail_chunks: list[tuple[int, ...]] = []
+        # Remaining 2 optimizer steps => 4 micro-batches per rank * 4 samples * 4 ranks = 64 samples
+        for _ in range(2 * ga4):
+            for s in s4:
+                tail_chunks.extend(_batch_chunks([next(s)]))
+        assert len(tail_chunks) == 64
+
+        combined = head_chunks + tail_chunks
+        assert len(combined) == 128
+        assert len(set(combined)) == 128
+        assert set(combined) == set(expected_chunks)
+    finally:
+        for ldr in loaders:
+            ldr.close()
+
+
+
 
 
 

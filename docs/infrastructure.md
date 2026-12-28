@@ -805,16 +805,48 @@ python scripts/mvp_pretrain.py plan \
 
 When `scripts/train_dist.py` runs with `--r2-ckpt-uri`:
 
-- **Startup auto-restore:** if `<out>/resume` (or `--resume`) has no local DCP bundle, rank 0 pulls
-  `--r2-ckpt-uri` before model init and resumes from the committed slot.
-- **Two-phase atomic upload (`src/data/r2_sync.py`):** `BackgroundCheckpointSync` runs on a single
-  daemon thread on rank 0, skips `.tmp-*` swap files, uploads all payload files first, and writes
-  commit markers (`manifest.json`, `dcp_meta.json`, `LATEST`) last — with `LATEST` very last so a
-  mid-sync failure never corrupts the previously committed slot.
+- **Immutable R2 Checkpoint Commits & Single-Writer Fencing Lease (`#621`):** Enabled by default
+  whenever `--r2-ckpt-uri` is set (`--immutable-r2-commits` / `--no-immutable-r2-commits`).
+  - **Single-writer fencing lease (`src/ops/fleet/lease.py`):** Rank 0 acquires
+    `<r2-ckpt-uri>/lease.json` (`owner_id`, `host_id`, `expires_at`, monotonic `fencing_token`,
+    `--r2-owner-id`, `--r2-host-id`, `--r2-lease-ttl-seconds`, default `600s`, with S3 conditional
+    `If-None-Match`/`If-Match` PUT preconditions), renews on each checkpoint, re-verifies
+    immediately before flipping `COMMIT_LATEST` (rejecting partitioned/zombie hosts with stale
+    tokens), and releases on clean exit by zeroing `expires_at` while preserving `fencing_token`
+    monotonicity.
+  - **Immutable commit prefixes & SHA-256 manifest (`src/data/r2_sync.py`):** Each checkpoint
+    publishes to `<r2-ckpt-uri>/commit-<step:08d>-<fencing_token>/` with `data_cursor.json` and
+    `commit_manifest.json` recording exact `size_bytes` and `sha256` for every required artifact
+    (`*.distcp`, `.metadata`, `dcp_meta.json`, `data_cursor.json`, optional `weights.safetensors`)
+    plus `(global_step, tokens_seen, global_tokens_per_step, data_cursor)`. `COMMIT_LATEST` is
+    written strictly last only after every manifest object is verified in R2 and the active
+    fencing token passes verification.
+  - **Retention & milestone tags:** Retains the newest `--r2-retain-commits` (default `2`) verified
+    commits plus any named milestone tags under `<r2-ckpt-uri>/tags/` (e.g.
+    `--r2-milestone-tag 0.1.0-stable-27B`) and prunes older unpinned commit prefixes.
+  - **Self-healing startup restore & isolated `SIGTERM` emergency saves:** On startup, rank 0
+    verifies local `<resume_root>` against remote `COMMIT_LATEST` and `commit_manifest.json`
+    SHA-256 checksums; on mismatch or absence, it wipes local resume state, pulls `COMMIT_LATEST`,
+    and automatically falls back to the newest prior verified commit if verification fails (or
+    falls back cleanly to legacy `DCP_LATEST` / flat bundles when `COMMIT_LATEST` is absent).
+    `SIGTERM` emergency saves write into a fresh `.tmp-emergency-*` staging directory and promote
+    atomically only on completion, never clobbering an existing valid local slot.
+  - **Host-agnostic deterministic resume (`--global-tokens-per-step`):** Pins
+    `global_tokens_per_step` in `commit_manifest.json` and automatically derives per-host
+    `(batch_size, grad_accum)` when resuming on a different GPU / DP world size (e.g. `8x -> 4x`),
+    adapting stream counters and the elastic shard cursor with zero duplicated or skipped tokens
+    (and failing fast with `ValueError` if `global_tokens_per_step` is not divisible by
+    `seq_len * dp_size`).
+- **Legacy two-phase atomic upload (`--no-immutable-r2-commits`, `src/data/r2_sync.py`):**
+  `BackgroundCheckpointSync` runs on a single daemon thread on rank 0, skips `.tmp-*` swap files,
+  uploads all payload files first, and writes commit markers (`manifest.json`, `dcp_meta.json`,
+  `LATEST`) last — with `LATEST` very last so a mid-sync failure never corrupts the previously
+  committed slot.
 - **Retry, backoff, and coalescing:** transient upload errors retry with exponential backoff
   (`--r2-sync-retries`, default `3`; `--r2-sync-backoff`, default `1.0` s), superseded requests
-  coalesce to the newest snapshot, and rank-0 sync failures propagate across all ranks before the
-  next collective checkpoint barrier.
+  coalesce to the newest snapshot, `FencingTokenError`/`LeaseConflictError` fail fast without
+  retrying, and rank-0 sync failures propagate across all ranks before the next collective
+  checkpoint barrier.
 
 ### 2. Spot preemption, budget/runtime guards, and remote heartbeats
 

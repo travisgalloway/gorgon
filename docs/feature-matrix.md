@@ -89,7 +89,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | TRAIN-1 | A person can run a real training run from a config | done | done | done | done | Shipped | — | design/05 |
-| TRAIN-2 | A person can resume a run exactly from a checkpoint (async DCP + double-buffered slots `#616`; immutable R2 commits + fencing lease `#621`) | done | done | done | done | In progress | #616, #621 | design/05, infrastructure |
+| TRAIN-2 | A person can resume a run exactly from a checkpoint (async DCP + double-buffered slots `#616`; immutable SHA-256 R2 commits, single-writer `lease.json` fencing, self-healing startup restore with prior-commit fallback, isolated `SIGTERM` emergency saves, and host-agnostic `global_tokens_per_step` elastic resume `#621`) | done | done | done | done | Shipped | #616, #621 | design/05, infrastructure |
 | TRAIN-3 | A person can train in fp16 with dynamic loss scaling | done | done | done | n/a | Shipped | — | design/05 |
 | TRAIN-4 | A person can stream shards from remote storage with elastic `(shard_idx, sample_offset, rng_state)` cursor persistence | done | n/a | n/a | n/a | Shipped | #430, #534 | design/05, design/25 |
 | TRAIN-5 | A person can use a WSD learning-rate schedule | done | done | done | n/a | Shipped | #238 | design/05 |

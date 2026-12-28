@@ -495,3 +495,164 @@ def test_microbatch_stream_persists_and_validates_r2_shard_cursor(tmp_path):
         for ldr in loaders_a + loaders_b + loaders_bad:
             ldr.close()
 
+
+def test_derive_host_batch_config_and_non_divisible_fail_fast():
+    """#621: derive_host_batch_config preserves global_tokens_per_step and fails fast when non-divisible."""
+    from src.train.stream import derive_host_batch_config
+
+    gtps = 8 * 2048 * 4 * 8  # 524_288 (8x GPUs, bs=8, ga=4, seq=2048)
+    assert derive_host_batch_config(gtps, seq_len=2048, dp_size=8, preferred_batch_size=8) == (8, 4)
+    assert derive_host_batch_config(gtps, seq_len=2048, dp_size=4, preferred_batch_size=8) == (8, 8)
+    assert derive_host_batch_config(gtps, seq_len=2048, dp_size=4, preferred_batch_size=4) == (4, 16)
+    assert derive_host_batch_config(gtps, seq_len=2048, dp_size=4, preferred_batch_size=6) == (4, 16)
+    assert derive_host_batch_config(gtps, seq_len=2048, dp_size=16, preferred_batch_size=8) == (8, 2)
+
+    with pytest.raises(ValueError, match="not evenly divisible"):
+        derive_host_batch_config(gtps, seq_len=2048, dp_size=3, preferred_batch_size=8)
+
+
+def test_micro_batch_stream_host_topology_change_8x_to_4x_and_changed_bs_ga(tmp_path):
+    """#621: MicroBatchStream adapts across 8x->4x and (bs, ga) change with 0 dups & 0 skips."""
+    import json
+    import numpy as np
+    from src.data.r2_shard_stream import R2ShardStreamLoader
+    from src.train.stream import (
+        build_data_cursor,
+        derive_host_batch_config,
+    )
+
+    seq_len = 8
+    stride = seq_len + 1
+    corpus_dir = tmp_path / "shards_8to4"
+    corpus_dir.mkdir()
+    # 4 shards * 16 chunks = 64 unique chunks total
+    shards_meta = []
+    all_expected_chunks = set()
+    chunk_id = 1
+    for i in range(4):
+        name = f"part-{i:05d}"
+        chunks = []
+        for _ in range(16):
+            row = np.arange(chunk_id * 10, chunk_id * 10 + stride, dtype=np.uint16)
+            chunks.append(row)
+            all_expected_chunks.add(tuple(int(v) for v in row[:-1]))
+            chunk_id += 1
+        arr = np.concatenate(chunks)
+        (corpus_dir / f"{name}.bin").write_bytes(arr.tobytes())
+        shards_meta.append({"name": name, "n_tokens": int(arr.size)})
+    (corpus_dir / "manifest.json").write_text(
+        json.dumps({"dtype": "uint16", "shards": shards_meta}),
+        encoding="utf-8",
+    )
+    uri = corpus_dir.as_uri()
+
+    # Phase 1: 8x GPUs, bs=2, ga=1 -> global_tokens_per_step = 2 * 8 * 1 * 8 = 128 (16 samples/step)
+    gtps = 2 * seq_len * 1 * 8
+    c_8x = LengthCurriculum.single(seq_len=seq_len, batch_size=2, steps=4, grad_accum=1)
+    loaders: list[R2ShardStreamLoader] = []
+
+    def _mk_loader(dp_rank: int, dp_size: int, tag: str):
+        def _f(sl: int, bs: int) -> R2ShardStreamLoader:
+            ldr = R2ShardStreamLoader(
+                uri, seq_len=sl, batch_size=bs, cache_dir=tmp_path / f"c_{tag}_{dp_rank}",
+                max_cache_shards=2, shuffle=True, seed=42, dp_rank=dp_rank, dp_size=dp_size,
+            )
+            loaders.append(ldr)
+            return ldr
+        return _f
+
+    try:
+        streams_8x = [MicroBatchStream(c_8x, _mk_loader(r, 8, "p1"), seed=42) for r in range(8)]
+        seen_chunks: list[tuple[int, ...]] = []
+        # Consume 2 optimizer steps (2 * 16 = 32 samples globally)
+        for _ in range(2):
+            for s in streams_8x:
+                x, _ = next(s)
+                for row in x:
+                    seen_chunks.append(tuple(int(v) for v in row))
+
+        saved_state = json.loads(json.dumps(streams_8x[0].state_dict()))
+        cursor_rec = build_data_cursor(
+            saved_state,
+            global_step=2,
+            tokens_seen=2 * gtps,
+            global_tokens_per_step=gtps,
+            batch_size=2,
+        )
+        assert cursor_rec["global_step"] == 2
+        assert cursor_rec["tokens_seen"] == 2 * gtps
+        assert cursor_rec["global_tokens_per_step"] == gtps
+        assert cursor_rec["sample_offset"] == 4
+
+        # Phase 2: 4x GPUs, preferred_batch_size=1 -> derives (bs=1, ga=4) preserving gtps=128
+        new_bs, new_ga = derive_host_batch_config(gtps, seq_len=seq_len, dp_size=4, preferred_batch_size=1)
+        assert (new_bs, new_ga) == (1, 4)
+        c_4x = LengthCurriculum.single(seq_len=seq_len, batch_size=new_bs, steps=4, grad_accum=new_ga)
+
+        streams_4x = [MicroBatchStream(c_4x, _mk_loader(r, 4, "p2"), seed=42) for r in range(4)]
+        for s in streams_4x:
+            s.load_state_dict(
+                saved_state,
+                allow_host_topology_change=True,
+                dp_size=4,
+                global_tokens_per_step=gtps,
+            )
+
+        # Consume remaining 2 optimizer steps (2 * 4 micro-batches * 1 sample * 4 ranks = 32 samples)
+        for _ in range(2 * new_ga):
+            for s in streams_4x:
+                x, _ = next(s)
+                for row in x:
+                    seen_chunks.append(tuple(int(v) for v in row))
+
+        assert len(seen_chunks) == 64
+        assert len(set(seen_chunks)) == 64  # zero duplicates
+        assert set(seen_chunks) == all_expected_chunks  # zero skips
+
+        # Mismatched global_tokens_per_step must fail fast
+        c_bad = LengthCurriculum.single(seq_len=seq_len, batch_size=2, steps=4, grad_accum=1)
+        s_bad = MicroBatchStream(c_bad, _mk_loader(0, 4, "bad"), seed=42)
+        with pytest.raises(ValueError, match="global_tokens_per_step mismatch"):
+            s_bad.load_state_dict(
+                saved_state,
+                allow_host_topology_change=True,
+                dp_size=4,
+            )
+
+        # Reverse direction: 4x -> 8x ((dp=4, bs=2, ga=2) -> (dp=8, bs=2, ga=1)), 0 dups & 0 skips
+        c_4x_start = LengthCurriculum.single(seq_len=seq_len, batch_size=2, steps=4, grad_accum=2)
+        streams_4x_start = [MicroBatchStream(c_4x_start, _mk_loader(r, 4, "r1"), seed=42) for r in range(4)]
+        seen_rev: list[tuple[int, ...]] = []
+        # Consume 1 optimizer step (2 micro-batches * 2 samples * 4 ranks = 16 samples)
+        for _ in range(2):
+            for s in streams_4x_start:
+                x, _ = next(s)
+                for row in x:
+                    seen_rev.append(tuple(int(v) for v in row))
+        saved_4x = json.loads(json.dumps(streams_4x_start[0].state_dict()))
+
+        bs_8x, ga_8x = derive_host_batch_config(gtps, seq_len=seq_len, dp_size=8, preferred_batch_size=2)
+        assert (bs_8x, ga_8x) == (2, 1)
+        c_8x_resume = LengthCurriculum.single(seq_len=seq_len, batch_size=bs_8x, steps=4, grad_accum=ga_8x)
+        streams_8x_resume = [MicroBatchStream(c_8x_resume, _mk_loader(r, 8, "r2"), seed=42) for r in range(8)]
+        for s in streams_8x_resume:
+            s.load_state_dict(
+                saved_4x,
+                allow_host_topology_change=True,
+                dp_size=8,
+                global_tokens_per_step=gtps,
+            )
+        # Consume remaining 3 optimizer steps (3 * 1 * 2 * 8 = 48 samples)
+        for _ in range(3 * ga_8x):
+            for s in streams_8x_resume:
+                x, _ = next(s)
+                for row in x:
+                    seen_rev.append(tuple(int(v) for v in row))
+        assert len(seen_rev) == 64
+        assert len(set(seen_rev)) == 64  # zero duplicates
+        assert set(seen_rev) == all_expected_chunks  # zero skips
+    finally:
+        for ldr in loaders:
+            ldr.close()
+
+
