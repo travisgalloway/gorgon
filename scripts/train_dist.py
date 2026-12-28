@@ -75,6 +75,10 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-every", type=int, default=10)
     ap.add_argument("--ckpt-every-minutes", type=float, default=None,
                     help="optional wall-clock atomic R2 checkpoint cadence in minutes (e.g. 15.0)")
+    ap.add_argument("--async-dcp", action=argparse.BooleanOptionalAction, default=False,
+                    help="use asynchronous PyTorch DCP saving (dcp.async_save + cached plans, #616)")
+    ap.add_argument("--dcp-double-buffer", action=argparse.BooleanOptionalAction, default=False,
+                    help="rotate DCP checkpoints between dcp-slot-a/dcp-slot-b with atomic DCP_LATEST (#616)")
     ap.add_argument("--dp-mode", choices=("fsdp2", "ddp"), default="fsdp2",
                     help="data-parallel strategy: fsdp2 (default, sharded) or ddp (replicated, zero all-gather)")
     ap.add_argument("--reshard-after-forward", action="store_true",
@@ -416,6 +420,7 @@ def main() -> None:
     from src.model.cuda_muon import HybridOptimizer, Muon
     from src.model.cuda_train_step import make_train_step
     from src.model.cuda_distributed import (
+        AsyncDCPCheckpointer,
         init_distributed, shutdown, barrier, is_primary, get_rank, get_world_size,
         build_mesh, wrap_backbone, apply_fp8_training, ep_group, make_load_reduce_fn,
         gather_portable_state_dict, save_resume_dcp, load_resume_dcp, has_resume_dcp,
@@ -443,6 +448,7 @@ def main() -> None:
     init_distributed()
     rank, world_size = get_rank(), get_world_size()
     bg_sync: BackgroundCheckpointSync | None = None
+    dcp_saver: AsyncDCPCheckpointer | None = None
     stop_guard: PreemptionGuard | None = None
     logger = None
     final_step: int | None = None
@@ -728,10 +734,16 @@ def main() -> None:
             },
         )
 
+        if args.async_dcp or args.dcp_double_buffer:
+            dcp_saver = AsyncDCPCheckpointer(
+                async_save=args.async_dcp,
+                double_buffer=args.dcp_double_buffer,
+            )
+
         def on_checkpoint(step: int, data_state=None) -> None:
             sync_err: BaseException | None = None
-            if bg_sync is not None:
-                # Ensure no in-flight background upload is reading the inactive slot before save.
+            if bg_sync is not None and not args.dcp_double_buffer:
+                # Ensure no in-flight background upload is reading the single DCP directory before save.
                 try:
                     bg_sync.wait_idle()
                 except BaseException as exc:  # noqa: BLE001
@@ -741,10 +753,23 @@ def main() -> None:
                     raise sync_err
                 raise RuntimeError("Rank 0 background checkpoint sync failed before checkpointing")
             barrier()
-            save_resume_dcp(
-                model, opt, resume_root, step=step, world_size=world_size,
-                ep_size=pcfg.ep_size, extra={"data_state": data_state},
-            )
+            if dcp_saver is not None:
+                def _post_dcp_commit() -> None:
+                    if is_primary() and hasattr(logger, "snapshot_metrics"):
+                        logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
+                    if bg_sync is not None:
+                        bg_sync.submit(resume_root)
+
+                dcp_saver.save(
+                    model, opt, resume_root, step=step, world_size=world_size,
+                    ep_size=pcfg.ep_size, extra={"data_state": data_state},
+                    on_committed=_post_dcp_commit,
+                )
+            else:
+                save_resume_dcp(
+                    model, opt, resume_root, step=step, world_size=world_size,
+                    ep_size=pcfg.ep_size, extra={"data_state": data_state},
+                )
             sd = gather_portable_state_dict(model, ep_process_group=(
                 ep_group(mesh) if pcfg.ep_size > 1 else None))
             store.save(
@@ -754,10 +779,11 @@ def main() -> None:
                 data_state=data_state,
                 is_primary=is_primary(), barrier=barrier, rank=rank,
             )
-            if is_primary() and hasattr(logger, "snapshot_metrics"):
-                logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
-            if bg_sync is not None:
-                bg_sync.submit(resume_root)
+            if dcp_saver is None:
+                if is_primary() and hasattr(logger, "snapshot_metrics"):
+                    logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
+                if bg_sync is not None:
+                    bg_sync.submit(resume_root)
 
         hb_path = (args.heartbeat_file or (out / "heartbeat.json")) if is_primary() else None
         tcfg = TrainConfig(
@@ -842,6 +868,12 @@ def main() -> None:
             except Exception:
                 pass
         try:
+            if dcp_saver is not None:
+                try:
+                    dcp_saver.drain()
+                except BaseException as exc:  # noqa: BLE001
+                    if not had_error:
+                        raise exc
             close_err: BaseException | None = None
             if bg_sync is not None:
                 try:

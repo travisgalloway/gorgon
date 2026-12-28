@@ -587,8 +587,174 @@ def _real_optimizers(optimizer) -> List[torch.optim.Optimizer]:
     return real() if real is not None else [optimizer]
 
 
+_DCP_LATEST_FILENAME = "DCP_LATEST"
+_DCP_SLOTS = ("dcp-slot-a", "dcp-slot-b")
+
+
 def _meta_path(path: str) -> str:
     return os.path.join(str(path), "dcp_meta.json")
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    parent = os.path.dirname(str(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _resolve_dcp_slot(path: str) -> str:
+    """Resolve active double-buffered DCP slot via `DCP_LATEST`, or fall back to flat `path`."""
+    latest_file = os.path.join(str(path), _DCP_LATEST_FILENAME)
+    if os.path.isfile(latest_file):
+        try:
+            slot_name = open(latest_file, encoding="utf-8").read().strip()
+        except OSError:
+            slot_name = ""
+        if slot_name in _DCP_SLOTS:
+            candidate = os.path.join(str(path), slot_name)
+            if os.path.isfile(_meta_path(candidate)):
+                return candidate
+    return str(path)
+
+
+def _make_cached_save_planner():
+    """Return a `DefaultSavePlanner(enable_plan_caching=True)` when supported by PyTorch."""
+    import inspect
+    import torch.distributed.checkpoint as dcp
+
+    planner_cls = getattr(dcp, "DefaultSavePlanner", None)
+    if planner_cls is None:
+        return None
+    try:
+        sig = inspect.signature(planner_cls.__init__)
+        if "enable_plan_caching" in sig.parameters:
+            return planner_cls(enable_plan_caching=True)
+    except (TypeError, ValueError):
+        pass
+    return planner_cls()
+
+
+class AsyncDCPCheckpointer:
+    """Asynchronous, double-buffered PyTorch DCP checkpointer (#616).
+
+    Overlaps DCP disk serialization with training via `dcp.async_save` and cached
+    save plans, optionally rotating between `dcp-slot-a` and `dcp-slot-b` with an
+    atomic `DCP_LATEST` commit pointer so background R2 uploads never race with the
+    next checkpoint write.
+    """
+
+    def __init__(self, *, async_save: bool = True, double_buffer: bool = True) -> None:
+        self.async_save = bool(async_save)
+        self.double_buffer = bool(double_buffer)
+        self._pending_future: Any = None
+        self._pending_commit: Optional[tuple[str, str, dict, Optional[Callable[[], None]]]] = None
+        self._next_slot_idx: int = 0
+        self._planner: Any = None
+        self._async_pg: Any = None
+
+    def _select_target_dir(self, resume_root: str) -> tuple[str, Optional[str]]:
+        if not self.double_buffer:
+            return str(resume_root), None
+        # If resuming into an existing double-buffered directory, write into the INACTIVE slot.
+        latest_file = os.path.join(str(resume_root), _DCP_LATEST_FILENAME)
+        if self._next_slot_idx == 0 and os.path.isfile(latest_file):
+            try:
+                active = open(latest_file, encoding="utf-8").read().strip()
+                if active == _DCP_SLOTS[0]:
+                    self._next_slot_idx = 1
+            except OSError:
+                pass
+        slot_name = _DCP_SLOTS[self._next_slot_idx % len(_DCP_SLOTS)]
+        self._next_slot_idx += 1
+        return os.path.join(str(resume_root), slot_name), slot_name
+
+    def _commit_pending_metadata(self) -> None:
+        if self._pending_commit is None:
+            return
+        resume_root, target_dir, meta, on_committed = self._pending_commit
+        self._pending_commit = None
+        if is_primary():
+            os.makedirs(target_dir, exist_ok=True)
+            _atomic_write_text(_meta_path(target_dir), json.dumps(meta))
+            if self.double_buffer:
+                slot_name = os.path.basename(target_dir)
+                _atomic_write_text(
+                    os.path.join(resume_root, _DCP_LATEST_FILENAME), f"{slot_name}\n"
+                )
+        if on_committed is not None:
+            on_committed()
+
+    def wait(self) -> None:
+        """Wait for any in-flight async DCP future and atomically commit its metadata."""
+        if self._pending_future is not None:
+            fut = self._pending_future
+            self._pending_future = None
+            fut.result()
+        self._commit_pending_metadata()
+
+    def drain(self) -> None:
+        """Alias for `wait()` used during teardown/preemption."""
+        self.wait()
+
+    def save(
+        self,
+        model,
+        optimizer,
+        path: str,
+        *,
+        step: int,
+        world_size: int,
+        ep_size: int,
+        extra: Optional[dict] = None,
+        on_committed: Optional[Callable[[], None]] = None,
+    ) -> str:
+        """Save model + optimizer state asynchronously (when supported) into the next slot."""
+        import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint.state_dict import get_state_dict
+
+        # Always finish and commit any previous async save before reusing state/slots.
+        self.wait()
+
+        target_dir, _slot_name = self._select_target_dir(str(path))
+        os.makedirs(target_dir, exist_ok=True)
+        optims = _real_optimizers(optimizer)
+        model_sd, optim_sd = get_state_dict(model, optims)
+        state = {"model": model_sd, "optim": optim_sd}
+
+        meta = {"step": int(step), "world_size": int(world_size), "ep_size": int(ep_size)}
+        if extra:
+            meta.update(extra)
+
+        if self._planner is None:
+            self._planner = _make_cached_save_planner()
+        save_kw: dict[str, Any] = {"checkpoint_id": target_dir}
+        if self._planner is not None:
+            save_kw["planner"] = self._planner
+
+        use_async = (
+            self.async_save
+            and hasattr(dcp, "async_save")
+            and dist.is_initialized()
+        )
+        if use_async:
+            # PyTorch `dcp.async_save` requires a dedicated gloo process group so
+            # background checkpoint collectives never race with training collectives on
+            # the default ProcessGroup.
+            if self._async_pg is None:
+                self._async_pg = dist.new_group(backend="gloo")
+            save_kw["process_group"] = self._async_pg
+            self._pending_future = dcp.async_save(state, **save_kw)
+            self._pending_commit = (str(path), target_dir, meta, on_committed)
+        else:
+            dcp.save(state, **save_kw)
+            self._pending_commit = (str(path), target_dir, meta, on_committed)
+            self._commit_pending_metadata()
+        return target_dir
 
 
 def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
@@ -602,31 +768,29 @@ def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
 
     optims = _real_optimizers(optimizer)
     model_sd, optim_sd = get_state_dict(model, optims)
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
     dcp.save({"model": model_sd, "optim": optim_sd}, checkpoint_id=str(path))
     if is_primary():
         meta = {"step": int(step), "world_size": int(world_size), "ep_size": int(ep_size)}
         if extra:
             meta.update(extra)
         os.makedirs(str(path), exist_ok=True)
-        with open(_meta_path(path), "w") as f:
-            json.dump(meta, f)
+        _atomic_write_text(_meta_path(path), json.dumps(meta))
 
 
 def load_resume_dcp(model, optimizer, path: str, *, ep_size: int) -> dict:
-    """Load a DCP resume bundle written by `save_resume_dcp`, resharding model/optimizer
-    DTensor state to THIS run's (possibly different) world size for free. Raises before
-    touching any collective if the bundle's `ep_size` differs from this run's — EP
-    reshard is unsupported (see module docstring), and DCP would otherwise silently
-    load whatever FQNs happen to match, which is exactly the silent-drop/duplicate
-    failure #271 forbids."""
-    with open(_meta_path(path)) as f:
+    """Load a DCP resume bundle written by `save_resume_dcp` or `AsyncDCPCheckpointer`,
+    resharding model/optimizer DTensor state to THIS run's (possibly different) world
+    size for free. Raises before touching any collective if the bundle's `ep_size`
+    differs from this run's — EP reshard is unsupported (see module docstring), and DCP
+    would otherwise silently load whatever FQNs happen to match, which is exactly the
+    silent-drop/duplicate failure #271 forbids."""
+    slot_dir = _resolve_dcp_slot(str(path))
+    with open(_meta_path(slot_dir)) as f:
         meta = json.load(f)
     saved_ep = int(meta.get("ep_size", 1))
     if saved_ep != ep_size:
         raise ValueError(
-            f"resume bundle at {path!r} was saved at ep_size={saved_ep}, this run has "
+            f"resume bundle at {slot_dir!r} was saved at ep_size={saved_ep}, this run has "
             f"ep_size={ep_size}. Expert-parallel state is sharded by RANK (distinct "
             "parameters per rank, not shards of one tensor), so it cannot be "
             "automatically resharded across a changed EP degree — resume with the same "
@@ -638,10 +802,10 @@ def load_resume_dcp(model, optimizer, path: str, *, ep_size: int) -> dict:
     optims = _real_optimizers(optimizer)
     model_sd, optim_sd = get_state_dict(model, optims)
     state = {"model": model_sd, "optim": optim_sd}
-    dcp.load(state, checkpoint_id=str(path))
+    dcp.load(state, checkpoint_id=str(slot_dir))
     set_state_dict(model, optims, model_state_dict=state["model"], optim_state_dict=state["optim"])
     return meta
 
 
 def has_resume_dcp(path: str) -> bool:
-    return os.path.exists(_meta_path(path))
+    return os.path.exists(_meta_path(_resolve_dcp_slot(str(path))))
