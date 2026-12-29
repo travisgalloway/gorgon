@@ -27,6 +27,7 @@ candle-nn.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 gorgon-client = { path = "../gorgon-client" }
+gorgon-config = { path = "../gorgon-config" }
 gorgon-tok = { path = "../gorgon-tok" }
 half.workspace = true
 http.workspace = true

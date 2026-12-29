@@ -1,5 +1,4 @@
-pub mod r2;
-pub mod shard;
+pub use gorgon_io_core::{r2, shard};
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

@@ -1,0 +1,29 @@
+[package]
+name = "gorgon-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local-first Rust training harness for Gorgon built on Burn + CubeCL"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["cpu"]
+cpu = ["burn/ndarray"]
+metal = ["burn/wgpu"]
+cuda = ["burn/cuda"]
+
+[dependencies]
+burn = { workspace = true }
+clap = { workspace = true }
+gorgon-config = { path = "../gorgon-config" }
+gorgon-io-core = { path = "../../../extensions/gorgon-io-core" }
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
