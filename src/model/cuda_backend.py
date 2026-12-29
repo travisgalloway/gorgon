@@ -1734,8 +1734,13 @@ def _cast(t: Array, cd) -> Array:
 
 def _to_tensor(x: Any, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     if isinstance(x, torch.Tensor):
+        if x.device.type == "cpu" and device.type == "cuda" and x.is_pinned():
+            return x.to(dtype=dtype, device=device, non_blocking=True)
         return x.to(dtype=dtype, device=device)
-    return torch.as_tensor(np.asarray(x), dtype=dtype, device=device)
+    t = torch.as_tensor(np.asarray(x), dtype=dtype)
+    if device.type == "cuda":
+        return t.pin_memory().to(device=device, non_blocking=True)
+    return t.to(device=device)
 
 
 def _linear(layer: nn.Linear, x: Array, cd) -> Array:
@@ -5094,7 +5099,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
         return _uint64_mod_i64(stacked, self.config.engram_table_size), window[:, 1:]
 
     def _engram_forward(self, block: EngramBlock, h: Array, indices: Array, seg_ids: Array = None) -> Array:
-        if self._ckpt_mode() == "full":
+        if self._ckpt_mode() in ("full", "every_2", "sac"):
             if seg_ids is None:
                 return _checkpoint(block, h, indices, use_reentrant=False)
             return _checkpoint(block, h, indices, seg_ids, use_reentrant=False)
@@ -5104,13 +5109,48 @@ class CUDAMambaModel(ModelInterface, nn.Module):
 
     def _engram_forward_delta(self, block: EngramBlock, h: Array, indices: Array, seg_ids: Array = None) -> Array:
         # Call through `__call__` (not `.forward_delta`) so FSDP2 hooks fire cleanly.
-        if self._ckpt_mode() == "full":
+        if self._ckpt_mode() in ("full", "every_2", "sac"):
             if seg_ids is None:
                 return _checkpoint(block, h, indices, use_reentrant=False, return_delta=True)
             return _checkpoint(block, h, indices, seg_ids, use_reentrant=False, return_delta=True)
         if seg_ids is None:
             return block(h, indices, return_delta=True)
         return block(h, indices, seg_ids, return_delta=True)
+
+    def _attn_res_read(
+        self,
+        read_idx: int,
+        bank: List[Array],
+        partial: Optional[Array],
+        *,
+        bank_keys: Optional[List[Array]] = None,
+    ) -> Array:
+        if (
+            self._ckpt_mode() != "none"
+            and torch.is_grad_enabled()
+            and bank
+            and bank[0].is_cuda
+        ):
+            n_bank = len(bank)
+            has_partial = partial is not None
+            has_keys = bank_keys is not None and len(bank_keys) == n_bank
+            flat_args: List[Array] = list(bank)
+            if has_partial:
+                flat_args.append(partial)
+            if has_keys:
+                flat_args.extend(bank_keys)
+
+            def _fn(*tensors: Array) -> Array:
+                b = list(tensors[:n_bank])
+                off = n_bank
+                p = tensors[off] if has_partial else None
+                if has_partial:
+                    off += 1
+                bk = list(tensors[off:]) if has_keys else None
+                return self.attn_res.read(read_idx, b, p, self._cd, bank_keys=bk)
+
+            return _checkpoint(_fn, *flat_args, use_reentrant=False)
+        return self.attn_res.read(read_idx, bank, partial, self._cd, bank_keys=bank_keys)
 
     def _layer_forward_delta(self, layer: nn.Module, h: Array, seg_ids: Array = None, *, layer_idx: int = 0) -> Array:
         # Call through `__call__` (not `.forward_delta`) so FSDP2 pre/post-forward hooks
@@ -5244,10 +5284,10 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                     partial = None
 
             self._last_seq_aux_loss = torch.stack(aux_losses).mean() if aux_losses else None
-            return self.attn_res.read(2 * n_layers, bank, partial, self._cd, bank_keys=bank_keys)
+            return self._attn_res_read(2 * n_layers, bank, partial, bank_keys=bank_keys)
 
         for i, layer in enumerate(self.layers):
-            h_in = self.attn_res.read(i, bank, partial, self._cd, bank_keys=bank_keys)
+            h_in = self._attn_res_read(i, bank, partial, bank_keys=bank_keys)
             e_delta = None
             if engram_indices is not None:
                 e_idx = self._engram_layer_map.get(i)
@@ -5268,7 +5308,7 @@ class CUDAMambaModel(ModelInterface, nn.Module):
                 partial = None
 
         self._last_seq_aux_loss = torch.stack(aux_losses).mean() if aux_losses else None
-        return self.attn_res.read(n_layers, bank, partial, self._cd, bank_keys=bank_keys)
+        return self._attn_res_read(n_layers, bank, partial, bank_keys=bank_keys)
 
     def _run_layers(self, ids: Array, h: Array, seg: Array = None) -> Array:
         if self._use_block_attn_res:
