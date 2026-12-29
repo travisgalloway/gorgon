@@ -209,6 +209,10 @@ PORTABLE_MODULES = [
     "src.ops.fleet",
     "src.ops.fleet.lease",
     "src.ops.fleet.preflight",
+    "src.ops.fleet.state",
+    "src.ops.fleet.scheduler",
+    "src.ops.fleet.advisor",
+    "src.ops.fleet.runner",
 ]
 
 FORBIDDEN_ROOTS = ("mlx", "torch", "bitsandbytes", "fla", "triton")
