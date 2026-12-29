@@ -376,6 +376,34 @@ With `--json`, stdout emits a single RFC 8259 JSON verdict object with stable ke
 `nccl_busbw_gbps`, `cuda_version`, `details`, and `warnings` (unmeasured metrics are `null` on
 early failures or when NCCL is skipped).
 
+#### Deterministic preemptible fleet runner & bounded Gemini advisor (`scripts/fleet_runner.py`, `#623`)
+
+Run `scripts/fleet_runner.py` from a single controller host to orchestrate multi-day pretraining
+across preemptible cloud GPUs (`#614` `RunPodProvider`, `ShadeformProvider`, `VastProvider`) with
+durable R2 state (`src/ops/fleet/state.py`), deterministic `$/B tok` ranking & 72h quarantine
+(`src/ops/fleet/scheduler.py`), R2 fencing lease coordination (`#621`), 15s pre-flight gating
+(`#622`), stale heartbeat stall recovery (`> 20 min`), hard USD budget enforcement
+(`src/ops/fleet/runner.py`), and an optional bounded `google-genai` escalation advisor
+(`src/ops/fleet/advisor.py`).
+
+```bash
+python3 scripts/fleet_runner.py \
+  --run-id gorgon-stage1 \
+  --state-uri s3://gorgon-training/fleet/stage1 \
+  --ckpt-uri s3://gorgon-training/ckpt/stage1 \
+  --providers runpod,shadeform,vast \
+  --gpu-filter "H100 SXM" --gpu-count 8 \
+  --min-nvme-gb 400 --max-hourly-usd 25.0 --max-budget-usd 250.0 \
+  --heartbeat-timeout-min 20 --quarantine-hours 72 \
+  --target-steps 10000 --advisor-model gemini-2.5-flash \
+  --max-advisor-calls 3 --advisor-cooldown-sec 900
+```
+
+- **Crash-idempotent state machine:** Transitions `IDLE -> PROVISIONING -> PREFLIGHT -> SYNCING_DATA -> TRAINING -> DRAINING -> COMPLETED | BUDGET_EXHAUSTED | HALTED` are persisted atomically to `<state-uri>/fleet_state.json`. Restarting after `SIGKILL` reconciles live provider instances (including an orphan scan via `list_instances()`) before provisioning so zero duplicate hosts are launched. Operate a single controller process per `--run-id`.
+- **Deterministic `$/B tok` scheduling & 72h quarantine:** Filters offers by GPU topology/count, local NVMe capacity, `--max-hourly-usd`, stock, and active `(provider, machine_id)` quarantine; ranks by `(hourly_rate_usd / 3600) * (1e9 / tok_per_sec)` with EMA throughput prior updates from measured runs. Any non-`PASS` pre-flight verdict terminates the host immediately before shard sync, bills its elapsed spend into `cumulative_usd`, and quarantines `(provider, machine_id)` for `--quarantine-hours` (`72h` default).
+- **Budget & heartbeat guards:** `cumulative_usd` monotonically accounts for all billed compute including failed pre-flight spend and auto-terminates active hosts into `BUDGET_EXHAUSTED` once `--max-budget-usd` is reached. During `TRAINING`, a stale R2 `heartbeat.json` beyond `--heartbeat-timeout-min` (`20 min` default) terminates the stalled host and re-provisions a replacement.
+- **Bounded `google-genai` escalation advisor (optional `pip install -e ".[advisor]"`):** Invoked only on unclassified errors, repeated crash loops, or loss-NaN/divergence (never on `PREFLIGHT_*`, `BUDGET_EXHAUSTED`, or single preemption). Scrubs all secrets (`R2_*`, `AWS_*`, `HF_TOKEN`, `*_API_KEY`, bearer tokens, URL credentials) before dispatch, constrains outputs to `QUARANTINE_HOST_AND_RETRY`, `ADJUST_LAUNCH_FLAGS` (whitelisted flags validated in Python to preserve `global_tokens_per_step`), `ROLLBACK_CHECKPOINT`, or `HALT_AND_ALERT`, enforces `--max-advisor-calls` and `--advisor-cooldown-sec`, and fails safely to `HALT_AND_ALERT` if `GEMINI_API_KEY` or `google-genai` is absent, times out, or emits invalid output.
+
 ### 2. Empirical throughput A/B findings (what worked vs. what hurt)
 
 - **What worked:**
