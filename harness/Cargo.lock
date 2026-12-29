@@ -3674,9 +3674,11 @@ name = "gorgon-train"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "candle-core 0.8.4",
  "clap",
  "gorgon-config",
  "gorgon-io-core",
+ "gorgon-serve",
  "safetensors 0.4.5",
  "serde",
  "serde_json",

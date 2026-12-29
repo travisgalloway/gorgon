@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use burn::module::{Module, Param};
+use burn::module::{Module, Param, ParamId};
 use burn::prelude::*;
 use burn::tensor::activation::silu;
 use burn::tensor::{Int, TensorData};
@@ -15,6 +15,27 @@ use safetensors::{Dtype as StDtype, SafeTensors, View};
 use crate::{Result, TrainError};
 
 const RMS_NORM_EPS: f64 = 1e-5;
+
+/// Deterministic 64-bit FNV-1a `ParamId` derived from canonical parameter name.
+///
+/// Guarantees optimizer state (`optimizer.mpk`) maps back to exact parameters
+/// across process restarts and fresh model instantiations.
+fn param_id_for(name: &str) -> ParamId {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    ParamId::from(h)
+}
+
+/// Create a trainable `Param` with a deterministic `ParamId` and `require_grad()` enabled.
+fn make_param<B: Backend, const D: usize>(
+    id: ParamId,
+    tensor: Tensor<B, D>,
+) -> Param<Tensor<B, D>> {
+    Param::initialized(id, tensor.require_grad())
+}
 
 /// Deterministic SplitMix64 PRNG for reproducible weight initialization.
 struct SplitMix64(u64);
@@ -66,9 +87,9 @@ pub struct RmsNorm<B: Backend> {
 }
 
 impl<B: Backend> RmsNorm<B> {
-    pub fn new(dim: usize, device: &B::Device) -> Self {
+    pub fn new(name: &str, dim: usize, device: &B::Device) -> Self {
         Self {
-            weight: Param::from_tensor(Tensor::ones([dim], device)),
+            weight: make_param(param_id_for(name), Tensor::ones([dim], device)),
         }
     }
 
@@ -91,6 +112,7 @@ pub struct LinearParam<B: Backend> {
 
 impl<B: Backend> LinearParam<B> {
     fn init(
+        prefix: &str,
         in_features: usize,
         out_features: usize,
         with_bias: bool,
@@ -101,12 +123,15 @@ impl<B: Backend> LinearParam<B> {
         let data = rng.normal_vec(out_features * in_features, std);
         let w = Tensor::from_data(TensorData::new(data, [out_features, in_features]), device);
         let bias = if with_bias {
-            Some(Param::from_tensor(Tensor::zeros([out_features], device)))
+            Some(make_param(
+                param_id_for(&format!("{prefix}.bias")),
+                Tensor::zeros([out_features], device),
+            ))
         } else {
             None
         };
         Self {
-            weight: Param::from_tensor(w),
+            weight: make_param(param_id_for(&format!("{prefix}.weight")), w),
             bias,
         }
     }
@@ -167,7 +192,7 @@ pub struct Mamba2Block<B: Backend> {
 }
 
 impl<B: Backend> Mamba2Block<B> {
-    fn init(cfg: &ModelConfig, rng: &mut SplitMix64, device: &B::Device) -> Self {
+    fn init(prefix: &str, cfg: &ModelConfig, rng: &mut SplitMix64, device: &B::Device) -> Self {
         let d_model = cfg.d_model;
         let d_inner = cfg.d_inner();
         let d_conv = cfg.d_conv;
@@ -180,17 +205,29 @@ impl<B: Backend> Mamba2Block<B> {
         let std_inner = (1.0 / d_inner as f64).sqrt() * 0.5;
         let std_dt = (1.0 / dt_rank as f64).sqrt();
 
-        let norm = RmsNorm::new(d_model, device);
-        let in_proj = LinearParam::init(d_model, 2 * d_inner, false, std_in, rng, device);
+        let norm = RmsNorm::new(&format!("{prefix}.norm.weight"), d_model, device);
+        let in_proj = LinearParam::init(
+            &format!("{prefix}.in_proj"),
+            d_model,
+            2 * d_inner,
+            false,
+            std_in,
+            rng,
+            device,
+        );
 
         let conv_w_data = rng.normal_vec(d_inner * d_conv, (1.0 / d_conv as f64).sqrt() * 0.5);
-        let conv_weight = Param::from_tensor(Tensor::from_data(
-            TensorData::new(conv_w_data, [d_inner, 1, d_conv]),
-            device,
-        ));
-        let conv_bias = Param::from_tensor(Tensor::zeros([d_inner], device));
+        let conv_weight = make_param(
+            param_id_for(&format!("{prefix}.conv.weight")),
+            Tensor::from_data(TensorData::new(conv_w_data, [d_inner, 1, d_conv]), device),
+        );
+        let conv_bias = make_param(
+            param_id_for(&format!("{prefix}.conv.bias")),
+            Tensor::zeros([d_inner], device),
+        );
 
         let x_proj = LinearParam::init(
+            &format!("{prefix}.ssm.x_proj"),
             d_inner,
             dt_rank + 2 * d_state,
             false,
@@ -198,7 +235,15 @@ impl<B: Backend> Mamba2Block<B> {
             rng,
             device,
         );
-        let mut dt_proj = LinearParam::init(dt_rank, n_heads, true, std_dt, rng, device);
+        let mut dt_proj = LinearParam::init(
+            &format!("{prefix}.ssm.dt_proj"),
+            dt_rank,
+            n_heads,
+            true,
+            std_dt,
+            rng,
+            device,
+        );
 
         // Load-bearing inverse-softplus log-uniform per-head dt_bias initialization.
         let log_min = cfg.dt_min.ln();
@@ -213,21 +258,32 @@ impl<B: Backend> Mamba2Block<B> {
             let inv_sp = dt + (-(-dt).exp_m1()).ln();
             dt_bias_vals.push(inv_sp as f32);
         }
-        dt_proj.bias = Some(Param::from_tensor(Tensor::from_data(
-            TensorData::new(dt_bias_vals, [n_heads]),
-            device,
-        )));
+        dt_proj.bias = Some(make_param(
+            param_id_for(&format!("{prefix}.ssm.dt_proj.bias")),
+            Tensor::from_data(TensorData::new(dt_bias_vals, [n_heads]), device),
+        ));
 
         // Scalar A per head: A_log = ln(1..=n_heads)
         let a_log_vals: Vec<f32> = (1..=n_heads).map(|h| (h as f32).ln()).collect();
-        let a_log = Param::from_tensor(Tensor::from_data(
-            TensorData::new(a_log_vals, [n_heads]),
-            device,
-        ));
-        let d_skip = Param::from_tensor(Tensor::ones([n_heads], device));
+        let a_log = make_param(
+            param_id_for(&format!("{prefix}.ssm.A_log")),
+            Tensor::from_data(TensorData::new(a_log_vals, [n_heads]), device),
+        );
+        let d_skip = make_param(
+            param_id_for(&format!("{prefix}.ssm.D")),
+            Tensor::ones([n_heads], device),
+        );
 
         let out_std = (1.0 / (2.0 * cfg.n_layers as f64 * d_inner as f64)).sqrt();
-        let out_proj = LinearParam::init(d_inner, d_model, false, out_std, rng, device);
+        let out_proj = LinearParam::init(
+            &format!("{prefix}.out_proj"),
+            d_inner,
+            d_model,
+            false,
+            out_std,
+            rng,
+            device,
+        );
 
         Self {
             norm,
@@ -586,18 +642,22 @@ impl<B: Backend> GorgonMambaLm<B> {
     pub fn init(cfg: &ModelConfig, seed: u64, device: &B::Device) -> Self {
         let mut rng = SplitMix64::new(seed);
         let emb_data = rng.normal_vec(cfg.vocab_size * cfg.d_model, 0.02);
-        let embedding = Param::from_tensor(Tensor::from_data(
-            TensorData::new(emb_data, [cfg.vocab_size, cfg.d_model]),
-            device,
-        ));
+        let embedding = make_param(
+            param_id_for("embedding.weight"),
+            Tensor::from_data(
+                TensorData::new(emb_data, [cfg.vocab_size, cfg.d_model]),
+                device,
+            ),
+        );
         let layers = (0..cfg.n_layers)
-            .map(|_| Mamba2Block::init(cfg, &mut rng, device))
+            .map(|i| Mamba2Block::init(&format!("layers.{i}"), cfg, &mut rng, device))
             .collect();
-        let final_norm = RmsNorm::new(cfg.d_model, device);
+        let final_norm = RmsNorm::new("norm_f.weight", cfg.d_model, device);
         let lm_head = if cfg.tie_embeddings {
             None
         } else {
             Some(LinearParam::init(
+                "lm_head",
                 cfg.d_model,
                 cfg.vocab_size,
                 false,
@@ -743,18 +803,28 @@ impl<B: Backend> GorgonMambaLm<B> {
         let st = SafeTensors::deserialize(bytes)
             .map_err(|e| TrainError::Invalid(format!("safetensors deserialize: {e}")))?;
 
-        self.embedding = Param::from_tensor(load_st_2d(&st, "embedding.weight", device)?);
-        self.final_norm.weight = Param::from_tensor(load_st_1d(&st, "norm_f.weight", device)?);
+        self.embedding = make_param(
+            self.embedding.id,
+            load_st_2d(&st, "embedding.weight", device)?,
+        );
+        self.final_norm.weight = make_param(
+            self.final_norm.weight.id,
+            load_st_1d(&st, "norm_f.weight", device)?,
+        );
         if let Some(ref mut head) = self.lm_head {
-            head.weight = Param::from_tensor(load_st_2d(&st, "lm_head.weight", device)?);
+            head.weight = make_param(head.weight.id, load_st_2d(&st, "lm_head.weight", device)?);
         }
 
         for (i, layer) in self.layers.iter_mut().enumerate() {
             let p = format!("layers.{i}");
-            layer.norm.weight =
-                Param::from_tensor(load_st_1d(&st, &format!("{p}.norm.weight"), device)?);
-            layer.in_proj.weight =
-                Param::from_tensor(load_st_2d(&st, &format!("{p}.in_proj.weight"), device)?);
+            layer.norm.weight = make_param(
+                layer.norm.weight.id,
+                load_st_1d(&st, &format!("{p}.norm.weight"), device)?,
+            );
+            layer.in_proj.weight = make_param(
+                layer.in_proj.weight.id,
+                load_st_2d(&st, &format!("{p}.in_proj.weight"), device)?,
+            );
 
             let conv_raw = load_st_3d(&st, &format!("{p}.conv.weight"), device)?;
             let dims = conv_raw.dims();
@@ -767,22 +837,41 @@ impl<B: Backend> GorgonMambaLm<B> {
                     "unexpected {p}.conv.weight shape: {dims:?}"
                 )));
             };
-            layer.conv_weight = Param::from_tensor(conv_c1k);
-            layer.conv_bias =
-                Param::from_tensor(load_st_1d(&st, &format!("{p}.conv.bias"), device)?);
-            layer.x_proj.weight =
-                Param::from_tensor(load_st_2d(&st, &format!("{p}.ssm.x_proj.weight"), device)?);
-            layer.dt_proj.weight =
-                Param::from_tensor(load_st_2d(&st, &format!("{p}.ssm.dt_proj.weight"), device)?);
-            layer.dt_proj.bias = Some(Param::from_tensor(load_st_1d(
-                &st,
-                &format!("{p}.ssm.dt_proj.bias"),
-                device,
-            )?));
-            layer.a_log = Param::from_tensor(load_st_1d(&st, &format!("{p}.ssm.A_log"), device)?);
-            layer.d_skip = Param::from_tensor(load_st_1d(&st, &format!("{p}.ssm.D"), device)?);
-            layer.out_proj.weight =
-                Param::from_tensor(load_st_2d(&st, &format!("{p}.out_proj.weight"), device)?);
+            layer.conv_weight = make_param(layer.conv_weight.id, conv_c1k);
+            layer.conv_bias = make_param(
+                layer.conv_bias.id,
+                load_st_1d(&st, &format!("{p}.conv.bias"), device)?,
+            );
+            layer.x_proj.weight = make_param(
+                layer.x_proj.weight.id,
+                load_st_2d(&st, &format!("{p}.ssm.x_proj.weight"), device)?,
+            );
+            layer.dt_proj.weight = make_param(
+                layer.dt_proj.weight.id,
+                load_st_2d(&st, &format!("{p}.ssm.dt_proj.weight"), device)?,
+            );
+            let dt_bias_id = layer
+                .dt_proj
+                .bias
+                .as_ref()
+                .map(|b| b.id)
+                .unwrap_or_else(|| param_id_for(&format!("{p}.ssm.dt_proj.bias")));
+            layer.dt_proj.bias = Some(make_param(
+                dt_bias_id,
+                load_st_1d(&st, &format!("{p}.ssm.dt_proj.bias"), device)?,
+            ));
+            layer.a_log = make_param(
+                layer.a_log.id,
+                load_st_1d(&st, &format!("{p}.ssm.A_log"), device)?,
+            );
+            layer.d_skip = make_param(
+                layer.d_skip.id,
+                load_st_1d(&st, &format!("{p}.ssm.D"), device)?,
+            );
+            layer.out_proj.weight = make_param(
+                layer.out_proj.weight.id,
+                load_st_2d(&st, &format!("{p}.out_proj.weight"), device)?,
+            );
         }
         Ok(())
     }

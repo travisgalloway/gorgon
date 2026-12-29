@@ -3,10 +3,12 @@
 //! Shares `ModelConfig` with `gorgon-serve` via `gorgon-config` and zero-copy
 //! shard/R2 I/O via `gorgon-io-core` while remaining strictly `unsafe_code = "forbid"`.
 
+pub mod checkpoint;
 pub mod conformance;
 pub mod data;
 pub mod model;
 pub mod optim;
+pub mod smoke;
 
 use thiserror::Error;
 

@@ -22,7 +22,8 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Run a local CPU fp32 training loop on a packed `.bin` shard.
+    /// Run a local CPU fp32 training loop with double-buffered checkpointing,
+    /// `SIGTERM` graceful drain, and optional async R2 upload.
     #[cfg(feature = "cpu")]
     Train {
         #[arg(long)]
@@ -49,6 +50,33 @@ enum Command {
         /// Optional path to write final portable `weights.safetensors`.
         #[arg(long)]
         out_weights: Option<PathBuf>,
+        /// Optional double-buffered `CheckpointStore` directory (enables resume + SIGTERM drain).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Save a checkpoint every N steps when `--out-dir` is set.
+        #[arg(long, default_value_t = 25)]
+        ckpt_every: usize,
+        /// Optional `s3://bucket/prefix` R2 destination for non-blocking background uploads.
+        #[arg(long)]
+        r2_ckpt_uri: Option<String>,
+    },
+    /// Run the M4 smoke gate (50-step resume exactness, SIGTERM drain, val perplexity).
+    #[cfg(feature = "cpu")]
+    Smoke {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        train_shard: PathBuf,
+        #[arg(long)]
+        val_shard: PathBuf,
+        #[arg(long, default_value_t = 50)]
+        steps: usize,
+        #[arg(long, default_value_t = 8)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 1e-4)]
+        atol: f64,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
     },
 }
 
@@ -81,8 +109,12 @@ fn main() -> gorgon_train::Result<()> {
             seed,
             init_weights,
             out_weights,
+            out_dir,
+            ckpt_every,
+            r2_ckpt_uri,
         } => {
             use burn::backend::{Autodiff, NdArray};
+            use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
             use gorgon_train::data::PackedLoader;
             use gorgon_train::model::GorgonMambaLm;
             use gorgon_train::optim::{build_adamw, train_step, CosineSchedule};
@@ -91,28 +123,120 @@ fn main() -> gorgon_train::Result<()> {
             let cfg = ModelConfig::from_file(&config)?;
             let device = Default::default();
             let mut model = GorgonMambaLm::<CpuAd>::init(&cfg, seed, &device);
-            if let Some(ref wpath) = init_weights {
-                let bytes = std::fs::read(wpath)?;
-                model.load_safetensors_bytes(&bytes, &device)?;
+            let mut optim = build_adamw(weight_decay, beta2).init();
+            let mut loader = PackedLoader::open(&shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
+
+            let mut store = match out_dir {
+                Some(ref dir) => Some(CheckpointStore::open(dir)?),
+                None => None,
+            };
+            let mut uploader = r2_ckpt_uri.map(|uri| AsyncR2Uploader::new(uri, None));
+
+            let mut start_step = 0usize;
+            let mut tokens_seen = 0u64;
+            if let Some(ref s) = store {
+                if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, &device)? {
+                    optim = loaded_opt;
+                    loader.load_state(&meta.stream_state);
+                    start_step = meta.step;
+                    tokens_seen = meta.tokens_seen;
+                    println!(
+                        "resumed from slot={} step={} tokens_seen={}",
+                        meta.slot, start_step, tokens_seen
+                    );
+                } else {
+                    optim = build_adamw(weight_decay, beta2).init();
+                }
+            }
+            if start_step == 0 {
+                if let Some(ref wpath) = init_weights {
+                    let bytes = std::fs::read(wpath)?;
+                    model.load_safetensors_bytes(&bytes, &device)?;
+                }
             }
 
-            let mut loader = PackedLoader::open(&shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
-            let mut optim = build_adamw(weight_decay, beta2).init();
+            let signal = PreemptionSignal::new();
+            signal.install_os_handlers();
             let sched = CosineSchedule::new(lr, (steps / 6).max(1), steps);
 
-            for step in 0..steps {
+            for step in start_step..steps {
                 let batch = loader.next_batch()?;
                 let step_lr = sched.lr_at(step);
                 let (next_model, loss) =
                     train_step(model, &mut optim, &batch, step_lr, grad_clip, &device);
                 model = next_model;
+                tokens_seen += (batch.batch_size * batch.seq_len) as u64;
                 println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
+
+                let completed = step + 1;
+                let preempted = signal.is_triggered();
+                let should_ckpt = preempted
+                    || (ckpt_every > 0 && completed.is_multiple_of(ckpt_every))
+                    || completed == steps;
+                if should_ckpt {
+                    if let Some(ref mut s) = store {
+                        if let Some(ref mut up) = uploader {
+                            up.flush()?;
+                        }
+                        s.save(&model, &cfg, &optim, completed, tokens_seen, loader.state())?;
+                        if let Some(ref mut up) = uploader {
+                            up.enqueue(s.root().to_path_buf())?;
+                        }
+                    }
+                }
+                if preempted {
+                    eprintln!("gorgon-train: SIGTERM/SIGINT received; drained cleanly at step {completed}");
+                    break;
+                }
             }
 
+            if let Some(ref mut up) = uploader {
+                up.flush()?;
+            }
             if let Some(ref out_path) = out_weights {
                 let bytes = model.to_safetensors_bytes()?;
                 std::fs::write(out_path, bytes)?;
             }
+            Ok(())
+        }
+        #[cfg(feature = "cpu")]
+        Command::Smoke {
+            config,
+            train_shard,
+            val_shard,
+            steps,
+            batch_size,
+            atol,
+            seed,
+        } => {
+            use burn::backend::{Autodiff, NdArray};
+            use gorgon_train::smoke::run_m4_smoke_gate;
+
+            type CpuAd = Autodiff<NdArray<f32>>;
+            let cfg = ModelConfig::from_file(&config)?;
+            let device = Default::default();
+            let tmp = std::env::temp_dir().join(format!("gorgon-smoke-{}", std::process::id()));
+            let report = run_m4_smoke_gate::<CpuAd>(
+                &cfg,
+                &train_shard,
+                &val_shard,
+                &tmp,
+                steps,
+                batch_size,
+                atol,
+                seed,
+                &device,
+            )?;
+            let _ = std::fs::remove_dir_all(&tmp);
+            println!(
+                "smoke PASSED: steps={} split={} max_resume_diff={:.3e} max_preempt_diff={:.3e} val_loss={:.4} val_ppl={:.2}",
+                report.steps,
+                report.split_step,
+                report.max_resume_diff,
+                report.max_preempt_diff,
+                report.val_loss,
+                report.val_ppl
+            );
             Ok(())
         }
     }
