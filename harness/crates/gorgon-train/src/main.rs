@@ -1,9 +1,23 @@
 //! CLI entry point for `gorgon-train`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
-use gorgon_train::ModelConfig;
+use burn::tensor::backend::AutodiffBackend;
+use clap::{Parser, Subcommand, ValueEnum};
+use gorgon_train::bench::run_benchmark;
+use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
+use gorgon_train::data::PackedLoader;
+use gorgon_train::model::GorgonMambaLm;
+use gorgon_train::optim::{build_adamw, train_step, CosineSchedule};
+use gorgon_train::smoke::run_m4_smoke_gate;
+#[allow(unused_imports)]
+use gorgon_train::{ModelConfig, Result, TrainError};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackendChoice {
+    Cpu,
+    Metal,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,14 +36,15 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Run a local CPU fp32 training loop with double-buffered checkpointing,
+    /// Run a local training loop with double-buffered checkpointing,
     /// `SIGTERM` graceful drain, and optional async R2 upload.
-    #[cfg(feature = "cpu")]
     Train {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
         shard: PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
+        backend: BackendChoice,
         #[arg(long, default_value_t = 50)]
         steps: usize,
         #[arg(long, default_value_t = 8)]
@@ -61,7 +76,6 @@ enum Command {
         r2_ckpt_uri: Option<String>,
     },
     /// Run the M4 smoke gate (50-step resume exactness, SIGTERM drain, val perplexity).
-    #[cfg(feature = "cpu")]
     Smoke {
         #[arg(long)]
         config: PathBuf,
@@ -69,6 +83,8 @@ enum Command {
         train_shard: PathBuf,
         #[arg(long)]
         val_shard: PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
+        backend: BackendChoice,
         #[arg(long, default_value_t = 50)]
         steps: usize,
         #[arg(long, default_value_t = 8)]
@@ -78,28 +94,141 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// Benchmark cold-start latency and steady-state `tokens/sec` on CPU or Apple Silicon Metal.
+    Bench {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        shard: PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
+        backend: BackendChoice,
+        #[arg(long, default_value_t = 2)]
+        warmup_steps: usize,
+        #[arg(long, default_value_t = 5)]
+        bench_steps: usize,
+        #[arg(long, default_value_t = 4)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
 }
 
-fn main() -> gorgon_train::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn run_train<B: AutodiffBackend>(
+    cfg: &ModelConfig,
+    shard: &Path,
+    steps: usize,
+    batch_size: usize,
+    lr: f64,
+    grad_clip: f32,
+    weight_decay: f32,
+    beta2: f32,
+    seed: u64,
+    init_weights: Option<PathBuf>,
+    out_weights: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    ckpt_every: usize,
+    r2_ckpt_uri: Option<String>,
+    device: &B::Device,
+) -> Result<()> {
+    let mut model = GorgonMambaLm::<B>::init(cfg, seed, device);
+    let mut optim = build_adamw(weight_decay, beta2).init();
+    let mut loader = PackedLoader::open(shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
+
+    let mut store = match out_dir {
+        Some(ref dir) => Some(CheckpointStore::open(dir)?),
+        None => None,
+    };
+    let mut uploader = r2_ckpt_uri.map(|uri| AsyncR2Uploader::new(uri, None));
+
+    let mut start_step = 0usize;
+    let mut tokens_seen = 0u64;
+    if let Some(ref s) = store {
+        if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, device)? {
+            optim = loaded_opt;
+            loader.load_state(&meta.stream_state);
+            start_step = meta.step;
+            tokens_seen = meta.tokens_seen;
+            println!(
+                "resumed from slot={} step={} tokens_seen={}",
+                meta.slot, start_step, tokens_seen
+            );
+        } else {
+            optim = build_adamw(weight_decay, beta2).init();
+        }
+    }
+    if start_step == 0 {
+        if let Some(ref wpath) = init_weights {
+            let bytes = std::fs::read(wpath)?;
+            model.load_safetensors_bytes(&bytes, device)?;
+        }
+    }
+
+    let signal = PreemptionSignal::new();
+    signal.install_os_handlers();
+    let sched = CosineSchedule::new(lr, (steps / 6).max(1), steps);
+
+    for step in start_step..steps {
+        let batch = loader.next_batch()?;
+        let step_lr = sched.lr_at(step);
+        let (next_model, loss) = train_step(model, &mut optim, &batch, step_lr, grad_clip, device);
+        model = next_model;
+        tokens_seen += (batch.batch_size * batch.seq_len) as u64;
+        println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
+
+        let completed = step + 1;
+        let preempted = signal.is_triggered();
+        let should_ckpt = preempted
+            || (ckpt_every > 0 && completed.is_multiple_of(ckpt_every))
+            || completed == steps;
+        if should_ckpt {
+            if let Some(ref mut s) = store {
+                if let Some(ref mut up) = uploader {
+                    up.flush()?;
+                }
+                s.save(&model, cfg, &optim, completed, tokens_seen, loader.state())?;
+                if let Some(ref mut up) = uploader {
+                    up.enqueue(s.root().to_path_buf())?;
+                }
+            }
+        }
+        if preempted {
+            eprintln!("gorgon-train: SIGTERM/SIGINT received; drained cleanly at step {completed}");
+            break;
+        }
+    }
+
+    if let Some(ref mut up) = uploader {
+        up.flush()?;
+    }
+    if let Some(ref out_path) = out_weights {
+        let bytes = model.to_safetensors_bytes()?;
+        std::fs::write(out_path, bytes)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect { config } => {
             let cfg = ModelConfig::from_file(&config)?;
             println!(
-                "gorgon-train: loaded {} (d_model={}, n_layers={}, d_state={}, vocab_size={}, precision={})",
+                "gorgon-train: loaded {} (d_model={}, n_layers={}, d_state={}, vocab_size={}, precision={}, grad_checkpoint={})",
                 config.display(),
                 cfg.d_model,
                 cfg.n_layers,
                 cfg.d_state,
                 cfg.vocab_size,
-                cfg.precision
+                cfg.precision,
+                cfg.grad_checkpoint
             );
             Ok(())
         }
-        #[cfg(feature = "cpu")]
         Command::Train {
             config,
             shard,
+            backend,
             steps,
             batch_size,
             lr,
@@ -113,120 +242,189 @@ fn main() -> gorgon_train::Result<()> {
             ckpt_every,
             r2_ckpt_uri,
         } => {
-            use burn::backend::{Autodiff, NdArray};
-            use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
-            use gorgon_train::data::PackedLoader;
-            use gorgon_train::model::GorgonMambaLm;
-            use gorgon_train::optim::{build_adamw, train_step, CosineSchedule};
-
-            type CpuAd = Autodiff<NdArray<f32>>;
             let cfg = ModelConfig::from_file(&config)?;
-            let device = Default::default();
-            let mut model = GorgonMambaLm::<CpuAd>::init(&cfg, seed, &device);
-            let mut optim = build_adamw(weight_decay, beta2).init();
-            let mut loader = PackedLoader::open(&shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
-
-            let mut store = match out_dir {
-                Some(ref dir) => Some(CheckpointStore::open(dir)?),
-                None => None,
-            };
-            let mut uploader = r2_ckpt_uri.map(|uri| AsyncR2Uploader::new(uri, None));
-
-            let mut start_step = 0usize;
-            let mut tokens_seen = 0u64;
-            if let Some(ref s) = store {
-                if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, &device)? {
-                    optim = loaded_opt;
-                    loader.load_state(&meta.stream_state);
-                    start_step = meta.step;
-                    tokens_seen = meta.tokens_seen;
-                    println!(
-                        "resumed from slot={} step={} tokens_seen={}",
-                        meta.slot, start_step, tokens_seen
-                    );
-                } else {
-                    optim = build_adamw(weight_decay, beta2).init();
-                }
-            }
-            if start_step == 0 {
-                if let Some(ref wpath) = init_weights {
-                    let bytes = std::fs::read(wpath)?;
-                    model.load_safetensors_bytes(&bytes, &device)?;
-                }
-            }
-
-            let signal = PreemptionSignal::new();
-            signal.install_os_handlers();
-            let sched = CosineSchedule::new(lr, (steps / 6).max(1), steps);
-
-            for step in start_step..steps {
-                let batch = loader.next_batch()?;
-                let step_lr = sched.lr_at(step);
-                let (next_model, loss) =
-                    train_step(model, &mut optim, &batch, step_lr, grad_clip, &device);
-                model = next_model;
-                tokens_seen += (batch.batch_size * batch.seq_len) as u64;
-                println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
-
-                let completed = step + 1;
-                let preempted = signal.is_triggered();
-                let should_ckpt = preempted
-                    || (ckpt_every > 0 && completed.is_multiple_of(ckpt_every))
-                    || completed == steps;
-                if should_ckpt {
-                    if let Some(ref mut s) = store {
-                        if let Some(ref mut up) = uploader {
-                            up.flush()?;
-                        }
-                        s.save(&model, &cfg, &optim, completed, tokens_seen, loader.state())?;
-                        if let Some(ref mut up) = uploader {
-                            up.enqueue(s.root().to_path_buf())?;
-                        }
+            match backend {
+                BackendChoice::Cpu => {
+                    #[cfg(feature = "cpu")]
+                    {
+                        use burn::backend::{Autodiff, NdArray};
+                        let device = Default::default();
+                        run_train::<Autodiff<NdArray<f32>>>(
+                            &cfg,
+                            &shard,
+                            steps,
+                            batch_size,
+                            lr,
+                            grad_clip,
+                            weight_decay,
+                            beta2,
+                            seed,
+                            init_weights,
+                            out_weights,
+                            out_dir,
+                            ckpt_every,
+                            r2_ckpt_uri,
+                            &device,
+                        )
+                    }
+                    #[cfg(not(feature = "cpu"))]
+                    {
+                        let _ = (
+                            cfg,
+                            shard,
+                            steps,
+                            batch_size,
+                            lr,
+                            grad_clip,
+                            weight_decay,
+                            beta2,
+                            seed,
+                            init_weights,
+                            out_weights,
+                            out_dir,
+                            ckpt_every,
+                            r2_ckpt_uri,
+                        );
+                        Err(TrainError::Invalid(
+                            "binary built without `cpu` feature".to_string(),
+                        ))
                     }
                 }
-                if preempted {
-                    eprintln!("gorgon-train: SIGTERM/SIGINT received; drained cleanly at step {completed}");
-                    break;
+                BackendChoice::Metal => {
+                    #[cfg(feature = "metal")]
+                    {
+                        use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
+                        use burn::backend::wgpu::WgpuDevice;
+                        use burn::backend::{Autodiff, Wgpu};
+                        let device = WgpuDevice::DefaultDevice;
+                        if cfg.grad_checkpoint {
+                            run_train::<Autodiff<Wgpu<f32, i32>, BalancedCheckpointing>>(
+                                &cfg,
+                                &shard,
+                                steps,
+                                batch_size,
+                                lr,
+                                grad_clip,
+                                weight_decay,
+                                beta2,
+                                seed,
+                                init_weights,
+                                out_weights,
+                                out_dir,
+                                ckpt_every,
+                                r2_ckpt_uri,
+                                &device,
+                            )
+                        } else {
+                            run_train::<Autodiff<Wgpu<f32, i32>>>(
+                                &cfg,
+                                &shard,
+                                steps,
+                                batch_size,
+                                lr,
+                                grad_clip,
+                                weight_decay,
+                                beta2,
+                                seed,
+                                init_weights,
+                                out_weights,
+                                out_dir,
+                                ckpt_every,
+                                r2_ckpt_uri,
+                                &device,
+                            )
+                        }
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        let _ = (
+                            cfg,
+                            shard,
+                            steps,
+                            batch_size,
+                            lr,
+                            grad_clip,
+                            weight_decay,
+                            beta2,
+                            seed,
+                            init_weights,
+                            out_weights,
+                            out_dir,
+                            ckpt_every,
+                            r2_ckpt_uri,
+                        );
+                        Err(TrainError::Invalid(
+                            "rebuild with `--features metal` to use Apple Silicon Metal"
+                                .to_string(),
+                        ))
+                    }
                 }
             }
-
-            if let Some(ref mut up) = uploader {
-                up.flush()?;
-            }
-            if let Some(ref out_path) = out_weights {
-                let bytes = model.to_safetensors_bytes()?;
-                std::fs::write(out_path, bytes)?;
-            }
-            Ok(())
         }
-        #[cfg(feature = "cpu")]
         Command::Smoke {
             config,
             train_shard,
             val_shard,
+            backend,
             steps,
             batch_size,
             atol,
             seed,
         } => {
-            use burn::backend::{Autodiff, NdArray};
-            use gorgon_train::smoke::run_m4_smoke_gate;
-
-            type CpuAd = Autodiff<NdArray<f32>>;
             let cfg = ModelConfig::from_file(&config)?;
-            let device = Default::default();
             let tmp = std::env::temp_dir().join(format!("gorgon-smoke-{}", std::process::id()));
-            let report = run_m4_smoke_gate::<CpuAd>(
-                &cfg,
-                &train_shard,
-                &val_shard,
-                &tmp,
-                steps,
-                batch_size,
-                atol,
-                seed,
-                &device,
-            )?;
+            let report = match backend {
+                BackendChoice::Cpu => {
+                    #[cfg(feature = "cpu")]
+                    {
+                        use burn::backend::{Autodiff, NdArray};
+                        let device = Default::default();
+                        run_m4_smoke_gate::<Autodiff<NdArray<f32>>>(
+                            &cfg,
+                            &train_shard,
+                            &val_shard,
+                            &tmp,
+                            steps,
+                            batch_size,
+                            atol,
+                            seed,
+                            &device,
+                        )?
+                    }
+                    #[cfg(not(feature = "cpu"))]
+                    {
+                        return Err(TrainError::Invalid(
+                            "binary built without `cpu` feature".to_string(),
+                        ));
+                    }
+                }
+                BackendChoice::Metal => {
+                    #[cfg(feature = "metal")]
+                    {
+                        use burn::backend::wgpu::WgpuDevice;
+                        use burn::backend::{Autodiff, Wgpu};
+                        let device = WgpuDevice::DefaultDevice;
+                        run_m4_smoke_gate::<Autodiff<Wgpu<f32, i32>>>(
+                            &cfg,
+                            &train_shard,
+                            &val_shard,
+                            &tmp,
+                            steps,
+                            batch_size,
+                            atol,
+                            seed,
+                            &device,
+                        )?
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        return Err(TrainError::Invalid(
+                            "rebuild with `--features metal` to use Apple Silicon Metal"
+                                .to_string(),
+                        ));
+                    }
+                }
+            };
             let _ = std::fs::remove_dir_all(&tmp);
             println!(
                 "smoke PASSED: steps={} split={} max_resume_diff={:.3e} max_preempt_diff={:.3e} val_loss={:.4} val_ppl={:.2}",
@@ -236,6 +434,93 @@ fn main() -> gorgon_train::Result<()> {
                 report.max_preempt_diff,
                 report.val_loss,
                 report.val_ppl
+            );
+            Ok(())
+        }
+        Command::Bench {
+            config,
+            shard,
+            backend,
+            warmup_steps,
+            bench_steps,
+            batch_size,
+            seed,
+        } => {
+            let cfg = ModelConfig::from_file(&config)?;
+            let report = match backend {
+                BackendChoice::Cpu => {
+                    #[cfg(feature = "cpu")]
+                    {
+                        use burn::backend::{Autodiff, NdArray};
+                        let device = Default::default();
+                        run_benchmark::<Autodiff<NdArray<f32>>>(
+                            "rust-burn-cpu",
+                            &cfg,
+                            &shard,
+                            warmup_steps,
+                            bench_steps,
+                            batch_size,
+                            seed,
+                            &device,
+                        )?
+                    }
+                    #[cfg(not(feature = "cpu"))]
+                    {
+                        return Err(TrainError::Invalid(
+                            "binary built without `cpu` feature".to_string(),
+                        ));
+                    }
+                }
+                BackendChoice::Metal => {
+                    #[cfg(feature = "metal")]
+                    {
+                        use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
+                        use burn::backend::wgpu::WgpuDevice;
+                        use burn::backend::{Autodiff, Wgpu};
+                        let device = WgpuDevice::DefaultDevice;
+                        if cfg.grad_checkpoint {
+                            run_benchmark::<Autodiff<Wgpu<f32, i32>, BalancedCheckpointing>>(
+                                "rust-burn-metal-ckpt",
+                                &cfg,
+                                &shard,
+                                warmup_steps,
+                                bench_steps,
+                                batch_size,
+                                seed,
+                                &device,
+                            )?
+                        } else {
+                            run_benchmark::<Autodiff<Wgpu<f32, i32>>>(
+                                "rust-burn-metal",
+                                &cfg,
+                                &shard,
+                                warmup_steps,
+                                bench_steps,
+                                batch_size,
+                                seed,
+                                &device,
+                            )?
+                        }
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        return Err(TrainError::Invalid(
+                            "rebuild with `--features metal` to use Apple Silicon Metal"
+                                .to_string(),
+                        ));
+                    }
+                }
+            };
+            println!(
+                "bench [{}]: B={} L={} first_step={:.1}ms mean_step={:.1}ms tok/s={:.1} loss={:.4}->{:.4}",
+                report.backend,
+                report.batch_size,
+                report.seq_len,
+                report.first_step_ms,
+                report.mean_step_ms,
+                report.tokens_per_sec,
+                report.first_loss,
+                report.last_loss
             );
             Ok(())
         }

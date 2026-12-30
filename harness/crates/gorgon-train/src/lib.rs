@@ -3,6 +3,7 @@
 //! Shares `ModelConfig` with `gorgon-serve` via `gorgon-config` and zero-copy
 //! shard/R2 I/O via `gorgon-io-core` while remaining strictly `unsafe_code = "forbid"`.
 
+pub mod bench;
 pub mod checkpoint;
 pub mod conformance;
 pub mod data;
