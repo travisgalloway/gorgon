@@ -8,7 +8,8 @@ use gorgon_train::bench::run_benchmark;
 use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
 use gorgon_train::data::PackedLoader;
 use gorgon_train::model::GorgonMambaLm;
-use gorgon_train::optim::{build_adamw, train_step, CosineSchedule};
+use gorgon_train::muon::{DecayShape, WsdSchedule};
+use gorgon_train::optim::{build_adamw, train_step_accum, CosineSchedule};
 use gorgon_train::smoke::run_m4_smoke_gate;
 #[allow(unused_imports)]
 use gorgon_train::{ModelConfig, Result, TrainError};
@@ -17,6 +18,19 @@ use gorgon_train::{ModelConfig, Result, TrainError};
 enum BackendChoice {
     Cpu,
     Metal,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScheduleChoice {
+    Cosine,
+    Wsd,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DecayShapeChoice {
+    Linear,
+    Sqrt,
+    Cosine,
 }
 
 #[derive(Debug, Parser)]
@@ -49,6 +63,14 @@ enum Command {
         steps: usize,
         #[arg(long, default_value_t = 8)]
         batch_size: usize,
+        #[arg(long, default_value_t = 1)]
+        grad_accum: usize,
+        #[arg(long, value_enum, default_value_t = ScheduleChoice::Cosine)]
+        lr_schedule: ScheduleChoice,
+        #[arg(long, default_value_t = 0.10)]
+        decay_frac: f64,
+        #[arg(long, value_enum, default_value_t = DecayShapeChoice::Linear)]
+        decay_shape: DecayShapeChoice,
         #[arg(long, default_value_t = 3e-4)]
         lr: f64,
         #[arg(long, default_value_t = 1.0)]
@@ -119,6 +141,10 @@ fn run_train<B: AutodiffBackend>(
     shard: &Path,
     steps: usize,
     batch_size: usize,
+    grad_accum: usize,
+    lr_schedule: ScheduleChoice,
+    decay_frac: f64,
+    decay_shape: DecayShapeChoice,
     lr: f64,
     grad_clip: f32,
     weight_decay: f32,
@@ -166,14 +192,44 @@ fn run_train<B: AutodiffBackend>(
 
     let signal = PreemptionSignal::new();
     signal.install_os_handlers();
-    let sched = CosineSchedule::new(lr, (steps / 6).max(1), steps);
+    let warmup = (steps / 6).max(1);
+    let cos_sched = CosineSchedule::new(lr, warmup, steps);
+    let wsd_sched = WsdSchedule::new(
+        lr,
+        0.0,
+        warmup,
+        steps,
+        decay_frac,
+        match decay_shape {
+            DecayShapeChoice::Linear => DecayShape::Linear,
+            DecayShapeChoice::Sqrt => DecayShape::Sqrt,
+            DecayShapeChoice::Cosine => DecayShape::Cosine,
+        },
+    );
+    let accum = grad_accum.max(1);
 
     for step in start_step..steps {
-        let batch = loader.next_batch()?;
-        let step_lr = sched.lr_at(step);
-        let (next_model, loss) = train_step(model, &mut optim, &batch, step_lr, grad_clip, device);
+        let mut micro_batches = Vec::with_capacity(accum);
+        let mut step_tokens = 0u64;
+        for _ in 0..accum {
+            let batch = loader.next_batch()?;
+            step_tokens += (batch.batch_size * batch.seq_len) as u64;
+            micro_batches.push(batch);
+        }
+        let step_lr = match lr_schedule {
+            ScheduleChoice::Cosine => cos_sched.lr_at(step),
+            ScheduleChoice::Wsd => wsd_sched.lr_at(step),
+        };
+        let (next_model, loss) = train_step_accum(
+            model,
+            &mut optim,
+            &micro_batches,
+            step_lr,
+            grad_clip,
+            device,
+        );
         model = next_model;
-        tokens_seen += (batch.batch_size * batch.seq_len) as u64;
+        tokens_seen += step_tokens;
         println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
 
         let completed = step + 1;
@@ -231,6 +287,10 @@ fn main() -> Result<()> {
             backend,
             steps,
             batch_size,
+            grad_accum,
+            lr_schedule,
+            decay_frac,
+            decay_shape,
             lr,
             grad_clip,
             weight_decay,
@@ -254,6 +314,10 @@ fn main() -> Result<()> {
                             &shard,
                             steps,
                             batch_size,
+                            grad_accum,
+                            lr_schedule,
+                            decay_frac,
+                            decay_shape,
                             lr,
                             grad_clip,
                             weight_decay,
@@ -274,6 +338,10 @@ fn main() -> Result<()> {
                             shard,
                             steps,
                             batch_size,
+                            grad_accum,
+                            lr_schedule,
+                            decay_frac,
+                            decay_shape,
                             lr,
                             grad_clip,
                             weight_decay,
@@ -304,6 +372,10 @@ fn main() -> Result<()> {
                                 &shard,
                                 steps,
                                 batch_size,
+                                grad_accum,
+                                lr_schedule,
+                                decay_frac,
+                                decay_shape,
                                 lr,
                                 grad_clip,
                                 weight_decay,
@@ -322,6 +394,10 @@ fn main() -> Result<()> {
                                 &shard,
                                 steps,
                                 batch_size,
+                                grad_accum,
+                                lr_schedule,
+                                decay_frac,
+                                decay_shape,
                                 lr,
                                 grad_clip,
                                 weight_decay,
@@ -343,6 +419,10 @@ fn main() -> Result<()> {
                             shard,
                             steps,
                             batch_size,
+                            grad_accum,
+                            lr_schedule,
+                            decay_frac,
+                            decay_shape,
                             lr,
                             grad_clip,
                             weight_decay,

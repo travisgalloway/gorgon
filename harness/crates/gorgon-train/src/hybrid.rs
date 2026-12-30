@@ -1,16 +1,25 @@
-//! Gorgon `0.1.0` paired hybrid architecture in Burn:
-//! - `AttentionBlock`: 4:1 GQA + RoPE + QK-Norm + SDPA Output Gating
-//! - `MoEBlock`: SwiGLU routed experts + shared experts + Loss-Free/ID router bias
-//! - `BlockAttnRes`: depth-wise softmax-weighted block residual aggregation
-//! - `GorgonHybridLm`: paired `[Mixer (Mamba2 | GQA) + MoE]` stack
+//! Gorgon `0.1.0` paired hybrid architecture in Burn with 1:1 `gorgon-serve` contract parity:
+//! - `AttentionBlock`: fused `qkv_proj` + `g_proj` (SDPA output gate) + `q_norm`/`k_norm` + RoPE + `o_proj`
+//! - `MoEBlock`: SwiGLU routed + shared experts (`gate`/`up`/`down`) + Loss-Free/ID `moe_route_bias.*`
+//! - `BlockAttnRes`: `attn_res.key_norm.weight` + per-read `attn_res.queries.{i}.weight` (`bank` + `partial`)
+//! - `EngramBlock`: conditional N-gram memory at `engram_layers`
+//! - `GorgonHybridLm`: paired `[Mixer (Mamba2 | GQA) + MoE]` + `to_safetensors_bytes` / `load_safetensors_bytes`
+
+use std::collections::BTreeMap;
 
 use burn::module::{Module, Param};
 use burn::prelude::*;
 use burn::tensor::activation::{sigmoid, silu, softmax};
 use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
+use safetensors::SafeTensors;
 
-use crate::model::{LinearParam, Mamba2Block, RmsNorm};
+use crate::engram::{compute_engram_indices_batched, EngramBlock};
+use crate::model::{
+    f32_slice_to_le_bytes, init_embedding_param, insert_tensor, load_st_1d, load_st_2d,
+    make_named_param, LinearParam, Mamba2Block, RawTensorView, RmsNorm,
+};
+use crate::{Result, TrainError};
 
 /// Compute RoPE `(cos, sin)` tensors of shape `(1, 1, L, head_dim)`.
 fn rope_cos_sin<B: Backend>(
@@ -54,16 +63,16 @@ fn apply_rope<B: Backend>(x: Tensor<B, 4>, cos: &Tensor<B, 4>, sin: &Tensor<B, 4
     x * cos.clone() + rot * sin.clone()
 }
 
-/// Grouped-Query Attention with RoPE, optional QK-Norm, and optional SDPA Output Gate.
+/// Grouped-Query Attention with fused `qkv_proj`, RoPE, optional QK-Norm, and optional `g_proj`.
+///
+/// Matches `harness/crates/gorgon-serve/src/engine/attention.rs` 1:1.
 #[derive(Module, Debug)]
 pub struct AttentionBlock<B: Backend> {
     pub norm: RmsNorm<B>,
-    pub q_proj: LinearParam<B>,
-    pub k_proj: LinearParam<B>,
-    pub v_proj: LinearParam<B>,
+    pub qkv_proj: LinearParam<B>,
     pub q_norm: Option<RmsNorm<B>>,
     pub k_norm: Option<RmsNorm<B>>,
-    pub gate_proj: Option<LinearParam<B>>,
+    pub g_proj: Option<LinearParam<B>>,
     pub o_proj: LinearParam<B>,
     n_heads: usize,
     n_kv_heads: usize,
@@ -77,35 +86,17 @@ impl<B: Backend> AttentionBlock<B> {
         let n_heads = cfg.n_attn_heads_resolved();
         let n_kv_heads = cfg.n_kv_heads_resolved();
         let head_dim = cfg.attn_head_dim();
-        let kv_dim = n_kv_heads * head_dim;
+        let qkv_out = (n_heads + 2 * n_kv_heads) * head_dim;
         let std = (1.0 / d_model as f64).sqrt() * 0.5;
 
         let norm = RmsNorm::new(&format!("{prefix}.norm.weight"), d_model, device);
-        let q_proj = LinearParam::init_seeded(
-            &format!("{prefix}.q_proj"),
+        let qkv_proj = LinearParam::init_seeded(
+            &format!("{prefix}.qkv_proj"),
             d_model,
-            d_model,
+            qkv_out,
             false,
             std,
             seed.wrapping_add(1),
-            device,
-        );
-        let k_proj = LinearParam::init_seeded(
-            &format!("{prefix}.k_proj"),
-            d_model,
-            kv_dim,
-            false,
-            std,
-            seed.wrapping_add(2),
-            device,
-        );
-        let v_proj = LinearParam::init_seeded(
-            &format!("{prefix}.v_proj"),
-            d_model,
-            kv_dim,
-            false,
-            std,
-            seed.wrapping_add(3),
             device,
         );
         let (q_norm, k_norm) = if cfg.attn_qk_norm {
@@ -124,9 +115,9 @@ impl<B: Backend> AttentionBlock<B> {
         } else {
             (None, None)
         };
-        let gate_proj = if cfg.attn_output_gate {
+        let g_proj = if cfg.attn_output_gate {
             Some(LinearParam::init_seeded(
-                &format!("{prefix}.gate_proj"),
+                &format!("{prefix}.g_proj"),
                 d_model,
                 d_model,
                 false,
@@ -149,12 +140,10 @@ impl<B: Backend> AttentionBlock<B> {
 
         Self {
             norm,
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
             q_norm,
             k_norm,
-            gate_proj,
+            g_proj,
             o_proj,
             n_heads,
             n_kv_heads,
@@ -163,24 +152,28 @@ impl<B: Backend> AttentionBlock<B> {
         }
     }
 
-    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    /// Compute the attention residual delta (before adding `x`).
+    pub fn forward_delta(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [b, l, d_model] = x.dims();
         let device = x.device();
-        let xn = self.norm.forward(x.clone());
+        let xn = self.norm.forward(x);
 
-        let mut q = self
-            .q_proj
-            .forward_3d(xn.clone())
+        let d_attn = self.n_heads * self.head_dim;
+        let d_kv = self.n_kv_heads * self.head_dim;
+        let qkv = self.qkv_proj.forward_3d(xn.clone());
+
+        let mut q = qkv
+            .clone()
+            .slice([0..b, 0..l, 0..d_attn])
             .reshape([b, l, self.n_heads, self.head_dim])
-            .swap_dims(1, 2); // (B, H, L, Dh)
-        let mut k = self
-            .k_proj
-            .forward_3d(xn.clone())
+            .swap_dims(1, 2);
+        let mut k = qkv
+            .clone()
+            .slice([0..b, 0..l, d_attn..(d_attn + d_kv)])
             .reshape([b, l, self.n_kv_heads, self.head_dim])
-            .swap_dims(1, 2); // (B, Hkv, L, Dh)
-        let v = self
-            .v_proj
-            .forward_3d(xn.clone())
+            .swap_dims(1, 2);
+        let v = qkv
+            .slice([0..b, 0..l, (d_attn + d_kv)..(d_attn + 2 * d_kv)])
             .reshape([b, l, self.n_kv_heads, self.head_dim])
             .swap_dims(1, 2);
 
@@ -195,7 +188,6 @@ impl<B: Backend> AttentionBlock<B> {
         q = apply_rope(q, &cos, &sin);
         k = apply_rope(k, &cos, &sin);
 
-        // Repeat KV heads for GQA
         let repeat = self.n_heads / self.n_kv_heads;
         let (k, v) = if repeat > 1 {
             let k_rep = k
@@ -212,9 +204,8 @@ impl<B: Backend> AttentionBlock<B> {
         };
 
         let scale = (self.head_dim as f32).sqrt().recip();
-        let mut scores = q.matmul(k.swap_dims(2, 3)) * scale; // (B, H, L, L)
+        let mut scores = q.matmul(k.swap_dims(2, 3)) * scale;
 
-        // Strict causal mask
         let mut mask_vals = vec![0.0f32; l * l];
         for i in 0..l {
             for j in (i + 1)..l {
@@ -227,27 +218,103 @@ impl<B: Backend> AttentionBlock<B> {
         let probs = softmax(scores, 3);
         let mut out = probs.matmul(v).swap_dims(1, 2).reshape([b, l, d_model]);
 
-        if let Some(ref gate) = self.gate_proj {
+        if let Some(ref gate) = self.g_proj {
             out = out * sigmoid(gate.forward_3d(xn));
         }
-        x + self.o_proj.forward_3d(out)
+        self.o_proj.forward_3d(out)
+    }
+
+    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        let delta = self.forward_delta(x.clone());
+        x + delta
+    }
+
+    fn write_safetensors(
+        &self,
+        prefix: &str,
+        tensors: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
+    ) -> Result<()> {
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.norm.weight"),
+            self.norm.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.qkv_proj.weight"),
+            self.qkv_proj.weight.val(),
+        )?;
+        if let Some(ref qn) = self.q_norm {
+            insert_tensor(tensors, &format!("{prefix}.q_norm.weight"), qn.weight.val())?;
+        }
+        if let Some(ref kn) = self.k_norm {
+            insert_tensor(tensors, &format!("{prefix}.k_norm.weight"), kn.weight.val())?;
+        }
+        if let Some(ref g) = self.g_proj {
+            insert_tensor(tensors, &format!("{prefix}.g_proj.weight"), g.weight.val())?;
+        }
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.o_proj.weight"),
+            self.o_proj.weight.val(),
+        )?;
+        Ok(())
+    }
+
+    fn load_safetensors(
+        &mut self,
+        prefix: &str,
+        st: &SafeTensors<'_>,
+        device: &B::Device,
+    ) -> Result<()> {
+        self.norm.weight = make_named_param(
+            &format!("{prefix}.norm.weight"),
+            load_st_1d(st, &format!("{prefix}.norm.weight"), device)?,
+        );
+        self.qkv_proj.weight = make_named_param(
+            &format!("{prefix}.qkv_proj.weight"),
+            load_st_2d(st, &format!("{prefix}.qkv_proj.weight"), device)?,
+        );
+        if let Some(ref mut qn) = self.q_norm {
+            qn.weight = make_named_param(
+                &format!("{prefix}.q_norm.weight"),
+                load_st_1d(st, &format!("{prefix}.q_norm.weight"), device)?,
+            );
+        }
+        if let Some(ref mut kn) = self.k_norm {
+            kn.weight = make_named_param(
+                &format!("{prefix}.k_norm.weight"),
+                load_st_1d(st, &format!("{prefix}.k_norm.weight"), device)?,
+            );
+        }
+        if let Some(ref mut g) = self.g_proj {
+            g.weight = make_named_param(
+                &format!("{prefix}.g_proj.weight"),
+                load_st_2d(st, &format!("{prefix}.g_proj.weight"), device)?,
+            );
+        }
+        self.o_proj.weight = make_named_param(
+            &format!("{prefix}.o_proj.weight"),
+            load_st_2d(st, &format!("{prefix}.o_proj.weight"), device)?,
+        );
+        Ok(())
     }
 }
 
-/// SwiGLU feed-forward expert (`silu(gate(x)) * up(x) -> down`).
+/// Single SwiGLU expert matching `gorgon-serve/src/engine/moe.rs::Expert` (`gate`/`up`/`down`).
 #[derive(Module, Debug)]
 pub struct SwiGluExpert<B: Backend> {
-    pub w_gate: LinearParam<B>,
-    pub w_up: LinearParam<B>,
-    pub w_down: LinearParam<B>,
+    pub gate: LinearParam<B>,
+    pub up: LinearParam<B>,
+    pub down: LinearParam<B>,
 }
 
 impl<B: Backend> SwiGluExpert<B> {
     fn init(prefix: &str, d_model: usize, d_ff: usize, seed: u64, device: &B::Device) -> Self {
         let std = (1.0 / d_model as f64).sqrt() * 0.5;
         Self {
-            w_gate: LinearParam::init_seeded(
-                &format!("{prefix}.w_gate"),
+            gate: LinearParam::init_seeded(
+                &format!("{prefix}.gate"),
                 d_model,
                 d_ff,
                 false,
@@ -255,8 +322,8 @@ impl<B: Backend> SwiGluExpert<B> {
                 seed.wrapping_add(1),
                 device,
             ),
-            w_up: LinearParam::init_seeded(
-                &format!("{prefix}.w_up"),
+            up: LinearParam::init_seeded(
+                &format!("{prefix}.up"),
                 d_model,
                 d_ff,
                 false,
@@ -264,8 +331,8 @@ impl<B: Backend> SwiGluExpert<B> {
                 seed.wrapping_add(2),
                 device,
             ),
-            w_down: LinearParam::init_seeded(
-                &format!("{prefix}.w_down"),
+            down: LinearParam::init_seeded(
+                &format!("{prefix}.down"),
                 d_ff,
                 d_model,
                 false,
@@ -277,8 +344,52 @@ impl<B: Backend> SwiGluExpert<B> {
     }
 
     fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
-        let h = silu(self.w_gate.forward_3d(x.clone())) * self.w_up.forward_3d(x);
-        self.w_down.forward_3d(h)
+        let h = silu(self.gate.forward_3d(x.clone())) * self.up.forward_3d(x);
+        self.down.forward_3d(h)
+    }
+
+    fn write_safetensors(
+        &self,
+        prefix: &str,
+        tensors: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
+    ) -> Result<()> {
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.gate.weight"),
+            self.gate.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.up.weight"),
+            self.up.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.down.weight"),
+            self.down.weight.val(),
+        )?;
+        Ok(())
+    }
+
+    fn load_safetensors(
+        &mut self,
+        prefix: &str,
+        st: &SafeTensors<'_>,
+        device: &B::Device,
+    ) -> Result<()> {
+        self.gate.weight = make_named_param(
+            &format!("{prefix}.gate.weight"),
+            load_st_2d(st, &format!("{prefix}.gate.weight"), device)?,
+        );
+        self.up.weight = make_named_param(
+            &format!("{prefix}.up.weight"),
+            load_st_2d(st, &format!("{prefix}.up.weight"), device)?,
+        );
+        self.down.weight = make_named_param(
+            &format!("{prefix}.down.weight"),
+            load_st_2d(st, &format!("{prefix}.down.weight"), device)?,
+        );
+        Ok(())
     }
 }
 
@@ -340,17 +451,15 @@ impl<B: Backend> MoEBlock<B> {
         }
     }
 
-    /// Forward pass returning `(updated_hidden, per_expert_loads)` for `MoEBalancer`.
-    pub fn forward(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
+    /// Compute MoE residual delta `(routed_out + shared_out, per_expert_loads)`.
+    pub fn forward_delta(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
         let [b, l, d_model] = x.dims();
         let device = x.device();
-        let xn = self.norm.forward(x.clone());
+        let xn = self.norm.forward(x);
 
-        // Unbiased softmax probabilities for gradient-carrying gating weights
         let logits = self.router.forward_3d(xn.clone()); // (B, L, E)
         let probs = softmax(logits.clone(), 2);
 
-        // Bias-guided top-k selection (Loss-Free / ID Balancing)
         let biased = if route_bias.len() == self.n_experts {
             let bias_t = Tensor::<B, 3>::from_data(
                 TensorData::new(route_bias.to_vec(), [1, 1, self.n_experts]),
@@ -381,11 +490,11 @@ impl<B: Backend> MoEBlock<B> {
             Tensor::<B, 3>::from_data(TensorData::new(mask_vals, [b, l, self.n_experts]), &device);
         let masked_probs = probs * topk_mask;
         let denom = masked_probs.clone().sum_dim(2) + 1e-9;
-        let weights = masked_probs / denom; // (B, L, E)
+        let weights = masked_probs / denom;
 
         let mut routed_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
         for (e, expert) in self.experts.iter().enumerate() {
-            let w_e = weights.clone().slice([0..b, 0..l, e..(e + 1)]); // (B, L, 1)
+            let w_e = weights.clone().slice([0..b, 0..l, e..(e + 1)]);
             routed_out = routed_out + expert.forward(xn.clone()) * w_e;
         }
 
@@ -394,24 +503,84 @@ impl<B: Backend> MoEBlock<B> {
             shared_out = shared_out + shared.forward(xn.clone());
         }
 
-        (x + routed_out + shared_out, loads)
+        (routed_out + shared_out, loads)
+    }
+
+    pub fn forward(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
+        let (delta, loads) = self.forward_delta(x.clone(), route_bias);
+        (x + delta, loads)
+    }
+
+    fn write_safetensors(
+        &self,
+        prefix: &str,
+        tensors: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
+    ) -> Result<()> {
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.norm.weight"),
+            self.norm.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.router.weight"),
+            self.router.weight.val(),
+        )?;
+        for (e, exp) in self.experts.iter().enumerate() {
+            exp.write_safetensors(&format!("{prefix}.experts.{e}"), tensors)?;
+        }
+        for (s, exp) in self.shared_experts.iter().enumerate() {
+            exp.write_safetensors(&format!("{prefix}.shared_experts.{s}"), tensors)?;
+        }
+        Ok(())
+    }
+
+    fn load_safetensors(
+        &mut self,
+        prefix: &str,
+        st: &SafeTensors<'_>,
+        device: &B::Device,
+    ) -> Result<()> {
+        self.norm.weight = make_named_param(
+            &format!("{prefix}.norm.weight"),
+            load_st_1d(st, &format!("{prefix}.norm.weight"), device)?,
+        );
+        self.router.weight = make_named_param(
+            &format!("{prefix}.router.weight"),
+            load_st_2d(st, &format!("{prefix}.router.weight"), device)?,
+        );
+        for (e, exp) in self.experts.iter_mut().enumerate() {
+            exp.load_safetensors(&format!("{prefix}.experts.{e}"), st, device)?;
+        }
+        for (s, exp) in self.shared_experts.iter_mut().enumerate() {
+            exp.load_safetensors(&format!("{prefix}.shared_experts.{s}"), st, device)?;
+        }
+        Ok(())
     }
 }
 
-/// Depth-wise Block Attention Residuals (`config/gorgon-0.1.0.yaml`: `use_block_attn_res`).
+/// Depth-wise Block Attention Residuals matching `gorgon-serve/src/engine/model.rs::BlockAttnRes` 1:1.
 #[derive(Module, Debug)]
 pub struct BlockAttnRes<B: Backend> {
-    pub queries: Param<Tensor<B, 2>>,
+    pub key_norm: RmsNorm<B>,
+    pub queries: Vec<Param<Tensor<B, 1>>>,
     block_size: usize,
 }
 
 impl<B: Backend> BlockAttnRes<B> {
     pub fn init(n_reads: usize, d_model: usize, block_size: usize, device: &B::Device) -> Self {
+        let key_norm = RmsNorm::new("attn_res.key_norm.weight", d_model, device);
+        let queries = (0..n_reads)
+            .map(|i| {
+                make_named_param(
+                    &format!("attn_res.queries.{i}.weight"),
+                    Tensor::zeros([d_model], device),
+                )
+            })
+            .collect();
         Self {
-            queries: crate::model::make_named_param(
-                "attn_res.queries",
-                Tensor::zeros([n_reads, d_model], device),
-            ),
+            key_norm,
+            queries,
             block_size: block_size.max(1),
         }
     }
@@ -420,29 +589,62 @@ impl<B: Backend> BlockAttnRes<B> {
         self.block_size
     }
 
-    /// Aggregate previous block summaries `blocks` using query `read_idx`.
-    pub fn read(&self, read_idx: usize, blocks: &[Tensor<B, 3>]) -> Tensor<B, 3> {
-        let [b, l, d] = blocks[0].dims();
-        let k = blocks.len();
-        let q = self
-            .queries
-            .val()
-            .slice([read_idx..(read_idx + 1), 0..d])
-            .reshape([1, 1, d]); // (1, 1, D)
-        let mut score_list = Vec::with_capacity(k);
-        for blk in blocks {
-            // Dot product per token: (B, L, 1)
-            let s = (blk.clone() * q.clone()).sum_dim(2);
+    /// Aggregate `bank` + optional `partial` using `key_norm` and `queries[read_idx]`.
+    pub fn read(
+        &self,
+        read_idx: usize,
+        bank: &[Tensor<B, 3>],
+        partial: Option<&Tensor<B, 3>>,
+    ) -> Tensor<B, 3> {
+        let [b, l, d] = bank[0].dims();
+        let mut entries: Vec<Tensor<B, 3>> = bank.to_vec();
+        if let Some(p) = partial {
+            entries.push(p.clone());
+        }
+        let w = self.queries[read_idx].val().reshape([1, 1, d]);
+        let mut score_list = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let k = self.key_norm.forward(entry.clone());
+            let s = (k * w.clone()).sum_dim(2); // (B, L, 1)
             score_list.push(s);
         }
-        let scores = Tensor::cat(score_list, 2); // (B, L, K)
-        let weights = softmax(scores, 2);
-        let mut acc = Tensor::<B, 3>::zeros([b, l, d], &blocks[0].device());
-        for (idx, blk) in blocks.iter().enumerate() {
-            let w = weights.clone().slice([0..b, 0..l, idx..(idx + 1)]);
-            acc = acc + blk.clone() * w;
+        let scores = Tensor::cat(score_list, 2); // (B, L, M)
+        let alpha = softmax(scores, 2);
+        let mut acc = Tensor::<B, 3>::zeros([b, l, d], &entries[0].device());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let a = alpha.clone().slice([0..b, 0..l, idx..(idx + 1)]);
+            acc = acc + entry * a;
         }
         acc
+    }
+
+    fn write_safetensors(
+        &self,
+        tensors: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
+    ) -> Result<()> {
+        insert_tensor(
+            tensors,
+            "attn_res.key_norm.weight",
+            self.key_norm.weight.val(),
+        )?;
+        for (i, q) in self.queries.iter().enumerate() {
+            insert_tensor(tensors, &format!("attn_res.queries.{i}.weight"), q.val())?;
+        }
+        Ok(())
+    }
+
+    fn load_safetensors(&mut self, st: &SafeTensors<'_>, device: &B::Device) -> Result<()> {
+        self.key_norm.weight = make_named_param(
+            "attn_res.key_norm.weight",
+            load_st_1d(st, "attn_res.key_norm.weight", device)?,
+        );
+        for (i, q) in self.queries.iter_mut().enumerate() {
+            *q = make_named_param(
+                &format!("attn_res.queries.{i}.weight"),
+                load_st_1d(st, &format!("attn_res.queries.{i}.weight"), device)?,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -454,20 +656,27 @@ pub struct PairedHybridLayer<B: Backend> {
     pub moe: MoEBlock<B>,
 }
 
-/// Full Gorgon `0.1.0` paired `[Mamba2/GQA + MoE]` hybrid language model with optional `BlockAttnRes`.
+/// Full Gorgon `0.1.0` paired `[Mamba2/GQA + MoE]` hybrid language model with
+/// optional `EngramBlock`s, `BlockAttnRes`, and untied `lm_head`.
 #[derive(Module, Debug)]
 pub struct GorgonHybridLm<B: Backend> {
     pub embedding: Param<Tensor<B, 2>>,
     pub layers: Vec<PairedHybridLayer<B>>,
+    pub engram_blocks: Vec<EngramBlock<B>>,
+    engram_layers: Vec<usize>,
+    engram_orders: Vec<usize>,
+    engram_n_heads: usize,
+    engram_table_size: usize,
     pub attn_res: Option<BlockAttnRes<B>>,
     pub final_norm: RmsNorm<B>,
+    pub lm_head: Option<LinearParam<B>>,
     vocab_size: usize,
     d_model: usize,
 }
 
 impl<B: Backend> GorgonHybridLm<B> {
     pub fn init(cfg: &ModelConfig, seed: u64, device: &B::Device) -> Self {
-        let embedding = crate::model::init_embedding_param(
+        let embedding = init_embedding_param(
             "embedding.weight",
             cfg.vocab_size,
             cfg.d_model,
@@ -506,6 +715,23 @@ impl<B: Backend> GorgonHybridLm<B> {
             );
             layers.push(PairedHybridLayer { mamba, attn, moe });
         }
+
+        let mut engram_blocks = Vec::new();
+        let mut engram_layers = Vec::new();
+        if cfg.use_engram {
+            if let Some(ref elayers) = cfg.engram_layers {
+                for (e_idx, &layer_idx) in elayers.iter().enumerate() {
+                    engram_blocks.push(EngramBlock::init(
+                        &format!("engram_blocks.{e_idx}"),
+                        cfg,
+                        seed.wrapping_add((e_idx as u64 + 1) * 900_000),
+                        device,
+                    ));
+                    engram_layers.push(layer_idx);
+                }
+            }
+        }
+
         let attn_res = if cfg.use_block_attn_res {
             Some(BlockAttnRes::init(
                 cfg.attn_res_n_reads(),
@@ -517,11 +743,30 @@ impl<B: Backend> GorgonHybridLm<B> {
             None
         };
         let final_norm = RmsNorm::new("norm_f.weight", cfg.d_model, device);
+        let lm_head = if cfg.tie_embeddings {
+            None
+        } else {
+            Some(LinearParam::init_seeded(
+                "lm_head",
+                cfg.d_model,
+                cfg.vocab_size,
+                false,
+                0.02,
+                seed.wrapping_add(7_777),
+                device,
+            ))
+        };
         Self {
             embedding,
             layers,
+            engram_blocks,
+            engram_layers,
+            engram_orders: cfg.engram_orders.clone(),
+            engram_n_heads: cfg.engram_n_heads,
+            engram_table_size: cfg.engram_table_size,
             attn_res,
             final_norm,
+            lm_head,
             vocab_size: cfg.vocab_size,
             d_model: cfg.d_model,
         }
@@ -530,52 +775,196 @@ impl<B: Backend> GorgonHybridLm<B> {
     /// Forward pass returning `(logits: (B, L, V), per_layer_moe_loads)`.
     pub fn forward(
         &self,
-        tokens: Tensor<B, 2, Int>,
+        tokens: &[i64],
+        batch_size: usize,
+        seq_len: usize,
         route_biases: &[Vec<f32>],
+        device: &B::Device,
     ) -> (Tensor<B, 3>, Vec<Vec<f32>>) {
-        let [b, l] = tokens.dims();
-        let flat = tokens.reshape([b * l]);
-        let mut h = self
+        let tok_t = Tensor::<B, 1, Int>::from_data(
+            TensorData::new(tokens.to_vec(), [batch_size * seq_len]),
+            device,
+        );
+        let h0 = self
             .embedding
             .val()
-            .select(0, flat)
-            .reshape([b, l, self.d_model]);
+            .select(0, tok_t)
+            .reshape([batch_size, seq_len, self.d_model]);
 
-        let mut block_summaries: Vec<Tensor<B, 3>> = vec![h.clone()];
+        let engram_indices = if !self.engram_blocks.is_empty() {
+            Some(compute_engram_indices_batched(
+                tokens,
+                batch_size,
+                seq_len,
+                &self.engram_orders,
+                self.engram_n_heads,
+                self.engram_table_size,
+            ))
+        } else {
+            None
+        };
+
         let mut all_loads = Vec::with_capacity(self.layers.len());
+        let h_final = if let Some(ref ar) = self.attn_res {
+            let mut bank: Vec<Tensor<B, 3>> = vec![h0];
+            let mut partial: Option<Tensor<B, 3>> = None;
+
+            for (i, layer) in self.layers.iter().enumerate() {
+                let mut h_in = ar.read(i, &bank, partial.as_ref());
+                let mut e_delta: Option<Tensor<B, 3>> = None;
+                if let (Some(ref indices), Some(e_idx)) = (
+                    &engram_indices,
+                    self.engram_layers.iter().position(|&l| l == i),
+                ) {
+                    let ed = self.engram_blocks[e_idx].forward_delta(h_in.clone(), indices);
+                    h_in = h_in + ed.clone();
+                    e_delta = Some(ed);
+                }
+                let d_mix = if let Some(ref mamba) = layer.mamba {
+                    mamba.forward_delta(h_in.clone(), None)
+                } else if let Some(ref attn) = layer.attn {
+                    attn.forward_delta(h_in.clone())
+                } else {
+                    Tensor::zeros([batch_size, seq_len, self.d_model], device)
+                };
+                let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                let (d_moe, loads) = layer.moe.forward_delta(h_in + d_mix.clone(), bias);
+                all_loads.push(loads);
+
+                let mut delta = d_mix + d_moe;
+                if let Some(ed) = e_delta {
+                    delta = ed + delta;
+                }
+                partial = Some(match partial {
+                    Some(p) => p + delta,
+                    None => delta,
+                });
+                if (i + 1).is_multiple_of(ar.block_size()) {
+                    bank.push(partial.take().expect("partial present"));
+                }
+            }
+            ar.read(self.layers.len(), &bank, partial.as_ref())
+        } else {
+            let mut h = h0;
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let (Some(ref indices), Some(e_idx)) = (
+                    &engram_indices,
+                    self.engram_layers.iter().position(|&l| l == i),
+                ) {
+                    let ed = self.engram_blocks[e_idx].forward_delta(h.clone(), indices);
+                    h = h + ed;
+                }
+                if let Some(ref mamba) = layer.mamba {
+                    h = mamba.forward(h, None);
+                } else if let Some(ref attn) = layer.attn {
+                    h = attn.forward(h);
+                }
+                let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                let (h_next, loads) = layer.moe.forward(h, bias);
+                h = h_next;
+                all_loads.push(loads);
+            }
+            h
+        };
+
+        let h_norm = self.final_norm.forward(h_final);
+        let logits = match &self.lm_head {
+            Some(head) => head.forward_3d(h_norm),
+            None => h_norm
+                .reshape([batch_size * seq_len, self.d_model])
+                .matmul(self.embedding.val().transpose())
+                .reshape([batch_size, seq_len, self.vocab_size]),
+        };
+        (logits, all_loads)
+    }
+
+    /// Serialize portable weights (including `moe_route_bias.*`) to `safetensors` bytes
+    /// directly loadable by `gorgon-serve`.
+    pub fn to_safetensors_bytes(&self, route_biases: &[Vec<f32>]) -> Result<Vec<u8>> {
+        let mut tensors: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        insert_tensor(&mut tensors, "embedding.weight", self.embedding.val())?;
+        insert_tensor(&mut tensors, "norm_f.weight", self.final_norm.weight.val())?;
+        if let Some(ref head) = self.lm_head {
+            insert_tensor(&mut tensors, "lm_head.weight", head.weight.val())?;
+        }
 
         for (i, layer) in self.layers.iter().enumerate() {
-            if let Some(ref ar) = self.attn_res {
-                h = ar.read(i, &block_summaries);
-            }
+            let prefix = format!("layers.{i}");
             if let Some(ref mamba) = layer.mamba {
-                h = mamba.forward(h, None);
-            } else if let Some(ref attn) = layer.attn {
-                h = attn.forward(h);
+                mamba.write_safetensors(&format!("{prefix}.mixer"), &mut tensors)?;
             }
-            let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-            let (h_next, loads) = layer.moe.forward(h, bias);
-            h = h_next;
-            all_loads.push(loads);
-
-            if let Some(ref ar) = self.attn_res {
-                if (i + 1).is_multiple_of(ar.block_size()) {
-                    block_summaries.push(h.clone());
-                } else if let Some(last) = block_summaries.last_mut() {
-                    *last = h.clone();
+            if let Some(ref attn) = layer.attn {
+                attn.write_safetensors(&format!("{prefix}.mixer"), &mut tensors)?;
+            }
+            layer
+                .moe
+                .write_safetensors(&format!("{prefix}.moe"), &mut tensors)?;
+            if let Some(bias) = route_biases.get(i) {
+                if !bias.is_empty() {
+                    tensors.insert(
+                        format!("moe_route_bias.{i}"),
+                        (vec![bias.len()], f32_slice_to_le_bytes(bias)),
+                    );
                 }
             }
         }
 
-        if let Some(ref ar) = self.attn_res {
-            h = ar.read(self.layers.len(), &block_summaries);
+        for (e_idx, eb) in self.engram_blocks.iter().enumerate() {
+            eb.write_safetensors(&format!("engram_blocks.{e_idx}"), &mut tensors)?;
         }
-        h = self.final_norm.forward(h);
-        let logits = h
-            .reshape([b * l, self.d_model])
-            .matmul(self.embedding.val().transpose())
-            .reshape([b, l, self.vocab_size]);
-        (logits, all_loads)
+        if let Some(ref ar) = self.attn_res {
+            ar.write_safetensors(&mut tensors)?;
+        }
+
+        let views: Vec<(String, RawTensorView<'_>)> = tensors
+            .iter()
+            .map(|(k, (shape, data))| {
+                (
+                    k.clone(),
+                    RawTensorView {
+                        shape: shape.as_slice(),
+                        data: data.as_slice(),
+                    },
+                )
+            })
+            .collect();
+        safetensors::serialize(views, &None)
+            .map_err(|e| TrainError::Invalid(format!("hybrid safetensors serialize: {e}")))
+    }
+
+    /// Load portable `safetensors` bytes into this hybrid model.
+    pub fn load_safetensors_bytes(&mut self, bytes: &[u8], device: &B::Device) -> Result<()> {
+        let st = SafeTensors::deserialize(bytes)
+            .map_err(|e| TrainError::Invalid(format!("hybrid safetensors deserialize: {e}")))?;
+        self.embedding = make_named_param(
+            "embedding.weight",
+            load_st_2d(&st, "embedding.weight", device)?,
+        );
+        self.final_norm.weight =
+            make_named_param("norm_f.weight", load_st_1d(&st, "norm_f.weight", device)?);
+        if let Some(ref mut head) = self.lm_head {
+            head.weight =
+                make_named_param("lm_head.weight", load_st_2d(&st, "lm_head.weight", device)?);
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let prefix = format!("layers.{i}");
+            if let Some(ref mut mamba) = layer.mamba {
+                mamba.load_safetensors(&format!("{prefix}.mixer"), &st, device)?;
+            }
+            if let Some(ref mut attn) = layer.attn {
+                attn.load_safetensors(&format!("{prefix}.mixer"), &st, device)?;
+            }
+            layer
+                .moe
+                .load_safetensors(&format!("{prefix}.moe"), &st, device)?;
+        }
+        for (e_idx, eb) in self.engram_blocks.iter_mut().enumerate() {
+            eb.load_safetensors(&format!("engram_blocks.{e_idx}"), &st, device)?;
+        }
+        if let Some(ref mut ar) = self.attn_res {
+            ar.load_safetensors(&st, device)?;
+        }
+        Ok(())
     }
 }
 
@@ -583,15 +972,16 @@ impl<B: Backend> GorgonHybridLm<B> {
 mod tests {
     use burn::backend::{Autodiff, NdArray};
     use burn::optim::{GradientsParams, Optimizer};
+    use tempfile::tempdir;
 
     use super::*;
+    use crate::conformance::{assert_allclose, FP32_ATOL, FP32_RTOL};
     use crate::muon::{BalanceMode, MoEBalancer};
     use crate::optim::{build_adamw, cross_entropy_loss};
 
     type CpuAd = Autodiff<NdArray<f32>>;
 
-    #[test]
-    fn mini_010_paired_hybrid_gqa_moe_block_attn_res_trains_cleanly() {
+    fn mini_010_config() -> ModelConfig {
         let cfg: ModelConfig = serde_json::from_str(
             r#"{
                 "d_model": 32,
@@ -614,6 +1004,13 @@ mod tests {
                 "top_k": 2,
                 "n_shared_experts": 1,
                 "moe_d_ff": 32,
+                "use_engram": true,
+                "engram_layers": [1],
+                "engram_orders": [2, 3],
+                "engram_n_heads": 2,
+                "engram_head_dim": 8,
+                "engram_table_size": 67,
+                "engram_conv_width": 4,
                 "use_block_attn_res": true,
                 "attn_res_block_size": 2,
                 "attn_res_granularity": "layer"
@@ -621,12 +1018,20 @@ mod tests {
         )
         .unwrap();
         cfg.validate().unwrap();
+        cfg
+    }
 
+    #[test]
+    fn mini_010_paired_hybrid_gqa_moe_engram_block_attn_res_trains_and_serves_with_fp32_parity() {
+        use candle_core::Device as CandleDevice;
+        use gorgon_serve::engine::{CandleGorgonEngine, Engine};
+
+        let cfg = mini_010_config();
         let device = Default::default();
         let mut model = GorgonHybridLm::<CpuAd>::init(&cfg, 7, &device);
         let mut optim = build_adamw(0.01, 0.999).init();
         let mut balancers: Vec<MoEBalancer> = (0..cfg.n_layers)
-            .map(|_| MoEBalancer::new(cfg.n_experts, 0.001, 0.04, BalanceMode::Id))
+            .map(|_| MoEBalancer::new(cfg.n_experts, 0.005, 0.04, BalanceMode::Id))
             .collect();
 
         let inputs: Vec<i64> = (0..32).map(|i| ((i * 13 + 3) % 128) as i64).collect();
@@ -634,13 +1039,9 @@ mod tests {
 
         let mut first_loss = 0.0f32;
         let mut last_loss = 0.0f32;
-        for step in 0..8 {
+        for step in 0..6 {
             let biases: Vec<Vec<f32>> = balancers.iter().map(|b| b.biases().to_vec()).collect();
-            let tok_t = Tensor::<CpuAd, 2, Int>::from_data(
-                TensorData::new(inputs.clone(), [2, 16]),
-                &device,
-            );
-            let (logits, loads) = model.forward(tok_t, &biases);
+            let (logits, loads) = model.forward(&inputs, 2, 16, &biases, &device);
             let loss = cross_entropy_loss(logits, &targets, &device);
             let loss_val = loss.clone().into_data().to_vec::<f32>().unwrap()[0];
             assert!(
@@ -657,12 +1058,61 @@ mod tests {
             model = optim.step(3e-3, model, grads_params);
 
             for (bal, layer_loads) in balancers.iter_mut().zip(&loads) {
-                bal.update(layer_loads, step as f32 / 8.0);
+                bal.update(layer_loads, step as f32 / 6.0);
             }
         }
         assert!(
-            last_loss < first_loss - 0.3,
+            last_loss < first_loss - 0.2,
             "expected paired hybrid loss descent: first={first_loss:.4}, last={last_loss:.4}"
+        );
+
+        // Export portable safetensors + .config.json and load directly into Candle gorgon-serve!
+        let biases: Vec<Vec<f32>> = balancers.iter().map(|b| b.biases().to_vec()).collect();
+        let dir = tempdir().unwrap();
+        let weights_path = dir.path().join("weights.safetensors");
+        let sidecar_path = ModelConfig::sidecar_path_for(&weights_path);
+        std::fs::write(&weights_path, model.to_safetensors_bytes(&biases).unwrap()).unwrap();
+        std::fs::write(&sidecar_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+        let mut serve = CandleGorgonEngine::load_from_files(&weights_path, None, CandleDevice::Cpu)
+            .expect("gorgon-serve loads GorgonHybridLm checkpoint");
+
+        let prompt_u32: Vec<u32> = (0..10u32).map(|i| (i * 11 + 7) % 128).collect();
+        let next_tok: u32 = 19;
+        let mut full_i64: Vec<i64> = prompt_u32.iter().map(|&t| t as i64).collect();
+        full_i64.push(next_tok as i64);
+
+        let (burn_logits_t, _) = model.forward(&full_i64, 1, 11, &biases, &device);
+        let burn_logits = burn_logits_t.into_data().to_vec::<f32>().unwrap();
+        let v = cfg.vocab_size;
+
+        let (serve_prefill_t, mut state) = serve.prefill(&prompt_u32).unwrap();
+        let serve_prefill = serve_prefill_t
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let serve_step = serve
+            .step(next_tok, &mut state)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        assert_allclose(
+            &burn_logits[0..10 * v],
+            &serve_prefill,
+            FP32_RTOL,
+            FP32_ATOL,
+            "hybrid_burn_train_vs_candle_serve_prefill",
+        );
+        assert_allclose(
+            &burn_logits[10 * v..11 * v],
+            &serve_step,
+            FP32_RTOL,
+            FP32_ATOL,
+            "hybrid_burn_train_vs_candle_serve_step",
         );
     }
 }

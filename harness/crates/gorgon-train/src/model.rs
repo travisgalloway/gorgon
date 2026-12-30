@@ -583,10 +583,10 @@ impl<B: Backend> Mamba2Block<B> {
         (y_all + skip).reshape([b, l, self.d_inner])
     }
 
-    /// Parallel sequence forward pass: `x: (B, L, d_model) -> (B, L, d_model)` (with residual).
-    pub fn forward(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+    /// Residual delta: `out_proj(ssm(silu(conv1d(x_main))) * silu(z))` (before adding `x`).
+    pub fn forward_delta(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
         let [b, l, _] = x.dims();
-        let xn = self.norm.forward(x.clone());
+        let xn = self.norm.forward(x);
         let xz = self.in_proj.forward_3d(xn);
         let x_main = xz.clone().slice([0..b, 0..l, 0..self.d_inner]);
         let z = xz.slice([0..b, 0..l, self.d_inner..(2 * self.d_inner)]);
@@ -595,8 +595,124 @@ impl<B: Backend> Mamba2Block<B> {
         let xc = silu(x_conv);
         let y_ssm = self.ssm_parallel(xc, seg_ids);
         let y_gated = y_ssm * silu(z);
-        let out = self.out_proj.forward_3d(y_gated);
-        x + out
+        self.out_proj.forward_3d(y_gated)
+    }
+
+    /// Parallel sequence forward pass: `x: (B, L, d_model) -> (B, L, d_model)` (with residual).
+    pub fn forward(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+        let delta = self.forward_delta(x.clone(), seg_ids);
+        x + delta
+    }
+
+    pub(crate) fn write_safetensors(
+        &self,
+        prefix: &str,
+        tensors: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
+    ) -> Result<()> {
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.norm.weight"),
+            self.norm.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.in_proj.weight"),
+            self.in_proj.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.conv.weight"),
+            self.conv_weight.val().swap_dims(1, 2),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.conv.bias"),
+            self.conv_bias.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.ssm.x_proj.weight"),
+            self.x_proj.weight.val(),
+        )?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.ssm.dt_proj.weight"),
+            self.dt_proj.weight.val(),
+        )?;
+        if let Some(ref b) = self.dt_proj.bias {
+            insert_tensor(tensors, &format!("{prefix}.ssm.dt_proj.bias"), b.val())?;
+        }
+        insert_tensor(tensors, &format!("{prefix}.ssm.A_log"), self.a_log.val())?;
+        insert_tensor(tensors, &format!("{prefix}.ssm.D"), self.d_skip.val())?;
+        insert_tensor(
+            tensors,
+            &format!("{prefix}.out_proj.weight"),
+            self.out_proj.weight.val(),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn load_safetensors(
+        &mut self,
+        prefix: &str,
+        st: &SafeTensors<'_>,
+        device: &B::Device,
+    ) -> Result<()> {
+        self.norm.weight = make_param(
+            self.norm.weight.id,
+            load_st_1d(st, &format!("{prefix}.norm.weight"), device)?,
+        );
+        self.in_proj.weight = make_param(
+            self.in_proj.weight.id,
+            load_st_2d(st, &format!("{prefix}.in_proj.weight"), device)?,
+        );
+        let conv_raw = load_st_3d(st, &format!("{prefix}.conv.weight"), device)?;
+        let dims = conv_raw.dims();
+        let conv_c1k = if dims == [self.d_inner, 1, self.d_conv] {
+            conv_raw
+        } else if dims == [self.d_inner, self.d_conv, 1] {
+            conv_raw.swap_dims(1, 2)
+        } else {
+            return Err(TrainError::Invalid(format!(
+                "unexpected {prefix}.conv.weight shape: {dims:?}"
+            )));
+        };
+        self.conv_weight = make_param(self.conv_weight.id, conv_c1k);
+        self.conv_bias = make_param(
+            self.conv_bias.id,
+            load_st_1d(st, &format!("{prefix}.conv.bias"), device)?,
+        );
+        self.x_proj.weight = make_param(
+            self.x_proj.weight.id,
+            load_st_2d(st, &format!("{prefix}.ssm.x_proj.weight"), device)?,
+        );
+        self.dt_proj.weight = make_param(
+            self.dt_proj.weight.id,
+            load_st_2d(st, &format!("{prefix}.ssm.dt_proj.weight"), device)?,
+        );
+        let dt_bias_id = self
+            .dt_proj
+            .bias
+            .as_ref()
+            .map(|b| b.id)
+            .unwrap_or_else(|| param_id_for(&format!("{prefix}.ssm.dt_proj.bias")));
+        self.dt_proj.bias = Some(make_param(
+            dt_bias_id,
+            load_st_1d(st, &format!("{prefix}.ssm.dt_proj.bias"), device)?,
+        ));
+        self.a_log = make_param(
+            self.a_log.id,
+            load_st_1d(st, &format!("{prefix}.ssm.A_log"), device)?,
+        );
+        self.d_skip = make_param(
+            self.d_skip.id,
+            load_st_1d(st, &format!("{prefix}.ssm.D"), device)?,
+        );
+        self.out_proj.weight = make_param(
+            self.out_proj.weight.id,
+            load_st_2d(st, &format!("{prefix}.out_proj.weight"), device)?,
+        );
+        Ok(())
     }
 
     /// Single-token recurrent step: `x: (B, d_model)` + `state` -> `(B, d_model)` + updated `state`.
@@ -930,9 +1046,9 @@ impl<B: Backend> GorgonMambaLm<B> {
     }
 }
 
-struct RawTensorView<'a> {
-    shape: &'a [usize],
-    data: &'a [u8],
+pub(crate) struct RawTensorView<'a> {
+    pub(crate) shape: &'a [usize],
+    pub(crate) data: &'a [u8],
 }
 
 impl View for RawTensorView<'_> {
@@ -953,7 +1069,7 @@ impl View for RawTensorView<'_> {
     }
 }
 
-fn insert_tensor<B: Backend, const D: usize>(
+pub(crate) fn insert_tensor<B: Backend, const D: usize>(
     tensors: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
     name: &str,
     t: Tensor<B, D>,
@@ -967,7 +1083,7 @@ fn insert_tensor<B: Backend, const D: usize>(
     Ok(())
 }
 
-fn f32_slice_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_slice_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         out.extend_from_slice(&v.to_le_bytes());
@@ -993,7 +1109,7 @@ fn read_st_f32(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<usize>, Vec<f32>
     Ok((view.shape().to_vec(), vals))
 }
 
-fn load_st_1d<B: Backend>(
+pub(crate) fn load_st_1d<B: Backend>(
     st: &SafeTensors<'_>,
     name: &str,
     device: &B::Device,
@@ -1007,7 +1123,7 @@ fn load_st_1d<B: Backend>(
     Ok(Tensor::from_data(TensorData::new(vals, [shape[0]]), device))
 }
 
-fn load_st_2d<B: Backend>(
+pub(crate) fn load_st_2d<B: Backend>(
     st: &SafeTensors<'_>,
     name: &str,
     device: &B::Device,
@@ -1024,7 +1140,7 @@ fn load_st_2d<B: Backend>(
     ))
 }
 
-fn load_st_3d<B: Backend>(
+pub(crate) fn load_st_3d<B: Backend>(
     st: &SafeTensors<'_>,
     name: &str,
     device: &B::Device,

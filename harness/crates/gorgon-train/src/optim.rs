@@ -179,6 +179,86 @@ pub fn clip_global_grad_norm<B: AutodiffBackend>(
     global_norm
 }
 
+/// Execute one AdamW training step with global L2 grad-norm clipping over 1 or more
+/// gradient-accumulated microbatches, returning `(updated_model, mean_loss_f32)`.
+pub fn train_step_accum<B, O>(
+    model: GorgonMambaLm<B>,
+    optimizer: &mut O,
+    micro_batches: &[TokenBatch],
+    lr: f64,
+    grad_clip: f32,
+    device: &B::Device,
+) -> (GorgonMambaLm<B>, f32)
+where
+    B: AutodiffBackend,
+    O: Optimizer<GorgonMambaLm<B>, B>,
+{
+    assert!(!micro_batches.is_empty(), "micro_batches must be non-empty");
+    if micro_batches.len() == 1 {
+        return train_step(model, optimizer, &micro_batches[0], lr, grad_clip, device);
+    }
+
+    let n = micro_batches.len() as f32;
+    let ids = collect_param_ids(&model);
+    let mut accum_grads = GradientsParams::new();
+    let mut total_loss = 0.0f32;
+
+    for batch in micro_batches {
+        let inputs = Tensor::<B, 2, Int>::from_data(
+            TensorData::new(batch.inputs.clone(), [batch.batch_size, batch.seq_len]),
+            device,
+        );
+        let logits = model.forward(inputs, None);
+        let loss = cross_entropy_loss(logits, &batch.targets, device) / n;
+        let loss_val = loss
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .expect("scalar f32 loss")[0];
+        total_loss += loss_val;
+        let grads = loss.backward();
+        let mut step_grads = GradientsParams::from_grads(grads, &model);
+        for &(id, rank) in &ids {
+            match rank {
+                1 => {
+                    if let Some(g) = step_grads.remove::<B::InnerBackend, 1>(id) {
+                        let merged = match accum_grads.remove::<B::InnerBackend, 1>(id) {
+                            Some(prev) => prev + g,
+                            None => g,
+                        };
+                        accum_grads.register::<B::InnerBackend, 1>(id, merged);
+                    }
+                }
+                2 => {
+                    if let Some(g) = step_grads.remove::<B::InnerBackend, 2>(id) {
+                        let merged = match accum_grads.remove::<B::InnerBackend, 2>(id) {
+                            Some(prev) => prev + g,
+                            None => g,
+                        };
+                        accum_grads.register::<B::InnerBackend, 2>(id, merged);
+                    }
+                }
+                3 => {
+                    if let Some(g) = step_grads.remove::<B::InnerBackend, 3>(id) {
+                        let merged = match accum_grads.remove::<B::InnerBackend, 3>(id) {
+                            Some(prev) => prev + g,
+                            None => g,
+                        };
+                        accum_grads.register::<B::InnerBackend, 3>(id, merged);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if grad_clip > 0.0 {
+        clip_global_grad_norm(&model, &mut accum_grads, grad_clip);
+    }
+    let model = optimizer.step(lr, model, accum_grads);
+    (model, total_loss)
+}
+
 /// Execute one AdamW training step with global L2 grad-norm clipping, returning `(updated_model, loss_f32)`.
 pub fn train_step<B, O>(
     model: GorgonMambaLm<B>,

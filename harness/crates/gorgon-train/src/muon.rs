@@ -4,6 +4,9 @@
 //! - `WsdSchedule` (Warmup-Stable-Decay with linear/sqrt/cosine decay)
 //! - Loss-Free / ID `MoEBalancer` (`src/train/moe_balance.py`)
 
+use std::collections::HashMap;
+
+use burn::module::ParamId;
 use burn::prelude::*;
 
 const MUON_EXCLUDE_EXACT: &[&str] = &["embedding.weight", "lm_head.weight"];
@@ -75,6 +78,71 @@ pub fn muon_rms_scale(rows: usize, cols: usize, moonlight_rms: bool) -> f32 {
         0.2 * (rows.max(cols) as f32).sqrt()
     } else {
         ((rows as f32 / cols.max(1) as f32).max(1.0)).sqrt()
+    }
+}
+
+/// Configuration for the Muon 2D orthogonalized optimizer group (`cuda_muon.py`).
+#[derive(Debug, Clone, Copy)]
+pub struct MuonConfig {
+    pub momentum: f32,
+    pub ns_steps: usize,
+    pub weight_decay: f32,
+    pub moonlight_rms: bool,
+    pub lr_scale: f64,
+}
+
+impl Default for MuonConfig {
+    fn default() -> Self {
+        Self {
+            momentum: 0.95,
+            ns_steps: 5,
+            weight_decay: 0.1,
+            moonlight_rms: true,
+            lr_scale: 1.0,
+        }
+    }
+}
+
+/// Stateful Muon momentum & orthogonalized update helper for 2D weight matrices.
+///
+/// Used inside a hybrid optimizer alongside Burn's `AdamW`: parameters matching
+/// [`is_muon_param`] are stepped via [`MuonGroup::step_2d`], while embeddings,
+/// norms, biases, Mamba `in_proj`/`x_proj`, `dt_proj`, routers, `attn_res.*`,
+/// and `engram_tables` stay on AdamW.
+#[derive(Debug, Default)]
+pub struct MuonGroup<B: Backend> {
+    pub config: MuonConfig,
+    momentum: HashMap<ParamId, Tensor<B, 2>>,
+}
+
+impl<B: Backend> MuonGroup<B> {
+    pub fn new(config: MuonConfig) -> Self {
+        Self {
+            config,
+            momentum: HashMap::new(),
+        }
+    }
+
+    /// Apply one Muon update to a 2D weight tensor `weight` given its gradient `grad`.
+    pub fn step_2d(
+        &mut self,
+        id: ParamId,
+        weight: Tensor<B, 2>,
+        grad: Tensor<B, 2>,
+        base_lr: f64,
+    ) -> Tensor<B, 2> {
+        let buf = match self.momentum.remove(&id) {
+            Some(prev) => prev * self.config.momentum + grad,
+            None => grad,
+        };
+        self.momentum.insert(id, buf.clone());
+
+        let [rows, cols] = weight.dims();
+        let ortho = polar_express_ns5(buf, self.config.ns_steps);
+        let scale = muon_rms_scale(rows, cols, self.config.moonlight_rms);
+        let lr = (base_lr * self.config.lr_scale) as f32;
+        let wd_factor = 1.0 - lr * self.config.weight_decay;
+        weight * wd_factor - ortho * (lr * scale)
     }
 }
 

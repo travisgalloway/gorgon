@@ -7,6 +7,7 @@ pub mod bench;
 pub mod checkpoint;
 pub mod conformance;
 pub mod data;
+pub mod engram;
 pub mod hybrid;
 pub mod model;
 pub mod muon;

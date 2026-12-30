@@ -60,12 +60,14 @@ impl Slot {
 }
 
 /// Serializable resume metadata stored alongside weights and optimizer state in each slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResumeMeta {
     pub step: usize,
     pub tokens_seen: u64,
     pub stream_state: StreamState,
     pub slot: String,
+    #[serde(default)]
+    pub moe_biases: Option<Vec<Vec<f32>>>,
 }
 
 /// Atomic file write via `<path>.tmp` + rename.
@@ -166,6 +168,7 @@ impl CheckpointStore {
             tokens_seen,
             stream_state,
             slot: slot.dir_name().to_string(),
+            moe_biases: None,
         };
         let meta_json = serde_json::to_vec_pretty(&meta)
             .map_err(|e| TrainError::Invalid(format!("resume_meta json serialize: {e}")))?;
