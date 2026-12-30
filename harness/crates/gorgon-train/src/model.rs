@@ -12,9 +12,11 @@ use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
+use crate::critics::CriticHeadSet;
 use crate::kernels::{
     causal_conv1d_silu, rms_norm_2d, ssd_lmask, ssd_prefix_sum, ssd_state_pass, GorgonKernelBackend,
 };
+use crate::mtp::MtpHead;
 use crate::{Result, TrainError};
 
 const RMS_NORM_EPS: f64 = 1e-5;
@@ -909,6 +911,8 @@ pub struct GorgonMambaLm<B: Backend> {
     pub layers: Vec<Mamba2Block<B>>,
     pub final_norm: RmsNorm<B>,
     pub lm_head: Option<LinearParam<B>>,
+    pub mtp: MtpHead<B>,
+    pub critics: CriticHeadSet<B>,
     vocab_size: usize,
     d_model: usize,
 }
@@ -941,11 +945,15 @@ impl<B: Backend> GorgonMambaLm<B> {
                 device,
             ))
         };
+        let mtp = MtpHead::init(cfg, seed.wrapping_add(31_337), device);
+        let critics = CriticHeadSet::init(cfg, seed.wrapping_add(73_313), device);
         Self {
             embedding,
             layers,
             final_norm,
             lm_head,
+            mtp,
+            critics,
             vocab_size: cfg.vocab_size,
             d_model: cfg.d_model,
         }
@@ -991,13 +999,90 @@ impl<B: Backend> GorgonMambaLm<B> {
     {
         let [b, l] = tokens.dims();
         let h = self.forward_hidden(tokens, seg_ids);
-        match &self.lm_head {
-            Some(head) => head.forward_3d(h),
-            None => h
-                .reshape([b * l, self.d_model])
-                .matmul(self.embedding.val().transpose())
-                .reshape([b, l, self.vocab_size]),
+        self.project_logits(h, b, l, false)
+    }
+
+    fn project_logits(
+        &self,
+        h: Tensor<B, 3>,
+        b: usize,
+        l: usize,
+        detach_head: bool,
+    ) -> Tensor<B, 3> {
+        let w = if detach_head {
+            self.lm_head_weight().detach()
+        } else {
+            self.lm_head_weight()
+        };
+        let mut logits = h
+            .reshape([b * l, self.d_model])
+            .matmul(w.transpose())
+            .reshape([b, l, self.vocab_size]);
+        if let Some(ref head) = self.lm_head {
+            if let Some(ref bias) = head.bias {
+                let bv = if detach_head {
+                    bias.val().detach()
+                } else {
+                    bias.val()
+                };
+                logits = logits + bv.reshape([1, 1, self.vocab_size]);
+            }
         }
+        logits
+    }
+
+    /// Forward pass returning `(trunk_logits, aux_mtp_logits)` with optional Soft-MTP KL
+    /// straight-through gradient recovery and optional `detach_trunk` (Stage 6).
+    pub fn forward_with_mtp(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        seg_ids: Option<&[Vec<i32>]>,
+        soft_kl_weight_override: Option<f64>,
+        loss_weight_override: Option<f64>,
+        detach_trunk: bool,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 3>>)
+    where
+        B: GorgonKernelBackend,
+    {
+        let [b, l] = tokens.dims();
+        let flat = tokens.reshape([b * l]);
+        let embed = self
+            .embedding
+            .val()
+            .select(0, flat)
+            .reshape([b, l, self.d_model]);
+        let mut h = embed.clone();
+        for layer in &self.layers {
+            h = layer.forward(h, seg_ids);
+        }
+        let h_trunk = self.final_norm.forward_fused(h);
+        let (h_ntp, aux_logits) = self.mtp.forward_with_soft_kl(
+            h_trunk,
+            embed,
+            self.lm_head_weight(),
+            seg_ids,
+            soft_kl_weight_override,
+            loss_weight_override,
+            detach_trunk,
+        );
+        let logits = self.project_logits(h_ntp, b, l, detach_trunk);
+        (logits, aux_logits)
+    }
+
+    /// Forward pass returning `(trunk_logits, critic_logits_by_name)` over post-norm hidden states.
+    pub fn forward_with_critics(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        seg_ids: Option<&[Vec<i32>]>,
+    ) -> (Tensor<B, 3>, BTreeMap<String, Tensor<B, 3>>)
+    where
+        B: GorgonKernelBackend,
+    {
+        let [b, l] = tokens.dims();
+        let h = self.forward_hidden(tokens, seg_ids);
+        let critic_outs = self.critics.forward_all(h.clone());
+        let logits = self.project_logits(h, b, l, false);
+        (logits, critic_outs)
     }
 
     /// Collect `(ParamId, canonical_name, rank)` for all trainable parameters.
@@ -1015,6 +1100,8 @@ impl<B: Backend> GorgonMambaLm<B> {
         for (i, layer) in self.layers.iter().enumerate() {
             layer.param_specs(&format!("layers.{i}"), &mut specs);
         }
+        self.mtp.param_specs(&mut specs);
+        self.critics.param_specs(&mut specs);
         specs
     }
 
@@ -1097,6 +1184,8 @@ impl<B: Backend> GorgonMambaLm<B> {
                 layer.out_proj.weight.val(),
             )?;
         }
+        self.mtp.write_safetensors(&mut tensors)?;
+        self.critics.write_safetensors(&mut tensors)?;
 
         let views: Vec<(String, RawTensorView<'_>)> = tensors
             .iter()
@@ -1188,6 +1277,12 @@ impl<B: Backend> GorgonMambaLm<B> {
                 layer.out_proj.weight.id,
                 load_st_2d(&st, &format!("{p}.out_proj.weight"), device)?,
             );
+        }
+        if !self.mtp.is_empty() {
+            self.mtp.load_safetensors(&st, device)?;
+        }
+        if !self.critics.is_empty() {
+            self.critics.load_safetensors(&st, device)?;
         }
         Ok(())
     }

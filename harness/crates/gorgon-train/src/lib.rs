@@ -6,12 +6,14 @@
 pub mod bench;
 pub mod checkpoint;
 pub mod conformance;
+pub mod critics;
 pub mod data;
 pub mod engram;
 pub mod hybrid;
 pub mod kernels;
 pub mod metrics;
 pub mod model;
+pub mod mtp;
 pub mod muon;
 pub mod optim;
 pub mod smoke;

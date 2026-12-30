@@ -14,12 +14,14 @@ use burn::tensor::{FloatDType, Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::SafeTensors;
 
+use crate::critics::CriticHeadSet;
 use crate::engram::{compute_engram_indices_batched_segmented, EngramBlock};
 use crate::kernels::GorgonKernelBackend;
 use crate::model::{
     f32_slice_to_le_bytes, init_embedding_param, insert_tensor, load_st_1d, load_st_2d,
     make_named_param, GorgonMambaLm, LinearParam, Mamba2Block, RawTensorView, RmsNorm,
 };
+use crate::mtp::MtpHead;
 use crate::{Result, TrainError};
 
 /// Compute RoPE `(cos, sin)` tensors of shape `(1, 1, L, head_dim)`.
@@ -881,6 +883,8 @@ pub struct GorgonHybridLm<B: Backend> {
     pub attn_res: Option<BlockAttnRes<B>>,
     pub final_norm: RmsNorm<B>,
     pub lm_head: Option<LinearParam<B>>,
+    pub mtp: MtpHead<B>,
+    pub critics: CriticHeadSet<B>,
     vocab_size: usize,
     d_model: usize,
 }
@@ -967,6 +971,8 @@ impl<B: Backend> GorgonHybridLm<B> {
                 device,
             ))
         };
+        let mtp = MtpHead::init(cfg, seed.wrapping_add(31_337), device);
+        let critics = CriticHeadSet::init(cfg, seed.wrapping_add(73_313), device);
         Self {
             embedding,
             layers,
@@ -978,6 +984,8 @@ impl<B: Backend> GorgonHybridLm<B> {
             attn_res,
             final_norm,
             lm_head,
+            mtp,
+            critics,
             vocab_size: cfg.vocab_size,
             d_model: cfg.d_model,
         }
@@ -1025,6 +1033,8 @@ impl<B: Backend> GorgonHybridLm<B> {
                 specs.push((q.id, format!("attn_res.queries.{i}.weight"), 1));
             }
         }
+        self.mtp.param_specs(&mut specs);
+        self.critics.param_specs(&mut specs);
         specs
     }
 
@@ -1210,6 +1220,8 @@ impl<B: Backend> GorgonHybridLm<B> {
         if let Some(ref ar) = self.attn_res {
             ar.write_safetensors(&mut tensors)?;
         }
+        self.mtp.write_safetensors(&mut tensors)?;
+        self.critics.write_safetensors(&mut tensors)?;
 
         let views: Vec<(String, RawTensorView<'_>)> = tensors
             .iter()
@@ -1258,6 +1270,12 @@ impl<B: Backend> GorgonHybridLm<B> {
         }
         if let Some(ref mut ar) = self.attn_res {
             ar.load_safetensors(&st, device)?;
+        }
+        if !self.mtp.is_empty() {
+            self.mtp.load_safetensors(&st, device)?;
+        }
+        if !self.critics.is_empty() {
+            self.critics.load_safetensors(&st, device)?;
         }
         Ok(())
     }
@@ -1354,6 +1372,125 @@ impl<B: Backend> ActiveModel<B> {
             .matmul(w.transpose())
             .reshape([batch_size, seq_len, v]);
         (logits, loads)
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        match self {
+            Self::Mamba(m) => !m.mtp.is_empty(),
+            Self::Hybrid(h) => !h.mtp.is_empty(),
+        }
+    }
+
+    pub fn mtp_loss_weight(&self) -> f64 {
+        match self {
+            Self::Mamba(m) => m.mtp.mtp_loss_weight,
+            Self::Hybrid(h) => h.mtp.mtp_loss_weight,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_mtp_device(
+        &self,
+        tokens: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        seg_ids: Option<&[Vec<i32>]>,
+        route_biases: &[Vec<f32>],
+        soft_kl_weight_override: Option<f64>,
+        loss_weight_override: Option<f64>,
+        detach_trunk: bool,
+        device: &B::Device,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 3>>, Vec<Tensor<B, 1>>)
+    where
+        B: GorgonKernelBackend,
+    {
+        match self {
+            Self::Mamba(m) => {
+                let inputs = Tensor::<B, 2, Int>::from_data(
+                    TensorData::new(tokens.to_vec(), [batch_size, seq_len]),
+                    device,
+                );
+                let (logits, aux) = m.forward_with_mtp(
+                    inputs,
+                    seg_ids,
+                    soft_kl_weight_override,
+                    loss_weight_override,
+                    detach_trunk,
+                );
+                (logits, aux, Vec::new())
+            }
+            Self::Hybrid(h) => {
+                let (h_trunk, loads) = h.forward_hidden_device(
+                    tokens,
+                    batch_size,
+                    seq_len,
+                    seg_ids,
+                    route_biases,
+                    device,
+                );
+                let tok_t = Tensor::<B, 1, Int>::from_data(
+                    TensorData::new(tokens.to_vec(), [batch_size * seq_len]),
+                    device,
+                );
+                let embed = h
+                    .embedding
+                    .val()
+                    .select(0, tok_t)
+                    .reshape([batch_size, seq_len, h.d_model]);
+                let (h_ntp, aux) = h.mtp.forward_with_soft_kl(
+                    h_trunk,
+                    embed,
+                    h.lm_head_weight(),
+                    seg_ids,
+                    soft_kl_weight_override,
+                    loss_weight_override,
+                    detach_trunk,
+                );
+                let w = if detach_trunk {
+                    h.lm_head_weight().detach()
+                } else {
+                    h.lm_head_weight()
+                };
+                let [v, d] = w.dims();
+                let logits = h_ntp
+                    .reshape([batch_size * seq_len, d])
+                    .matmul(w.transpose())
+                    .reshape([batch_size, seq_len, v]);
+                (logits, aux, loads)
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn forward_with_critics_device(
+        &self,
+        tokens: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        seg_ids: Option<&[Vec<i32>]>,
+        route_biases: &[Vec<f32>],
+        device: &B::Device,
+    ) -> (
+        Tensor<B, 3>,
+        BTreeMap<String, Tensor<B, 3>>,
+        Vec<Tensor<B, 1>>,
+    )
+    where
+        B: GorgonKernelBackend,
+    {
+        let (h_norm, loads) =
+            self.forward_hidden_device(tokens, batch_size, seq_len, seg_ids, route_biases, device);
+        let critic_outs = match self {
+            Self::Mamba(m) => m.critics.forward_all(h_norm.clone()),
+            Self::Hybrid(h) => h.critics.forward_all(h_norm.clone()),
+        };
+        let w = self.lm_head_weight();
+        let [v, d] = w.dims();
+        let logits = h_norm
+            .reshape([batch_size * seq_len, d])
+            .matmul(w.transpose())
+            .reshape([batch_size, seq_len, v]);
+        (logits, critic_outs, loads)
     }
 
     pub fn to_safetensors_bytes(&self, route_biases: &[Vec<f32>]) -> Result<Vec<u8>> {

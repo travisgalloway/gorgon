@@ -15,6 +15,7 @@ use crate::data::TokenBatch;
 use crate::hybrid::ActiveModel;
 use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
+use crate::mtp::mtp_combined_loss;
 use crate::muon::{is_muon_param, MoEBalancer, MuonGroup};
 
 /// Linear warmup + cosine decay schedule matching `src/train/schedule.py::CosineSchedule`.
@@ -577,6 +578,14 @@ impl<B: AutodiffBackend> ModuleMapper<B> for MuonMapper<'_, B> {
     }
 }
 
+/// Optional Multi-Token Prediction runtime overrides passed into [`train_step_active_accum_with_mtp`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MtpStepOptions {
+    pub mtp_loss_weight: Option<f64>,
+    pub mtp_soft_kl_weight: Option<f64>,
+    pub detach_trunk: bool,
+}
+
 /// Unified training step over `ActiveModel<B>` (both pure-Mamba and paired Hybrid) with:
 /// - gradient accumulation + optional `seg_ids`
 /// - optional `chunked_linear_cross_entropy` (`chunk_ce_tokens`)
@@ -587,6 +596,40 @@ impl<B: AutodiffBackend> ModuleMapper<B> for MuonMapper<'_, B> {
 pub fn train_step_active_accum<B, O>(
     model: ActiveModel<B>,
     adamw: &mut O,
+    muon: Option<&mut MuonGroup<B::InnerBackend>>,
+    balancers: Option<&mut [MoEBalancer]>,
+    progress: f32,
+    micro_batches: &[TokenBatch],
+    lr: f64,
+    grad_clip: f32,
+    chunk_ce_tokens: Option<usize>,
+    device: &B::Device,
+) -> (ActiveModel<B>, f32)
+where
+    B: AutodiffBackend + GorgonKernelBackend,
+    O: Optimizer<ActiveModel<B>, B>,
+{
+    train_step_active_accum_with_mtp(
+        model,
+        adamw,
+        muon,
+        balancers,
+        progress,
+        micro_batches,
+        lr,
+        grad_clip,
+        chunk_ce_tokens,
+        MtpStepOptions::default(),
+        device,
+    )
+}
+
+/// Unified training step over `ActiveModel<B>` with Multi-Token Prediction (Soft-MTP KL
+/// + `--detach-trunk` frozen-trunk self-distillation) support.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_active_accum_with_mtp<B, O>(
+    model: ActiveModel<B>,
+    adamw: &mut O,
     mut muon: Option<&mut MuonGroup<B::InnerBackend>>,
     mut balancers: Option<&mut [MoEBalancer]>,
     progress: f32,
@@ -594,6 +637,7 @@ pub fn train_step_active_accum<B, O>(
     lr: f64,
     grad_clip: f32,
     chunk_ce_tokens: Option<usize>,
+    mtp_opts: MtpStepOptions,
     device: &B::Device,
 ) -> (ActiveModel<B>, f32)
 where
@@ -612,9 +656,35 @@ where
     let mut accum_grads = GradientsParams::new();
     let mut loss_acc: Option<Tensor<B::InnerBackend, 1>> = None;
     let mut load_acc: Vec<Tensor<B::InnerBackend, 1>> = Vec::new();
+    let use_mtp = model.has_mtp();
+    let mtp_weight = mtp_opts
+        .mtp_loss_weight
+        .unwrap_or_else(|| model.mtp_loss_weight());
 
     for batch in micro_batches {
-        let (loss, layer_loads) = if let Some(chunk) = chunk_ce_tokens {
+        let (loss, layer_loads) = if use_mtp {
+            let (logits, aux_logits, loads) = model.forward_with_mtp_device(
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                batch.seg_ids.as_deref(),
+                &route_biases,
+                mtp_opts.mtp_soft_kl_weight,
+                mtp_opts.mtp_loss_weight,
+                mtp_opts.detach_trunk,
+                device,
+            );
+            let l = mtp_combined_loss(
+                logits,
+                aux_logits,
+                &batch.targets,
+                batch.batch_size,
+                batch.seq_len,
+                mtp_weight,
+                device,
+            );
+            (l, loads)
+        } else if let Some(chunk) = chunk_ce_tokens {
             let (hidden, loads) = model.forward_hidden_device(
                 &batch.inputs,
                 batch.batch_size,

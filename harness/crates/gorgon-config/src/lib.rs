@@ -60,6 +60,35 @@ fn default_scale_dtype() -> String {
     "float16".to_string()
 }
 
+/// Configuration for one auxiliary Decision Critic Head (`critic_heads.<name>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CriticConfig {
+    #[serde(default = "default_critic_primitive")]
+    pub primitive: String,
+    pub d_model: usize,
+    #[serde(default = "default_critic_hidden_dim")]
+    pub hidden_dim: usize,
+    #[serde(default = "default_one_usize")]
+    pub n_classes: usize,
+    #[serde(default = "default_one")]
+    pub temperature: f64,
+    #[serde(default = "default_critic_loss_weight")]
+    pub loss_weight: f64,
+}
+
+fn default_critic_primitive() -> String {
+    "noul".to_string()
+}
+fn default_critic_hidden_dim() -> usize {
+    128
+}
+fn default_one_usize() -> usize {
+    1
+}
+fn default_critic_loss_weight() -> f64 {
+    0.1
+}
+
 /// Optional `quant` block in `<weights>.config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct QuantConfig {
@@ -172,6 +201,14 @@ pub struct ModelConfig {
     // --- Multi-Token Prediction (Soft-MTP) ---
     #[serde(default)]
     pub mtp_depth: usize,
+    #[serde(default = "default_mtp_loss_weight")]
+    pub mtp_loss_weight: f64,
+    #[serde(default)]
+    pub mtp_soft_kl_weight: f64,
+
+    // --- Auxiliary Decision Critic Heads ---
+    #[serde(default)]
+    pub critic_heads: BTreeMap<String, CriticConfig>,
 
     // --- Engram conditional N-gram memory ---
     #[serde(default)]
@@ -258,6 +295,9 @@ fn default_top_k() -> usize {
 }
 fn default_one() -> f64 {
     1.0
+}
+fn default_mtp_loss_weight() -> f64 {
+    0.3
 }
 fn default_engram_orders() -> Vec<usize> {
     vec![2, 3]

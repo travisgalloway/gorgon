@@ -17,7 +17,8 @@ use gorgon_train::muon::{
     BalanceMode, DecayShape, MoEBalancer, MuonConfig, MuonGroup, WsdSchedule,
 };
 use gorgon_train::optim::{
-    build_fp32_master_adamw, cross_entropy_loss, train_step_active_accum, CosineSchedule,
+    build_fp32_master_adamw, cross_entropy_loss, train_step_active_accum_with_mtp, CosineSchedule,
+    MtpStepOptions,
 };
 use gorgon_train::smoke::run_m4_smoke_gate;
 #[allow(unused_imports)]
@@ -131,6 +132,15 @@ struct TrainArgs {
     /// Optional chunk size for memory-efficient `chunked_linear_cross_entropy` (0 = full logits).
     #[arg(long, default_value_t = 0)]
     chunk_ce_tokens: usize,
+    /// Optional override for Multi-Token Prediction auxiliary loss weight.
+    #[arg(long)]
+    mtp_loss_weight: Option<f64>,
+    /// Optional override for Soft-MTP straight-through KL gradient recovery weight.
+    #[arg(long)]
+    mtp_soft_kl_weight: Option<f64>,
+    /// Freeze trunk gradients and train only MTP heads (Stage 6 self-distillation).
+    #[arg(long, default_value_t = false)]
+    detach_trunk: bool,
     #[arg(long, default_value_t = 0)]
     seed: u64,
     /// Optional initial `weights.safetensors` to load before step 0 (for Python parity).
@@ -444,7 +454,7 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             ScheduleChoice::Wsd => wsd_sched.lr_at(step),
         };
         let progress = (step as f32) / (total_steps.max(1) as f32);
-        let (next_model, loss) = train_step_active_accum(
+        let (next_model, loss) = train_step_active_accum_with_mtp(
             model,
             &mut optim,
             muon_group.as_mut(),
@@ -454,6 +464,11 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             step_lr,
             args.grad_clip,
             chunk_ce,
+            MtpStepOptions {
+                mtp_loss_weight: args.mtp_loss_weight,
+                mtp_soft_kl_weight: args.mtp_soft_kl_weight,
+                detach_trunk: args.detach_trunk,
+            },
             device,
         );
         let step_s = t_step.elapsed().as_secs_f64().max(1e-9);
