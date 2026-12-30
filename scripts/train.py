@@ -388,10 +388,14 @@ def main() -> None:
     compile_cache_key: str | None = None
     if args.r2_compile_cache_uri:
         import dataclasses as _dc
+        if backend.compile_cache_env is not None:
+            gpu_arch, torch_ver, triton_ver = backend.compile_cache_env()
+        else:
+            gpu_arch, torch_ver, triton_ver = backend.name, backend.name, "none"
         compile_cache_key = build_compile_cache_key(
-            gpu_arch=backend.name,
-            torch_version=backend.name,
-            triton_version="none",
+            gpu_arch=gpu_arch,
+            torch_version=torch_ver,
+            triton_version=triton_ver,
             config_payload=_dc.asdict(cfg),
         )
         res = restore_compile_cache_from_r2(args.r2_compile_cache_uri, compile_cache_key)
@@ -472,14 +476,18 @@ def main() -> None:
 
         stopped_early = bool(result.get("stopped_early"))
         final_step = int(result["step"])
+        final: dict[str, float] | None = None
         # --- final checkpoint + full eval ------------------------------------------
-        # The loop already checkpoints on stop_guard preemption or when step % ckpt_every == 0.
-        if not stopped_early and (tcfg.ckpt_every == 0 or final_step % tcfg.ckpt_every != 0):
-            on_checkpoint(final_step, result["data_state"])
-        # Materialize the portable weights at the canonical out/weights.safetensors for
-        # downstream eval/serving/distillation (the live copy otherwise lives in the slot).
-        model.save(weights_path)
-        final = evaluate(model, val_loader, max_batches=max_b, to_numpy=np_to)
+        # On SIGTERM preemption (`stopped_early`), skip full eval and canonical
+        # weights export so `finally:` can immediately drain `bg_sync` within the
+        # 30-120s spot grace window (#632).
+        if not stopped_early:
+            if tcfg.ckpt_every == 0 or final_step % tcfg.ckpt_every != 0:
+                on_checkpoint(final_step, result["data_state"])
+            # Materialize the portable weights at the canonical out/weights.safetensors for
+            # downstream eval/serving/distillation (the live copy otherwise lives in the slot).
+            model.save(weights_path)
+            final = evaluate(model, val_loader, max_batches=max_b, to_numpy=np_to)
     except BaseException:
         had_error = True
         raise
@@ -489,10 +497,13 @@ def main() -> None:
             bg_sync.close(drain=not had_error, raise_on_error=not had_error)
         if not had_error and args.r2_compile_cache_uri and compile_cache_key:
             upload_compile_cache_to_r2(args.r2_compile_cache_uri, compile_cache_key)
-    status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"
-    print(f"[{status}] step={final_step}  tokens={result['tokens_seen']}  "
-          f"val_loss={final['val_loss']:.4f}  "
-          f"val_perplexity={final['val_perplexity']:.4f}  metrics={out / 'metrics.jsonl'}")
+    if stopped_early or final is None:
+        print(f"[preempted({result.get('stop_reason')})] step={final_step}  "
+              f"tokens={result['tokens_seen']}  metrics={out / 'metrics.jsonl'}")
+    else:
+        print(f"[done] step={final_step}  tokens={result['tokens_seen']}  "
+              f"val_loss={final['val_loss']:.4f}  "
+              f"val_perplexity={final['val_perplexity']:.4f}  metrics={out / 'metrics.jsonl'}")
 
 
 if __name__ == "__main__":

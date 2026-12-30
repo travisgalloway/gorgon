@@ -676,6 +676,19 @@ def main() -> None:
         cfg = load_config(str(args.config))
         if args.grad_checkpoint_mode is not None:
             cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
+            cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
+        if args.grad_checkpoint_layers is not None:
+            cfg.grad_checkpoint_layers = args.grad_checkpoint_layers
+            cfg.validate()
+        if args.moe_fused_3d:
+            cfg.moe_fused_3d = True
+        if args.fp8:
+            cfg.fp8_training = True
+            cfg.validate()
+        if args.chunk_size is not None:
+            cfg.chunk_size = args.chunk_size
+        if args.compile_mode is not None:
+            cfg.torch_compile_mode = args.compile_mode
 
         if args.r2_compile_cache_uri:
             gpu_arch = "cpu"
@@ -700,19 +713,6 @@ def main() -> None:
                     f"restored={res['restored']} files={res['restored_files']}"
                 )
             barrier()
-            cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
-        if args.grad_checkpoint_layers is not None:
-            cfg.grad_checkpoint_layers = args.grad_checkpoint_layers
-            cfg.validate()
-        if args.moe_fused_3d:
-            cfg.moe_fused_3d = True
-        if args.fp8:
-            cfg.fp8_training = True
-            cfg.validate()
-        if args.chunk_size is not None:
-            cfg.chunk_size = args.chunk_size
-        if args.compile_mode is not None:
-            cfg.torch_compile_mode = args.compile_mode
         if args.ep_decoupled_dp and args.ep_size > 1:
             raise ValueError(
                 "--ep-decoupled-dp with --ep-size > 1 requires full 2D DeviceMesh dense/MoE "

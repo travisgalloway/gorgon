@@ -153,3 +153,35 @@ def test_skypilot_spot_recipe_enables_async_dcp_and_compile_cache():
     assert "--async-dcp" in run_script
     assert "--dcp-double-buffer" in run_script
     assert "--r2-compile-cache-uri" in run_script
+
+
+def test_train_dist_compile_cache_runs_after_cfg_overrides():
+    """Regression guard: cfg.grad_checkpoint must not be nested under r2_compile_cache_uri
+    and compile_cache_key must be computed after all CLI cfg overrides (#632)."""
+    src = Path("scripts/train_dist.py").read_text(encoding="utf-8")
+    idx_grad_ckpt = src.index('cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")')
+    idx_compile_mode = src.index("cfg.torch_compile_mode = args.compile_mode")
+    idx_cache_restore = src.index("compile_cache_key = build_compile_cache_key(")
+    assert idx_grad_ckpt < idx_compile_mode < idx_cache_restore
+
+
+def test_backend_compile_cache_env_probes_real_runtime_versions():
+    """Regression guard: Backend.compile_cache_env must return real framework versions."""
+    from src.model.backend import get_backend
+
+    backend = get_backend("auto")
+    assert backend.compile_cache_env is not None
+    gpu_arch, fw_ver, triton_ver = backend.compile_cache_env()
+    assert gpu_arch
+    assert fw_ver and fw_ver != backend.name
+    assert triton_ver
+
+
+def test_train_skips_final_eval_and_save_on_preemption():
+    """Regression guard: SIGTERM preemption must skip full evaluate() before draining R2."""
+    src = Path("scripts/train.py").read_text(encoding="utf-8")
+    block_start = src.index("if not stopped_early:")
+    block_end = src.index("except BaseException:", block_start)
+    block = src[block_start:block_end]
+    assert "model.save(weights_path)" in block
+    assert "final = evaluate(" in block

@@ -42,6 +42,7 @@ class Backend:
     make_dpo_train_step: Optional[Callable[..., Callable]] = None
     make_grpo_train_step: Optional[Callable[..., Callable]] = None
     make_sdpo_train_step: Optional[Callable[..., Callable]] = None
+    compile_cache_env: Optional[Callable[[], tuple[str, str, str]]] = None
 
 
 def get_backend(name: str = "auto") -> Backend:
@@ -147,6 +148,11 @@ def _mlx_backend() -> Backend:
         make_dpo_train_step=_make_dpo_train_step,
         make_grpo_train_step=_make_grpo_train_step,
         make_sdpo_train_step=_make_sdpo_train_step,
+        compile_cache_env=lambda: (
+            "mlx",
+            f"mlx-{getattr(mx, '__version__', 'unknown')}",
+            "none",
+        ),
     )
 
 
@@ -309,6 +315,18 @@ def _cuda_backend() -> Backend:
             return HybridOptimizer(adam, muon)
         raise ValueError(f"unknown optimizer {cfg.optimizer!r}")
 
+    def _cuda_compile_cache_env() -> tuple[str, str, str]:
+        gpu_arch = "cpu"
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            gpu_arch = f"sm_{major}{minor}"
+        try:
+            import triton as _triton  # noqa: PLC0415
+            triton_ver = getattr(_triton, "__version__", "unknown")
+        except ImportError:
+            triton_ver = "none"
+        return (gpu_arch, getattr(torch, "__version__", "unknown"), triton_ver)
+
     return Backend(
         name="cuda",
         model_cls=_model_cls,
@@ -323,4 +341,5 @@ def _cuda_backend() -> Backend:
         make_dpo_train_step=_make_dpo_train_step,
         make_grpo_train_step=_make_grpo_train_step,
         make_sdpo_train_step=_make_sdpo_train_step,
+        compile_cache_env=_cuda_compile_cache_env,
     )
