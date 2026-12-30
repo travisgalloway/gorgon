@@ -1,0 +1,131 @@
+{
+  "checkpoint": "s3://gorgon-training/checkpoints/0.1.0/weights.safetensors",
+  "backend": "cuda",
+  "n_records": 20,
+  "diagnostic_clean_rate": 0.0,
+  "pass_at_1": 0.25,
+  "n_clean": 0,
+  "n_pass": 5,
+  "records": [
+    {
+      "id": "HumanEval_0_has_close_elements",
+      "clean": false,
+      "n_diags": 2,
+      "passed": true
+    },
+    {
+      "id": "HumanEval_1_separate_paren_groups",
+      "clean": false,
+      "n_diags": 7,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_2_truncate_number",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_3_below_zero",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_4_mean_absolute_deviation",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_5_intersperse",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_6_parse_nested_parens",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_7_filter_by_substring",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_8_sum_product",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_9_rolling_max",
+      "clean": false,
+      "n_diags": 2,
+      "passed": true
+    },
+    {
+      "id": "HumanEval_10_make_palindrome",
+      "clean": false,
+      "n_diags": 19,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_11_string_xor",
+      "clean": false,
+      "n_diags": 2,
+      "passed": true
+    },
+    {
+      "id": "HumanEval_12_longest",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_13_greatest_common_divisor",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_14_all_prefixes",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_15_string_sequence",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_16_count_distinct_characters",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_17_parse_music",
+      "clean": false,
+      "n_diags": 3,
+      "passed": true
+    },
+    {
+      "id": "HumanEval_18_how_many_times",
+      "clean": false,
+      "n_diags": 8,
+      "passed": false
+    },
+    {
+      "id": "HumanEval_19_sort_numbers",
+      "clean": false,
+      "n_diags": 2,
+      "passed": true
+    }
+  ]
+}

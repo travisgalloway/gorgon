@@ -486,6 +486,32 @@ Evaluated on `0.1.0-base` (`commit-00005722-1`, `rope_base=1,000,000.0`, `batch_
 
 - **PASS:** `0.1.0-base` (`commit-00005722-1`) achieves **`0.5272` overall held-out BPB** (`-22.0%` vs `0.1.0-stable-27B`), **`100.0%` (`15/15`) exact needle retrieval across `8k → 32k → 64k`**, strong cross-file `recall` (`MRR = 0.9375`) and `fim` (`79.85%` tok acc), and zero idle cloud GPUs remain (`$0/hr`). Cleared for Stage 4 post-training (`#574`).
 
+### Gorgon `0.1.0` Stage 4 Post-Training Results (`#574`)
+
+Executed sequentially on **`1× NVIDIA H100 NVL 94GB` (192 vCPUs)** (RunPod Community Cloud, pod `pnedcyekdq54w9` @ `$2.59/hr`, `torch 2.6.0+cu124`, terminated immediately post-eval to **`$0/hr`**) strictly preserving the order invariant (`4.1 SFT → 4.2 pre-RLVR DPO → 4.3 3-tier RLVR`, zero post-RLVR DPO). Raw eval JSON artifacts are saved under `results/0.1.0-post-train-validation/`.
+
+#### 1. Stage 4 Training Progression & R2 Checkpoint Lineage
+
+| Stage | Driver & Hardware | Corpus / Task Scope | Key Metrics | Verified R2 Artifact |
+|---|---|---|---|---|
+| **4.1 SFT** | `scripts/sft.py` (`2` epochs, `614` steps, `seq_len=8192`, `rope_base=1e6`, `lr=2e-5`) | `10,373` clean-license records (`delta_569` + `dual_mode` + `openthoughts3`; `9,855` train / `518` val) | `val_loss`: `1.2448 → 0.9490` (monotonic); `val_ppl`: **`3.472 → 2.5832` (`-25.6%`)**; `0` QK-clip triggers; `moe_router_entropy = 2.689` | `s3://gorgon-training/checkpoints/0.1.0-sft/` (`19.0 GiB`) |
+| **4.2 Pre-RLVR DPO** | `scripts/dpo.py` (`200` steps, `beta=0.1`, `lr=5e-6`, `bf16` frozen ref, `seq_len=4096`) | `10,013` clean-license pairs (`delta_569` + `mvp_verified`; `9,511` train / `502` val) | `val_loss`: `0.6854 → 0.6388` (step 100) / `0.6692` (step 150); `reward_margin`: **`+0.0193 → +0.1739`** (step 100) / `+0.1262` (step 150); `reward_accuracy`: `63.3%` peak; `moe_max_vio` down to `0.980` | `s3://gorgon-training/checkpoints/0.1.0-dpo/` (`19.0 GiB`) |
+| **4.3 RLVR Tier 1 (`ts_lsp`)** | `scripts/rlvr.py` (`30` steps, `G=4`, GSPO+R3+DAPO+Dr.GRPO+GRESO+AR3PO, `gorgon-serve` CUDA offload `#608`, 16 CPU workers `#533`) | `363` TS-LSP problems (`tier1_lsp_lint/ts_lsp`) | `mean_reward`: `-0.750 → -0.350`; `frac_hacked`: `29.4% → 25.0%`; **`router_agree = 99.7%`**; **`train_rollout_kl = 0.0133`** (`< 0.05`); **`oracle_wall_frac = 0.8%`** (`< 10%`, `0` timeouts) | Chained into Tier 2 |
+| **4.3 RLVR Tier 2 (`mutation-exec-lsp`)** | `scripts/rlvr.py` (`20` steps, `G=4`, `gorgon-serve` CUDA offload `#608`, 16 CPU workers `#533`) | `812` execution + mutation tasks (`verifiable_code` + `mvp_coding_train`) | **`router_agree = 99.7%`**; `frac_hacked = 2.2%`; `frac_degenerate = 0.0%`; `0` hallucinated imports; `oracle_wall_frac = 10.9%` | Chained into Tier 3 |
+| **4.3 RLVR Tier 3 (`azr_sdpo.py`)** | `scripts/azr_sdpo.py` (`15` steps, `G=4`, GSPO+R3+TIS+reverse-KL SDPO, 16 CPU workers) | Zero-external-data AZR self-play + on-policy SDPO/GKD | `entropy_collapsed = false`; strict proposer validation skipped invalid proposals without policy degradation | **`s3://gorgon-training/checkpoints/0.1.0/`** (`19.0 GiB` + `manifest.json`) |
+
+#### 2. Post-Training Evaluation Gates (`0.1.0`, `results/0.1.0-post-train-validation/`)
+
+| Gate / Suite | Artifact | `0.1.0-base` Baseline | `0.1.0` Post-Trained | Notes |
+|---|---|---:|---:|---|
+| **Cross-file `recall`** (`16` inst, `46` tok) | `eval_poc_post_train.json` | `MRR = 0.9375`, `top1 = 87.5%`, `CE = 4.2561` | **`MRR = 0.9375`**, **`top1 = 87.5%`**, **`CE = 3.8279`** (`-0.428` nats) | Recall gate **PASSED** (`0.9375 > 0.15`) |
+| **Fill-in-the-Middle `fim`** (`28` ex, `675` tok) | `eval_poc_post_train.json` | `tok_acc = 79.85%`, `exact = 3.57%` | **`tok_acc = 80.30%`** (`+0.45 pts`), `exact = 3.57%`, `CE = 1.1651` | Improved over base |
+| **Code `needle`** (`1k → 32k`, `24` inst, `194` tok) | `eval_poc_post_train.json` | `100%` (`8k–64k`, `15` inst) | **`95.36%` tok acc**, `66.7%` exact (`100%` at `d=1.00` across `1k/4k/16k/32k`), `CE = 0.2371`, `PPL = 1.27` | Retained long-context retrieval |
+| **BFCL Function-Calling** (`BFCL_FIXTURE`, `n=3`) | `eval_bfcl.json` | — | **`schema_valid_rate = 100.0%` (`3/3`)**, **`abstention = 100.0%`**, `overall = 33.3%` | Clean JSON tool formatting & safe abstention |
+| **HumanEval-TS LSP + Execution** (`limit=20`) | `eval_lsp_humaneval.json` | — | **`pass@1 = 25.0%` (`5 / 20`)**, `diagnostic_clean_rate = 0.0%` | Real MultiPL-E TS execution via `src/lsp/execute.py` |
+
+- **Teardown & Cost Hygiene:** Pod `pnedcyekdq54w9` terminated cleanly after eval artifact download; verified `Active pods (0)` on RunPod and `Active shadeform instances (0)` on Shadeform (**`$0/hr`**). Follow-on RLVR rollout/weight-sync throughput optimizations tracked in `#645` and Top-20 language LSP/compiler oracles tracked in `#638`–`#644`.
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row
