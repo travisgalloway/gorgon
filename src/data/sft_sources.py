@@ -830,7 +830,7 @@ def load_nl2sh_alfa(
         return
     if rows is None:
         from datasets import load_dataset  # pragma: no cover - network/optional extra
-        rows = load_dataset(NL2SH_ALFA_DATASET, split="train", streaming=True)
+        rows = load_dataset(NL2SH_ALFA_DATASET, "train", split="train", streaming=True)
 
     resolved_bash = shutil.which("bash") if check_syntax else None
     emitted = 0
