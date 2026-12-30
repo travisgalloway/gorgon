@@ -1,0 +1,128 @@
+{
+  "config": {
+    "batch_size": 4,
+    "blocklist": "/workspace/gorgon/eval_sets/decontam/blocklist.txt",
+    "blocklist_sha256": "81991c0d2c5aef8defb8cdd2c9efa4cd06831b298108ad1685f4b19bf7a01cde",
+    "domains_json": null,
+    "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+    "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+    "limit": null,
+    "max_batches": null,
+    "model": {
+      "checkpoint": "/workspace/ckpt/0.1.0-base/weights.safetensors",
+      "config": "/workspace/cfg_0.1.0_longctx.yaml",
+      "kind": "cuda",
+      "vocab_size": 49152
+    },
+    "seed": 0,
+    "seq_len": 256,
+    "shard_dir": null,
+    "suites": [
+      "needle",
+      "recall",
+      "fim"
+    ],
+    "temperature": 0.0,
+    "tokenizer": {
+      "binary": "gorgon-tokenize",
+      "kind": "swift",
+      "tokenizer_json": "/workspace/gorgon/data/tokenizer/tokenizer.json"
+    }
+  },
+  "n_records": 44,
+  "sources": {
+    "fim": {
+      "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+      "n_examples": 28,
+      "n_per_doc": 2,
+      "note": "no --shard-dir; FIM examples built from the fixture repo"
+    },
+    "recall": {
+      "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+      "n_files": 14,
+      "n_instances": 16
+    }
+  },
+  "suites_skipped": {
+    "needle": "CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 79.18 GiB of which 22.19 MiB is free. Including non-PyTorch memory, this process has 79.15 GiB memory in use. Of the allocated memory 78.42 GiB is allocated by PyTorch, and 71.50 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+  },
+  "summaries": {
+    "fim": {
+      "advisory": null,
+      "by_key": {
+        "prefix_len": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 1.1314859161768385,
+            "exact_match_rate": 0.03571428571428571,
+            "n_examples": 28,
+            "n_tokens": 675,
+            "perplexity": 3.1002598054120907,
+            "token_accuracy": 0.7985185185185185
+          }
+        },
+        "recall_distance": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 1.1314859161768385,
+            "exact_match_rate": 0.03571428571428571,
+            "n_examples": 28,
+            "n_tokens": 675,
+            "perplexity": 3.1002598054120907,
+            "token_accuracy": 0.7985185185185185
+          }
+        }
+      },
+      "overall": {
+        "ce": 1.1314859161768385,
+        "exact_match_rate": 0.03571428571428571,
+        "n_examples": 28,
+        "n_tokens": 675,
+        "perplexity": 3.1002598054120907,
+        "token_accuracy": 0.7985185185185185
+      }
+    },
+    "recall": {
+      "by_bucket": {
+        "long": null,
+        "medium": {
+          "ce": 4.243833179059236,
+          "exact_match_rate": 0.0,
+          "mrr": 0.9375,
+          "n_instances": 8,
+          "n_tokens": 23,
+          "perplexity": 69.67441512899086,
+          "rank_top1_rate": 0.875,
+          "token_accuracy": 0.6086956521739131
+        },
+        "short": {
+          "ce": 4.2682763493579365,
+          "exact_match_rate": 0.0,
+          "mrr": 0.9375,
+          "n_instances": 8,
+          "n_tokens": 23,
+          "perplexity": 71.39846348941812,
+          "rank_top1_rate": 0.875,
+          "token_accuracy": 0.6521739130434783
+        }
+      },
+      "overall": {
+        "ce": 4.256054764208586,
+        "exact_match_rate": 0.0,
+        "mrr": 0.9375,
+        "n_instances": 16,
+        "n_tokens": 46,
+        "perplexity": 70.53117172381167,
+        "rank_top1_rate": 0.875,
+        "token_accuracy": 0.6304347826086957
+      }
+    }
+  },
+  "timing": {
+    "fim": 2.974196447059512,
+    "recall": 19.178644272033125,
+    "total_s": 28.37463040696457
+  }
+}

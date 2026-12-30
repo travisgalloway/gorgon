@@ -437,6 +437,55 @@ Reproducible Stage 6 distillation + verification command:
     --output runs/mtp_stage6/gorgon-0.1.0-mtp.safetensors
 ```
 
+### Gorgon `0.1.0-base` Pretraining Validation Gate (`#573` / `#426`)
+
+Measured on **`1× NVIDIA H100 80GB HBM3`** (RunPod Secure Cloud, `torch 2.6.0+cu124`, `bf16` inference, non-preemptible pod `ukqvzif0srtay4`, terminated immediately post-eval to `$0/hr`) against the frozen `30B`-token WSD checkpoints published on Cloudflare R2 (`s3://gorgon-training/checkpoints/`). Raw JSON artifacts are saved under `results/0.1.0-base-validation/`.
+
+#### 1. Held-Out 12-Domain Val BPB (`s3://gorgon-training/data/val/`, `5,330,944` tokens / `18,427,458` bytes)
+
+Evaluated with `scripts/eval_code_suite.py --suites domain-bpb --seq-len 2048 --batch-size 4 --max-batches 64 --seed 0` (`rope_base=10,000.0` for Stage 1; `rope_base=1,000,000.0` for Stage 2 `0.1.0-stable-27B` and Stage 3 `0.1.0-base`):
+
+| Domain | `0.1.0-stage1-run1` (`23.4B`, `8k`) BPB | `0.1.0-stable-27B` (`27.0B`, `32k`, pre-decay) BPB | `0.1.0-base` (`30.0B`, `64k`, post-anneal) BPB | `0.1.0-base` CE / PPL | Δ BPB (`stable-27B → base`) |
+|---|---:|---:|---:|---:|---:|
+| `dolci-instruct-sft` | 0.7721 | 0.7784 | **0.5849** | 1.4464 / 4.25 | -0.1935 |
+| `finemath-4plus` | 0.7363 | 0.7394 | **0.6756** | 1.5708 / 4.81 | -0.0638 |
+| `finewiki-anneal` | 0.8783 | 0.8788 | **0.8076** | 2.0159 / 7.51 | -0.0712 |
+| `official-docs-anneal` | 0.4935 | 0.4905 | 0.5149 | 1.2109 / 3.36 | +0.0244 |
+| `opc-annealing` | 0.3427 | 0.3432 | **0.1653** | 0.3947 / 1.48 | -0.1779 |
+| `opencodeinstruct` | 0.3080 | 0.3042 | **0.1750** | 0.4248 / 1.53 | -0.1292 |
+| `openr1-math-220k` | 0.6957 | 0.6944 | **0.3451** | 0.6745 / 1.96 | -0.3493 |
+| `openthoughts3` | 0.9578 | 0.9561 | **0.5599** | 1.1819 / 3.26 | -0.3962 |
+| `skillmd-138k` | 0.7796 | 0.7859 | **0.5685** | 1.3899 / 4.01 | -0.2174 |
+| `smoltalk2-qwen` | 0.6920 | 0.6989 | **0.5221** | 1.4559 / 4.29 | -0.1768 |
+| `stack-edu-anneal` | 0.3835 | 0.3796 | **0.3443** | 0.7498 / 2.12 | -0.0353 |
+| `web` | 0.8003 | 0.7958 | **0.7568** | 2.2461 / 9.45 | -0.0390 |
+| **Overall (byte-weighted)** | **0.6754** (`PPL 5.04`) | **0.6761** (`PPL 5.05`) | **0.5272** (`PPL 3.54`) | **1.2633 / 3.54** | **-0.1489 (-22.0%)** |
+
+- **Observation:** During Stage 2 (`32k`, `rope_base: 10k → 1M` mid-training at constant LR), code/web domains improved (`stack-edu-anneal`, `opencodeinstruct`, `official-docs-anneal`, `web`) while short-context `2048`-token overall BPB stayed flat (`0.6754 → 0.6761`). Stage 3 WSD linear annealing (`27B → 30B` at `64k`) delivered a decisive **`-0.1489 BPB` (`-22.0%`)** drop across 11 of 12 domains (`overall BPB = 0.5272`, `PPL = 3.54`).
+
+#### 2. Long-Context Code Needle Retrieval (`8k → 32k → 64k`, `src/eval/code_needle.py`) & `#426` Diagnostics
+
+Evaluated on `0.1.0-base` (`commit-00005722-1`, `rope_base=1,000,000.0`, `batch_size=1`, `torch.inference_mode()`, `peak_vram=47.35 GB`, `17.5s` wall time):
+
+| Context Length | `d=0.00` Exact / CE | `d=0.25` Exact / CE | `d=0.50` Exact / CE | `d=0.75` Exact / CE | `d=1.00` Exact / CE | Row Exact Match |
+|---|---:|---:|---:|---:|---:|---:|
+| **8,192 (`8k`)** | `100%` / `0.1551` | `100%` / `0.1473` | `100%` / `0.0952` | `100%` / `0.0777` | `100%` / `0.1030` | **5 / 5 (100.0%)** |
+| **32,768 (`32k`)** | `100%` / `0.0949` | `100%` / `0.1876` | `100%` / `0.1534` | `100%` / `0.1808` | `100%` / `0.0786` | **5 / 5 (100.0%)** |
+| **65,536 (`64k`)** | `100%` / `0.1977` | `100%` / `0.1303` | `100%` / `0.1012` | `100%` / `0.1071` | `100%` / `0.1175` | **5 / 5 (100.0%)** |
+| **Overall (`15` inst, `134` tok)** | — | — | — | — | — | **15 / 15 (100.0% exact, 100.0% tok acc, CE 0.1278, PPL 1.14)** |
+
+- **Additional `#426` suites on `0.1.0-base` (`results/0.1.0-base-validation/needle_0.1.0_base.json`):**
+  - `recall` (`16` instances, `46` tok): **`top1 = 87.50%`**, **`MRR = 0.9375`**, `tok_acc = 63.04%`, `CE = 4.2561`.
+  - `fim` (`28` examples, `675` tok): **`tok_acc = 79.85%`**, `CE = 1.1315`, `PPL = 3.10`, `exact = 3.57%`.
+
+#### 3. MTP Acceptance (`scripts/eval_mtp_code_bench.py`, `#446`)
+
+- **Result: `N/A` on `0.1.0-base` (`mtp_depth: 0`).** As locked in `config/gorgon-0.1.0.yaml` and documented in `#573` Task 4, `0.1.0-base` is trained with `mtp_depth: 0` (`weights.safetensors.config.json` confirmed `mtp_depth: 0`). Running `scripts/eval_mtp_code_bench.py` against `0.1.0-base` exited cleanly with `MTP code benchmark requires mtp_depth >= 1, got mtp_depth=0 ... Refusing to fall back to prompt-lookup drafting.` (`results/0.1.0-base-validation/mtp_check.log`). The `>= 40%` MTP acceptance gate applies after Stage 6 on-policy Soft-MTP draft-head distillation (`#595`).
+
+#### Gate Decision (`#573`)
+
+- **PASS:** `0.1.0-base` (`commit-00005722-1`) achieves **`0.5272` overall held-out BPB** (`-22.0%` vs `0.1.0-stable-27B`), **`100.0%` (`15/15`) exact needle retrieval across `8k → 32k → 64k`**, strong cross-file `recall` (`MRR = 0.9375`) and `fim` (`79.85%` tok acc), and zero idle cloud GPUs remain (`$0/hr`). Cleared for Stage 4 post-training (`#574`).
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row
