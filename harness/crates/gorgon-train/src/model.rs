@@ -119,14 +119,12 @@ impl<B: Backend> RmsNorm<B> {
     }
 
     pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
-        let dtype: FloatDType = x.dtype().into();
-        let x32 = x.cast(FloatDType::F32);
-        let mean_sq = x32.clone().powf_scalar(2.0).mean_dim(D - 1);
+        let mean_sq = x.clone().powf_scalar(2.0).mean_dim(D - 1);
         let denom = (mean_sq + RMS_NORM_EPS).sqrt();
-        let normed = x32 / denom;
+        let normed = x / denom;
         let mut shape = [1usize; D];
         shape[D - 1] = self.weight.val().dims()[0];
-        (normed * self.weight.val().cast(FloatDType::F32).reshape(shape)).cast(dtype)
+        normed * self.weight.val().reshape(shape)
     }
 }
 

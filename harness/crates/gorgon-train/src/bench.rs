@@ -66,6 +66,8 @@ pub fn run_benchmark<B: AutodiffBackend + GorgonKernelBackend>(
     let mut first_loss = 0.0f32;
     let mut last_loss = 0.0f32;
 
+    let chunk_ce = (cfg.vocab_size >= 8192).then_some(1024);
+
     for s in 0..warmup_steps {
         let batch = loader.next_batch()?;
         let t0 = Instant::now();
@@ -79,7 +81,7 @@ pub fn run_benchmark<B: AutodiffBackend + GorgonKernelBackend>(
             std::slice::from_ref(&batch),
             sched.lr_at(s),
             1.0,
-            None,
+            chunk_ce,
             device,
         );
         let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -109,7 +111,7 @@ pub fn run_benchmark<B: AutodiffBackend + GorgonKernelBackend>(
             std::slice::from_ref(&batch),
             sched.lr_at(s),
             1.0,
-            None,
+            chunk_ce,
             device,
         );
         let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
