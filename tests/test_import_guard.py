@@ -43,6 +43,7 @@ PORTABLE_MODULES = [
     "src.data.corpus_registry",
     "src.data.storage",
     "src.data.r2_sync",
+    "src.data.compile_cache",
     "src.data.r2_shard_stream",
     "src.data.datatrove_pipeline",
     "src.data.official_docs_stager",

@@ -59,6 +59,8 @@ envs:
   TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
   PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   TORCHINDUCTOR_CACHE_DIR: "/tmp/gorgon-inductor-cache"
+  TRITON_CACHE_DIR: "/tmp/gorgon-triton-cache"
+  GORGON_R2_COMPILE_CACHE_URI: "s3://gorgon-training/compile-cache/"
   # Secret placeholders — inject via `--env` / secret manager at launch time.
   R2_ACCESS_KEY_ID: ""
   R2_SECRET_ACCESS_KEY: ""
@@ -118,6 +120,9 @@ run: |
     --freeze-router-bias-at-decay \
     --ckpt-every "${GORGON_CKPT_EVERY}" \
     --ckpt-every-minutes "${GORGON_CKPT_EVERY_MINUTES}" \
+    --async-dcp \
+    --dcp-double-buffer \
     --r2-ckpt-uri "${GORGON_R2_CKPT_URI}" \
+    --r2-compile-cache-uri "${GORGON_R2_COMPILE_CACHE_URI}" \
     --tracker "${GORGON_TRACKER}" \
     --trackio-project "${GORGON_TRACKIO_PROJECT}"

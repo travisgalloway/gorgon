@@ -115,6 +115,8 @@ def _parse_args() -> argparse.Namespace:
                     help="rank-0 torch.profiler capture for N steps after 1 warmup step (0 = off)")
     ap.add_argument("--profile-trace", action="store_true",
                     help="also export Chrome trace JSON (<out>/profiler_trace.json) when --profile-steps > 0")
+    ap.add_argument("--r2-compile-cache-uri", type=str, default=None,
+                    help="optional s3:// or local URI to persist TorchInductor + Triton compile caches across spot restarts (#632)")
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--init", type=Path, default=None,
                     help="portable base weights (.safetensors) to initialize from (ignored on resume)")
@@ -291,6 +293,11 @@ def _build_train_loader_factory(
 
         return _stream_factory
 
+    from src.data.compile_cache import (
+        build_compile_cache_key,
+        restore_compile_cache_from_r2,
+        upload_compile_cache_to_r2,
+    )
     from src.data.loader import PackedLoader
 
     train_path = _resolve_train_data_path(args.data)
@@ -610,6 +617,11 @@ def main() -> None:
         build_mesh, wrap_backbone, apply_fp8_training, ep_group, make_load_reduce_fn,
         gather_portable_state_dict, save_resume_dcp, load_resume_dcp, has_resume_dcp,
     )
+    from src.data.compile_cache import (
+        build_compile_cache_key,
+        restore_compile_cache_from_r2,
+        upload_compile_cache_to_r2,
+    )
     from src.data.loader import PackedLoader
     from src.data.r2_sync import (
         BackgroundCheckpointSync,
@@ -650,6 +662,7 @@ def main() -> None:
     stopped_early: bool = False
     created_loaders: list = []
     had_error = False
+    compile_cache_key: str | None = None
 
     def _dist_flag_any(local_flag: bool) -> bool:
         if world_size <= 1 or not dist.is_initialized():
@@ -663,6 +676,30 @@ def main() -> None:
         cfg = load_config(str(args.config))
         if args.grad_checkpoint_mode is not None:
             cfg.grad_checkpoint_mode = args.grad_checkpoint_mode
+
+        if args.r2_compile_cache_uri:
+            gpu_arch = "cpu"
+            if torch.cuda.is_available():
+                major, minor = torch.cuda.get_device_capability()
+                gpu_arch = f"sm_{major}{minor}"
+            try:
+                import triton as _triton  # noqa: PLC0415
+                triton_ver = getattr(_triton, "__version__", "unknown")
+            except ImportError:
+                triton_ver = "none"
+            compile_cache_key = build_compile_cache_key(
+                gpu_arch=gpu_arch,
+                torch_version=getattr(torch, "__version__", "unknown"),
+                triton_version=triton_ver,
+                config_payload=dataclasses.asdict(cfg),
+            )
+            if is_primary():
+                res = restore_compile_cache_from_r2(args.r2_compile_cache_uri, compile_cache_key)
+                print(
+                    f"[compile-cache] key={compile_cache_key} "
+                    f"restored={res['restored']} files={res['restored_files']}"
+                )
+            barrier()
             cfg.grad_checkpoint = (args.grad_checkpoint_mode != "none")
         if args.grad_checkpoint_layers is not None:
             cfg.grad_checkpoint_layers = args.grad_checkpoint_layers
@@ -1326,6 +1363,13 @@ def main() -> None:
                         tokens_seen=final_tokens_seen,
                         status="preempted" if stopped_early else "completed",
                     )
+                if is_primary() and args.r2_compile_cache_uri and compile_cache_key:
+                    up_res = upload_compile_cache_to_r2(args.r2_compile_cache_uri, compile_cache_key)
+                    if up_res["uploaded"]:
+                        print(
+                            f"[compile-cache] uploaded key={compile_cache_key} "
+                            f"files={up_res['uploaded_files']}"
+                        )
                 if is_primary() and lease_mgr is not None and active_lease is not None:
                     try:
                         lease_mgr.release(active_lease.owner_id, active_lease.fencing_token)

@@ -112,6 +112,12 @@ def _parse_args() -> argparse.Namespace:
                     help="Trackio run name (default: --out directory name)")
     ap.add_argument("--trackio-db", type=Path, default=None,
                     help="local SQLite path for TrackioLogger (default: <out>/trackio_metrics.sqlite)")
+    ap.add_argument("--ckpt-every-minutes", type=float, default=None,
+                    help="optional wall-clock checkpoint cadence in minutes (#632)")
+    ap.add_argument("--r2-ckpt-uri", type=str, default=None,
+                    help="optional s3:// or local URI for non-blocking background checkpoint upload (#632)")
+    ap.add_argument("--r2-compile-cache-uri", type=str, default=None,
+                    help="optional s3:// or local URI to persist TorchInductor + Triton compile caches (#632)")
     return ap.parse_args()
 
 
@@ -131,6 +137,13 @@ def main() -> None:
     from src.train.loop import TrainConfig, train
     from src.train.logging import create_logger, restore_trackio_db_from_snapshot
     from src.train.checkpoint import CheckpointStore, check_weight_keys, load_weights_dict
+    from src.train.preemption import PreemptionGuard
+    from src.data.r2_sync import BackgroundCheckpointSync
+    from src.data.compile_cache import (
+        build_compile_cache_key,
+        restore_compile_cache_from_r2,
+        upload_compile_cache_to_r2,
+    )
     from src.eval.val_loss import evaluate
 
     backend = get_backend(args.backend)
@@ -367,7 +380,27 @@ def main() -> None:
         config={"config": str(args.config), "backend": backend.name, "seed": args.seed},
     )
 
+    bg_sync: BackgroundCheckpointSync | None = (
+        BackgroundCheckpointSync(args.r2_ckpt_uri, active_slot_only=True)
+        if args.r2_ckpt_uri
+        else None
+    )
+    compile_cache_key: str | None = None
+    if args.r2_compile_cache_uri:
+        import dataclasses as _dc
+        compile_cache_key = build_compile_cache_key(
+            gpu_arch=backend.name,
+            torch_version=backend.name,
+            triton_version="none",
+            config_payload=_dc.asdict(cfg),
+        )
+        res = restore_compile_cache_from_r2(args.r2_compile_cache_uri, compile_cache_key)
+        print(f"[compile-cache] key={compile_cache_key} restored={res['restored']} files={res['restored_files']}")
+
     def on_checkpoint(step: int, data_state=None) -> None:
+        # Wait for any in-flight upload before rotating double-buffered slots (#632).
+        if bg_sync is not None:
+            bg_sync.wait_idle()
         # `data_state` rides INSIDE resume_meta.json, inside the slot, and is therefore
         # committed by the same atomic LATEST flip as the weights and the step (#216).
         store.save(step=step,
@@ -377,12 +410,15 @@ def main() -> None:
                    data_state=data_state)
         if hasattr(logger, "snapshot_metrics"):
             logger.snapshot_metrics(Path(resume_root) / "metrics_snapshot")
+        if bg_sync is not None:
+            bg_sync.submit(Path(resume_root))
 
     tcfg = TrainConfig(
         total_steps=total_steps, base_lr=args.base_lr, warmup_steps=warmup,
         grad_accum=args.grad_accum, grad_clip=args.grad_clip,
         log_every=args.log_every, eval_every=args.eval_every,
-        ckpt_every=args.ckpt_every, out_dir=str(out), seed=args.seed,
+        ckpt_every=args.ckpt_every, ckpt_every_minutes=args.ckpt_every_minutes,
+        out_dir=str(out), seed=args.seed,
         lr_schedule=args.lr_schedule, decay_frac=args.decay_frac,
         moe_diag_every=args.moe_diag_every,
         decay_replay_ratio=args.decay_replay_ratio if args.replay_data_dir is not None else 0.0,
@@ -415,28 +451,46 @@ def main() -> None:
                   "free). Not a regression — each is preceded by an 'event: stage' log "
                   "line in metrics.jsonl.")
 
+    had_error = False
+    stopped_early = False
     try:
-        result = train(model, train_loader, tcfg, train_step,
-                       val_eval=val_eval, moe_diag=moe_diag, logger=logger,
-                       on_checkpoint=on_checkpoint,
-                       start_step=start_step, curriculum=curriculum,
-                       loader_factory=loader_factory if curriculum is not None else None,
-                       replay_loader_factory=replay_loader_factory,
-                       start_data_state=start_data_state,
-                       ignore_data_state=args.ignore_data_state)
+        with PreemptionGuard(
+            heartbeat_path=out / "heartbeat.json",
+            sync_status_fn=(bg_sync.status if bg_sync is not None else None),
+            ckpt_every_minutes=args.ckpt_every_minutes,
+        ) as guard:
+            result = train(model, train_loader, tcfg, train_step,
+                           val_eval=val_eval, moe_diag=moe_diag, logger=logger,
+                           on_checkpoint=on_checkpoint,
+                           start_step=start_step, curriculum=curriculum,
+                           loader_factory=loader_factory if curriculum is not None else None,
+                           replay_loader_factory=replay_loader_factory,
+                           start_data_state=start_data_state,
+                           ignore_data_state=args.ignore_data_state,
+                           balancer=balancer,
+                           stop_guard=guard)
 
+        stopped_early = bool(result.get("stopped_early"))
+        final_step = int(result["step"])
         # --- final checkpoint + full eval ------------------------------------------
-        # The loop already checkpoints at `step == total_steps` when total_steps is a
-        # multiple of ckpt_every; guard so we don't write (and re-serialize) it twice.
-        if total_steps % tcfg.ckpt_every != 0:
-            on_checkpoint(total_steps, result["data_state"])
+        # The loop already checkpoints on stop_guard preemption or when step % ckpt_every == 0.
+        if not stopped_early and (tcfg.ckpt_every == 0 or final_step % tcfg.ckpt_every != 0):
+            on_checkpoint(final_step, result["data_state"])
         # Materialize the portable weights at the canonical out/weights.safetensors for
         # downstream eval/serving/distillation (the live copy otherwise lives in the slot).
         model.save(weights_path)
         final = evaluate(model, val_loader, max_batches=max_b, to_numpy=np_to)
+    except BaseException:
+        had_error = True
+        raise
     finally:
         logger.close()
-    print(f"[done] step={total_steps}  tokens={result['tokens_seen']}  "
+        if bg_sync is not None:
+            bg_sync.close(drain=not had_error, raise_on_error=not had_error)
+        if not had_error and args.r2_compile_cache_uri and compile_cache_key:
+            upload_compile_cache_to_r2(args.r2_compile_cache_uri, compile_cache_key)
+    status = f"preempted({result.get('stop_reason')})" if stopped_early else "done"
+    print(f"[{status}] step={final_step}  tokens={result['tokens_seen']}  "
           f"val_loss={final['val_loss']:.4f}  "
           f"val_perplexity={final['val_perplexity']:.4f}  metrics={out / 'metrics.jsonl'}")
 
