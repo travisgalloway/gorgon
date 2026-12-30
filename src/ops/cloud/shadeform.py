@@ -232,6 +232,8 @@ class ShadeformProvider:
         env_dict = {str(k): str(v) for k, v in spec.env.items()}
         if spec.gpu_count > 1:
             env_dict.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            env_dict.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+            env_dict.setdefault("GORGON_DIST_TIMEOUT_SEC", "1800")
         if spec.image or spec.docker_args or env_dict:
             docker_cfg: dict[str, Any] = {"image": spec.image}
             if spec.docker_args:

@@ -47,6 +47,14 @@ DEFAULT_SKU_TOK_PER_SEC: dict[str, float] = {
 }
 DEFAULT_FALLBACK_TOK_PER_SEC = 30_000.0
 
+# Verified bad hosts observed during 0.1.0 pretraining (#629); always skipped by default.
+DEFAULT_BAD_HOST_DENYLIST: dict[tuple[str, str], str] = {
+    ("vast", "140139"): "0.68 GB/s NCCL",
+    ("vast", "161177"): "100 W / 210 MHz power cap",
+    ("vast", "162125"): "repeated unannounced restarts + 526 Mbps link",
+    ("runpod", "caamjkifeh6u"): "broken nvidia-fabricmanager (CUDA Error 802)",
+}
+
 _MACHINE_ID_KEYS = (
     "machine_id",
     "machineId",
@@ -203,6 +211,7 @@ class SchedulerConfig:
     cloud_type: str = "ALL"
     in_stock_only: bool = True
     quarantine_hours: float = DEFAULT_QUARANTINE_HOURS
+    denylist: tuple[tuple[str, str], ...] = tuple(DEFAULT_BAD_HOST_DENYLIST.keys())
 
     def __post_init__(self) -> None:
         if isinstance(self.gpu_count, bool) or self.gpu_count < 1:
@@ -284,6 +293,11 @@ class FleetScheduler:
         active_quarantine: set[tuple[str, str]] = {
             entry.key for entry in quarantine if not entry.is_expired(now)
         }
+        for provider_name, machine_id in cfg.denylist:
+            p_clean = str(provider_name).strip().lower()
+            m_clean = str(machine_id).strip()
+            if p_clean and m_clean:
+                active_quarantine.add((p_clean, m_clean))
         if exclude_keys:
             active_quarantine.update((p.strip().lower(), m.strip()) for p, m in exclude_keys)
 

@@ -3842,6 +3842,89 @@ def test_review_round1_provider_fixes(tmp_path: Path, capsys: pytest.CaptureFixt
     capsys.readouterr()
 
 
+def test_vast_v1_get_vs_v0_delete_and_runpod_rest_v2_schema() -> None:
+    """#629: Vast GET /api/v1/instances/ vs DELETE /api/v0/instances/{id}/, RunPod REST v2 ports array & NCCL timeouts."""
+    from src.ops.cloud import InstanceSpec, RunPodProvider, VastProvider
+
+    # 1. VastProvider: GET uses /api/v1/instances/, DELETE uses /api/v0/instances/{id}/
+    vast_seen: list[tuple[str, str, object]] = []
+
+    def _vast_opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        url = req.full_url  # type: ignore[attr-defined]
+        method = req.get_method()  # type: ignore[attr-defined]
+        raw_body = getattr(req, "data", None)
+        body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+        vast_seen.append((method, url, body))
+        if method == "GET" and "/api/v1/instances/" in url:
+            return _FakeHTTPResp({"instances": [{"id": 9001, "label": "v-test", "actual_status": "running"}]})
+        if method == "DELETE" and "/api/v0/instances/9001/" in url:
+            return _FakeHTTPResp({"success": True})
+        if method == "PUT" and "/asks/555/" in url:
+            return _FakeHTTPResp({"new_contract": 9001, "success": True})
+        raise AssertionError(f"Unexpected Vast request: {method} {url}")
+
+    for base in ("https://console.vast.ai/api/v0", "https://console.vast.ai/api/v1"):
+        vast_seen.clear()
+        vp = VastProvider(api_key="vast_key", base_url=base, opener=_vast_opener)
+        insts = vp.list_instances()
+        assert len(insts) == 1 and insts[0].instance_id == "9001"
+        assert vast_seen[-1][0] == "GET" and vast_seen[-1][1] == "https://console.vast.ai/api/v1/instances/"
+        assert vp.terminate_instance("9001")["success"] is True
+        assert vast_seen[-1][0] == "DELETE" and vast_seen[-1][1] == "https://console.vast.ai/api/v0/instances/9001/"
+        vp.create_instance(InstanceSpec(name="v-test", gpu_type="H200", gpu_count=8, offer_id="555"))
+        create_body = vast_seen[-1][2]
+        assert isinstance(create_body, dict)
+        assert create_body["env"]["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] == "1800"
+        assert create_body["env"]["GORGON_DIST_TIMEOUT_SEC"] == "1800"
+        assert "https://console.vast.ai/api/v0/instances/" in vp.build_self_terminate_hook()
+
+    # 2. RunPodProvider & RunPodClient REST v2: imageName + ports list[str] + NCCL timeout defaults
+    rp_bodies: list[dict] = []
+
+    def _rp_opener(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+        raw_body = getattr(req, "data", None)
+        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        rp_bodies.append(body)
+        return _FakeHTTPResp({"id": "rp-v2-1", "name": "rp-test", "status": "RUNNING", "gpuCount": 8})
+
+    rp = RunPodProvider(api_key="rp_key", opener=_rp_opener)
+    rp.create_instance(
+        InstanceSpec(
+            name="rp-test",
+            gpu_type="NVIDIA H200",
+            gpu_count=8,
+            image="pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel",
+            ports="22/tcp, 8888/http",
+        )
+    )
+    assert len(rp_bodies) == 1
+    assert rp_bodies[0]["imageName"] == "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel"
+    assert "image" not in rp_bodies[0]
+    assert rp_bodies[0]["ports"] == ["22/tcp", "8888/http"]
+    assert rp_bodies[0]["env"]["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] == "1800"
+    assert rp_bodies[0]["env"]["GORGON_DIST_TIMEOUT_SEC"] == "1800"
+
+    client_bodies: list[dict] = []
+
+    def _rest_transport(mode: str, path: str = "", method: str = "GET", body: dict | None = None) -> dict:
+        client_bodies.append(dict(body or {}))
+        return {"id": "rp-client-1", "status": "RUNNING"}
+
+    client = RunPodClient(api_key="rp_key", api_mode="rest", transport=_rest_transport)
+    client.create_pod(
+        name="rp-client-test",
+        image_name="pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel",
+        gpu_type_id="NVIDIA H200",
+        gpu_count=8,
+        ports="22/tcp",
+    )
+    assert client_bodies[0]["imageName"] == "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel"
+    assert client_bodies[0]["ports"] == ["22/tcp"]
+    assert client_bodies[0]["env"]["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] == "1800"
+    assert client_bodies[0]["env"]["GORGON_DIST_TIMEOUT_SEC"] == "1800"
+
+
+
 
 
 

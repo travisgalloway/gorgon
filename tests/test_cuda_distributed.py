@@ -1941,4 +1941,39 @@ def test_train_dist_final_step_commits_immutable_prefix_strictly_once_and_prunes
     assert (resume_dir / "commit-00000002-1").is_dir()
 
 
+def test_nccl_heartbeat_timeout_default_and_shutdown_before_final_r2_upload(monkeypatch, tmp_path):
+    """#629: init_distributed sets TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=1800 and train_dist shuts down collectives before rank-0 R2 drain."""
+    import os
+    from pathlib import Path
+    import torch.distributed as dist
+    import src.model.cuda_distributed as cuda_dist
+
+    # 1. init_distributed(backend="nccl") sets TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=1800 by default
+    monkeypatch.delenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("GORGON_DIST_TIMEOUT_SEC", raising=False)
+    monkeypatch.setattr(cuda_dist, "is_distributed", lambda: False)
+    seen_init: dict[str, object] = {}
+
+    def _fake_init_pg(**kwargs):
+        seen_init.update(kwargs)
+
+    monkeypatch.setattr(dist, "init_process_group", _fake_init_pg)
+    cuda_dist.init_distributed(backend="nccl")
+    assert os.environ.get("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC") == "1800"
+    assert seen_init.get("backend") == "nccl"
+
+    # 2. Verify train_dist.py tears down process group (barrier + shutdown) before bg_sync.close(drain=...)
+    src_text = Path("scripts/train_dist.py").read_text(encoding="utf-8")
+    tail = src_text[src_text.rfind("primary_rank = (rank == 0)") :]
+    idx_barrier = tail.index("barrier()")
+    idx_shutdown = tail.index("shutdown()")
+    idx_bg_close = tail.index("bg_sync.close(")
+    assert idx_barrier < idx_shutdown < idx_bg_close
+    # No collective calls appear after bg_sync.close()
+    post_upload = tail[idx_bg_close:]
+    assert "barrier()" not in post_upload
+    assert "_dist_flag_any(" not in post_upload
+
+
+
 

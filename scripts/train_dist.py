@@ -41,8 +41,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--r2-prefetch-workers", type=int, default=2,
                     help="background prefetch threads for --stream-r2-shards (default: 2)")
     ap.add_argument("--r2-cache-shared", action=argparse.BooleanOptionalAction, default=False,
-                    help="share one node-level NVMe shard cache across local ranks with flock dedup "
-                         "(default: False for per-rank rank_<rank> dirs; pass --r2-cache-shared on multi-GPU nodes)")
+                    help="share one node-level NVMe shard cache across local ranks with short-lived download/rename flock "
+                         "(default: False for per-rank rank_<rank> dirs (~5 GB total) with zero cross-rank lock contention)")
     ap.add_argument("--verify-manifest", action="store_true",
                     help="verify shard manifest.json SHA-256 checksums (on rank 0 upfront or per-shard when streaming)")
     ap.add_argument("--out", type=Path, default=Path("runs/dist"))
@@ -1295,6 +1295,7 @@ def main() -> None:
                 ldr.close()
             except Exception:
                 pass
+        primary_rank = (rank == 0)
         try:
             drain_err: BaseException | None = None
             if dcp_saver is not None and not had_error:
@@ -1307,6 +1308,16 @@ def main() -> None:
                     logger.close()
                 except Exception:
                     pass
+            if not had_error:
+                if _dist_flag_any(drain_err is not None):
+                    if drain_err is not None:
+                        raise drain_err
+                    raise RuntimeError("Rank 0 final DCP checkpoint drain failed")
+                # Synchronize and tear down the process group BEFORE rank-0-only R2 upload
+                # so non-rank-0 workers never block inside a timed NCCL collective while
+                # rank 0 uploads multi-gigabyte final checkpoints (#629).
+                barrier()
+                shutdown()
             close_err: BaseException | None = None
             if bg_sync is not None:
                 try:
@@ -1314,24 +1325,19 @@ def main() -> None:
                 except BaseException as exc:  # noqa: BLE001
                     close_err = exc
             if not had_error:
-                if _dist_flag_any(drain_err is not None or close_err is not None):
-                    if drain_err is not None:
-                        raise drain_err
-                    if close_err is not None:
-                        raise close_err
-                    raise RuntimeError("Rank 0 final checkpoint drain or R2 sync failed")
-                if is_primary() and stop_guard is not None and final_step is not None:
+                if close_err is not None:
+                    raise close_err
+                if primary_rank and stop_guard is not None and final_step is not None:
                     stop_guard.heartbeat(
                         step=final_step,
                         tokens_seen=final_tokens_seen,
                         status="preempted" if stopped_early else "completed",
                     )
-                if is_primary() and lease_mgr is not None and active_lease is not None:
+                if primary_rank and lease_mgr is not None and active_lease is not None:
                     try:
                         lease_mgr.release(active_lease.owner_id, active_lease.fencing_token)
                     except Exception:
                         pass
-                barrier()
         finally:
             shutdown()
 

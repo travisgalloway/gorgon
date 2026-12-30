@@ -1561,6 +1561,44 @@ def test_prune_local_commits_retains_newest_and_commit_latest(tmp_path):
     assert (resume_root / "metrics_snapshot").is_dir()
 
 
+def test_upload_file_multipart_boto3_uses_16_way_transfer_config(tmp_path, monkeypatch):
+    """#629: Large s3:// uploads use 16-way multipart boto3 TransferConfig."""
+    import sys
+    import types
+    import src.data.r2_sync as r2_sync
+
+    payload = tmp_path / "weights.safetensors"
+    payload.write_bytes(b"weights-payload")
+
+    seen_calls: list[tuple[str, str, str, object]] = []
+
+    class _FakeTransferConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeS3Client:
+        def upload_file(self, filename, bucket, key, Config=None):
+            seen_calls.append((filename, bucket, key, Config))
+
+    fake_transfer_mod = types.SimpleNamespace(TransferConfig=_FakeTransferConfig)
+    fake_s3_mod = types.SimpleNamespace(transfer=fake_transfer_mod)
+    fake_boto3 = types.SimpleNamespace(s3=fake_s3_mod, client=lambda *a, **kw: _FakeS3Client())
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    monkeypatch.setitem(sys.modules, "boto3.s3", fake_s3_mod)
+    monkeypatch.setitem(sys.modules, "boto3.s3.transfer", fake_transfer_mod)
+
+    remote = r2_sync.upload_file_multipart_boto3(payload, "s3://gorgon-bucket/ckpt/weights.safetensors")
+    assert remote == "gorgon-bucket/ckpt/weights.safetensors"
+    assert len(seen_calls) == 1
+    fname, bucket, key, cfg = seen_calls[0]
+    assert fname == str(payload)
+    assert bucket == "gorgon-bucket"
+    assert key == "ckpt/weights.safetensors"
+    assert cfg.kwargs["max_concurrency"] == 16
+    assert cfg.kwargs["use_threads"] is True
+
+
+
 
 
 

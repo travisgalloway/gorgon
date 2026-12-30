@@ -1814,3 +1814,50 @@ def test_empty_advisor_model_env_falls_back_to_default(
         assert args.advisor_model == DEFAULT_ADVISOR_MODEL
 
 
+def test_default_bad_host_denylist_skips_verified_broken_machines() -> None:
+    """#629: fleet_runner loads default bad-host denylist (Vast 140139/161177/162125, RunPod caamjkifeh6u) and skips them."""
+    import scripts.fleet_runner as fleet_cli
+    from src.ops.cloud.models import GpuOffer
+    from src.ops.fleet.scheduler import DEFAULT_BAD_HOST_DENYLIST, FleetScheduler, SchedulerConfig
+
+    default_deny = fleet_cli._resolve_denylist(None, include_defaults=True)
+    for pair in (
+        ("vast", "140139"),
+        ("vast", "161177"),
+        ("vast", "162125"),
+        ("runpod", "caamjkifeh6u"),
+    ):
+        assert pair in DEFAULT_BAD_HOST_DENYLIST
+        assert pair in default_deny
+
+    class _StubProvider:
+        def __init__(self, name: str, offers: list[GpuOffer]) -> None:
+            self.name = name
+            self._offers = offers
+
+        def list_prices(self, **_kw: object) -> list[GpuOffer]:
+            return list(self._offers)
+
+    vast_offers = [
+        GpuOffer(provider="vast", gpu_type="H200", gpu_id="bad1", gpu_count=8, hourly_rate_usd=10.0, raw={"machine_id": 140139, "disk_space": 600}),
+        GpuOffer(provider="vast", gpu_type="H200", gpu_id="bad2", gpu_count=8, hourly_rate_usd=10.5, raw={"machine_id": 161177, "disk_space": 600}),
+        GpuOffer(provider="vast", gpu_type="H200", gpu_id="bad3", gpu_count=8, hourly_rate_usd=11.0, raw={"machine_id": 162125, "disk_space": 600}),
+        GpuOffer(provider="vast", gpu_type="H200", gpu_id="good1", gpu_count=8, hourly_rate_usd=12.0, raw={"machine_id": 999999, "disk_space": 600}),
+    ]
+    rp_offers = [
+        GpuOffer(provider="runpod", gpu_type="H200", gpu_id="bad-rp", gpu_count=8, hourly_rate_usd=9.0, raw={"machineId": "caamjkifeh6u", "disk_space": 600}),
+        GpuOffer(provider="runpod", gpu_type="H200", gpu_id="good-rp", gpu_count=8, hourly_rate_usd=13.0, raw={"machineId": "healthy-rp-1", "disk_space": 600}),
+    ]
+
+    sched = FleetScheduler(
+        [_StubProvider("vast", vast_offers), _StubProvider("runpod", rp_offers)],  # type: ignore[list-item]
+        SchedulerConfig(gpu_filter="H200", gpu_count=8, min_nvme_gb=400.0, denylist=default_deny),
+    )
+    ranked = sched.rank_offers(now=1_700_000_000.0)
+    assert [(r.offer.provider, r.machine_id) for r in ranked] == [
+        ("vast", "999999"),
+        ("runpod", "healthy-rp-1"),
+    ]
+
+
+
