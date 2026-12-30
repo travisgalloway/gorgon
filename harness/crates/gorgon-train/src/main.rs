@@ -158,7 +158,7 @@ struct TrainArgs {
     #[arg(long)]
     config: PathBuf,
     /// Local packed `.bin` training shard (mutually exclusive with `--stream-r2-shards`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "stream_r2_shards")]
     shard: Option<PathBuf>,
     /// Optional `s3://bucket/prefix` R2 URI or local multi-shard directory for streaming prefetch.
     #[arg(long)]
@@ -341,24 +341,42 @@ fn eval_fixed_val_loss<B: AutodiffBackend + GorgonKernelBackend>(
     Ok((val_loss, val_loss.min(20.0).exp()))
 }
 
+fn reject_non_cuda_bf16(backend: BackendChoice, precision: PrecisionChoice) -> Result<()> {
+    if matches!(precision, PrecisionChoice::Bf16) && !matches!(backend, BackendChoice::Cuda) {
+        return Err(TrainError::Invalid(format!(
+            "--precision bf16 is only supported with --backend cuda (got {backend:?})"
+        )));
+    }
+    Ok(())
+}
+
 fn spawn_ddp_train<B, F>(cfg: &ModelConfig, args: &TrainArgs, make_device: F) -> Result<()>
 where
     B: AutodiffBackend + GorgonKernelBackend,
     F: Fn(usize) -> B::Device + Sync,
 {
+    ActiveModel::<B>::validate_training_config(cfg)?;
+    let signal = PreemptionSignal::new();
+    signal.install_os_handlers();
+
     let world_size = args.world_size.max(1);
     if world_size == 1 {
         let device = make_device(0);
-        return run_train_rank::<B>(cfg, args, &device, None);
+        return run_train_rank::<B>(cfg, args, &device, None, &signal);
     }
     let handles = LocalProcessGroup::spawn(world_size)?;
     let results: Vec<Result<()>> = std::thread::scope(|s| {
         let mut threads = Vec::with_capacity(world_size);
         for h in handles {
             let make_dev = &make_device;
+            let sig = &signal;
             threads.push(s.spawn(move || {
                 let device = make_dev(h.rank());
-                run_train_rank::<B>(cfg, args, &device, Some(&h))
+                let res = run_train_rank::<B>(cfg, args, &device, Some(&h), sig);
+                if res.is_err() {
+                    h.abort();
+                }
+                res
             }));
         }
         threads
@@ -383,12 +401,13 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     args: &TrainArgs,
     device: &B::Device,
     handle: Option<&RankHandle>,
+    signal: &PreemptionSignal,
 ) -> Result<()> {
     let rank = handle.map(RankHandle::rank).unwrap_or(0);
     let world_size = handle.map(RankHandle::world_size).unwrap_or(1);
     let is_master = rank == 0;
 
-    let mut model = ActiveModel::<B>::init(cfg, args.seed, device);
+    let mut model = ActiveModel::<B>::try_init(cfg, args.seed, device)?;
     let mut optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
     let use_muon = match args.optimizer {
         OptimizerChoice::Muon => true,
@@ -430,20 +449,30 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
         .unwrap_or((cfg.seq_len, args.batch_size));
 
     let primary = if let Some(ref uri) = args.stream_r2_shards {
-        let cache_dir = args.r2_cache_dir.clone().unwrap_or_else(|| {
+        let base_cache_dir = args.r2_cache_dir.clone().unwrap_or_else(|| {
             args.out_dir
                 .as_ref()
                 .map(|d| d.join("r2_cache"))
                 .unwrap_or_else(|| std::env::temp_dir().join("gorgon_r2_cache"))
         });
-        DataSource::Streaming(R2StreamingLoader::open(
+        // Isolate per-rank cache directories under DDP so ranks never race on copy/evict.
+        let cache_dir = if world_size > 1 {
+            base_cache_dir.join(format!("rank_{rank}"))
+        } else {
+            base_cache_dir
+        };
+        let mut sl = R2StreamingLoader::open(
             uri,
             &cache_dir,
             args.r2_prefetch,
             cfg.vocab_size,
             init_seq,
             init_bs,
-        )?)
+        )?;
+        if world_size > 1 {
+            sl = sl.with_dp_sharding(rank, world_size)?;
+        }
+        DataSource::Streaming(sl)
     } else if let Some(ref shard) = args.shard {
         let mut pl = PackedLoader::open(shard, cfg.vocab_size, init_seq, init_bs)?;
         if world_size > 1 {
@@ -457,12 +486,13 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     };
 
     let replay_loader = match args.replay_data_dir {
-        Some(ref dir) if args.decay_replay_ratio > 0.0 => Some(ReplayMixer::open_replay_dir(
-            dir,
-            cfg.vocab_size,
-            init_seq,
-            init_bs,
-        )?),
+        Some(ref dir) if args.decay_replay_ratio > 0.0 => {
+            let mut rl = ReplayMixer::open_replay_dir(dir, cfg.vocab_size, init_seq, init_bs)?;
+            if world_size > 1 {
+                rl = rl.with_dp_sharding(rank, world_size)?;
+            }
+            Some(rl)
+        }
         _ => None,
     };
     let mut loader = ReplayMixer::new(primary, replay_loader, args.decay_replay_ratio)?;
@@ -515,8 +545,17 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     if let Some(ref s) = store {
         if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, device)? {
             optim = loaded_opt;
+            if let (Some(ref mut mg), Some(muon_bytes)) =
+                (&mut muon_group, s.read_latest_muon_bytes()?)
+            {
+                let specs = model.param_specs();
+                mg.load_safetensors_bytes(&muon_bytes, &specs, device)?;
+            }
             if let Some(ref cur) = curriculum {
-                let st = cur.stage_at(meta.step);
+                // Reconfigure to the stage that produced the saved cursor before loading state
+                // so resuming on an exact stage boundary triggers clean reconfigure on the next step.
+                let saved_step = meta.step.saturating_sub(1);
+                let st = cur.stage_at(saved_step);
                 loader.reconfigure(st.seq_len, st.batch_size)?;
             }
             loader.load_state(&meta.stream_state)?;
@@ -549,8 +588,6 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
         }
     }
 
-    let signal = PreemptionSignal::new();
-    signal.install_os_handlers();
     let warmup = (total_steps / 6).max(1);
     let cos_sched = CosineSchedule::new(args.lr, warmup, total_steps);
     let wsd_sched = WsdSchedule::new(
@@ -569,7 +606,13 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     let decay_start = wsd_sched.decay_start_step();
     let mut active_stage_idx = curriculum
         .as_ref()
-        .map(|c| c.stage_index_at(start_step))
+        .map(|c| {
+            if start_step > 0 {
+                c.stage_index_at(start_step - 1)
+            } else {
+                0
+            }
+        })
         .unwrap_or(0);
     let mut stopped_early = false;
     let mut last_loss = 0.0f64;
@@ -619,9 +662,10 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
                 &micro_batches,
                 step_lr,
                 args.grad_clip,
+                chunk_ce,
                 mtp_opts,
                 device,
-            )
+            )?
         } else {
             train_step_active_accum_with_mtp(
                 model,
@@ -692,9 +736,10 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
         }
 
         let local_preempted = signal.is_triggered();
-        let preempted = handle
-            .map(|h| h.all_reduce_any_bool(local_preempted))
-            .unwrap_or(local_preempted);
+        let preempted = match handle {
+            Some(h) => h.all_reduce_any_bool(local_preempted)?,
+            None => local_preempted,
+        };
         let should_ckpt = preempted
             || (args.ckpt_every > 0 && completed.is_multiple_of(args.ckpt_every))
             || completed == total_steps;
@@ -709,10 +754,15 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
                 let saved_prev_errs = balancers
                     .as_ref()
                     .map(|bs| bs.iter().map(|b| b.prev_err().to_vec()).collect());
-                s.save_with_moe_state(
+                let muon_bytes = match muon_group.as_ref() {
+                    Some(mg) => Some(mg.export_safetensors_bytes(&model.param_specs())?),
+                    None => None,
+                };
+                s.save_full(
                     &model,
                     cfg,
                     &optim,
+                    muon_bytes.as_deref(),
                     completed,
                     tokens_seen,
                     loader.state(),
@@ -829,24 +879,41 @@ fn run_posttrain<B: AutodiffBackend + GorgonKernelBackend>(
     };
 
     let sft_recs = if matches!(args.mode, PosttrainMode::Sft | PosttrainMode::Sdpo) {
-        Some(load_jsonl_records::<MaskedSeqBatch>(&args.data)?)
+        let recs = load_jsonl_records::<MaskedSeqBatch>(&args.data)?;
+        for r in &recs {
+            r.validate()?;
+        }
+        Some(recs)
     } else {
         None
     };
     let csft_recs = if matches!(args.mode, PosttrainMode::ContrastiveSft) {
-        Some(load_jsonl_records::<ContrastiveSftBatch>(&args.data)?)
+        let recs = load_jsonl_records::<ContrastiveSftBatch>(&args.data)?;
+        for r in &recs {
+            r.validate()?;
+        }
+        Some(recs)
     } else {
         None
     };
     let dpo_recs = if matches!(args.mode, PosttrainMode::Dpo) {
-        Some(load_jsonl_records::<DpoBatch>(&args.data)?)
+        let recs = load_jsonl_records::<DpoBatch>(&args.data)?;
+        for r in &recs {
+            r.validate()?;
+        }
+        Some(recs)
     } else {
         None
     };
     let grpo_recs = if matches!(args.mode, PosttrainMode::Grpo) {
         let groups = load_jsonl_records::<GrpoRolloutGroup>(&args.data)?;
-        let batches: Result<Vec<_>> = groups.iter().map(|g| g.into_batch(0)).collect();
-        Some(batches?)
+        let mut batches = Vec::with_capacity(groups.len());
+        for g in &groups {
+            let b = g.into_batch(0)?;
+            b.validate()?;
+            batches.push(b);
+        }
+        Some(batches)
     } else {
         None
     };
@@ -1045,6 +1112,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Train(args) => {
+            reject_non_cuda_bf16(args.backend, args.precision)?;
             let cfg = ModelConfig::from_file(&args.config)?;
             match args.backend {
                 BackendChoice::Cpu => {
@@ -1150,6 +1218,7 @@ fn main() -> Result<()> {
             atol,
             seed,
         } => {
+            reject_non_cuda_bf16(backend, precision)?;
             let cfg = ModelConfig::from_file(&config)?;
             let tmp = std::env::temp_dir().join(format!("gorgon-smoke-{}", std::process::id()));
             let report = match backend {
@@ -1273,6 +1342,7 @@ fn main() -> Result<()> {
             batch_size,
             seed,
         } => {
+            reject_non_cuda_bf16(backend, precision)?;
             let cfg = ModelConfig::from_file(&config)?;
             let report = match backend {
                 BackendChoice::Cpu => {
@@ -1426,6 +1496,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Posttrain(args) => {
+            reject_non_cuda_bf16(args.backend, args.precision)?;
             let cfg = ModelConfig::from_file(&args.config)?;
             match args.backend {
                 BackendChoice::Cpu => {

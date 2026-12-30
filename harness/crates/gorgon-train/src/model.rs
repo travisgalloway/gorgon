@@ -1208,13 +1208,15 @@ impl<B: Backend> GorgonMambaLm<B> {
         let st = SafeTensors::deserialize(bytes)
             .map_err(|e| TrainError::Invalid(format!("safetensors deserialize: {e}")))?;
 
+        let emb_dims = self.embedding.val().dims();
         self.embedding = make_param(
             self.embedding.id,
-            load_st_2d(&st, "embedding.weight", device)?,
+            load_st_2d_checked(&st, "embedding.weight", emb_dims, device)?,
         );
+        let norm_dims = self.final_norm.weight.val().dims();
         self.final_norm.weight = make_param(
             self.final_norm.weight.id,
-            load_st_1d(&st, "norm_f.weight", device)?,
+            load_st_1d_checked(&st, "norm_f.weight", norm_dims, device)?,
         );
         if let Some(ref mut head) = self.lm_head {
             head.weight = make_param(head.weight.id, load_st_2d(&st, "lm_head.weight", device)?);
@@ -1334,21 +1336,30 @@ pub(crate) fn f32_slice_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn read_st_f32(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+pub(crate) fn read_st_f32(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
     let view = st
         .tensor(name)
         .map_err(|e| TrainError::Invalid(format!("missing tensor '{name}': {e}")))?;
-    if view.dtype() != StDtype::F32 {
-        return Err(TrainError::Invalid(format!(
-            "tensor '{name}' expected F32, got {:?}",
-            view.dtype()
-        )));
-    }
     let data = view.data();
-    let mut vals = Vec::with_capacity(data.len() / 4);
-    for chunk in data.chunks_exact(4) {
-        vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
+    let vals = match view.dtype() {
+        StDtype::F32 => data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        StDtype::BF16 => data
+            .chunks_exact(2)
+            .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        StDtype::F16 => data
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        other => {
+            return Err(TrainError::Invalid(format!(
+                "tensor '{name}' expected F32, BF16, or F16, got {other:?}"
+            )));
+        }
+    };
     Ok((view.shape().to_vec(), vals))
 }
 
@@ -1398,4 +1409,36 @@ pub(crate) fn load_st_3d<B: Backend>(
         TensorData::new(vals, [shape[0], shape[1], shape[2]]),
         device,
     ))
+}
+
+pub(crate) fn load_st_1d_checked<B: Backend>(
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected: [usize; 1],
+    device: &B::Device,
+) -> Result<Tensor<B, 1>> {
+    let t = load_st_1d::<B>(st, name, device)?;
+    if t.dims() != expected {
+        return Err(TrainError::Invalid(format!(
+            "tensor '{name}' shape mismatch: expected {expected:?}, got {:?}",
+            t.dims()
+        )));
+    }
+    Ok(t)
+}
+
+pub(crate) fn load_st_2d_checked<B: Backend>(
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected: [usize; 2],
+    device: &B::Device,
+) -> Result<Tensor<B, 2>> {
+    let t = load_st_2d::<B>(st, name, device)?;
+    if t.dims() != expected {
+        return Err(TrainError::Invalid(format!(
+            "tensor '{name}' shape mismatch: expected {expected:?}, got {:?}",
+            t.dims()
+        )));
+    }
+    Ok(t)
 }

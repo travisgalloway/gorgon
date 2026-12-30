@@ -9,9 +9,13 @@ use gorgon_config::ModelConfig;
 
 use crate::checkpoint::{CheckpointStore, PreemptionSignal};
 use crate::data::PackedLoader;
+use crate::hybrid::ActiveModel;
 use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
-use crate::optim::{build_fp32_master_adamw, cross_entropy_loss, train_step, CosineSchedule};
+use crate::optim::{
+    build_fp32_master_adamw, cross_entropy_loss, train_step_active_accum_with_mtp, CosineSchedule,
+    MtpStepOptions,
+};
 use crate::Result;
 
 /// Evaluate mean cross-entropy loss and perplexity `(loss, ppl)` over up to `max_batches`.
@@ -30,6 +34,38 @@ pub fn evaluate_val_perplexity<B: GorgonKernelBackend>(
             device,
         );
         let logits = model.forward(inputs, None);
+        let loss = cross_entropy_loss(logits, &batch.targets, device);
+        let val = loss
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("scalar f32 val loss")[0];
+        sum_loss += val as f64;
+        count += 1;
+    }
+    let mean_loss = (sum_loss / count.max(1) as f64) as f32;
+    let ppl = mean_loss.exp();
+    Ok((mean_loss, ppl))
+}
+
+fn evaluate_val_perplexity_active<B: GorgonKernelBackend>(
+    model: &ActiveModel<B>,
+    loader: &mut PackedLoader,
+    max_batches: usize,
+    device: &B::Device,
+) -> Result<(f32, f32)> {
+    let mut sum_loss = 0.0f64;
+    let mut count = 0usize;
+    for _ in 0..max_batches.max(1) {
+        let batch = loader.next_batch()?;
+        let (logits, _) = model.forward_logits_device(
+            &batch.inputs,
+            batch.batch_size,
+            batch.seq_len,
+            batch.seg_ids.as_deref(),
+            &[],
+            device,
+        );
         let loss = cross_entropy_loss(logits, &batch.targets, device);
         let val = loss
             .into_data()
@@ -75,14 +111,26 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let split = (steps / 2).max(1);
     let sched = CosineSchedule::new(3e-4, (steps / 6).max(1), steps);
 
-    // 1. Reference uninterrupted run
+    // 1. Reference uninterrupted run (supports both pure-Mamba and hybrid configs via ActiveModel)
     let mut ref_losses = Vec::with_capacity(steps);
-    let mut model = GorgonMambaLm::<B>::init(cfg, seed, device);
+    let mut model = ActiveModel::<B>::try_init(cfg, seed, device)?;
     let mut optim = build_fp32_master_adamw(0.01, 0.999).init();
     let mut loader = PackedLoader::open(train_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
     for s in 0..steps {
         let batch = loader.next_batch()?;
-        let (m_next, loss) = train_step(model, &mut optim, &batch, sched.lr_at(s), 1.0, device);
+        let (m_next, loss) = train_step_active_accum_with_mtp(
+            model,
+            &mut optim,
+            None,
+            None,
+            s as f32 / steps.max(1) as f32,
+            &[batch],
+            sched.lr_at(s),
+            1.0,
+            None,
+            MtpStepOptions::default(),
+            device,
+        );
         model = m_next;
         ref_losses.push(loss);
     }
@@ -91,20 +139,32 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let resume_dir = ckpt_root.join("resume-gate");
     let mut store = CheckpointStore::open(&resume_dir)?;
     {
-        let mut m = GorgonMambaLm::<B>::init(cfg, seed, device);
+        let mut m = ActiveModel::<B>::try_init(cfg, seed, device)?;
         let mut o = build_fp32_master_adamw(0.01, 0.999).init();
         let mut l = PackedLoader::open(train_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
         let mut tokens_seen = 0u64;
         for s in 0..split {
             let batch = l.next_batch()?;
-            let (m_next, _) = train_step(m, &mut o, &batch, sched.lr_at(s), 1.0, device);
+            let (m_next, _) = train_step_active_accum_with_mtp(
+                m,
+                &mut o,
+                None,
+                None,
+                s as f32 / steps.max(1) as f32,
+                std::slice::from_ref(&batch),
+                sched.lr_at(s),
+                1.0,
+                None,
+                MtpStepOptions::default(),
+                device,
+            );
             m = m_next;
             tokens_seen += (batch.batch_size * batch.seq_len) as u64;
         }
         store.save(&m, cfg, &o, split, tokens_seen, l.state())?;
     }
 
-    let mut m_res = GorgonMambaLm::<B>::init(cfg, seed + 999, device);
+    let mut m_res = ActiveModel::<B>::try_init(cfg, seed + 999, device)?;
     let o_res = build_fp32_master_adamw(0.01, 0.999).init();
     let (mut o_res, meta) = store
         .load_latest(&mut m_res, o_res, device)?
@@ -117,7 +177,19 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let mut max_resume_diff = 0.0f64;
     for (s, &ref_loss) in ref_losses.iter().enumerate().skip(meta.step) {
         let batch = l_res.next_batch()?;
-        let (m_next, loss) = train_step(m_res, &mut o_res, &batch, sched.lr_at(s), 1.0, device);
+        let (m_next, loss) = train_step_active_accum_with_mtp(
+            m_res,
+            &mut o_res,
+            None,
+            None,
+            s as f32 / steps.max(1) as f32,
+            &[batch],
+            sched.lr_at(s),
+            1.0,
+            None,
+            MtpStepOptions::default(),
+            device,
+        );
         m_res = m_next;
         let diff = (loss as f64 - ref_loss as f64).abs();
         max_resume_diff = max_resume_diff.max(diff);
@@ -133,13 +205,25 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let mut p_store = CheckpointStore::open(&preempt_dir)?;
     let signal = PreemptionSignal::new();
     {
-        let mut m = GorgonMambaLm::<B>::init(cfg, seed, device);
+        let mut m = ActiveModel::<B>::try_init(cfg, seed, device)?;
         let mut o = build_fp32_master_adamw(0.01, 0.999).init();
         let mut l = PackedLoader::open(train_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
         let mut tokens_seen = 0u64;
         for s in 0..steps {
             let batch = l.next_batch()?;
-            let (m_next, _) = train_step(m, &mut o, &batch, sched.lr_at(s), 1.0, device);
+            let (m_next, _) = train_step_active_accum_with_mtp(
+                m,
+                &mut o,
+                None,
+                None,
+                s as f32 / steps.max(1) as f32,
+                std::slice::from_ref(&batch),
+                sched.lr_at(s),
+                1.0,
+                None,
+                MtpStepOptions::default(),
+                device,
+            );
             m = m_next;
             tokens_seen += (batch.batch_size * batch.seq_len) as u64;
             if s + 1 == preempt_at {
@@ -152,7 +236,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
         }
     }
 
-    let mut m_p = GorgonMambaLm::<B>::init(cfg, seed + 777, device);
+    let mut m_p = ActiveModel::<B>::try_init(cfg, seed + 777, device)?;
     let o_p = build_fp32_master_adamw(0.01, 0.999).init();
     let (mut o_p, p_meta) = p_store
         .load_latest(&mut m_p, o_p, device)?
@@ -165,7 +249,19 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let mut max_preempt_diff = 0.0f64;
     for (s, &ref_loss) in ref_losses.iter().enumerate().skip(p_meta.step) {
         let batch = l_p.next_batch()?;
-        let (m_next, loss) = train_step(m_p, &mut o_p, &batch, sched.lr_at(s), 1.0, device);
+        let (m_next, loss) = train_step_active_accum_with_mtp(
+            m_p,
+            &mut o_p,
+            None,
+            None,
+            s as f32 / steps.max(1) as f32,
+            &[batch],
+            sched.lr_at(s),
+            1.0,
+            None,
+            MtpStepOptions::default(),
+            device,
+        );
         m_p = m_next;
         let diff = (loss as f64 - ref_loss as f64).abs();
         max_preempt_diff = max_preempt_diff.max(diff);
@@ -177,7 +273,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
 
     // 4. Val perplexity evaluation
     let mut val_loader = PackedLoader::open(val_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
-    let (val_loss, val_ppl) = evaluate_val_perplexity(&m_res, &mut val_loader, 2, device)?;
+    let (val_loss, val_ppl) = evaluate_val_perplexity_active(&m_res, &mut val_loader, 2, device)?;
     assert!(
         val_loss.is_finite() && val_ppl.is_finite(),
         "non-finite val eval: loss={val_loss}, ppl={val_ppl}"
@@ -201,6 +297,7 @@ mod tests {
     use super::*;
     use crate::conformance::{assert_allclose, toy_test_config, FP32_ATOL, FP32_RTOL};
     use crate::data::write_synthetic_u16_shard;
+    use crate::optim::train_step;
 
     type CpuAd = Autodiff<NdArray<f32>>;
 

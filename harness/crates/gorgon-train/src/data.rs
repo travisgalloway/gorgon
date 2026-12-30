@@ -101,6 +101,14 @@ impl PackedLoader {
                 "invalid DP sharding: dp_rank={dp_rank}, world_size={world_size}"
             )));
         }
+        let min_chunks = self.batch_size * world_size;
+        if self.n_chunks < min_chunks {
+            return Err(TrainError::Invalid(format!(
+                "shard {} has {} chunks, fewer than batch_size * world_size ({min_chunks})",
+                self.path.display(),
+                self.n_chunks
+            )));
+        }
         self.dp_rank = dp_rank;
         self.world_size = world_size;
         Ok(self)
@@ -123,13 +131,13 @@ impl PackedLoader {
             return Ok(());
         }
         let n_chunks = compute_chunks(self.n_tokens, seq_len);
-        if n_chunks < batch_size {
+        let min_chunks = batch_size * self.world_size.max(1);
+        if n_chunks < min_chunks {
             return Err(TrainError::Invalid(format!(
-                "shard {} has {} chunks (stride={}), fewer than batch_size={}",
+                "shard {} has {} chunks (stride={}), fewer than batch_size * world_size ({min_chunks})",
                 self.path.display(),
                 n_chunks,
                 seq_len + 1,
-                batch_size
             )));
         }
         self.seq_len = seq_len;
@@ -242,6 +250,8 @@ pub struct R2StreamingLoader {
     vocab_size: usize,
     seq_len: usize,
     batch_size: usize,
+    dp_rank: usize,
+    world_size: usize,
     shard_idx: usize,
     epoch: usize,
     active: Option<PackedLoader>,
@@ -311,6 +321,8 @@ impl R2StreamingLoader {
             vocab_size,
             seq_len,
             batch_size,
+            dp_rank: 0,
+            world_size: 1,
             shard_idx: 0,
             epoch: 0,
             active: None,
@@ -320,6 +332,21 @@ impl R2StreamingLoader {
         loader.schedule_prefetches();
         loader.activate_current_shard(0)?;
         Ok(loader)
+    }
+
+    /// Configure rank/world_size data-parallel sharding across all streamed shards.
+    pub fn with_dp_sharding(mut self, dp_rank: usize, world_size: usize) -> Result<Self> {
+        if world_size == 0 || dp_rank >= world_size {
+            return Err(TrainError::Invalid(format!(
+                "invalid DP sharding for R2StreamingLoader: dp_rank={dp_rank}, world_size={world_size}"
+            )));
+        }
+        self.dp_rank = dp_rank;
+        self.world_size = world_size;
+        if let Some(active) = self.active.take() {
+            self.active = Some(active.with_dp_sharding(dp_rank, world_size)?);
+        }
+        Ok(self)
     }
 
     pub fn num_shards(&self) -> usize {
@@ -334,6 +361,21 @@ impl R2StreamingLoader {
         self.cache_dir.join(format!("shard_{idx:06}.bin"))
     }
 
+    fn is_valid_cached_file(path: &Path, entry: &ShardEntry) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if meta.len() == 0 {
+            return false;
+        }
+        if let Some(expected) = entry.bytes {
+            if meta.len() != expected {
+                return false;
+            }
+        }
+        true
+    }
+
     fn schedule_prefetches(&mut self) {
         let n = self.entries.len();
         let max_ring = self.prefetch_ahead + 1;
@@ -343,7 +385,9 @@ impl R2StreamingLoader {
             }
             let target = (self.shard_idx + offset) % n;
             let dst = self.cache_path_for(target);
-            if dst.exists() || self.inflight.contains_key(&target) {
+            if Self::is_valid_cached_file(&dst, &self.entries[target])
+                || self.inflight.contains_key(&target)
+            {
                 continue;
             }
             let entry = self.entries[target].clone();
@@ -380,10 +424,15 @@ impl R2StreamingLoader {
                 ShardBackend::LocalDir { root } => {
                     let src = root.join(&entry.path);
                     let dst_c = dst.clone();
+                    let tmp_c = self
+                        .cache_dir
+                        .join(format!(".tmp-shard-{}-{target:06}.bin", std::process::id()));
                     thread::spawn(move || {
-                        let res = fs::copy(&src, &dst_c)
-                            .map(|_| dst_c)
-                            .map_err(TrainError::from);
+                        let res = (|| -> Result<PathBuf> {
+                            fs::copy(&src, &tmp_c)?;
+                            fs::rename(&tmp_c, &dst_c)?;
+                            Ok(dst_c)
+                        })();
                         let _ = tx.send(res);
                     })
                 }
@@ -419,7 +468,7 @@ impl R2StreamingLoader {
             }
             return Ok(path);
         }
-        if dst.exists() {
+        if Self::is_valid_cached_file(&dst, &self.entries[idx]) {
             if !self.ring.iter().any(|(i, _)| *i == idx) {
                 self.ring.push_back((idx, dst.clone()));
             }
@@ -450,6 +499,9 @@ impl R2StreamingLoader {
         self.active = None;
         let path = self.wait_for_shard(self.shard_idx)?;
         let mut loader = PackedLoader::open(&path, self.vocab_size, self.seq_len, self.batch_size)?;
+        if self.world_size > 1 {
+            loader = loader.with_dp_sharding(self.dp_rank, self.world_size)?;
+        }
         loader.cursor = cursor % loader.n_chunks.max(1);
         self.active = Some(loader);
         self.schedule_prefetches();
@@ -941,5 +993,15 @@ mod tests {
         assert_eq!(cur.stage_index_at(13), 1);
         assert_eq!(cur.stage_index_at(14), 2);
         assert_eq!(cur.stage_index_at(19), 2);
+    }
+
+    #[test]
+    fn packed_loader_dp_sharding_rejects_small_shard() {
+        let dir = tempdir().unwrap();
+        let shard = dir.path().join("tiny.bin");
+        // 100 tokens with seq_len=16 (stride=17) -> 5 chunks; batch_size=4, world_size=2 needs 8
+        write_synthetic_u16_shard(&shard, 100, 64, 1).unwrap();
+        let loader = PackedLoader::open(&shard, 64, 16, 4).unwrap();
+        assert!(loader.with_dp_sharding(0, 2).is_err());
     }
 }

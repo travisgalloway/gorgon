@@ -130,16 +130,21 @@ pub struct ResumeMeta {
     pub moe_prev_errs: Option<Vec<Vec<f32>>>,
 }
 
-/// Atomic file write via `<path>.tmp` + rename.
+/// Atomic, crash-durable file write via `.tmp-<filename>` + `sync_all()` + rename.
+/// Uses the `.tmp-` prefix so `gorgon-io-core::collect_upload_plan` ignores leftover temp files.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("part")
-    ));
-    std::fs::write(&tmp, bytes)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().and_then(|f| f.to_str()).unwrap_or("part");
+    let tmp = parent.join(format!(".tmp-{fname}"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -251,6 +256,39 @@ impl CheckpointStore {
         M: AutodiffModule<B> + PortableModel<B>,
         O: Optimizer<M, B>,
     {
+        self.save_full(
+            model,
+            cfg,
+            optimizer,
+            None,
+            step,
+            tokens_seen,
+            stream_state,
+            moe_biases,
+            moe_prev_errs,
+        )
+    }
+
+    /// Commit portable weights, AdamW record, optional Muon state (`muon.safetensors`),
+    /// and full MoE balancer state (`biases` + ID `prev_err`) with `sync_all()` durability.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_full<B, M, O>(
+        &mut self,
+        model: &M,
+        cfg: &ModelConfig,
+        optimizer: &O,
+        muon_state_bytes: Option<&[u8]>,
+        step: usize,
+        tokens_seen: u64,
+        stream_state: StreamState,
+        moe_biases: Option<Vec<Vec<f32>>>,
+        moe_prev_errs: Option<Vec<Vec<f32>>>,
+    ) -> Result<PathBuf>
+    where
+        B: AutodiffBackend,
+        M: AutodiffModule<B> + PortableModel<B>,
+        O: Optimizer<M, B>,
+    {
         let slot = self.next_slot;
         let slot_dir = self.root.join(slot.dir_name());
         std::fs::create_dir_all(&slot_dir)?;
@@ -266,15 +304,26 @@ impl CheckpointStore {
             .map_err(|e| TrainError::Invalid(format!("config json serialize: {e}")))?;
         write_atomic(&sidecar_path, &cfg_json)?;
 
-        // 2. Backend-local Burn optimizer state (NamedMpkFileRecorder -> optimizer.mpk)
-        let optim_tmp_stem = slot_dir.join(format!("{OPTIMIZER_STEM}_tmp"));
+        // 2. Backend-local Burn optimizer state (NamedMpkFileRecorder -> .tmp-optimizer.mpk -> optimizer.mpk)
+        let optim_tmp_stem = slot_dir.join(format!(".tmp-{OPTIMIZER_STEM}"));
         let optim_final_path = slot_dir.join(format!("{OPTIMIZER_STEM}.mpk"));
         let recorder = NamedMpkFileRecorder::<FullPrecisionSettings>::new();
         recorder
             .record(optimizer.to_record(), optim_tmp_stem)
             .map_err(|e| TrainError::Invalid(format!("optimizer record save: {e}")))?;
-        let optim_tmp_file = slot_dir.join(format!("{OPTIMIZER_STEM}_tmp.mpk"));
+        let optim_tmp_file = slot_dir.join(format!(".tmp-{OPTIMIZER_STEM}.mpk"));
+        if let Ok(f) = std::fs::File::open(&optim_tmp_file) {
+            let _ = f.sync_all();
+        }
         std::fs::rename(&optim_tmp_file, &optim_final_path)?;
+
+        // 2b. Optional Muon momentum & fp32 master weights
+        let muon_path = slot_dir.join("muon.safetensors");
+        if let Some(mbytes) = muon_state_bytes {
+            write_atomic(&muon_path, mbytes)?;
+        } else if muon_path.exists() {
+            let _ = std::fs::remove_file(&muon_path);
+        }
 
         // 3. Resume metadata
         let meta = ResumeMeta {
@@ -297,6 +346,18 @@ impl CheckpointStore {
 
         self.next_slot = slot.other();
         Ok(slot_dir)
+    }
+
+    /// Read optional `muon.safetensors` bytes from the latest committed slot, if present.
+    pub fn read_latest_muon_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let Some(slot) = Self::read_latest_slot(&self.root)? else {
+            return Ok(None);
+        };
+        let muon_path = self.root.join(slot.dir_name()).join("muon.safetensors");
+        if !muon_path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(std::fs::read(&muon_path)?))
     }
 
     /// Load the latest committed slot into `model` and `optimizer`, returning updated
@@ -355,26 +416,30 @@ impl PreemptionSignal {
     }
 
     /// Spawn a background thread listening for `SIGINT` (and Unix `SIGTERM`),
-    /// flipping the preemption flag so the training loop drains cleanly at step end.
+    /// blocking briefly until the OS handlers are registered so startup signals are never missed.
     pub fn install_os_handlers(&self) {
         let flag = Arc::clone(&self.triggered);
-        let _ = thread::Builder::new()
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawned = thread::Builder::new()
             .name("gorgon-signal-watch".to_string())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
+                    let _ = ready_tx.send(());
                     return;
                 };
                 rt.block_on(async move {
                     #[cfg(unix)]
                     {
                         use tokio::signal::unix::{signal, SignalKind};
-                        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                        let sigterm = signal(SignalKind::terminate());
+                        let _ = ready_tx.send(());
+                        if let Ok(mut st) = sigterm {
                             tokio::select! {
                                 _ = tokio::signal::ctrl_c() => {}
-                                _ = sigterm.recv() => {}
+                                _ = st.recv() => {}
                             }
                         } else {
                             let _ = tokio::signal::ctrl_c().await;
@@ -382,11 +447,15 @@ impl PreemptionSignal {
                     }
                     #[cfg(not(unix))]
                     {
+                        let _ = ready_tx.send(());
                         let _ = tokio::signal::ctrl_c().await;
                     }
                     flag.store(true, Ordering::Release);
                 });
             });
+        if spawned.is_ok() {
+            let _ = ready_rx.recv();
+        }
     }
 }
 
@@ -397,6 +466,14 @@ pub struct AsyncR2Uploader {
     dst_uri: String,
     endpoint_url: Option<String>,
     in_flight: Option<JoinHandle<Result<Vec<String>>>>,
+}
+
+impl Drop for AsyncR2Uploader {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl AsyncR2Uploader {

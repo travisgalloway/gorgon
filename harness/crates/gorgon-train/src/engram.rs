@@ -10,6 +10,7 @@ use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::SafeTensors;
 
+use crate::kernels::GorgonKernelBackend;
 use crate::model::{
     init_embedding_param, insert_tensor, load_st_1d, load_st_2d, load_st_3d, make_named_param,
     LinearParam, RmsNorm,
@@ -217,8 +218,16 @@ impl<B: Backend> EngramBlock<B> {
     }
 
     /// Compute the Engram residual delta for `h: (B, L, d_model)` given precomputed
-    /// `indices` of shape `(n_tables, B * L)`.
-    pub fn forward_delta(&self, h: Tensor<B, 3>, indices: &[Vec<i64>]) -> Tensor<B, 3> {
+    /// `indices` of shape `(n_tables, B * L)` and optional packed-document `seg_ids`.
+    pub fn forward_delta(
+        &self,
+        h: Tensor<B, 3>,
+        indices: &[Vec<i64>],
+        seg_ids: Option<&[Vec<i32>]>,
+    ) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l, _] = h.dims();
         let device = h.device();
 
@@ -235,8 +244,8 @@ impl<B: Backend> EngramBlock<B> {
 
         let k = self.w_k.forward_3d(e.clone());
         let v = self.w_v.forward_3d(e);
-        let nh = self.norm_h.forward(h);
-        let nk = self.norm_k.forward(k);
+        let nh = self.norm_h.forward_fused(h);
+        let nk = self.norm_k.forward_fused(k);
         let dot = (nh * nk).sum_dim(2) * self.inv_sqrt_d; // (B, L, 1)
         let alpha = sigmoid(dot);
         let u = alpha * v; // (B, L, d_model)
@@ -244,7 +253,11 @@ impl<B: Backend> EngramBlock<B> {
         if self.conv_width == 0 {
             return u;
         }
-        let un = self.norm_u.as_ref().expect("norm_u").forward(u.clone());
+        let un = self
+            .norm_u
+            .as_ref()
+            .expect("norm_u")
+            .forward_fused(u.clone());
         let w = self.conv_weight.as_ref().expect("conv_weight").val();
         let bias = self
             .conv_bias
@@ -257,7 +270,23 @@ impl<B: Backend> EngramBlock<B> {
         let x_ext = Tensor::cat(vec![pad, un], 1);
         let mut acc: Option<Tensor<B, 3>> = None;
         for tap in 0..k_w {
-            let slice = x_ext.clone().slice([0..b, tap..(tap + l), 0..self.d_model]);
+            let lag = k_w - 1 - tap;
+            let mut slice = x_ext.clone().slice([0..b, tap..(tap + l), 0..self.d_model]);
+            if lag > 0 {
+                if let Some(sids) = seg_ids {
+                    let mut mask_vals = vec![0.0_f32; b * l];
+                    for (bi, row) in sids.iter().enumerate().take(b) {
+                        for t in lag..l {
+                            if row[t] == row[t - lag] {
+                                mask_vals[bi * l + t] = 1.0;
+                            }
+                        }
+                    }
+                    let mask =
+                        Tensor::<B, 3>::from_data(TensorData::new(mask_vals, [b, l, 1]), &device);
+                    slice = slice * mask;
+                }
+            }
             let wk = w
                 .clone()
                 .slice([0..self.d_model, 0..1, tap..(tap + 1)])

@@ -103,6 +103,107 @@ pub struct GrpoRolloutGroup {
     pub old_logp: Option<Vec<f32>>,
 }
 
+impl MaskedSeqBatch {
+    pub fn validate(&self) -> Result<()> {
+        if self.batch_size == 0 || self.seq_len == 0 {
+            return Err(TrainError::Invalid(format!(
+                "MaskedSeqBatch requires batch_size > 0 and seq_len > 0, got ({}, {})",
+                self.batch_size, self.seq_len
+            )));
+        }
+        let expected = self.batch_size * self.seq_len;
+        if self.inputs.len() != expected
+            || self.targets.len() != expected
+            || self.mask.len() != expected
+        {
+            return Err(TrainError::Invalid(format!(
+                "MaskedSeqBatch length mismatch: expected {expected} (B={} * L={}), got inputs={}, targets={}, mask={}",
+                self.batch_size,
+                self.seq_len,
+                self.inputs.len(),
+                self.targets.len(),
+                self.mask.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ContrastiveSftBatch {
+    pub fn validate(&self) -> Result<()> {
+        self.pos.validate()?;
+        self.neg.validate()?;
+        if self.pos.batch_size != self.neg.batch_size {
+            return Err(TrainError::Invalid(format!(
+                "ContrastiveSftBatch pos.batch_size ({}) != neg.batch_size ({})",
+                self.pos.batch_size, self.neg.batch_size
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl DpoBatch {
+    pub fn validate(&self) -> Result<()> {
+        self.chosen.validate()?;
+        self.rejected.validate()?;
+        let b = self.chosen.batch_size;
+        if self.rejected.batch_size != b {
+            return Err(TrainError::Invalid(format!(
+                "DpoBatch chosen.batch_size ({b}) != rejected.batch_size ({})",
+                self.rejected.batch_size
+            )));
+        }
+        if let Some(ref rc) = self.ref_chosen_logp {
+            if rc.len() != b {
+                return Err(TrainError::Invalid(format!(
+                    "DpoBatch ref_chosen_logp len ({}) != batch_size ({b})",
+                    rc.len()
+                )));
+            }
+        }
+        if let Some(ref rr) = self.ref_rejected_logp {
+            if rr.len() != b {
+                return Err(TrainError::Invalid(format!(
+                    "DpoBatch ref_rejected_logp len ({}) != batch_size ({b})",
+                    rr.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GrpoBatch {
+    pub fn validate(&self) -> Result<()> {
+        self.seq.validate()?;
+        let b = self.seq.batch_size;
+        if self.advantages.len() != b {
+            return Err(TrainError::Invalid(format!(
+                "GrpoBatch advantages len ({}) != batch_size ({b})",
+                self.advantages.len()
+            )));
+        }
+        if let Some(ref rlp) = self.ref_logp {
+            if rlp.len() != b {
+                return Err(TrainError::Invalid(format!(
+                    "GrpoBatch ref_logp len ({}) != batch_size ({b})",
+                    rlp.len()
+                )));
+            }
+        }
+        if let Some(ref olp) = self.old_logp {
+            if olp.len() != b {
+                return Err(TrainError::Invalid(format!(
+                    "GrpoBatch old_logp len ({}) != batch_size ({b})",
+                    olp.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl GrpoRolloutGroup {
     /// Convert a `(prompt, completions[], rewards[])` group into a padded `GrpoBatch`
     /// with group-normalized advantages `(r_i - mean(r)) / (std(r) + 1e-8)`.
@@ -113,6 +214,22 @@ impl GrpoRolloutGroup {
                 "invalid GRPO rollout group: completions={g}, rewards={}",
                 self.rewards.len()
             )));
+        }
+        if let Some(ref rlp) = self.ref_logp {
+            if rlp.len() != g {
+                return Err(TrainError::Invalid(format!(
+                    "invalid GRPO rollout group: ref_logp len ({}) != completions ({g})",
+                    rlp.len()
+                )));
+            }
+        }
+        if let Some(ref olp) = self.old_logp {
+            if olp.len() != g {
+                return Err(TrainError::Invalid(format!(
+                    "invalid GRPO rollout group: old_logp len ({}) != completions ({g})",
+                    olp.len()
+                )));
+            }
         }
         let prompt_len = self.prompt.len();
         let max_full = self
@@ -274,6 +391,7 @@ pub fn masked_sft_loss<B: Backend + GorgonKernelBackend>(
 }
 
 /// Contrastive SFT loss: `sft_loss(pos) + aux_weight * mean(clamp_min(margin - (lp_pos - lp_neg), 0))`.
+/// Shares a single forward pass over `batch.pos` for both the SFT NLL and `lp_pos`.
 pub fn contrastive_sft_loss<B: Backend + GorgonKernelBackend>(
     model: &ActiveModel<B>,
     batch: &ContrastiveSftBatch,
@@ -282,22 +400,40 @@ pub fn contrastive_sft_loss<B: Backend + GorgonKernelBackend>(
     route_biases: &[Vec<f32>],
     device: &B::Device,
 ) -> Tensor<B, 1> {
-    let sft = masked_sft_loss(model, &batch.pos, route_biases, device);
+    let b = batch.pos.batch_size;
+    let l = batch.pos.seq_len;
+    let (logits_raw, _) =
+        model.forward_logits_device(&batch.pos.inputs, b, l, None, route_biases, device);
+    let log_probs = log_softmax(logits_raw.cast(FloatDType::F32), 2);
+    let [_, _, v] = log_probs.dims();
+    let idx = Tensor::<B, 2, Int>::from_data(
+        TensorData::new(batch.pos.targets.clone(), [b * l, 1]),
+        device,
+    );
+    let chosen_lp = log_probs.reshape([b * l, v]).gather(1, idx).reshape([b, l]);
+    let mask = Tensor::<B, 2>::from_data(
+        TensorData::new(batch.pos.mask.clone(), [b, l]),
+        (device, DType::F32),
+    );
+    let denom = mask.clone().sum().clamp_min(1.0);
+    let sft = (chosen_lp.clone().neg() * mask.clone()).sum() / denom;
     if aux_weight <= 0.0 {
         return sft;
     }
-    let lp_pos = masked_seq_logprob(model, &batch.pos, route_biases, device);
+    let lp_pos = (chosen_lp * mask).sum_dim(1).reshape([b]);
     let lp_neg = masked_seq_logprob(model, &batch.neg, route_biases, device);
     let m_loss = ((lp_pos - lp_neg).neg() + margin).clamp_min(0.0).mean();
     sft + m_loss * aux_weight
 }
 
-/// Stable `-log_sigmoid(x) = softplus(-x) = max(-x, 0) + log(1 + exp(-|x|))`.
+/// Smooth, overflow-safe `-log_sigmoid(x) = softplus(-x)` with exact derivative `-0.5` at `x == 0.0`
+/// (switches to linear `-x` only for `-x > 20.0`, avoiding any kink at `x == 0.0`).
 fn neg_log_sigmoid<B: Backend>(x: Tensor<B, 1>) -> Tensor<B, 1> {
-    let neg_x = x.clone().neg();
-    let pos = neg_x.clamp_min(0.0);
-    let abs_x = x.abs();
-    pos + (abs_x.neg().exp() + 1.0).log()
+    let neg_x = x.neg();
+    let big = neg_x.clone().greater_elem(20.0);
+    let safe = neg_x.clone().clamp_max(20.0);
+    let sp = (safe.exp() + 1.0).log();
+    sp.mask_where(big, neg_x)
 }
 
 /// DPO preference loss: `-mean(log_sigmoid(beta * ((pi_w - ref_w) - (pi_l - ref_l))))`.
@@ -404,8 +540,9 @@ pub fn sdpo_loss<B: Backend + GorgonKernelBackend>(
     let s_logits = s_logits_raw.cast(FloatDType::F32);
     let t_logits = t_logits_raw.cast(FloatDType::F32).detach();
 
-    let inv_t = 1.0 / cfg.temperature.max(1e-6);
-    let t_sq = cfg.temperature * cfg.temperature;
+    let temp = cfg.temperature.max(1e-6);
+    let inv_t = 1.0 / temp;
+    let t_sq = temp * temp;
     let log_p_s = log_softmax(s_logits.clone() * inv_t, 2);
     let log_p_t = log_softmax(t_logits * inv_t, 2);
     let p_s = log_p_s.clone().exp();

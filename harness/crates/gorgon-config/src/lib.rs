@@ -492,6 +492,42 @@ impl ModelConfig {
                 self.recurrent_mixer
             )));
         }
+        if self.dt_min <= 0.0 || self.dt_max < self.dt_min || self.dt_init_floor <= 0.0 {
+            return Err(ConfigError::Invalid(format!(
+                "dt_min ({}) > 0, dt_max ({}) >= dt_min, and dt_init_floor ({}) > 0 are required",
+                self.dt_min, self.dt_max, self.dt_init_floor
+            )));
+        }
+        if self.chunk_size == Some(0) {
+            return Err(ConfigError::Invalid(
+                "chunk_size must be > 0 when specified".to_string(),
+            ));
+        }
+        match &self.dt_rank {
+            DtRank::Auto(s) if s != "auto" => {
+                return Err(ConfigError::Invalid(format!(
+                    "unsupported dt_rank string '{s}' (expected \"auto\" or positive integer)"
+                )));
+            }
+            DtRank::Fixed(0) => {
+                return Err(ConfigError::Invalid(
+                    "dt_rank must be > 0 when specified as an integer".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        if self.rope_base <= 0.0 || !self.rope_base.is_finite() {
+            return Err(ConfigError::Invalid(format!(
+                "rope_base must be finite and > 0, got {}",
+                self.rope_base
+            )));
+        }
+        if self.long_ctx_factor <= 0.0 || !self.long_ctx_factor.is_finite() {
+            return Err(ConfigError::Invalid(format!(
+                "long_ctx_factor must be finite and > 0, got {}",
+                self.long_ctx_factor
+            )));
+        }
         let has_attn = (0..self.n_layers).any(|i| self.is_attention_layer(i));
         if has_attn {
             let nh = self.n_attn_heads_resolved();
@@ -527,6 +563,27 @@ impl ModelConfig {
                     "engram_table_size, engram_n_heads, and engram_head_dim must be > 0"
                         .to_string(),
                 ));
+            }
+            if let Some(ref elayers) = self.engram_layers {
+                if let Some(&bad) = elayers.iter().find(|&&idx| idx >= self.n_layers) {
+                    return Err(ConfigError::Invalid(format!(
+                        "engram_layers index {bad} out of bounds for n_layers={}",
+                        self.n_layers
+                    )));
+                }
+            }
+        }
+        for (name, ccfg) in &self.critic_heads {
+            if ccfg.d_model != self.d_model {
+                return Err(ConfigError::Invalid(format!(
+                    "critic head '{name}' d_model ({}) must match model d_model ({})",
+                    ccfg.d_model, self.d_model
+                )));
+            }
+            if ccfg.hidden_dim == 0 || ccfg.n_classes == 0 || ccfg.temperature <= 0.0 {
+                return Err(ConfigError::Invalid(format!(
+                    "critic head '{name}' requires hidden_dim > 0, n_classes > 0, temperature > 0"
+                )));
             }
         }
         if self.use_block_attn_res {

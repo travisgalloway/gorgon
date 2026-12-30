@@ -342,34 +342,17 @@ impl<B: Backend> SimpleOptimizer<B> for Fp32MasterAdamW {
     }
 }
 
-/// Collect all trainable `(ParamId, rank)` pairs for a `GorgonMambaLm`.
+/// Collect all trainable `(ParamId, rank)` pairs for a `GorgonMambaLm` (including MTP and critics).
 fn collect_param_ids<B: Backend>(model: &GorgonMambaLm<B>) -> Vec<(ParamId, usize)> {
-    let mut ids = vec![(model.embedding.id, 2), (model.final_norm.weight.id, 1)];
-    if let Some(ref head) = model.lm_head {
-        ids.push((head.weight.id, 2));
-        if let Some(ref b) = head.bias {
-            ids.push((b.id, 1));
-        }
-    }
-    for layer in &model.layers {
-        ids.push((layer.norm.weight.id, 1));
-        ids.push((layer.in_proj.weight.id, 2));
-        ids.push((layer.conv_weight.id, 3));
-        ids.push((layer.conv_bias.id, 1));
-        ids.push((layer.x_proj.weight.id, 2));
-        ids.push((layer.dt_proj.weight.id, 2));
-        if let Some(ref b) = layer.dt_proj.bias {
-            ids.push((b.id, 1));
-        }
-        ids.push((layer.a_log.id, 1));
-        ids.push((layer.d_skip.id, 1));
-        ids.push((layer.out_proj.weight.id, 2));
-    }
-    ids
+    model
+        .param_specs()
+        .into_iter()
+        .map(|(id, _, rank)| (id, rank))
+        .collect()
 }
 
-/// Compute global L2 gradient norm on-device with a single scalar sync and scale all
-/// parameter gradients in place by `min(1.0, max_norm / (global_norm + 1e-6))`,
+/// Compute global L2 gradient norm on-device in `FloatDType::F32` with a single scalar sync
+/// and scale all parameter gradients in place by `min(1.0, max_norm / (global_norm + 1e-6))`,
 /// matching `src/model/cuda_train_step.py`.
 pub fn clip_global_grad_norm<B: AutodiffBackend>(
     model: &GorgonMambaLm<B>,
@@ -381,15 +364,18 @@ pub fn clip_global_grad_norm<B: AutodiffBackend>(
 
     for &(id, rank) in &ids {
         let sq: Option<Tensor<B::InnerBackend, 1>> = match rank {
-            1 => grads
-                .get::<B::InnerBackend, 1>(id)
-                .map(|g| g.powf_scalar(2.0).sum()),
-            2 => grads
-                .get::<B::InnerBackend, 2>(id)
-                .map(|g| g.powf_scalar(2.0).sum()),
-            3 => grads
-                .get::<B::InnerBackend, 3>(id)
-                .map(|g| g.powf_scalar(2.0).sum()),
+            1 => grads.get::<B::InnerBackend, 1>(id).map(|g| {
+                let g32 = g.cast(FloatDType::F32);
+                (g32.clone() * g32).sum()
+            }),
+            2 => grads.get::<B::InnerBackend, 2>(id).map(|g| {
+                let g32 = g.cast(FloatDType::F32);
+                (g32.clone() * g32).sum()
+            }),
+            3 => grads.get::<B::InnerBackend, 3>(id).map(|g| {
+                let g32 = g.cast(FloatDType::F32);
+                (g32.clone() * g32).sum()
+            }),
             _ => None,
         };
         if let Some(s) = sq {

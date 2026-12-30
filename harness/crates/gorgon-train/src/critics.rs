@@ -92,9 +92,11 @@ impl<B: Backend> DecisionCriticHead<B> {
 
     /// Raw logits of shape `(B, L, n_classes)` from post-norm hidden states `(B, L, d_model)`.
     pub fn forward_logits(&self, h: Tensor<B, 3>) -> Tensor<B, 3> {
-        let mean_sq = (h.clone() * h.clone()).mean_dim(2);
+        let orig_dtype = h.dtype();
+        let h32 = h.cast(FloatDType::F32);
+        let mean_sq = (h32.clone() * h32.clone()).mean_dim(2);
         let inv_rms = (mean_sq + CRITIC_RMS_EPS).sqrt().recip();
-        let normed = h * inv_rms;
+        let normed = (h32 * inv_rms).cast(orig_dtype);
         let hidden = gelu_tanh(self.l1.forward_3d(normed));
         self.l2.forward_3d(hidden)
     }

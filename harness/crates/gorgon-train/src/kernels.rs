@@ -901,6 +901,20 @@ mod cube_impl {
         dx[idx] = F::cast_from(acc);
     }
 
+    /// Fold a 1D workgroup count into `(gx, gy, 1)` with `gx <= 65_535` to stay within
+    /// WGPU/Metal's `max_compute_workgroups_per_dimension` limit while guaranteeing `>= 1`.
+    fn cube_count_folded(cubes: usize) -> CubeCount {
+        const MAX_DIM: usize = 65_535;
+        let c = cubes.max(1);
+        if c <= MAX_DIM {
+            CubeCount::Static(c as u32, 1, 1)
+        } else {
+            let gy = c.div_ceil(MAX_DIM);
+            let gx = c.div_ceil(gy);
+            CubeCount::Static(gx as u32, gy as u32, 1)
+        }
+    }
+
     fn cube_conv1d_silu_fwd<R: CubeRuntime>(
         x: CubeTensor<R>,
         weight: CubeTensor<R>,
@@ -924,8 +938,7 @@ mod cube_impl {
             dtype,
         );
         let cube_dim = CubeDim::new_1d(256);
-        let cubes = (total as u32).div_ceil(256).max(1);
-        let cube_count = CubeCount::Static(cubes, 1, 1);
+        let cube_count = cube_count_folded(total.div_ceil(256));
 
         causal_conv1d_silu_fwd_kernel::launch::<R>(
             &client,
@@ -969,8 +982,7 @@ mod cube_impl {
             dtype,
         );
         let cube_dim = CubeDim::new_1d(256);
-        let cubes = (total as u32).div_ceil(256).max(1);
-        let cube_count = CubeCount::Static(cubes, 1, 1);
+        let cube_count = cube_count_folded(total.div_ceil(256));
 
         causal_conv1d_silu_bwd_pre_kernel::launch::<R>(
             &client,
@@ -1011,8 +1023,7 @@ mod cube_impl {
             dtype,
         );
         let cube_dim = CubeDim::new_1d(256);
-        let cubes = (total as u32).div_ceil(256).max(1);
-        let cube_count = CubeCount::Static(cubes, 1, 1);
+        let cube_count = cube_count_folded(total.div_ceil(256));
 
         causal_conv1d_silu_bwd_x_kernel::launch::<R>(
             &client,
@@ -1440,10 +1451,9 @@ mod cube_impl {
             dtype,
         );
         let cube_dim = CubeDim::new_1d(256);
-        let cubes = (total as u32).div_ceil(256).max(1);
         ssd_lmask_fwd_kernel::launch::<R>(
             &client,
-            CubeCount::Static(cubes, 1, 1),
+            cube_count_folded(total.div_ceil(256)),
             cube_dim,
             cs.into_tensor_arg(),
             lmask.clone().into_tensor_arg(),
@@ -1473,10 +1483,9 @@ mod cube_impl {
             dtype,
         );
         let cube_dim = CubeDim::new_1d(256);
-        let cubes = (total as u32).div_ceil(256).max(1);
         ssd_lmask_bwd_kernel::launch::<R>(
             &client,
-            CubeCount::Static(cubes, 1, 1),
+            cube_count_folded(total.div_ceil(256)),
             cube_dim,
             cs.into_tensor_arg(),
             lmask.into_tensor_arg(),
@@ -1645,10 +1654,13 @@ mod cube_impl {
         eps: f32,
         #[define(F)] _dtype: StorageType,
     ) {
-        let row = CUBE_POS_X as usize;
+        let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
         let tid = UNIT_POS_X as usize;
         let d_u = d_size as usize;
         let base = row * d_u;
+        if base >= x.len() {
+            terminate!();
+        }
 
         let mut smem = SharedMemory::<f32>::new(256usize);
         let mut sum_sq = 0.0_f32;
@@ -1691,10 +1703,13 @@ mod cube_impl {
         eps: f32,
         #[define(F)] _dtype: StorageType,
     ) {
-        let row = CUBE_POS_X as usize;
+        let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
         let tid = UNIT_POS_X as usize;
         let d_u = d_size as usize;
         let base = row * d_u;
+        if base >= x.len() {
+            terminate!();
+        }
 
         let mut smem_sq = SharedMemory::<f32>::new(256usize);
         let mut smem_dot = SharedMemory::<f32>::new(256usize);
@@ -1745,10 +1760,13 @@ mod cube_impl {
         eps: f32,
         #[define(F)] _dtype: StorageType,
     ) {
-        let row = CUBE_POS_X as usize;
+        let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
         let tid = UNIT_POS_X as usize;
         let d_u = d_size as usize;
         let base = row * d_u;
+        if row >= inv_rms_out.len() {
+            terminate!();
+        }
 
         let mut smem = SharedMemory::<f32>::new(256usize);
         let mut sum_sq = 0.0_f32;
@@ -1849,7 +1867,7 @@ mod cube_impl {
         let cube_dim = CubeDim::new_1d(256);
         rms_norm_fwd_kernel::launch::<R>(
             &client,
-            CubeCount::Static(rows as u32, 1, 1),
+            cube_count_folded(rows),
             cube_dim,
             x.into_tensor_arg(),
             weight.into_tensor_arg(),
@@ -1884,7 +1902,7 @@ mod cube_impl {
         let cube_dim = CubeDim::new_1d(256);
         rms_norm_bwd_dx_kernel::launch::<R>(
             &client,
-            CubeCount::Static(rows as u32, 1, 1),
+            cube_count_folded(rows),
             cube_dim,
             x.into_tensor_arg(),
             weight.into_tensor_arg(),
@@ -1920,7 +1938,7 @@ mod cube_impl {
         let cube_dim = CubeDim::new_1d(256);
         rms_norm_inv_rms_kernel::launch::<R>(
             &client,
-            CubeCount::Static(rows as u32, 1, 1),
+            cube_count_folded(rows),
             cube_dim,
             x.clone().into_tensor_arg(),
             inv_rms.clone().into_tensor_arg(),

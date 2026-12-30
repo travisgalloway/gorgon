@@ -4,11 +4,15 @@
 //! - `WsdSchedule` (Warmup-Stable-Decay with linear/sqrt/cosine decay)
 //! - Loss-Free / ID `MoEBalancer` (`src/train/moe_balance.py`)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use burn::module::ParamId;
 use burn::prelude::*;
-use burn::tensor::FloatDType;
+use burn::tensor::{FloatDType, TensorData};
+use safetensors::SafeTensors;
+
+use crate::model::{insert_tensor, read_st_f32};
+use crate::{Result, TrainError};
 
 const MUON_EXCLUDE_EXACT: &[&str] = &["embedding.weight", "lm_head.weight"];
 const MUON_EXCLUDE_SUFFIX: &[&str] = &[
@@ -46,30 +50,42 @@ pub fn is_muon_param(name: &str, ndim: usize) -> bool {
     true
 }
 
-/// 5-step quintic Newton-Schulz / Polar Express orthogonalization of a 2D gradient/momentum matrix.
-pub fn polar_express_ns5<B: Backend>(g: Tensor<B, 2>, steps: usize) -> Tensor<B, 2> {
-    const A: f32 = 3.4445;
-    const B_COEFF: f32 = -4.7750;
-    const C: f32 = 2.0315;
+/// Minimax-optimal Polar Express quintic coefficients (Amsel et al., arXiv:2505.16932),
+/// matching `src/model/cuda_muon.py::_POLAR_EXPRESS_COEFFS`.
+#[allow(clippy::excessive_precision)]
+const POLAR_EXPRESS_COEFFS: [(f32, f32, f32); 5] = [
+    (8.156_554_5, -22.483_294, 15.878_77),
+    (4.042_93, -2.808_917_5, 0.500_017_8),
+    (3.891_667_8, -2.772_484, 0.506_064_83),
+    (3.285_753_7, -2.368_129_3, 0.464_490_23),
+    (2.346_541_4, -1.709_782_8, 0.423_235_5),
+];
 
+/// 5-step minimax-optimal Polar Express orthogonalization of a 2D gradient/momentum matrix
+/// in `FloatDType::F32` with `1.02 * ||X||_F + 1e-7` pre-scaling (`cuda_muon.py::_polar_express`).
+pub fn polar_express_ns5<B: Backend>(g: Tensor<B, 2>, steps: usize) -> Tensor<B, 2> {
+    let orig_dtype: FloatDType = g.dtype().into();
     let [rows, cols] = g.dims();
     let transposed = rows > cols;
-    let mut x = if transposed { g.transpose() } else { g };
+    let g32 = g.cast(FloatDType::F32);
+    let mut x = if transposed { g32.transpose() } else { g32 };
 
-    let norm = x.clone().powf_scalar(2.0).sum().sqrt() + 1e-7;
+    let norm = (x.clone() * x.clone()).sum().sqrt() * 1.02 + 1e-7;
     x = x / norm.unsqueeze_dim::<2>(0);
 
-    for _ in 0..steps.max(1) {
+    for i in 0..steps.max(1) {
+        let (a, b_coeff, c) = POLAR_EXPRESS_COEFFS[i.min(POLAR_EXPRESS_COEFFS.len() - 1)];
         let a_mat = x.clone().matmul(x.clone().transpose()); // (r, r)
         let a2 = a_mat.clone().matmul(a_mat.clone());
-        let b_mat = a_mat * B_COEFF + a2 * C;
-        x = x.clone() * A + b_mat.matmul(x);
+        let b_mat = a_mat * b_coeff + a2 * c;
+        x = x.clone() * a + b_mat.matmul(x);
     }
 
-    if transposed {
-        x.transpose()
+    let out = if transposed { x.transpose() } else { x };
+    if orig_dtype != FloatDType::F32 {
+        out.cast(orig_dtype)
     } else {
-        x
+        out
     }
 }
 
@@ -165,6 +181,87 @@ impl<B: Backend> MuonGroup<B> {
         } else {
             weight * wd_factor - ortho * (lr * scale)
         }
+    }
+
+    /// Serialize Muon `f32` momentum buffers and reduced-precision master weights to portable
+    /// `safetensors` bytes keyed by canonical parameter name (`m.<name>`, `w.<name>`).
+    pub fn export_safetensors_bytes(&self, specs: &[(ParamId, String, usize)]) -> Result<Vec<u8>> {
+        let mut tensors: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        for (id, name, rank) in specs {
+            if *rank != 2 {
+                continue;
+            }
+            if let Some(m) = self.momentum.get(id) {
+                insert_tensor(&mut tensors, &format!("m.{name}"), m.clone())?;
+            }
+            if let Some(w) = self.master_weights.get(id) {
+                insert_tensor(&mut tensors, &format!("w.{name}"), w.clone())?;
+            }
+        }
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
+            .iter()
+            .map(|(k, (shape, data))| {
+                (
+                    k.clone(),
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        shape.clone(),
+                        data.as_slice(),
+                    )
+                    .expect("valid f32 safetensors view"),
+                )
+            })
+            .collect();
+        safetensors::serialize(views, &None)
+            .map_err(|e| TrainError::Invalid(format!("muon state safetensors serialize: {e}")))
+    }
+
+    /// Restore Muon `f32` momentum buffers and master weights from `safetensors` bytes
+    /// produced by [`Self::export_safetensors_bytes`].
+    pub fn load_safetensors_bytes(
+        &mut self,
+        bytes: &[u8],
+        specs: &[(ParamId, String, usize)],
+        device: &B::Device,
+    ) -> Result<()> {
+        let st = SafeTensors::deserialize(bytes)
+            .map_err(|e| TrainError::Invalid(format!("muon state safetensors deserialize: {e}")))?;
+        self.momentum.clear();
+        self.master_weights.clear();
+        for (id, name, rank) in specs {
+            if *rank != 2 {
+                continue;
+            }
+            let m_key = format!("m.{name}");
+            if st.tensor(&m_key).is_ok() {
+                let (shape, vals) = read_st_f32(&st, &m_key)?;
+                if shape.len() != 2 {
+                    return Err(TrainError::Invalid(format!(
+                        "muon momentum '{m_key}' expected 2D, got {shape:?}"
+                    )));
+                }
+                let t = Tensor::<B, 2>::from_data(
+                    TensorData::new(vals, [shape[0], shape[1]]),
+                    (device, burn::tensor::DType::F32),
+                );
+                self.momentum.insert(*id, t);
+            }
+            let w_key = format!("w.{name}");
+            if st.tensor(&w_key).is_ok() {
+                let (shape, vals) = read_st_f32(&st, &w_key)?;
+                if shape.len() != 2 {
+                    return Err(TrainError::Invalid(format!(
+                        "muon master '{w_key}' expected 2D, got {shape:?}"
+                    )));
+                }
+                let t = Tensor::<B, 2>::from_data(
+                    TensorData::new(vals, [shape[0], shape[1]]),
+                    (device, burn::tensor::DType::F32),
+                );
+                self.master_weights.insert(*id, t);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -318,19 +415,28 @@ impl MoEBalancer {
             .sum::<f64>()
             / self.n_experts as f64;
         self.last_load_cv = Some(var_f64.sqrt() / mean_f64.max(1e-12));
+        let sign_zero = |x: f32| -> f32 {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        };
         for (i, &load) in loads.iter().enumerate() {
             let err = target - load; // positive => underloaded => increase bias
             let delta = match self.mode {
-                BalanceMode::Sign => gamma * err.signum(),
+                BalanceMode::Sign => gamma * sign_zero(err),
                 BalanceMode::Id => {
                     let deriv = err - self.prev_err[i];
                     // Suppress derivative kick on zero-crossing
                     let d_term = if err * self.prev_err[i] < 0.0 {
                         0.0
                     } else {
-                        0.2 * deriv.signum()
+                        0.2 * sign_zero(deriv)
                     };
-                    gamma * (err.signum() + d_term)
+                    gamma * (sign_zero(err) + d_term)
                 }
             };
             self.biases[i] += delta;
@@ -417,6 +523,17 @@ mod tests {
         assert!(!wsd.in_decay(89));
         assert!(wsd.in_decay(90));
         assert!((wsd.lr_at(95) - 5e-4).abs() < 1e-9);
+
+        // Balanced experts (err == 0.0) must NOT drift positively
+        let mut bal_zero = MoEBalancer::new(4, 0.01, 0.0, BalanceMode::Id);
+        for _ in 0..5 {
+            bal_zero.update(&[10.0, 10.0, 10.0, 10.0], 0.5);
+        }
+        assert!(
+            bal_zero.biases().iter().all(|&b| b.abs() < 1e-9),
+            "balanced experts must remain at 0.0 bias, got {:?}",
+            bal_zero.biases()
+        );
 
         let mut bal = MoEBalancer::new(4, 0.01, 0.04, BalanceMode::Id);
         bal.update(&[100.0, 10.0, 10.0, 10.0], 0.5);

@@ -161,10 +161,13 @@ impl<B: Backend> AttentionBlock<B> {
         x: Tensor<B, 3>,
         rope: Option<&(Tensor<B, 4>, Tensor<B, 4>)>,
         seg_ids: Option<&[Vec<i32>]>,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l, d_model] = x.dims();
         let device = x.device();
-        let xn = self.norm.forward(x);
+        let xn = self.norm.forward_fused(x);
 
         let d_attn = self.n_heads * self.head_dim;
         let d_kv = self.n_kv_heads * self.head_dim;
@@ -186,10 +189,14 @@ impl<B: Backend> AttentionBlock<B> {
             .swap_dims(1, 2);
 
         if let Some(ref qn) = self.q_norm {
-            q = qn.forward(q);
+            q = qn
+                .forward_fused(q.reshape([b * self.n_heads, l, self.head_dim]))
+                .reshape([b, self.n_heads, l, self.head_dim]);
         }
         if let Some(ref kn) = self.k_norm {
-            k = kn.forward(k);
+            k = kn
+                .forward_fused(k.reshape([b * self.n_kv_heads, l, self.head_dim]))
+                .reshape([b, self.n_kv_heads, l, self.head_dim]);
         }
 
         if let Some((cos, sin)) = rope {
@@ -249,11 +256,17 @@ impl<B: Backend> AttentionBlock<B> {
     }
 
     /// Compute the attention residual delta (before adding `x`).
-    pub fn forward_delta(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn forward_delta(&self, x: Tensor<B, 3>) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         self.forward_delta_with_rope(x, None, None)
     }
 
-    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let delta = self.forward_delta(x.clone());
         x + delta
     }
@@ -509,28 +522,32 @@ impl<B: Backend> MoEBlock<B> {
     }
 
     /// Compute MoE residual delta `(routed_out + shared_out, on_device_expert_loads)`
-    /// with zero mid-forward GPU->CPU sync.
+    /// using sparse token-permuted top-k dispatch and `f32`-accumulated RMSNorm/router softmax.
     pub fn forward_delta_device(
         &self,
         x: Tensor<B, 3>,
         route_bias: &[f32],
-    ) -> (Tensor<B, 3>, Tensor<B, 1>) {
+    ) -> (Tensor<B, 3>, Tensor<B, 1>)
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l, d_model] = x.dims();
         let device = x.device();
+        let orig_dtype = x.dtype();
         if self.n_experts == 0 {
             let mut out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
             if !self.shared_experts.is_empty() {
-                let xn = self.norm.forward(x);
+                let xn = self.norm.forward_fused(x);
                 for shared in &self.shared_experts {
                     out = out + shared.forward(xn.clone());
                 }
             }
             return (out, Tensor::<B, 1>::zeros([1], &device));
         }
-        let xn = self.norm.forward(x);
+        let xn = self.norm.forward_fused(x);
 
-        let logits = self.router.forward_3d(xn.clone()); // (B, L, E)
-        let probs = softmax(logits.clone(), 2);
+        let logits = self.router.forward_3d(xn.clone()).cast(FloatDType::F32); // (B, L, E) in f32
+        let probs = softmax(logits.clone(), 2).cast(orig_dtype);
 
         let biased = if route_bias.len() == self.n_experts {
             let bias_t = Tensor::<B, 3>::from_data(
@@ -666,7 +683,10 @@ impl<B: Backend> MoEBlock<B> {
     }
 
     /// Compute MoE residual delta `(routed_out + shared_out, per_expert_loads)`.
-    pub fn forward_delta(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
+    pub fn forward_delta(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>)
+    where
+        B: GorgonKernelBackend,
+    {
         let (delta, loads_t) = self.forward_delta_device(x, route_bias);
         let loads = loads_t
             .into_data()
@@ -676,7 +696,10 @@ impl<B: Backend> MoEBlock<B> {
         (delta, loads)
     }
 
-    pub fn forward(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
+    pub fn forward(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>)
+    where
+        B: GorgonKernelBackend,
+    {
         let (delta, loads) = self.forward_delta(x.clone(), route_bias);
         (x + delta, loads)
     }
@@ -778,10 +801,17 @@ pub struct BlockAttnRes<B: Backend> {
     pub key_norm: RmsNorm<B>,
     pub queries: Vec<Param<Tensor<B, 1>>>,
     block_size: usize,
+    sublayer_granularity: bool,
 }
 
 impl<B: Backend> BlockAttnRes<B> {
-    pub fn init(n_reads: usize, d_model: usize, block_size: usize, device: &B::Device) -> Self {
+    pub fn init(
+        n_reads: usize,
+        d_model: usize,
+        block_size: usize,
+        sublayer_granularity: bool,
+        device: &B::Device,
+    ) -> Self {
         let key_norm = RmsNorm::new("attn_res.key_norm.weight", d_model, device);
         let queries = (0..n_reads)
             .map(|i| {
@@ -795,6 +825,7 @@ impl<B: Backend> BlockAttnRes<B> {
             key_norm,
             queries,
             block_size: block_size.max(1),
+            sublayer_granularity,
         }
     }
 
@@ -802,13 +833,20 @@ impl<B: Backend> BlockAttnRes<B> {
         self.block_size
     }
 
-    /// Aggregate `bank` + optional `partial` using `key_norm` and `queries[read_idx]`.
+    pub fn sublayer_granularity(&self) -> bool {
+        self.sublayer_granularity
+    }
+
+    /// Aggregate `bank` + optional `partial` using `f32`-accumulated `key_norm` and `queries[read_idx]`.
     pub fn read(
         &self,
         read_idx: usize,
         bank: &[Tensor<B, 3>],
         partial: Option<&Tensor<B, 3>>,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l, d] = bank[0].dims();
         let mut entries: Vec<Tensor<B, 3>> = bank.to_vec();
         if let Some(p) = partial {
@@ -817,7 +855,7 @@ impl<B: Backend> BlockAttnRes<B> {
         let w = self.queries[read_idx].val().reshape([1, 1, d]);
         let mut score_list = Vec::with_capacity(entries.len());
         for entry in &entries {
-            let k = self.key_norm.forward(entry.clone());
+            let k = self.key_norm.forward_fused(entry.clone());
             let s = (k * w.clone()).sum_dim(2); // (B, L, 1)
             score_list.push(s);
         }
@@ -952,6 +990,7 @@ impl<B: Backend> GorgonHybridLm<B> {
                 cfg.attn_res_n_reads(),
                 cfg.d_model,
                 cfg.attn_res_block_size,
+                cfg.attn_res_granularity == "sublayer",
                 device,
             ))
         } else {
@@ -1088,41 +1127,86 @@ impl<B: Backend> GorgonHybridLm<B> {
             let mut bank: Vec<Tensor<B, 3>> = vec![h0];
             let mut partial: Option<Tensor<B, 3>> = None;
 
-            for (i, layer) in self.layers.iter().enumerate() {
-                let mut h_in = ar.read(i, &bank, partial.as_ref());
-                let mut e_delta: Option<Tensor<B, 3>> = None;
-                if let (Some(ref indices), Some(e_idx)) = (
-                    &engram_indices,
-                    self.engram_layers.iter().position(|&l| l == i),
-                ) {
-                    let ed = self.engram_blocks[e_idx].forward_delta(h_in.clone(), indices);
-                    h_in = h_in + ed.clone();
-                    e_delta = Some(ed);
-                }
-                let d_mix = if let Some(ref mamba) = layer.mamba {
-                    mamba.forward_delta(h_in.clone(), seg_ids)
-                } else if let Some(ref attn) = layer.attn {
-                    attn.forward_delta_with_rope(h_in.clone(), shared_rope.as_ref(), seg_ids)
-                } else {
-                    Tensor::zeros([batch_size, seq_len, self.d_model], device)
-                };
-                let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-                let (d_moe, loads) = layer.moe.forward_delta_device(h_in + d_mix.clone(), bias);
-                all_loads.push(loads);
+            if ar.sublayer_granularity() {
+                for (i, layer) in self.layers.iter().enumerate() {
+                    let mut h_mix = ar.read(2 * i, &bank, partial.as_ref());
+                    let mut e_delta: Option<Tensor<B, 3>> = None;
+                    if let (Some(ref indices), Some(e_idx)) = (
+                        &engram_indices,
+                        self.engram_layers.iter().position(|&l| l == i),
+                    ) {
+                        let ed = self.engram_blocks[e_idx].forward_delta(
+                            h_mix.clone(),
+                            indices,
+                            seg_ids,
+                        );
+                        h_mix = h_mix + ed.clone();
+                        e_delta = Some(ed);
+                    }
+                    let mut d_mix = if let Some(ref mamba) = layer.mamba {
+                        mamba.forward_delta(h_mix.clone(), seg_ids)
+                    } else if let Some(ref attn) = layer.attn {
+                        attn.forward_delta_with_rope(h_mix.clone(), shared_rope.as_ref(), seg_ids)
+                    } else {
+                        Tensor::zeros([batch_size, seq_len, self.d_model], device)
+                    };
+                    if let Some(ed) = e_delta {
+                        d_mix = ed + d_mix;
+                    }
+                    partial = Some(match partial {
+                        Some(p) => p + d_mix,
+                        None => d_mix,
+                    });
 
-                let mut delta = d_mix + d_moe;
-                if let Some(ed) = e_delta {
-                    delta = ed + delta;
+                    let h_moe = ar.read(2 * i + 1, &bank, partial.as_ref());
+                    let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let (d_moe, loads) = layer.moe.forward_delta_device(h_moe, bias);
+                    all_loads.push(loads);
+                    partial = Some(partial.expect("partial initialized") + d_moe);
+
+                    if (i + 1).is_multiple_of(ar.block_size()) {
+                        bank.push(partial.take().expect("partial present"));
+                    }
                 }
-                partial = Some(match partial {
-                    Some(p) => p + delta,
-                    None => delta,
-                });
-                if (i + 1).is_multiple_of(ar.block_size()) {
-                    bank.push(partial.take().expect("partial present"));
+                ar.read(2 * self.layers.len(), &bank, partial.as_ref())
+            } else {
+                for (i, layer) in self.layers.iter().enumerate() {
+                    let mut h_in = ar.read(i, &bank, partial.as_ref());
+                    let mut e_delta: Option<Tensor<B, 3>> = None;
+                    if let (Some(ref indices), Some(e_idx)) = (
+                        &engram_indices,
+                        self.engram_layers.iter().position(|&l| l == i),
+                    ) {
+                        let ed =
+                            self.engram_blocks[e_idx].forward_delta(h_in.clone(), indices, seg_ids);
+                        h_in = h_in + ed.clone();
+                        e_delta = Some(ed);
+                    }
+                    let d_mix = if let Some(ref mamba) = layer.mamba {
+                        mamba.forward_delta(h_in.clone(), seg_ids)
+                    } else if let Some(ref attn) = layer.attn {
+                        attn.forward_delta_with_rope(h_in.clone(), shared_rope.as_ref(), seg_ids)
+                    } else {
+                        Tensor::zeros([batch_size, seq_len, self.d_model], device)
+                    };
+                    let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let (d_moe, loads) = layer.moe.forward_delta_device(h_in + d_mix.clone(), bias);
+                    all_loads.push(loads);
+
+                    let mut delta = d_mix + d_moe;
+                    if let Some(ed) = e_delta {
+                        delta = ed + delta;
+                    }
+                    partial = Some(match partial {
+                        Some(p) => p + delta,
+                        None => delta,
+                    });
+                    if (i + 1).is_multiple_of(ar.block_size()) {
+                        bank.push(partial.take().expect("partial present"));
+                    }
                 }
+                ar.read(self.layers.len(), &bank, partial.as_ref())
             }
-            ar.read(self.layers.len(), &bank, partial.as_ref())
         } else {
             let mut h = h0;
             for (i, layer) in self.layers.iter().enumerate() {
@@ -1130,7 +1214,7 @@ impl<B: Backend> GorgonHybridLm<B> {
                     &engram_indices,
                     self.engram_layers.iter().position(|&l| l == i),
                 ) {
-                    let ed = self.engram_blocks[e_idx].forward_delta(h.clone(), indices);
+                    let ed = self.engram_blocks[e_idx].forward_delta(h.clone(), indices, seg_ids);
                     h = h + ed;
                 }
                 if let Some(ref mamba) = layer.mamba {
@@ -1147,7 +1231,7 @@ impl<B: Backend> GorgonHybridLm<B> {
             h
         };
 
-        (self.final_norm.forward(h_final), all_loads)
+        (self.final_norm.forward_fused(h_final), all_loads)
     }
 
     /// Forward pass returning `(logits: (B, L, V), per_layer_moe_loads)`.
@@ -1297,6 +1381,32 @@ impl<B: Backend> ActiveModel<B> {
             || cfg.use_engram
             || cfg.use_block_attn_res
             || (0..cfg.n_layers).any(|i| cfg.is_attention_layer(i))
+    }
+
+    /// Reject model config options not yet implemented in `gorgon-train` so checkpoints
+    /// cannot silently diverge from `gorgon-serve`.
+    pub fn validate_training_config(cfg: &ModelConfig) -> Result<()> {
+        if cfg.moe_latent_dim.is_some() {
+            return Err(TrainError::Invalid(
+                "moe_latent_dim (Stable LatentMoE) is not yet supported in gorgon-train".into(),
+            ));
+        }
+        if cfg.recurrent_mixer == "gdn2" {
+            return Err(TrainError::Invalid(
+                "recurrent_mixer=\"gdn2\" is not yet supported in gorgon-train".into(),
+            ));
+        }
+        if Self::is_hybrid_config(cfg) && cfg.block_mode == "sequential" {
+            return Err(TrainError::Invalid(
+                "block_mode=\"sequential\" with hybrid features (MoE/GQA/Engram/BlockAttnRes) is not yet supported in gorgon-train; use block_mode=\"paired\"".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn try_init(cfg: &ModelConfig, seed: u64, device: &B::Device) -> Result<Self> {
+        Self::validate_training_config(cfg)?;
+        Ok(Self::init(cfg, seed, device))
     }
 
     pub fn init(cfg: &ModelConfig, seed: u64, device: &B::Device) -> Self {
