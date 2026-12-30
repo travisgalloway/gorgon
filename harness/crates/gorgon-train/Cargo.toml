@@ -12,8 +12,10 @@ workspace = true
 [features]
 default = ["cpu"]
 cpu = ["burn/ndarray"]
-metal = ["burn/wgpu", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
-cuda = ["burn/cuda", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+metal = ["burn/wgpu", "burn/fusion", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+cuda = ["burn/cuda", "burn/fusion", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+# Optional CubeCL matmul autotuning for long-running production pods with persistent cache.
+autotune = ["burn/autotune"]
 
 [dependencies]
 burn = { workspace = true }

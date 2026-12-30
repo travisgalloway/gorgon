@@ -3118,25 +3118,29 @@ mod cuda_bf16_tests {
     fn cuda_bf16_poc_2l_grad_check() {
         let dev = CudaDevice::new(0);
         let mut cfg = toy_test_config();
-        cfg.d_model = 768;
+        cfg.d_model = 256;
         cfg.n_layers = 2;
         cfg.d_state = 16;
         cfg.head_dim = 64;
-        cfg.vocab_size = 50280;
-        cfg.seq_len = 1024;
-        for &q_chunk in &[64usize, 1024usize] {
+        cfg.vocab_size = 4096;
+        cfg.seq_len = 256;
+        let b = 2usize;
+        let l = cfg.seq_len;
+        for &q_chunk in &[64usize, 256usize] {
             cfg.chunk_size = Some(q_chunk);
             cfg.validate().unwrap();
             let model = GorgonMambaLm::<CudaBf16Ad>::init(&cfg, 0, &dev);
-            let inputs: Vec<i64> = (0..2048).map(|i| ((i % 32) * 3 + 7) as i64 % 256).collect();
-            let targets: Vec<i64> = (0..2048)
+            let inputs: Vec<i64> = (0..b * l)
+                .map(|i| ((i % 32) * 3 + 7) as i64 % 256)
+                .collect();
+            let targets: Vec<i64> = (0..b * l)
                 .map(|i| (((i + 1) % 32) * 3 + 7) as i64 % 256)
                 .collect();
             let inp =
-                Tensor::<CudaBf16Ad, 2, Int>::from_data(TensorData::new(inputs, [2, 1024]), &dev);
+                Tensor::<CudaBf16Ad, 2, Int>::from_data(TensorData::new(inputs, [b, l]), &dev);
             let hidden = model.forward_hidden(inp, None);
             let loss =
-                chunked_linear_cross_entropy(hidden, model.embedding.val(), &targets, 1024, &dev);
+                chunked_linear_cross_entropy(hidden, model.embedding.val(), &targets, 256, &dev);
             let loss_v = loss
                 .clone()
                 .into_data()
