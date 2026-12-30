@@ -53,6 +53,30 @@ pub enum ToolError {
     #[error("optional feature `{0}` is not enabled in this build")]
     FeatureDisabled(&'static str),
 
+    /// A provider or tool is missing required configuration or credentials.
+    #[error("configuration error: {0}")]
+    Configuration(String),
+
+    /// A URL failed scheme or SSRF safety validation.
+    #[error("URL blocked by SSRF policy ({url}): {reason}")]
+    SsrfBlocked { url: String, reason: String },
+
+    /// An upstream HTTP provider returned an error or transport failure.
+    #[error("{provider} HTTP error{}: {message}", status.map(|s| format!(" (HTTP {s})")).unwrap_or_default())]
+    HttpError {
+        provider: String,
+        status: Option<u16>,
+        message: String,
+    },
+
+    /// An upstream network request exceeded its timeout.
+    #[error("request timed out: {0}")]
+    Timeout(String),
+
+    /// Failed to decode an upstream provider response.
+    #[error("{provider} response decode error: {reason}")]
+    DecodeError { provider: String, reason: String },
+
     /// Underlying filesystem or transport I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

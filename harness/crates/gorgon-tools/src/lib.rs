@@ -6,11 +6,15 @@
 
 pub mod edit;
 pub mod error;
+pub mod firecrawl;
 pub mod glob;
 pub mod grep;
 pub mod path;
 pub mod read;
 pub mod sandbox;
+pub mod search;
+pub mod web;
+pub mod web_safety;
 pub mod write;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,14 @@ use serde_json::json;
 
 pub use edit::{edit_file, EditRequest, EditResult, LineEnding};
 pub use error::ToolError;
+pub use firecrawl::{
+    execute_extract_structured, execute_map_site, execute_scrape_url,
+    extract_structured_tool_descriptor, firecrawl_tool_descriptors, map_site_tool_descriptor,
+    scrape_url_tool_descriptor, ExtractStructuredRequest, ExtractStructuredResponse,
+    FirecrawlClient, MapSiteRequest, MapSiteResponse, ScrapeUrlRequest, ScrapeUrlResponse,
+    DEFAULT_FIRECRAWL_BASE_URL, DEFAULT_FIRECRAWL_TIMEOUT, DEFAULT_MAP_LIMIT, DEFAULT_MAX_CHARS,
+    HARD_MAP_LIMIT, HARD_MAX_CHARS,
+};
 pub use glob::{glob_files, GlobRequest, GlobResult};
 pub use grep::{grep_files, GrepMatch, GrepRequest, GrepResult};
 pub use path::{check_lexical_relative_containment, normalize_verbatim_prefix, WorkspaceRoot};
@@ -25,10 +37,20 @@ pub use read::{read_file, ReadLine, ReadRequest, ReadResult};
 pub use sandbox::docker::{demux_docker_stream, DockerEndpoint, DockerSandboxClient};
 pub use sandbox::wasi::{WasiExecResult, WasiExecSpec, WasiSandboxRunner};
 pub use sandbox::{
-    CommandExecutor, CommandOutput, CommandRequest, DockerCommandExecutor, ExecResult, ExecSpec,
-    LocalProcessCommandExecutor, MountMode, MountSpec, DEFAULT_COMMAND_TIMEOUT,
+    BoxFuture, CommandExecutor, CommandOutput, CommandRequest, DockerCommandExecutor, ExecResult,
+    ExecSpec, LocalProcessCommandExecutor, MountMode, MountSpec, DEFAULT_COMMAND_TIMEOUT,
     DEFAULT_MAX_OUTPUT_BYTES,
 };
+pub use search::{
+    configured_search_provider_from_env, create_search_provider, distill_brave_search_response,
+    distill_vertex_search_response, execute_web_search, web_search_tool_descriptor,
+    BraveSearchClient, GeminiAgentSearchClient, SearchProvider, SearchRecord, SearchResult,
+    TokenProviderFn, VertexAISearchClient, VertexAISearchConfig, BRAVE_SEARCH_ENDPOINT,
+    DEFAULT_SEARCH_COUNT, DEFAULT_SEARCH_PROVIDER, DEFAULT_SEARCH_TIMEOUT,
+    DISCOVERY_ENGINE_GLOBAL_HOST, MAX_SEARCH_COUNT, MAX_SNIPPET_CHARS,
+};
+pub use web::{all_web_tool_descriptors, WebToolRegistry};
+pub use web_safety::{clean_text, redact_secret, truncate_chars, validate_public_http_url};
 pub use write::{write_file, WriteRequest, WriteResult};
 
 /// JSON Schema descriptor for a native workspace tool exposed to the coding agent.
@@ -152,6 +174,8 @@ mod registry_tests {
         let mut descriptors = native_tool_descriptors();
         assert_eq!(descriptors.len(), 5);
         descriptors.push(run_command_tool_descriptor());
+        descriptors.extend(all_web_tool_descriptors());
+        assert_eq!(descriptors.len(), 10);
 
         let forbidden_fragments = [
             "lsp",

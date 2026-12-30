@@ -16,8 +16,8 @@ use gorgon_client::{
 use gorgon_tools::{
     edit_file, glob_files, grep_files, native_tool_descriptors, read_file,
     run_command_tool_descriptor, write_file, CommandExecutor, CommandRequest, EditRequest,
-    GlobRequest, GrepRequest, ReadRequest, ToolDescriptor, ToolError, WorkspaceRoot, WriteRequest,
-    DEFAULT_COMMAND_TIMEOUT,
+    GlobRequest, GrepRequest, ReadRequest, ToolDescriptor, ToolError, WebToolRegistry,
+    WorkspaceRoot, WriteRequest, DEFAULT_COMMAND_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -449,6 +449,8 @@ pub struct AgentConfig {
     pub close_backend_on_timeout: bool,
     /// Optional sandboxed command executor enabling the `run_command` tool.
     pub command_executor: Option<Arc<dyn CommandExecutor>>,
+    /// Optional opt-in web search and Firecrawl extraction tool registry.
+    pub web_tools: Option<WebToolRegistry>,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -476,6 +478,13 @@ impl fmt::Debug for AgentConfig {
             .field("run_timeout", &self.run_timeout)
             .field("close_backend_on_timeout", &self.close_backend_on_timeout)
             .field("has_command_executor", &self.command_executor.is_some())
+            .field(
+                "has_web_tools",
+                &self
+                    .web_tools
+                    .as_ref()
+                    .is_some_and(WebToolRegistry::has_any_tools),
+            )
             .finish()
     }
 }
@@ -504,6 +513,7 @@ impl Default for AgentConfig {
             run_timeout: None,
             close_backend_on_timeout: true,
             command_executor: None,
+            web_tools: None,
         }
     }
 }
@@ -621,6 +631,7 @@ pub struct WorkspaceToolDispatcher {
     read_registry: FileReadRegistry,
     plan_manager: PlanManager,
     command_executor: Option<Arc<dyn CommandExecutor>>,
+    web_tools: Option<WebToolRegistry>,
     tool_timeout: Option<Duration>,
     active_schemas: Vec<ToolSchema>,
 }
@@ -632,6 +643,7 @@ impl fmt::Debug for WorkspaceToolDispatcher {
             .field("read_registry", &self.read_registry)
             .field("plan_manager", &self.plan_manager)
             .field("has_command_executor", &self.command_executor.is_some())
+            .field("web_tools", &self.web_tools)
             .field("tool_timeout", &self.tool_timeout)
             .finish()
     }
@@ -646,16 +658,31 @@ impl WorkspaceToolDispatcher {
             read_registry: FileReadRegistry::new(),
             plan_manager,
             command_executor: None,
+            web_tools: None,
             tool_timeout: None,
             active_schemas,
         }
     }
 
+    fn rebuild_active_schemas(&mut self) {
+        let mut descriptors = agent_tool_descriptors_with_command(self.command_executor.is_some());
+        if let Some(web) = &self.web_tools {
+            descriptors.extend(web.descriptors());
+        }
+        self.active_schemas = descriptors_to_schemas(&descriptors);
+    }
+
     /// Attaches a sandboxed [`CommandExecutor`] enabling the `run_command` tool.
     pub fn with_command_executor(mut self, executor: Option<Arc<dyn CommandExecutor>>) -> Self {
-        self.active_schemas =
-            descriptors_to_schemas(&agent_tool_descriptors_with_command(executor.is_some()));
         self.command_executor = executor;
+        self.rebuild_active_schemas();
+        self
+    }
+
+    /// Attaches an opt-in [`WebToolRegistry`] enabling `web_search` and/or Firecrawl tools.
+    pub fn with_web_tools(mut self, web_tools: Option<WebToolRegistry>) -> Self {
+        self.web_tools = web_tools;
+        self.rebuild_active_schemas();
         self
     }
 
@@ -700,11 +727,11 @@ impl WorkspaceToolDispatcher {
                     .unwrap_or(false);
                 (val, err, None)
             }
-            "run_command" => (
+            "run_command" | "web_search" | "scrape_url" | "map_site" | "extract_structured" => (
                 json!({
                     "is_error": true,
                     "error_code": "async_dispatch_required",
-                    "error": "`run_command` requires async dispatch via `dispatch_async`"
+                    "error": format!("`{}` requires async dispatch via `dispatch_async`", call.name)
                 }),
                 true,
                 Some(FailureMode::ToolSchemaDivergence),
@@ -746,6 +773,24 @@ impl WorkspaceToolDispatcher {
                 wall_s: start.elapsed().as_secs_f64(),
                 redirection_warning: None,
                 failure_mode,
+            };
+        }
+        if WebToolRegistry::is_web_tool(&call.name) {
+            let (output, is_error) = match &self.web_tools {
+                Some(web) => web.dispatch(&call.name, &call.arguments).await,
+                None => {
+                    WebToolRegistry::new()
+                        .dispatch(&call.name, &call.arguments)
+                        .await
+                }
+            };
+            return ToolObservation {
+                name: call.name.clone(),
+                output,
+                is_error,
+                wall_s: start.elapsed().as_secs_f64(),
+                redirection_warning: None,
+                failure_mode: None,
             };
         }
         self.dispatch(call)
@@ -1302,6 +1347,7 @@ impl AgentRuntime {
 
         let mut dispatcher = WorkspaceToolDispatcher::new(workspace, plan_manager)
             .with_command_executor(self.config.command_executor.clone())
+            .with_web_tools(self.config.web_tools.clone())
             .with_tool_timeout(self.config.tool_timeout);
         let mut breaker = AntiSpinCircuitBreaker::new(
             self.config.redirection_threshold,
@@ -1319,10 +1365,12 @@ impl AgentRuntime {
             None => None,
         };
 
-        let tools_json = serde_json::to_string(&agent_tool_descriptors_with_command(
-            self.config.command_executor.is_some(),
-        ))
-        .unwrap_or_default();
+        let mut active_descriptors =
+            agent_tool_descriptors_with_command(self.config.command_executor.is_some());
+        if let Some(web) = &self.config.web_tools {
+            active_descriptors.extend(web.descriptors());
+        }
+        let tools_json = serde_json::to_string(&active_descriptors).unwrap_or_default();
         let system_content = if include_plan_slot {
             format!(
                 "{}\n\n<tools>\n{}\n</tools>\n\n{{PLAN}}",

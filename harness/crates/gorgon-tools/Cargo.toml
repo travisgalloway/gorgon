@@ -18,6 +18,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,6 +30,7 @@ wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 
 [dev-dependencies]
+axum.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
 
 [lints]
