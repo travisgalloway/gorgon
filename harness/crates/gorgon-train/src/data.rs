@@ -50,6 +50,8 @@ pub struct PackedLoader {
     n_chunks: usize,
     cursor: usize,
     epoch: usize,
+    dp_rank: usize,
+    world_size: usize,
 }
 
 impl PackedLoader {
@@ -83,7 +85,25 @@ impl PackedLoader {
             n_chunks,
             cursor: 0,
             epoch: 0,
+            dp_rank: 0,
+            world_size: 1,
         })
+    }
+
+    /// Enable data-parallel rank sharding (`dp_rank` in `0..world_size`).
+    ///
+    /// Rank `r` consumes contiguous `batch_size` blocks offset by `r * batch_size` and
+    /// advances by `world_size * batch_size` per call, so `world_size=W, batch_size=B`
+    /// covers the exact same token set as `world_size=1, batch_size=B, grad_accum=W`.
+    pub fn with_dp_sharding(mut self, dp_rank: usize, world_size: usize) -> Result<Self> {
+        if world_size == 0 || dp_rank >= world_size {
+            return Err(TrainError::Invalid(format!(
+                "invalid DP sharding: dp_rank={dp_rank}, world_size={world_size}"
+            )));
+        }
+        self.dp_rank = dp_rank;
+        self.world_size = world_size;
+        Ok(self)
     }
 
     pub fn path(&self) -> &Path {
@@ -137,13 +157,27 @@ impl PackedLoader {
     /// Read the next deterministic microbatch, wrapping cleanly at epoch boundary.
     pub fn next_batch(&mut self) -> Result<TokenBatch> {
         let mut chunk_indices = Vec::with_capacity(self.batch_size);
-        for _ in 0..self.batch_size {
+        if self.world_size <= 1 {
+            for _ in 0..self.batch_size {
+                if self.cursor >= self.n_chunks {
+                    self.cursor = 0;
+                    self.epoch += 1;
+                }
+                chunk_indices.push(self.cursor);
+                self.cursor += 1;
+            }
+        } else {
+            let group_span = self.batch_size * self.world_size;
+            let rank_offset = self.dp_rank * self.batch_size;
+            for i in 0..self.batch_size {
+                let idx = (self.cursor + rank_offset + i) % self.n_chunks;
+                chunk_indices.push(idx);
+            }
+            self.cursor += group_span;
             if self.cursor >= self.n_chunks {
-                self.cursor = 0;
+                self.cursor %= self.n_chunks;
                 self.epoch += 1;
             }
-            chunk_indices.push(self.cursor);
-            self.cursor += 1;
         }
         let mut inputs = vec![0i64; self.batch_size * self.seq_len];
         let mut targets = vec![0i64; self.batch_size * self.seq_len];

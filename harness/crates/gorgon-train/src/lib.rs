@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod conformance;
 pub mod critics;
 pub mod data;
+pub mod dist;
 pub mod engram;
 pub mod hybrid;
 pub mod kernels;

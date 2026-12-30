@@ -10,6 +10,7 @@ use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSigna
 use gorgon_train::data::{
     DataSource, LengthCurriculum, PackedLoader, R2StreamingLoader, ReplayMixer, StreamState,
 };
+use gorgon_train::dist::{ddp_train_step, LocalProcessGroup, RankHandle};
 use gorgon_train::hybrid::ActiveModel;
 use gorgon_train::kernels::GorgonKernelBackend;
 use gorgon_train::metrics::{mean_moe_load_cv, HeartbeatWriter, MetricRecord, MetricsWriter};
@@ -188,9 +189,12 @@ struct TrainArgs {
     /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
     #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
     precision: PrecisionChoice,
-    /// CUDA GPU index when `--backend cuda` is selected.
+    /// CUDA GPU index when `--backend cuda` is selected (base device index when `--world-size > 1`).
     #[arg(long, default_value_t = 0)]
     cuda_device: usize,
+    /// Number of local data-parallel (DDP) ranks (`> 1` spawns multi-GPU/multi-rank threads with gradient all-reduce).
+    #[arg(long, default_value_t = 1)]
+    world_size: usize,
     #[arg(long, default_value_t = 50)]
     steps: usize,
     #[arg(long, default_value_t = 8)]
@@ -337,11 +341,53 @@ fn eval_fixed_val_loss<B: AutodiffBackend + GorgonKernelBackend>(
     Ok((val_loss, val_loss.min(20.0).exp()))
 }
 
-fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
+fn spawn_ddp_train<B, F>(cfg: &ModelConfig, args: &TrainArgs, make_device: F) -> Result<()>
+where
+    B: AutodiffBackend + GorgonKernelBackend,
+    F: Fn(usize) -> B::Device + Sync,
+{
+    let world_size = args.world_size.max(1);
+    if world_size == 1 {
+        let device = make_device(0);
+        return run_train_rank::<B>(cfg, args, &device, None);
+    }
+    let handles = LocalProcessGroup::spawn(world_size)?;
+    let results: Vec<Result<()>> = std::thread::scope(|s| {
+        let mut threads = Vec::with_capacity(world_size);
+        for h in handles {
+            let make_dev = &make_device;
+            threads.push(s.spawn(move || {
+                let device = make_dev(h.rank());
+                run_train_rank::<B>(cfg, args, &device, Some(&h))
+            }));
+        }
+        threads
+            .into_iter()
+            .map(|t| {
+                t.join().unwrap_or_else(|_| {
+                    Err(TrainError::Invalid(
+                        "DDP worker thread panicked".to_string(),
+                    ))
+                })
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     cfg: &ModelConfig,
     args: &TrainArgs,
     device: &B::Device,
+    handle: Option<&RankHandle>,
 ) -> Result<()> {
+    let rank = handle.map(RankHandle::rank).unwrap_or(0);
+    let world_size = handle.map(RankHandle::world_size).unwrap_or(1);
+    let is_master = rank == 0;
+
     let mut model = ActiveModel::<B>::init(cfg, args.seed, device);
     let mut optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
     let use_muon = match args.optimizer {
@@ -399,12 +445,11 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             init_bs,
         )?)
     } else if let Some(ref shard) = args.shard {
-        DataSource::Local(PackedLoader::open(
-            shard,
-            cfg.vocab_size,
-            init_seq,
-            init_bs,
-        )?)
+        let mut pl = PackedLoader::open(shard, cfg.vocab_size, init_seq, init_bs)?;
+        if world_size > 1 {
+            pl = pl.with_dp_sharding(rank, world_size)?;
+        }
+        DataSource::Local(pl)
     } else {
         return Err(TrainError::Invalid(
             "either --shard or --stream-r2-shards must be provided".to_string(),
@@ -422,33 +467,48 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
     };
     let mut loader = ReplayMixer::new(primary, replay_loader, args.decay_replay_ratio)?;
 
-    // Fixed-seq_len validation loader (never changes shape across curriculum stages).
-    let mut val_loader = match args.val_shard {
-        Some(ref p) => Some(PackedLoader::open(
-            p,
-            cfg.vocab_size,
-            cfg.seq_len,
-            args.batch_size,
-        )?),
-        None => None,
+    // Fixed-seq_len validation loader (never changes shape across curriculum stages; master only).
+    let mut val_loader = if is_master {
+        match args.val_shard {
+            Some(ref p) => Some(PackedLoader::open(
+                p,
+                cfg.vocab_size,
+                cfg.seq_len,
+                args.batch_size,
+            )?),
+            None => None,
+        }
+    } else {
+        None
     };
 
     let mut store = match args.out_dir {
         Some(ref dir) => Some(CheckpointStore::open(dir)?),
         None => None,
     };
-    let metrics_writer = match args.out_dir {
-        Some(ref dir) => Some(MetricsWriter::open(dir)?),
-        None => None,
+    let metrics_writer = if is_master {
+        match args.out_dir {
+            Some(ref dir) => Some(MetricsWriter::open(dir)?),
+            None => None,
+        }
+    } else {
+        None
     };
-    let heartbeat_writer = match args.out_dir {
-        Some(ref dir) => Some(HeartbeatWriter::open(dir)?),
-        None => None,
+    let heartbeat_writer = if is_master {
+        match args.out_dir {
+            Some(ref dir) => Some(HeartbeatWriter::open(dir)?),
+            None => None,
+        }
+    } else {
+        None
     };
-    let mut uploader = args
-        .r2_ckpt_uri
-        .clone()
-        .map(|uri| AsyncR2Uploader::new(uri, None));
+    let mut uploader = if is_master {
+        args.r2_ckpt_uri
+            .clone()
+            .map(|uri| AsyncR2Uploader::new(uri, None))
+    } else {
+        None
+    };
 
     let mut start_step = 0usize;
     let mut tokens_seen = 0u64;
@@ -472,10 +532,12 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             }
             start_step = meta.step;
             tokens_seen = meta.tokens_seen;
-            println!(
-                "resumed from slot={} step={} tokens_seen={}",
-                meta.slot, start_step, tokens_seen
-            );
+            if is_master {
+                println!(
+                    "resumed from slot={} step={} tokens_seen={}",
+                    meta.slot, start_step, tokens_seen
+                );
+            }
         } else {
             optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
         }
@@ -541,30 +603,50 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             ScheduleChoice::Wsd => wsd_sched.lr_at(step),
         };
         let progress = (step as f32) / (total_steps.max(1) as f32);
-        let (next_model, loss) = train_step_active_accum_with_mtp(
-            model,
-            &mut optim,
-            muon_group.as_mut(),
-            balancers.as_deref_mut(),
-            progress,
-            &micro_batches,
-            step_lr,
-            args.grad_clip,
-            chunk_ce,
-            MtpStepOptions {
-                mtp_loss_weight: args.mtp_loss_weight,
-                mtp_soft_kl_weight: args.mtp_soft_kl_weight,
-                detach_trunk: args.detach_trunk,
-            },
-            device,
-        );
+        let mtp_opts = MtpStepOptions {
+            mtp_loss_weight: args.mtp_loss_weight,
+            mtp_soft_kl_weight: args.mtp_soft_kl_weight,
+            detach_trunk: args.detach_trunk,
+        };
+        let (next_model, loss) = if let Some(h) = handle {
+            ddp_train_step(
+                h,
+                model,
+                &mut optim,
+                muon_group.as_mut(),
+                balancers.as_deref_mut(),
+                progress,
+                &micro_batches,
+                step_lr,
+                args.grad_clip,
+                mtp_opts,
+                device,
+            )
+        } else {
+            train_step_active_accum_with_mtp(
+                model,
+                &mut optim,
+                muon_group.as_mut(),
+                balancers.as_deref_mut(),
+                progress,
+                &micro_batches,
+                step_lr,
+                args.grad_clip,
+                chunk_ce,
+                mtp_opts,
+                device,
+            )
+        };
         let step_s = t_step.elapsed().as_secs_f64().max(1e-9);
         model = next_model;
-        tokens_seen += step_tokens;
-        let tok_per_sec = step_tokens as f64 / step_s;
+        let global_step_tokens = step_tokens * world_size as u64;
+        tokens_seen += global_step_tokens;
+        let tok_per_sec = global_step_tokens as f64 / step_s;
         last_loss = loss as f64;
         last_tps = tok_per_sec;
-        println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
+        if is_master {
+            println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
+        }
 
         let completed = step + 1;
         let (val_loss, val_ppl, event) = if let Some(ref mut vl) = val_loader {
@@ -609,11 +691,14 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             )?;
         }
 
-        let preempted = signal.is_triggered();
+        let local_preempted = signal.is_triggered();
+        let preempted = handle
+            .map(|h| h.all_reduce_any_bool(local_preempted))
+            .unwrap_or(local_preempted);
         let should_ckpt = preempted
             || (args.ckpt_every > 0 && completed.is_multiple_of(args.ckpt_every))
             || completed == total_steps;
-        if should_ckpt {
+        if should_ckpt && is_master {
             if let Some(ref mut s) = store {
                 if let Some(ref mut up) = uploader {
                     up.flush()?;
@@ -641,21 +726,25 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
         }
         if preempted {
             stopped_early = true;
-            if let Some(ref hb) = heartbeat_writer {
-                hb.write(
-                    completed,
-                    tokens_seen,
-                    "preempted",
-                    Some(loss as f64),
-                    Some(tok_per_sec),
-                )?;
+            if is_master {
+                if let Some(ref hb) = heartbeat_writer {
+                    hb.write(
+                        completed,
+                        tokens_seen,
+                        "preempted",
+                        Some(loss as f64),
+                        Some(tok_per_sec),
+                    )?;
+                }
+                eprintln!(
+                    "gorgon-train: SIGTERM/SIGINT received; drained cleanly at step {completed}"
+                );
             }
-            eprintln!("gorgon-train: SIGTERM/SIGINT received; drained cleanly at step {completed}");
             break;
         }
     }
 
-    if !stopped_early {
+    if !stopped_early && is_master {
         if let Some(ref hb) = heartbeat_writer {
             hb.write(
                 total_steps,
@@ -669,13 +758,15 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
     if let Some(ref mut up) = uploader {
         up.flush()?;
     }
-    if let Some(ref out_path) = args.out_weights {
-        let biases: Vec<Vec<f32>> = balancers
-            .as_ref()
-            .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
-            .unwrap_or_default();
-        let bytes = model.to_safetensors_bytes(&biases)?;
-        std::fs::write(out_path, bytes)?;
+    if is_master {
+        if let Some(ref out_path) = args.out_weights {
+            let biases: Vec<Vec<f32>> = balancers
+                .as_ref()
+                .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
+                .unwrap_or_default();
+            let bytes = model.to_safetensors_bytes(&biases)?;
+            std::fs::write(out_path, bytes)?;
+        }
     }
     Ok(())
 }
@@ -960,8 +1051,9 @@ fn main() -> Result<()> {
                     #[cfg(feature = "cpu")]
                     {
                         use burn::backend::{Autodiff, NdArray};
-                        let device = Default::default();
-                        run_train::<Autodiff<NdArray<f32>>>(&cfg, &args, &device)
+                        spawn_ddp_train::<Autodiff<NdArray<f32>>, _>(&cfg, &args, |_| {
+                            Default::default()
+                        })
                     }
                     #[cfg(not(feature = "cpu"))]
                     {
@@ -978,13 +1070,16 @@ fn main() -> Result<()> {
                         use burn::backend::wgpu::WgpuDevice;
                         use burn::backend::{Autodiff, Wgpu};
                         type MetalFused = Wgpu<f32, i32>;
-                        let device = WgpuDevice::DefaultDevice;
                         if cfg.grad_checkpoint {
-                            run_train::<Autodiff<MetalFused, BalancedCheckpointing>>(
-                                &cfg, &args, &device,
+                            spawn_ddp_train::<Autodiff<MetalFused, BalancedCheckpointing>, _>(
+                                &cfg,
+                                &args,
+                                |_| WgpuDevice::DefaultDevice,
                             )
                         } else {
-                            run_train::<Autodiff<MetalFused>>(&cfg, &args, &device)
+                            spawn_ddp_train::<Autodiff<MetalFused>, _>(&cfg, &args, |_| {
+                                WgpuDevice::DefaultDevice
+                            })
                         }
                     }
                     #[cfg(not(feature = "metal"))]
@@ -1004,23 +1099,31 @@ fn main() -> Result<()> {
                         use burn::backend::{Autodiff, Cuda};
                         use burn::tensor::bf16;
 
-                        let device = CudaDevice::new(args.cuda_device);
+                        let base_dev = args.cuda_device;
                         match (args.precision, cfg.grad_checkpoint) {
                             (PrecisionChoice::Fp32, true) => {
-                                run_train::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>>(
-                                    &cfg, &args, &device,
+                                spawn_ddp_train::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>, _>(
+                                    &cfg,
+                                    &args,
+                                    |r| CudaDevice::new(base_dev + r),
                                 )
                             }
                             (PrecisionChoice::Fp32, false) => {
-                                run_train::<Autodiff<Cuda<f32, i32>>>(&cfg, &args, &device)
+                                spawn_ddp_train::<Autodiff<Cuda<f32, i32>>, _>(&cfg, &args, |r| {
+                                    CudaDevice::new(base_dev + r)
+                                })
                             }
                             (PrecisionChoice::Bf16, true) => {
-                                run_train::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>>(
-                                    &cfg, &args, &device,
+                                spawn_ddp_train::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>, _>(
+                                    &cfg,
+                                    &args,
+                                    |r| CudaDevice::new(base_dev + r),
                                 )
                             }
                             (PrecisionChoice::Bf16, false) => {
-                                run_train::<Autodiff<Cuda<bf16, i32>>>(&cfg, &args, &device)
+                                spawn_ddp_train::<Autodiff<Cuda<bf16, i32>>, _>(&cfg, &args, |r| {
+                                    CudaDevice::new(base_dev + r)
+                                })
                             }
                         }
                     }

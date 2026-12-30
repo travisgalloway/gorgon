@@ -556,6 +556,20 @@ struct MuonMapper<'a, B: AutodiffBackend> {
     base_lr: f64,
 }
 
+pub(crate) fn apply_muon_updates<B: AutodiffBackend>(
+    model: ActiveModel<B>,
+    muon: &mut MuonGroup<B::InnerBackend>,
+    muon_grads: HashMap<ParamId, Tensor<B::InnerBackend, 2>>,
+    base_lr: f64,
+) -> ActiveModel<B> {
+    let mut mapper = MuonMapper::<B> {
+        muon,
+        muon_grads,
+        base_lr,
+    };
+    model.map(&mut mapper)
+}
+
 impl<B: AutodiffBackend> ModuleMapper<B> for MuonMapper<'_, B> {
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
         if D != 2 {
@@ -758,12 +772,7 @@ where
     let mut next_model = adamw.step(lr, model, accum_grads);
     if let Some(ref mut m) = muon {
         if !muon_grads.is_empty() {
-            let mut mapper = MuonMapper::<B> {
-                muon: m,
-                muon_grads,
-                base_lr: lr,
-            };
-            next_model = next_model.map(&mut mapper);
+            next_model = apply_muon_updates(next_model, m, muon_grads, lr);
         }
     }
 
