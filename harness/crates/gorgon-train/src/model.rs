@@ -37,6 +37,28 @@ fn make_param<B: Backend, const D: usize>(
     Param::initialized(id, tensor.require_grad())
 }
 
+pub(crate) fn make_named_param<B: Backend, const D: usize>(
+    name: &str,
+    tensor: Tensor<B, D>,
+) -> Param<Tensor<B, D>> {
+    make_param(param_id_for(name), tensor)
+}
+
+pub(crate) fn init_embedding_param<B: Backend>(
+    name: &str,
+    vocab_size: usize,
+    d_model: usize,
+    seed: u64,
+    device: &B::Device,
+) -> Param<Tensor<B, 2>> {
+    let mut rng = SplitMix64::new(seed);
+    let emb_data = rng.normal_vec(vocab_size * d_model, 0.02);
+    make_param(
+        param_id_for(name),
+        Tensor::from_data(TensorData::new(emb_data, [vocab_size, d_model]), device),
+    )
+}
+
 /// Deterministic SplitMix64 PRNG for reproducible weight initialization.
 struct SplitMix64(u64);
 
@@ -111,6 +133,27 @@ pub struct LinearParam<B: Backend> {
 }
 
 impl<B: Backend> LinearParam<B> {
+    pub(crate) fn init_seeded(
+        prefix: &str,
+        in_features: usize,
+        out_features: usize,
+        with_bias: bool,
+        std: f64,
+        seed: u64,
+        device: &B::Device,
+    ) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        Self::init(
+            prefix,
+            in_features,
+            out_features,
+            with_bias,
+            std,
+            &mut rng,
+            device,
+        )
+    }
+
     fn init(
         prefix: &str,
         in_features: usize,
@@ -192,6 +235,16 @@ pub struct Mamba2Block<B: Backend> {
 }
 
 impl<B: Backend> Mamba2Block<B> {
+    pub(crate) fn init_seeded(
+        prefix: &str,
+        cfg: &ModelConfig,
+        seed: u64,
+        device: &B::Device,
+    ) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        Self::init(prefix, cfg, &mut rng, device)
+    }
+
     fn init(prefix: &str, cfg: &ModelConfig, rng: &mut SplitMix64, device: &B::Device) -> Self {
         let d_model = cfg.d_model;
         let d_inner = cfg.d_inner();

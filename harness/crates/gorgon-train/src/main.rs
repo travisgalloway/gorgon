@@ -296,9 +296,10 @@ fn main() -> Result<()> {
                         use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
                         use burn::backend::wgpu::WgpuDevice;
                         use burn::backend::{Autodiff, Wgpu};
+                        type MetalFused = Wgpu<f32, i32>;
                         let device = WgpuDevice::DefaultDevice;
                         if cfg.grad_checkpoint {
-                            run_train::<Autodiff<Wgpu<f32, i32>, BalancedCheckpointing>>(
+                            run_train::<Autodiff<MetalFused, BalancedCheckpointing>>(
                                 &cfg,
                                 &shard,
                                 steps,
@@ -316,7 +317,7 @@ fn main() -> Result<()> {
                                 &device,
                             )
                         } else {
-                            run_train::<Autodiff<Wgpu<f32, i32>>>(
+                            run_train::<Autodiff<MetalFused>>(
                                 &cfg,
                                 &shard,
                                 steps,
@@ -477,10 +478,11 @@ fn main() -> Result<()> {
                         use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
                         use burn::backend::wgpu::WgpuDevice;
                         use burn::backend::{Autodiff, Wgpu};
+                        type MetalFused = Wgpu<f32, i32>;
                         let device = WgpuDevice::DefaultDevice;
                         if cfg.grad_checkpoint {
-                            run_benchmark::<Autodiff<Wgpu<f32, i32>, BalancedCheckpointing>>(
-                                "rust-burn-metal-ckpt",
+                            run_benchmark::<Autodiff<MetalFused, BalancedCheckpointing>>(
+                                "rust-burn-metal-fused-ckpt",
                                 &cfg,
                                 &shard,
                                 warmup_steps,
@@ -490,8 +492,8 @@ fn main() -> Result<()> {
                                 &device,
                             )?
                         } else {
-                            run_benchmark::<Autodiff<Wgpu<f32, i32>>>(
-                                "rust-burn-metal",
+                            run_benchmark::<Autodiff<MetalFused>>(
+                                "rust-burn-metal-fused",
                                 &cfg,
                                 &shard,
                                 warmup_steps,

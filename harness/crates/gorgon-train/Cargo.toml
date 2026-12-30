@@ -12,8 +12,8 @@ workspace = true
 [features]
 default = ["cpu"]
 cpu = ["burn/ndarray"]
-metal = ["burn/wgpu"]
-cuda = ["burn/cuda"]
+metal = ["burn/wgpu", "burn/fusion"]
+cuda = ["burn/cuda", "burn/fusion"]
 
 [dependencies]
 burn = { workspace = true }

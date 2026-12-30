@@ -112,45 +112,42 @@ fn collect_param_ids<B: Backend>(model: &GorgonMambaLm<B>) -> Vec<(ParamId, usiz
     ids
 }
 
-/// Compute global L2 gradient norm in fp64 and scale all parameter gradients in place
-/// by `min(1.0, max_norm / (global_norm + 1e-6))`, matching `src/model/cuda_train_step.py`.
+/// Compute global L2 gradient norm on-device with a single scalar sync and scale all
+/// parameter gradients in place by `min(1.0, max_norm / (global_norm + 1e-6))`,
+/// matching `src/model/cuda_train_step.py`.
 pub fn clip_global_grad_norm<B: AutodiffBackend>(
     model: &GorgonMambaLm<B>,
     grads: &mut GradientsParams,
     max_norm: f32,
 ) -> f64 {
     let ids = collect_param_ids(model);
-    let mut sq_sum = 0.0f64;
+    let mut total_sq: Option<Tensor<B::InnerBackend, 1>> = None;
 
     for &(id, rank) in &ids {
-        let sum_val: Option<f32> = match rank {
-            1 => grads.get::<B::InnerBackend, 1>(id).map(|g| {
-                g.powf_scalar(2.0)
-                    .sum()
-                    .into_data()
-                    .to_vec::<f32>()
-                    .expect("f32 norm")[0]
-            }),
-            2 => grads.get::<B::InnerBackend, 2>(id).map(|g| {
-                g.powf_scalar(2.0)
-                    .sum()
-                    .into_data()
-                    .to_vec::<f32>()
-                    .expect("f32 norm")[0]
-            }),
-            3 => grads.get::<B::InnerBackend, 3>(id).map(|g| {
-                g.powf_scalar(2.0)
-                    .sum()
-                    .into_data()
-                    .to_vec::<f32>()
-                    .expect("f32 norm")[0]
-            }),
+        let sq: Option<Tensor<B::InnerBackend, 1>> = match rank {
+            1 => grads
+                .get::<B::InnerBackend, 1>(id)
+                .map(|g| g.powf_scalar(2.0).sum()),
+            2 => grads
+                .get::<B::InnerBackend, 2>(id)
+                .map(|g| g.powf_scalar(2.0).sum()),
+            3 => grads
+                .get::<B::InnerBackend, 3>(id)
+                .map(|g| g.powf_scalar(2.0).sum()),
             _ => None,
         };
-        if let Some(v) = sum_val {
-            sq_sum += v as f64;
+        if let Some(s) = sq {
+            total_sq = Some(match total_sq {
+                Some(acc) => acc + s,
+                None => s,
+            });
         }
     }
+
+    let sq_sum = match total_sq {
+        Some(t) => t.into_data().to_vec::<f32>().expect("scalar f32 grad norm")[0] as f64,
+        None => 0.0,
+    };
 
     let global_norm = sq_sum.sqrt();
     if max_norm > 0.0 {
