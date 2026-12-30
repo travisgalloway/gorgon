@@ -9,6 +9,7 @@ pub mod conformance;
 pub mod data;
 pub mod engram;
 pub mod hybrid;
+pub mod kernels;
 pub mod model;
 pub mod muon;
 pub mod optim;

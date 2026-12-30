@@ -8,6 +8,7 @@ use gorgon_train::bench::run_benchmark;
 use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
 use gorgon_train::data::PackedLoader;
 use gorgon_train::hybrid::ActiveModel;
+use gorgon_train::kernels::GorgonKernelBackend;
 use gorgon_train::muon::{
     BalanceMode, DecayShape, MoEBalancer, MuonConfig, MuonGroup, WsdSchedule,
 };
@@ -151,7 +152,7 @@ enum Command {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_train<B: AutodiffBackend>(
+fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
     cfg: &ModelConfig,
     shard: &Path,
     steps: usize,

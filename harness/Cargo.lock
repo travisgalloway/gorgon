@@ -3680,8 +3680,13 @@ name = "gorgon-train"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-autodiff",
+ "burn-cubecl",
+ "burn-fusion",
+ "burn-ir",
  "candle-core 0.8.4",
  "clap",
+ "cubecl",
  "gorgon-config",
  "gorgon-io-core",
  "gorgon-serve",

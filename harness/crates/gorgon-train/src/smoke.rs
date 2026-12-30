@@ -9,12 +9,13 @@ use gorgon_config::ModelConfig;
 
 use crate::checkpoint::{CheckpointStore, PreemptionSignal};
 use crate::data::PackedLoader;
+use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
 use crate::optim::{build_adamw, cross_entropy_loss, train_step, CosineSchedule};
 use crate::Result;
 
 /// Evaluate mean cross-entropy loss and perplexity `(loss, ppl)` over up to `max_batches`.
-pub fn evaluate_val_perplexity<B: Backend>(
+pub fn evaluate_val_perplexity<B: GorgonKernelBackend>(
     model: &GorgonMambaLm<B>,
     loader: &mut PackedLoader,
     max_batches: usize,
@@ -59,7 +60,7 @@ pub struct SmokeReport {
 /// 3. Simulated `SIGTERM` preemption drain mid-run + reload + finish (`max_diff <= atol`).
 /// 4. Validation perplexity evaluation on `val_shard`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_m4_smoke_gate<B: AutodiffBackend>(
+pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     cfg: &ModelConfig,
     train_shard: &Path,
     val_shard: &Path,

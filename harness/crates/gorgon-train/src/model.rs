@@ -12,6 +12,7 @@ use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
+use crate::kernels::{causal_conv1d_silu, ssd_lmask, ssd_prefix_sum, GorgonKernelBackend};
 use crate::{Result, TrainError};
 
 const RMS_NORM_EPS: f64 = 1e-5;
@@ -417,7 +418,10 @@ impl<B: Backend> Mamba2Block<B> {
     }
 
     /// Differentiable chunked-matmul SSD scan over `xc: (B, L, d_inner)`.
-    fn ssm_parallel(&self, xc: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+    fn ssm_parallel(&self, xc: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l, _] = xc.dims();
         let h = self.n_heads;
         let p = self.head_dim;
@@ -441,14 +445,7 @@ impl<B: Backend> Mamba2Block<B> {
         let q_sz = self.chunk_size.min(l).max(1);
         let n_chunks = l.div_ceil(q_sz);
 
-        // Precompute full-chunk lower-triangular cumsum matrix once on-device (zero H2D per chunk).
-        let tril_full = Tensor::<B, 2>::ones([q_sz, q_sz], &device).tril(0);
-        let tril_t_full = tril_full.clone().transpose();
-        let lower_mask_full = tril_full.reshape([1, 1, q_sz, q_sz]);
-
-        // Phase 0 fast path: when there are no document-boundary masks and `L` is an exact
-        // multiple of `chunk_size`, vectorize all intra-chunk work across `[B * n_chunks, ...]`
-        // in one batched pass so only the tiny `(B, H, P, N)` state recurrence loops.
+        // Phase 1 fused #[cube] fast path: no document-boundary masks and exact chunk multiple.
         if seg_ids.is_none() && l.is_multiple_of(q_sz) {
             let bc = b * n_chunks;
             let x_c = x_seq.clone().reshape([bc, q_sz, h, p]); // (BC, Q, H, P)
@@ -459,13 +456,8 @@ impl<B: Backend> Mamba2Block<B> {
             let g_c = (dt_c.clone() * a.reshape([1, 1, h])).swap_dims(1, 2); // (BC, H, Q)
             let x_in = (x_c * dt_c.unsqueeze_dim(3)).swap_dims(1, 2); // (BC, H, Q, P)
 
-            let cs = g_c
-                .reshape([bc * h, q_sz])
-                .matmul(tril_t_full)
-                .reshape([bc, h, q_sz]); // (BC, H, Q)
-
-            let diff = cs.clone().unsqueeze_dim(3) - cs.clone().unsqueeze_dim(2); // (BC, H, Q, Q)
-            let lmask = diff.clamp_max(0.0).exp() * lower_mask_full; // (BC, H, Q, Q)
+            let cs = ssd_prefix_sum(g_c); // (BC, H, Q)
+            let lmask = ssd_lmask(cs.clone()); // (BC, H, Q, Q)
             let cb = c_c.clone().matmul(b_c.clone().transpose()); // (BC, Q, Q)
             let y_diag = (lmask * cb.unsqueeze_dim(1)).matmul(x_in.clone()); // (BC, H, Q, P)
 
@@ -534,6 +526,10 @@ impl<B: Backend> Mamba2Block<B> {
             return (y_all + skip).reshape([b, l, self.d_inner]);
         }
 
+        // General path (document-boundary seg_ids or partial last chunk).
+        let tril_full = Tensor::<B, 2>::ones([q_sz, q_sz], &device).tril(0);
+        let tril_t_full = tril_full.clone().transpose();
+        let lower_mask_full = tril_full.reshape([1, 1, q_sz, q_sz]);
         let mut cur_state = Tensor::<B, 4>::zeros([b, h, p, n], &device);
         let mut chunk_outs = Vec::with_capacity(n_chunks);
 
@@ -674,22 +670,31 @@ impl<B: Backend> Mamba2Block<B> {
     }
 
     /// Residual delta: `out_proj(ssm(silu(conv1d(x_main))) * silu(z))` (before adding `x`).
-    pub fn forward_delta(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+    pub fn forward_delta(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l, _] = x.dims();
         let xn = self.norm.forward(x);
         let xz = self.in_proj.forward_3d(xn);
         let x_main = xz.clone().slice([0..b, 0..l, 0..self.d_inner]);
         let z = xz.slice([0..b, 0..l, self.d_inner..(2 * self.d_inner)]);
 
-        let x_conv = self.causal_conv1d(x_main, seg_ids);
-        let xc = silu(x_conv);
+        let xc = if seg_ids.is_none() {
+            causal_conv1d_silu(x_main, self.conv_weight.val(), self.conv_bias.val())
+        } else {
+            silu(self.causal_conv1d(x_main, seg_ids))
+        };
         let y_ssm = self.ssm_parallel(xc, seg_ids);
         let y_gated = y_ssm * silu(z);
         self.out_proj.forward_3d(y_gated)
     }
 
     /// Parallel sequence forward pass: `x: (B, L, d_model) -> (B, L, d_model)` (with residual).
-    pub fn forward(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+    pub fn forward(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let delta = self.forward_delta(x.clone(), seg_ids);
         x + delta
     }
@@ -982,7 +987,10 @@ impl<B: Backend> GorgonMambaLm<B> {
         &self,
         tokens: Tensor<B, 2, Int>,
         seg_ids: Option<&[Vec<i32>]>,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l] = tokens.dims();
         let flat = tokens.reshape([b * l]);
         let mut h = self
@@ -997,7 +1005,10 @@ impl<B: Backend> GorgonMambaLm<B> {
     }
 
     /// Parallel forward pass: `tokens: (B, L)` -> `logits: (B, L, V)`.
-    pub fn forward(&self, tokens: Tensor<B, 2, Int>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+    pub fn forward(&self, tokens: Tensor<B, 2, Int>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3>
+    where
+        B: GorgonKernelBackend,
+    {
         let [b, l] = tokens.dims();
         let h = self.forward_hidden(tokens, seg_ids);
         match &self.lm_head {

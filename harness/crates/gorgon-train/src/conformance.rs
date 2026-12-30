@@ -5,6 +5,7 @@ use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
 
+use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
 use crate::optim::cross_entropy_loss;
 
@@ -30,7 +31,7 @@ pub fn assert_allclose(a: &[f32], b: &[f32], rtol: f64, atol: f64, label: &str) 
 }
 
 /// Verify parallel `forward` matches sequential single-token `step` within fp32 parity bands.
-pub fn check_forward_step_parity<B: Backend>(
+pub fn check_forward_step_parity<B: GorgonKernelBackend>(
     model: &GorgonMambaLm<B>,
     tokens: &[i64],
     batch_size: usize,
@@ -75,7 +76,7 @@ pub fn check_forward_step_parity<B: Backend>(
 }
 
 /// Verify strict causality: perturbing tokens at `t >= split` causes `0.0` change at `t < split`.
-pub fn check_causality<B: Backend>(
+pub fn check_causality<B: GorgonKernelBackend>(
     model: &GorgonMambaLm<B>,
     tokens: &[i64],
     batch_size: usize,
@@ -126,7 +127,7 @@ pub fn check_causality<B: Backend>(
 }
 
 /// Verify packed `seg_ids` document boundary isolation: doc 2 logits match standalone doc 2.
-pub fn check_doc_boundary_isolation<B: Backend>(
+pub fn check_doc_boundary_isolation<B: GorgonKernelBackend>(
     model: &GorgonMambaLm<B>,
     doc1: &[i64],
     doc2: &[i64],
@@ -170,7 +171,7 @@ pub fn check_doc_boundary_isolation<B: Backend>(
 }
 
 /// Gradient-flow arbiter: assert every trainable parameter has a finite, non-zero gradient.
-pub fn check_gradient_flow_arbiter<B: AutodiffBackend>(
+pub fn check_gradient_flow_arbiter<B: AutodiffBackend + GorgonKernelBackend>(
     model: &GorgonMambaLm<B>,
     inputs: &[i64],
     targets: &[i64],

@@ -12,11 +12,16 @@ workspace = true
 [features]
 default = ["cpu"]
 cpu = ["burn/ndarray"]
-metal = ["burn/wgpu", "burn/fusion"]
-cuda = ["burn/cuda", "burn/fusion"]
+metal = ["burn/wgpu", "burn/fusion", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+cuda = ["burn/cuda", "burn/fusion", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
 
 [dependencies]
 burn = { workspace = true }
+burn-autodiff = { version = "0.21.0", default-features = false }
+burn-cubecl = { version = "0.21.0", optional = true, default-features = false }
+burn-fusion = { version = "0.21.0", optional = true, default-features = false }
+burn-ir = { version = "0.21.0", optional = true, default-features = false }
+cubecl = { version = "0.10.0", optional = true, default-features = false }
 clap = { workspace = true }
 gorgon-config = { path = "../gorgon-config" }
 gorgon-io-core = { path = "../../../extensions/gorgon-io-core" }

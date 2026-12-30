@@ -15,6 +15,7 @@ use gorgon_config::ModelConfig;
 use safetensors::SafeTensors;
 
 use crate::engram::{compute_engram_indices_batched_segmented, EngramBlock};
+use crate::kernels::GorgonKernelBackend;
 use crate::model::{
     f32_slice_to_le_bytes, init_embedding_param, insert_tensor, load_st_1d, load_st_2d,
     make_named_param, GorgonMambaLm, LinearParam, Mamba2Block, RawTensorView, RmsNorm,
@@ -930,7 +931,10 @@ impl<B: Backend> GorgonHybridLm<B> {
         seg_ids: Option<&[Vec<i32>]>,
         route_biases: &[Vec<f32>],
         device: &B::Device,
-    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>)
+    where
+        B: GorgonKernelBackend,
+    {
         let tok_t = Tensor::<B, 1, Int>::from_data(
             TensorData::new(tokens.to_vec(), [batch_size * seq_len]),
             device,
@@ -1037,7 +1041,10 @@ impl<B: Backend> GorgonHybridLm<B> {
         seq_len: usize,
         route_biases: &[Vec<f32>],
         device: &B::Device,
-    ) -> (Tensor<B, 3>, Vec<Vec<f32>>) {
+    ) -> (Tensor<B, 3>, Vec<Vec<f32>>)
+    where
+        B: GorgonKernelBackend,
+    {
         let (h_norm, loads_dev) =
             self.forward_hidden_device(tokens, batch_size, seq_len, None, route_biases, device);
         let logits = match &self.lm_head {
@@ -1201,7 +1208,10 @@ impl<B: Backend> ActiveModel<B> {
         seg_ids: Option<&[Vec<i32>]>,
         route_biases: &[Vec<f32>],
         device: &B::Device,
-    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>)
+    where
+        B: GorgonKernelBackend,
+    {
         match self {
             Self::Mamba(m) => {
                 let inputs = Tensor::<B, 2, Int>::from_data(
@@ -1224,7 +1234,10 @@ impl<B: Backend> ActiveModel<B> {
         seg_ids: Option<&[Vec<i32>]>,
         route_biases: &[Vec<f32>],
         device: &B::Device,
-    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>)
+    where
+        B: GorgonKernelBackend,
+    {
         let (h_norm, loads) =
             self.forward_hidden_device(tokens, batch_size, seq_len, seg_ids, route_biases, device);
         let w = self.lm_head_weight();

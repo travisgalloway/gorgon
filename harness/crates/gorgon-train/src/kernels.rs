@@ -1,0 +1,1405 @@
+//! Custom CubeCL `#[cube(launch)]` autodiff kernels for Gorgon under `unsafe_code = "forbid"`.
+//!
+//! Currently implements:
+//! - `causal_conv1d_silu`: fused causal depthwise 1D convolution + bias + SiLU natively
+//!   on `(B, L, C)` with custom forward + backward (`dx`, `dw`, `db`) registered on
+//!   `CubeBackend` (Metal/CUDA), `Fusion<B>`, and `Autodiff<B, C>`.
+
+use burn::prelude::*;
+use burn::tensor::activation::silu;
+use burn::tensor::ops::FloatTensor;
+use burn::tensor::TensorPrimitive;
+use burn_autodiff::checkpoint::base::Checkpointer;
+use burn_autodiff::checkpoint::strategy::CheckpointStrategy;
+use burn_autodiff::grads::Gradients;
+use burn_autodiff::ops::{Backward, Ops, OpsKind};
+use burn_autodiff::Autodiff;
+
+/// Backend extension trait exposing Gorgon's fused GPU kernels with portable CPU fallback.
+pub trait GorgonKernelBackend: Backend {
+    /// Fused causal depthwise 1D conv + bias + SiLU over `x: (B, L, C)`, `weight: (C, 1, K)`, `bias: (C,)`.
+    fn causal_conv1d_silu_fwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    /// Backward pass returning `(dx, dweight, dbias)` for `causal_conv1d_silu`.
+    fn causal_conv1d_silu_bwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        grad_out: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// Inclusive prefix sum along the last dimension of `g: (BC, H, Q)`.
+    fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    /// Reverse suffix sum backward for `ssd_prefix_sum` over `grad_cs: (BC, H, Q)`.
+    fn ssd_prefix_sum_bwd(grad_cs: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    /// Lower-triangular decay mask `lmask[bh, i, j] = (j <= i) ? exp(min(cs[i] - cs[j], 0)) : 0`.
+    fn ssd_lmask_fwd(cs: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    /// Backward pass for `ssd_lmask_fwd` returning `grad_cs: (BC, H, Q)`.
+    fn ssd_lmask_bwd(
+        cs: FloatTensor<Self>,
+        lmask: FloatTensor<Self>,
+        grad_lmask: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+}
+
+/// High-level differentiable inclusive prefix sum along dim 2 of `g: (BC, H, Q)`.
+pub fn ssd_prefix_sum<B: GorgonKernelBackend>(g: Tensor<B, 3>) -> Tensor<B, 3> {
+    let out = B::ssd_prefix_sum_fwd(g.into_primitive().tensor());
+    Tensor::from_primitive(TensorPrimitive::Float(out))
+}
+
+/// High-level differentiable lower-triangular SSD decay mask `(BC, H, Q) -> (BC, H, Q, Q)`.
+pub fn ssd_lmask<B: GorgonKernelBackend>(cs: Tensor<B, 3>) -> Tensor<B, 4> {
+    let out = B::ssd_lmask_fwd(cs.into_primitive().tensor());
+    Tensor::from_primitive(TensorPrimitive::Float(out))
+}
+
+/// High-level differentiable fused `silu(causal_conv1d(x, weight, bias))` over `(B, L, C)`.
+pub fn causal_conv1d_silu<B: GorgonKernelBackend>(
+    x: Tensor<B, 3>,
+    weight: Tensor<B, 3>,
+    bias: Tensor<B, 1>,
+) -> Tensor<B, 3> {
+    let out = B::causal_conv1d_silu_fwd(
+        x.into_primitive().tensor(),
+        weight.into_primitive().tensor(),
+        bias.into_primitive().tensor(),
+    );
+    Tensor::from_primitive(TensorPrimitive::Float(out))
+}
+
+/// Pure-tensor reference implementation of `silu(causal_conv1d(x, weight, bias))`.
+pub fn causal_conv1d_silu_ref<B: Backend>(
+    x: Tensor<B, 3>,
+    weight: Tensor<B, 3>,
+    bias: Tensor<B, 1>,
+) -> Tensor<B, 3> {
+    let [b, l, c] = x.dims();
+    let [_, _, k] = weight.dims();
+    let device = x.device();
+    let bias_3d = bias.reshape([1, 1, c]);
+
+    if k == 1 {
+        let w0 = weight.slice([0..c, 0..1, 0..1]).reshape([1, 1, c]);
+        return silu(x * w0 + bias_3d);
+    }
+
+    let pad = Tensor::zeros([b, k - 1, c], &device);
+    let x_ext = Tensor::cat(vec![pad, x], 1);
+    let mut acc: Option<Tensor<B, 3>> = None;
+    for tap in 0..k {
+        let slice = x_ext.clone().slice([0..b, tap..(tap + l), 0..c]);
+        let wk = weight
+            .clone()
+            .slice([0..c, 0..1, tap..(tap + 1)])
+            .reshape([1, 1, c]);
+        let term = slice * wk;
+        acc = Some(match acc {
+            Some(a) => a + term,
+            None => term,
+        });
+    }
+    silu(acc.expect("d_conv >= 1") + bias_3d)
+}
+
+#[cfg(feature = "cpu")]
+impl GorgonKernelBackend for burn::backend::NdArray<f32> {
+    fn causal_conv1d_silu_fwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let x_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(x));
+        let w_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(weight));
+        let b_t = Tensor::<Self, 1>::from_primitive(TensorPrimitive::Float(bias));
+        causal_conv1d_silu_ref(x_t, w_t, b_t)
+            .into_primitive()
+            .tensor()
+    }
+
+    fn causal_conv1d_silu_bwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        grad_out: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        // CPU reference backward via exact analytical formula on NdArray tensors.
+        let x_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(x));
+        let w_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(weight));
+        let b_t = Tensor::<Self, 1>::from_primitive(TensorPrimitive::Float(bias));
+        let go_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(grad_out));
+
+        let [b, l, c] = x_t.dims();
+        let [_, _, k] = w_t.dims();
+        let device = x_t.device();
+        let pad = Tensor::zeros([b, k - 1, c], &device);
+        let x_ext = Tensor::cat(vec![pad, x_t.clone()], 1);
+        let mut pre = b_t.reshape([1, 1, c]);
+        for tap in 0..k {
+            let slice = x_ext.clone().slice([0..b, tap..(tap + l), 0..c]);
+            let wk = w_t
+                .clone()
+                .slice([0..c, 0..1, tap..(tap + 1)])
+                .reshape([1, 1, c]);
+            pre = pre + slice * wk;
+        }
+        let sig = burn::tensor::activation::sigmoid(pre.clone());
+        let d_silu =
+            sig.clone() * (Tensor::ones_like(&pre) + pre * (Tensor::ones_like(&sig) - sig));
+        let d_pre = go_t * d_silu; // (B, L, C)
+
+        // dx[b, t, c] = sum_{lag=0..K} d_pre[b, t + lag, c] * w[c, 0, K - 1 - lag]
+        let pad_r = Tensor::zeros([b, k - 1, c], &device);
+        let dp_ext = Tensor::cat(vec![d_pre.clone(), pad_r], 1);
+        let mut dx = Tensor::zeros([b, l, c], &device);
+        let mut dw_taps = Vec::with_capacity(k);
+        for tap in 0..k {
+            let lag = (k - 1) - tap;
+            let wk = w_t
+                .clone()
+                .slice([0..c, 0..1, tap..(tap + 1)])
+                .reshape([1, 1, c]);
+            let dp_shift = dp_ext.clone().slice([0..b, lag..(lag + l), 0..c]);
+            dx = dx + dp_shift * wk;
+
+            let x_shift = x_ext.clone().slice([0..b, tap..(tap + l), 0..c]);
+            let dw_tap = (d_pre.clone() * x_shift)
+                .sum_dim(0)
+                .sum_dim(1)
+                .reshape([c, 1, 1]);
+            dw_taps.push(dw_tap);
+        }
+        let dw = Tensor::cat(dw_taps, 2);
+        let db = d_pre.sum_dim(0).sum_dim(1).reshape([c]);
+        (
+            dx.into_primitive().tensor(),
+            dw.into_primitive().tensor(),
+            db.into_primitive().tensor(),
+        )
+    }
+
+    fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self> {
+        let g_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(g));
+        let [bc, h, q] = g_t.dims();
+        let dev = g_t.device();
+        let tril_t = Tensor::<Self, 2>::ones([q, q], &dev).tril(0).transpose();
+        g_t.reshape([bc * h, q])
+            .matmul(tril_t)
+            .reshape([bc, h, q])
+            .into_primitive()
+            .tensor()
+    }
+
+    fn ssd_prefix_sum_bwd(grad_cs: FloatTensor<Self>) -> FloatTensor<Self> {
+        let g_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(grad_cs));
+        let [bc, h, q] = g_t.dims();
+        let dev = g_t.device();
+        let tril = Tensor::<Self, 2>::ones([q, q], &dev).tril(0);
+        g_t.reshape([bc * h, q])
+            .matmul(tril)
+            .reshape([bc, h, q])
+            .into_primitive()
+            .tensor()
+    }
+
+    fn ssd_lmask_fwd(cs: FloatTensor<Self>) -> FloatTensor<Self> {
+        let cs_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(cs));
+        let [_, _, q] = cs_t.dims();
+        let dev = cs_t.device();
+        let lower = Tensor::<Self, 2>::ones([q, q], &dev)
+            .tril(0)
+            .reshape([1, 1, q, q]);
+        let diff = cs_t.clone().unsqueeze_dim::<4>(3) - cs_t.unsqueeze_dim::<4>(2);
+        (diff.clamp_max(0.0).exp() * lower)
+            .into_primitive()
+            .tensor()
+    }
+
+    fn ssd_lmask_bwd(
+        cs: FloatTensor<Self>,
+        lmask: FloatTensor<Self>,
+        grad_lmask: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let cs_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(cs));
+        let lm_t = Tensor::<Self, 4>::from_primitive(TensorPrimitive::Float(lmask));
+        let gl_t = Tensor::<Self, 4>::from_primitive(TensorPrimitive::Float(grad_lmask));
+        let [bc, h, q] = cs_t.dims();
+        let diff = cs_t.clone().unsqueeze_dim::<4>(3) - cs_t.unsqueeze_dim::<4>(2);
+        let active = diff.lower_equal_elem(0.0_f32).float();
+        let d_diff = gl_t * lm_t * active; // (BC, H, Q, Q)
+        let pos = d_diff.clone().sum_dim(3).reshape([bc, h, q]);
+        let neg = d_diff.sum_dim(2).reshape([bc, h, q]);
+        (pos - neg).into_primitive().tensor()
+    }
+}
+
+impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Autodiff<B, C> {
+    fn causal_conv1d_silu_fwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct CausalConv1dSiluBackward;
+
+        impl<B: GorgonKernelBackend> Backward<B, 3> for CausalConv1dSiluBackward {
+            type State = (
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 3>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_w, node_b] = ops.parents;
+                let grad_out = grads.consume::<B>(&ops.node);
+                let (x_p, w_p, b_p) = ops.state;
+                let (dx, dw, db) = B::causal_conv1d_silu_bwd(x_p, w_p, b_p, grad_out);
+                if let Some(node) = node_x {
+                    grads.register::<B>(node.id, dx);
+                }
+                if let Some(node) = node_w {
+                    grads.register::<B>(node.id, dw);
+                }
+                if let Some(node) = node_b {
+                    grads.register::<B>(node.id, db);
+                }
+            }
+        }
+
+        match CausalConv1dSiluBackward
+            .prepare::<C>([x.node.clone(), weight.node.clone(), bias.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let state = (
+                    x.primitive.clone(),
+                    weight.primitive.clone(),
+                    bias.primitive.clone(),
+                );
+                let out = B::causal_conv1d_silu_fwd(x.primitive, weight.primitive, bias.primitive);
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = B::causal_conv1d_silu_fwd(x.primitive, weight.primitive, bias.primitive);
+                prep.finish(out)
+            }
+        }
+    }
+
+    fn causal_conv1d_silu_bwd(
+        _x: FloatTensor<Self>,
+        _weight: FloatTensor<Self>,
+        _bias: FloatTensor<Self>,
+        _grad_out: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("second-order differentiation of causal_conv1d_silu is not supported")
+    }
+
+    fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct SsdPrefixSumBackward;
+
+        impl<B: GorgonKernelBackend> Backward<B, 1> for SsdPrefixSumBackward {
+            type State = ();
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                burn_autodiff::ops::unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+                    B::ssd_prefix_sum_bwd(grad)
+                });
+            }
+        }
+
+        SsdPrefixSumBackward
+            .prepare::<C>([g.node.clone()])
+            .compute_bound()
+            .stateless(B::ssd_prefix_sum_fwd(g.primitive))
+    }
+
+    fn ssd_prefix_sum_bwd(_grad_cs: FloatTensor<Self>) -> FloatTensor<Self> {
+        panic!("second-order differentiation of ssd_prefix_sum is not supported")
+    }
+
+    fn ssd_lmask_fwd(cs: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct SsdLmaskBackward;
+
+        impl<B: GorgonKernelBackend> Backward<B, 1> for SsdLmaskBackward {
+            type State = (B::FloatTensorPrimitive, B::FloatTensorPrimitive);
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let (cs_p, lmask_p) = ops.state;
+                burn_autodiff::ops::unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+                    B::ssd_lmask_bwd(cs_p, lmask_p, grad)
+                });
+            }
+        }
+
+        match SsdLmaskBackward
+            .prepare::<C>([cs.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let out = B::ssd_lmask_fwd(cs.primitive.clone());
+                let state = (cs.primitive, out.clone());
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::ssd_lmask_fwd(cs.primitive)),
+        }
+    }
+
+    fn ssd_lmask_bwd(
+        _cs: FloatTensor<Self>,
+        _lmask: FloatTensor<Self>,
+        _grad_lmask: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        panic!("second-order differentiation of ssd_lmask is not supported")
+    }
+}
+
+#[cfg(any(feature = "metal", feature = "cuda"))]
+mod cube_impl {
+    use std::marker::PhantomData;
+
+    use burn::tensor::ops::FloatTensor;
+    use burn::tensor::{Shape, TensorMetadata};
+    use burn_cubecl::kernel::into_contiguous;
+    use burn_cubecl::ops::numeric::empty_device_dtype;
+    use burn_cubecl::tensor::CubeTensor;
+    use burn_cubecl::{BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement};
+    use burn_fusion::stream::{Operation, OperationStreams};
+    use burn_fusion::{Fusion, FusionBackend};
+    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
+    use cubecl::prelude::*;
+
+    use super::GorgonKernelBackend;
+
+    /// Fused causal depthwise 1D conv + bias + SiLU forward kernel on `(B, L, C)` (supports strided `x` without copying).
+    #[cube(launch)]
+    fn causal_conv1d_silu_fwd_kernel<F: Float>(
+        x: &Tensor<F>,
+        weight: &Tensor<F>,
+        bias: &Tensor<F>,
+        output: &mut Tensor<F>,
+        #[comptime] seq_len: u32,
+        #[comptime] channels: u32,
+        #[comptime] k_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= output.len() {
+            terminate!();
+        }
+        let c_u = channels as usize;
+        let l_u = seq_len as usize;
+        let k_u = k_size as usize;
+
+        let c = idx % c_u;
+        let bl = idx / c_u;
+        let t = bl % l_u;
+        let b = bl / l_u;
+
+        let sx0 = x.stride(0);
+        let sx1 = x.stride(1);
+        let sx2 = x.stride(2);
+
+        let mut acc = bias[c];
+        let base_w = c * k_u;
+        let base_b = b * sx0 + c * sx2;
+
+        #[unroll]
+        for tap in 0..k_u {
+            let lag = (k_u - 1) - tap;
+            if t >= lag {
+                let x_idx = base_b + (t - lag) * sx1;
+                acc += x[x_idx] * weight[base_w + tap];
+            }
+        }
+
+        let sig = F::new(1.0) / (F::new(1.0) + F::exp(-acc));
+        output[idx] = acc * sig;
+    }
+
+    /// Computes `d_pre[b, t, c] = grad_out[b, t, c] * d_silu(pre[b, t, c])` in one coalesced pass (supports strided `x`).
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_pre_kernel<F: Float>(
+        x: &Tensor<F>,
+        weight: &Tensor<F>,
+        bias: &Tensor<F>,
+        grad_out: &Tensor<F>,
+        d_pre: &mut Tensor<F>,
+        #[comptime] seq_len: u32,
+        #[comptime] channels: u32,
+        #[comptime] k_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= d_pre.len() {
+            terminate!();
+        }
+        let c_u = channels as usize;
+        let l_u = seq_len as usize;
+        let k_u = k_size as usize;
+
+        let c = idx % c_u;
+        let bl = idx / c_u;
+        let t = bl % l_u;
+        let b = bl / l_u;
+
+        let sx0 = x.stride(0);
+        let sx1 = x.stride(1);
+        let sx2 = x.stride(2);
+
+        let mut pre = bias[c];
+        let base_w = c * k_u;
+        let base_b = b * sx0 + c * sx2;
+
+        #[unroll]
+        for tap in 0..k_u {
+            let lag = (k_u - 1) - tap;
+            if t >= lag {
+                let x_idx = base_b + (t - lag) * sx1;
+                pre += x[x_idx] * weight[base_w + tap];
+            }
+        }
+
+        let one = F::new(1.0);
+        let sig = one / (one + F::exp(-pre));
+        let d_silu = sig * (one + pre * (one - sig));
+        d_pre[idx] = grad_out[idx] * d_silu;
+    }
+
+    /// Computes `dx[b, t, c] = sum_{lag=0..K} d_pre[b, t + lag, c] * weight[c, 0, K - 1 - lag]`.
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_x_kernel<F: Float>(
+        d_pre: &Tensor<F>,
+        weight: &Tensor<F>,
+        dx: &mut Tensor<F>,
+        #[comptime] seq_len: u32,
+        #[comptime] channels: u32,
+        #[comptime] k_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= dx.len() {
+            terminate!();
+        }
+        let c_u = channels as usize;
+        let l_u = seq_len as usize;
+        let k_u = k_size as usize;
+
+        let c = idx % c_u;
+        let bl = idx / c_u;
+        let t = bl % l_u;
+        let b = bl / l_u;
+
+        let mut acc = F::new(0.0);
+        let base_w = c * k_u;
+        let base_b = b * l_u * c_u;
+
+        #[unroll]
+        for tap in 0..k_u {
+            let lag = (k_u - 1) - tap;
+            let t_out = t + lag;
+            if t_out < l_u {
+                let dp_idx = base_b + t_out * c_u + c;
+                acc += d_pre[dp_idx] * weight[base_w + tap];
+            }
+        }
+        dx[idx] = acc;
+    }
+
+    /// Computes `dw[c, 0, tap]` and `db[c]` with zero atomics (1 thread per `(c, tap)`).
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_wb_kernel<F: Float>(
+        x: &Tensor<F>,
+        d_pre: &Tensor<F>,
+        dw: &mut Tensor<F>,
+        db: &mut Tensor<F>,
+        #[comptime] batch_size: u32,
+        #[comptime] seq_len: u32,
+        #[comptime] channels: u32,
+        #[comptime] k_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        let c_u = channels as usize;
+        let k_u = k_size as usize;
+        if idx >= c_u * k_u {
+            terminate!();
+        }
+        let c = idx / k_u;
+        let tap = idx % k_u;
+        let lag = (k_u - 1) - tap;
+        let b_u = batch_size as usize;
+        let l_u = seq_len as usize;
+
+        let sx0 = x.stride(0);
+        let sx1 = x.stride(1);
+        let sx2 = x.stride(2);
+
+        let mut acc_w = F::new(0.0);
+        let mut acc_b = F::new(0.0);
+
+        for b in 0..b_u {
+            let base_dp = b * l_u * c_u + c;
+            let base_x = b * sx0 + c * sx2;
+            for t in 0..l_u {
+                let dp = d_pre[base_dp + t * c_u];
+                if tap == 0 {
+                    acc_b += dp;
+                }
+                if t >= lag {
+                    let xv = x[base_x + (t - lag) * sx1];
+                    acc_w += dp * xv;
+                }
+            }
+        }
+        dw[idx] = acc_w;
+        if tap == 0 {
+            db[c] = acc_b;
+        }
+    }
+
+    fn cube_conv1d_silu_fwd<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        weight: CubeTensor<R>,
+        bias: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let x = into_contiguous(x);
+        let weight = into_contiguous(weight);
+        let bias = into_contiguous(bias);
+
+        let [b, l, c] = x.shape().dims::<3>();
+        let [_cw, _one, k] = weight.shape().dims::<3>();
+        let total = b * l * c;
+        let client = x.client.clone();
+        let device = x.device.clone();
+        let dtype = x.dtype;
+
+        let output = empty_device_dtype::<R>(client.clone(), device, Shape::new([b, l, c]), dtype);
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (total as u32).div_ceil(256).max(1);
+        let cube_count = CubeCount::Static(cubes, 1, 1);
+
+        causal_conv1d_silu_fwd_kernel::launch::<R>(
+            &client,
+            cube_count,
+            cube_dim,
+            x.into_tensor_arg(),
+            weight.into_tensor_arg(),
+            bias.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            l as u32,
+            c as u32,
+            k as u32,
+            dtype.into(),
+        );
+
+        output
+    }
+
+    fn cube_conv1d_silu_bwd<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        weight: CubeTensor<R>,
+        bias: CubeTensor<R>,
+        grad_out: CubeTensor<R>,
+    ) -> (CubeTensor<R>, CubeTensor<R>, CubeTensor<R>) {
+        let x = into_contiguous(x);
+        let weight = into_contiguous(weight);
+        let bias = into_contiguous(bias);
+        let grad_out = into_contiguous(grad_out);
+
+        let [b, l, c] = x.shape().dims::<3>();
+        let [_cw, _one, k] = weight.shape().dims::<3>();
+        let total = b * l * c;
+        let client = x.client.clone();
+        let device = x.device.clone();
+        let dtype = x.dtype;
+
+        let d_pre =
+            empty_device_dtype::<R>(client.clone(), device.clone(), Shape::new([b, l, c]), dtype);
+        let dx =
+            empty_device_dtype::<R>(client.clone(), device.clone(), Shape::new([b, l, c]), dtype);
+        let dw =
+            empty_device_dtype::<R>(client.clone(), device.clone(), Shape::new([c, 1, k]), dtype);
+        let db = empty_device_dtype::<R>(client.clone(), device, Shape::new([c]), dtype);
+
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (total as u32).div_ceil(256).max(1);
+        let cube_count = CubeCount::Static(cubes, 1, 1);
+
+        causal_conv1d_silu_bwd_pre_kernel::launch::<R>(
+            &client,
+            cube_count.clone(),
+            cube_dim,
+            x.clone().into_tensor_arg(),
+            weight.clone().into_tensor_arg(),
+            bias.into_tensor_arg(),
+            grad_out.into_tensor_arg(),
+            d_pre.clone().into_tensor_arg(),
+            l as u32,
+            c as u32,
+            k as u32,
+            dtype.into(),
+        );
+
+        causal_conv1d_silu_bwd_x_kernel::launch::<R>(
+            &client,
+            cube_count,
+            cube_dim,
+            d_pre.clone().into_tensor_arg(),
+            weight.into_tensor_arg(),
+            dx.clone().into_tensor_arg(),
+            l as u32,
+            c as u32,
+            k as u32,
+            dtype.into(),
+        );
+
+        let wb_total = (c * k) as u32;
+        let wb_cubes = wb_total.div_ceil(256).max(1);
+        causal_conv1d_silu_bwd_wb_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(wb_cubes, 1, 1),
+            cube_dim,
+            x.into_tensor_arg(),
+            d_pre.into_tensor_arg(),
+            dw.clone().into_tensor_arg(),
+            db.clone().into_tensor_arg(),
+            b as u32,
+            l as u32,
+            c as u32,
+            k as u32,
+            dtype.into(),
+        );
+
+        (dx, dw, db)
+    }
+
+    /// Inclusive prefix sum along the last dimension of `g: (BC, H, Q)` (supports strided `swap_dims` views).
+    #[cube(launch)]
+    fn ssd_prefix_sum_fwd_kernel<F: Float>(
+        g: &Tensor<F>,
+        cs: &mut Tensor<F>,
+        #[comptime] h_size: u32,
+        #[comptime] q_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let bh = ABSOLUTE_POS;
+        let h_u = h_size as usize;
+        let q_u = q_size as usize;
+        if bh * q_u >= cs.len() {
+            terminate!();
+        }
+        let bc_i = bh / h_u;
+        let h_i = bh % h_u;
+        let g_base = bc_i * g.stride(0) + h_i * g.stride(1);
+        let g_sq = g.stride(2);
+        let cs_base = bh * q_u;
+        let mut acc = F::new(0.0);
+        for t in 0..q_u {
+            acc += g[g_base + t * g_sq];
+            cs[cs_base + t] = acc;
+        }
+    }
+
+    /// Reverse suffix sum backward along the last dimension of `grad_cs: (BC, H, Q)`.
+    #[cube(launch)]
+    fn ssd_prefix_sum_bwd_kernel<F: Float>(
+        grad_cs: &Tensor<F>,
+        grad_g: &mut Tensor<F>,
+        #[comptime] q_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let bh = ABSOLUTE_POS;
+        let q_u = q_size as usize;
+        if bh * q_u >= grad_g.len() {
+            terminate!();
+        }
+        let base = bh * q_u;
+        let mut acc = F::new(0.0);
+        for rev in 0..q_u {
+            let t = (q_u - 1) - rev;
+            acc += grad_cs[base + t];
+            grad_g[base + t] = acc;
+        }
+    }
+
+    /// Lower-triangular SSD decay mask `lmask[bh, i, j] = (j <= i) ? exp(min(cs[i] - cs[j], 0)) : 0`.
+    #[cube(launch)]
+    fn ssd_lmask_fwd_kernel<F: Float>(
+        cs: &Tensor<F>,
+        lmask: &mut Tensor<F>,
+        #[comptime] q_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= lmask.len() {
+            terminate!();
+        }
+        let q_u = q_size as usize;
+        let qq = q_u * q_u;
+        let bh = idx / qq;
+        let rem = idx % qq;
+        let i = rem / q_u;
+        let j = rem % q_u;
+
+        if j <= i {
+            let base = bh * q_u;
+            let diff = cs[base + i] - cs[base + j];
+            let zero = F::new(0.0);
+            let clamped = select(diff < zero, diff, zero);
+            lmask[idx] = F::exp(clamped);
+        } else {
+            lmask[idx] = F::new(0.0);
+        }
+    }
+
+    /// Backward pass for `ssd_lmask_fwd`: 1 thread per `(bh, k)` computing
+    /// `grad_cs[bh, k] = sum_{j < k} d_diff[k, j] - sum_{i > k} d_diff[i, k]`.
+    #[cube(launch)]
+    fn ssd_lmask_bwd_kernel<F: Float>(
+        cs: &Tensor<F>,
+        lmask: &Tensor<F>,
+        grad_lmask: &Tensor<F>,
+        grad_cs: &mut Tensor<F>,
+        #[comptime] q_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= grad_cs.len() {
+            terminate!();
+        }
+        let q_u = q_size as usize;
+        let bh = idx / q_u;
+        let k = idx % q_u;
+        let cs_base = bh * q_u;
+        let lm_base = bh * q_u * q_u;
+        let cs_k = cs[cs_base + k];
+        let zero = F::new(0.0);
+
+        let mut acc = F::new(0.0);
+        // Row k: j in 0..k (since j == k cancels between row and col)
+        let row_base = lm_base + k * q_u;
+        for j in 0..k {
+            let diff = cs_k - cs[cs_base + j];
+            if diff <= zero {
+                acc += grad_lmask[row_base + j] * lmask[row_base + j];
+            }
+        }
+        // Col k: i in (k + 1)..q_u
+        for i in (k + 1)..q_u {
+            let diff = cs[cs_base + i] - cs_k;
+            if diff <= zero {
+                let off = lm_base + i * q_u + k;
+                acc -= grad_lmask[off] * lmask[off];
+            }
+        }
+        grad_cs[idx] = acc;
+    }
+
+    fn cube_ssd_prefix_sum_fwd<R: CubeRuntime>(g: CubeTensor<R>) -> CubeTensor<R> {
+        let g = into_contiguous(g);
+        let [bc, h, q] = g.shape().dims::<3>();
+        let bh = bc * h;
+        let client = g.client.clone();
+        let device = g.device.clone();
+        let dtype = g.dtype;
+        let cs = empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q]), dtype);
+        let cube_dim = CubeDim::new_1d(64);
+        let cubes = (bh as u32).div_ceil(64).max(1);
+        ssd_prefix_sum_fwd_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            g.into_tensor_arg(),
+            cs.clone().into_tensor_arg(),
+            h as u32,
+            q as u32,
+            dtype.into(),
+        );
+        cs
+    }
+
+    fn cube_ssd_prefix_sum_bwd<R: CubeRuntime>(grad_cs: CubeTensor<R>) -> CubeTensor<R> {
+        let grad_cs = into_contiguous(grad_cs);
+        let [bc, h, q] = grad_cs.shape().dims::<3>();
+        let bh = bc * h;
+        let client = grad_cs.client.clone();
+        let device = grad_cs.device.clone();
+        let dtype = grad_cs.dtype;
+        let grad_g = empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q]), dtype);
+        let cube_dim = CubeDim::new_1d(64);
+        let cubes = (bh as u32).div_ceil(64).max(1);
+        ssd_prefix_sum_bwd_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            grad_cs.into_tensor_arg(),
+            grad_g.clone().into_tensor_arg(),
+            q as u32,
+            dtype.into(),
+        );
+        grad_g
+    }
+
+    fn cube_ssd_lmask_fwd<R: CubeRuntime>(cs: CubeTensor<R>) -> CubeTensor<R> {
+        let cs = into_contiguous(cs);
+        let [bc, h, q] = cs.shape().dims::<3>();
+        let total = bc * h * q * q;
+        let client = cs.client.clone();
+        let device = cs.device.clone();
+        let dtype = cs.dtype;
+        let lmask =
+            empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q, q]), dtype);
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (total as u32).div_ceil(256).max(1);
+        ssd_lmask_fwd_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            cs.into_tensor_arg(),
+            lmask.clone().into_tensor_arg(),
+            q as u32,
+            dtype.into(),
+        );
+        lmask
+    }
+
+    fn cube_ssd_lmask_bwd<R: CubeRuntime>(
+        cs: CubeTensor<R>,
+        lmask: CubeTensor<R>,
+        grad_lmask: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let cs = into_contiguous(cs);
+        let lmask = into_contiguous(lmask);
+        let grad_lmask = into_contiguous(grad_lmask);
+        let [bc, h, q] = cs.shape().dims::<3>();
+        let total = bc * h * q;
+        let client = cs.client.clone();
+        let device = cs.device.clone();
+        let dtype = cs.dtype;
+        let grad_cs =
+            empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q]), dtype);
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (total as u32).div_ceil(256).max(1);
+        ssd_lmask_bwd_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            cs.into_tensor_arg(),
+            lmask.into_tensor_arg(),
+            grad_lmask.into_tensor_arg(),
+            grad_cs.clone().into_tensor_arg(),
+            q as u32,
+            dtype.into(),
+        );
+        grad_cs
+    }
+
+    impl<R, F, I, BT> GorgonKernelBackend for CubeBackend<R, F, I, BT>
+    where
+        R: CubeRuntime,
+        F: FloatElement,
+        I: IntElement,
+        BT: BoolElement,
+    {
+        fn causal_conv1d_silu_fwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_conv1d_silu_fwd(x, weight, bias)
+        }
+
+        fn causal_conv1d_silu_bwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            grad_out: FloatTensor<Self>,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+            cube_conv1d_silu_bwd(x, weight, bias, grad_out)
+        }
+
+        fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self> {
+            cube_ssd_prefix_sum_fwd(g)
+        }
+
+        fn ssd_prefix_sum_bwd(grad_cs: FloatTensor<Self>) -> FloatTensor<Self> {
+            cube_ssd_prefix_sum_bwd(grad_cs)
+        }
+
+        fn ssd_lmask_fwd(cs: FloatTensor<Self>) -> FloatTensor<Self> {
+            cube_ssd_lmask_fwd(cs)
+        }
+
+        fn ssd_lmask_bwd(
+            cs: FloatTensor<Self>,
+            lmask: FloatTensor<Self>,
+            grad_lmask: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_ssd_lmask_bwd(cs, lmask, grad_lmask)
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionConv1dSiluFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionConv1dSiluFwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([x_ir, w_ir, b_ir], [out_ir]) = self.desc.as_fixed::<3, 1>();
+            let x = handles.get_float_tensor::<B>(x_ir);
+            let w = handles.get_float_tensor::<B>(w_ir);
+            let b = handles.get_float_tensor::<B>(b_ir);
+            let out = B::causal_conv1d_silu_fwd(x, w, b);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionConv1dSiluBwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionConv1dSiluBwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([x_ir, w_ir, b_ir, go_ir], [dx_ir, dw_ir, db_ir]) = self.desc.as_fixed::<4, 3>();
+            let x = handles.get_float_tensor::<B>(x_ir);
+            let w = handles.get_float_tensor::<B>(w_ir);
+            let b = handles.get_float_tensor::<B>(b_ir);
+            let go = handles.get_float_tensor::<B>(go_ir);
+            let (dx, dw, db) = B::causal_conv1d_silu_bwd(x, w, b, go);
+            handles.register_float_tensor::<B>(&dx_ir.id, dx);
+            handles.register_float_tensor::<B>(&dw_ir.id, dw);
+            handles.register_float_tensor::<B>(&db_ir.id, db);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionSsdPrefixSumFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionSsdPrefixSumFwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([g_ir], [out_ir]) = self.desc.as_fixed::<1, 1>();
+            let g = handles.get_float_tensor::<B>(g_ir);
+            let out = B::ssd_prefix_sum_fwd(g);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionSsdPrefixSumBwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionSsdPrefixSumBwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([g_ir], [out_ir]) = self.desc.as_fixed::<1, 1>();
+            let g = handles.get_float_tensor::<B>(g_ir);
+            let out = B::ssd_prefix_sum_bwd(g);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionSsdLmaskFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionSsdLmaskFwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([cs_ir], [out_ir]) = self.desc.as_fixed::<1, 1>();
+            let cs = handles.get_float_tensor::<B>(cs_ir);
+            let out = B::ssd_lmask_fwd(cs);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionSsdLmaskBwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionSsdLmaskBwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([cs_ir, lm_ir, gl_ir], [out_ir]) = self.desc.as_fixed::<3, 1>();
+            let cs = handles.get_float_tensor::<B>(cs_ir);
+            let lm = handles.get_float_tensor::<B>(lm_ir);
+            let gl = handles.get_float_tensor::<B>(gl_ir);
+            let out = B::ssd_lmask_bwd(cs, lm, gl);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> GorgonKernelBackend for Fusion<B> {
+        fn causal_conv1d_silu_fwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&x, &weight, &bias]);
+            let client = x.client.clone();
+            let out_shape = x.shape.clone();
+            let out_dtype = x.dtype;
+            let out_ir = TensorIr::uninit(client.create_empty_handle(), out_shape, out_dtype);
+            let desc = CustomOpIr::new(
+                "gorgon_causal_conv1d_silu_fwd",
+                &[x.into_ir(), weight.into_ir(), bias.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionConv1dSiluFwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn causal_conv1d_silu_bwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            grad_out: FloatTensor<Self>,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+            let streams = OperationStreams::with_inputs([&x, &weight, &bias, &grad_out]);
+            let client = x.client.clone();
+            let dx_ir = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), x.dtype);
+            let dw_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                weight.shape.clone(),
+                weight.dtype,
+            );
+            let db_ir =
+                TensorIr::uninit(client.create_empty_handle(), bias.shape.clone(), bias.dtype);
+            let desc = CustomOpIr::new(
+                "gorgon_causal_conv1d_silu_bwd",
+                &[
+                    x.into_ir(),
+                    weight.into_ir(),
+                    bias.into_ir(),
+                    grad_out.into_ir(),
+                ],
+                &[dx_ir, dw_ir, db_ir],
+            );
+            let [dx, dw, db] = client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionConv1dSiluBwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .outputs::<3>();
+            (dx, dw, db)
+        }
+
+        fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&g]);
+            let client = g.client.clone();
+            let out_ir = TensorIr::uninit(client.create_empty_handle(), g.shape.clone(), g.dtype);
+            let desc = CustomOpIr::new("gorgon_ssd_prefix_sum_fwd", &[g.into_ir()], &[out_ir]);
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionSsdPrefixSumFwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn ssd_prefix_sum_bwd(grad_cs: FloatTensor<Self>) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&grad_cs]);
+            let client = grad_cs.client.clone();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                grad_cs.shape.clone(),
+                grad_cs.dtype,
+            );
+            let desc =
+                CustomOpIr::new("gorgon_ssd_prefix_sum_bwd", &[grad_cs.into_ir()], &[out_ir]);
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionSsdPrefixSumBwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn ssd_lmask_fwd(cs: FloatTensor<Self>) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&cs]);
+            let client = cs.client.clone();
+            let [bc, h, q] = cs.shape.dims::<3>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([bc, h, q, q]),
+                cs.dtype,
+            );
+            let desc = CustomOpIr::new("gorgon_ssd_lmask_fwd", &[cs.into_ir()], &[out_ir]);
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionSsdLmaskFwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn ssd_lmask_bwd(
+            cs: FloatTensor<Self>,
+            lmask: FloatTensor<Self>,
+            grad_lmask: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&cs, &lmask, &grad_lmask]);
+            let client = cs.client.clone();
+            let out_ir = TensorIr::uninit(client.create_empty_handle(), cs.shape.clone(), cs.dtype);
+            let desc = CustomOpIr::new(
+                "gorgon_ssd_lmask_bwd",
+                &[cs.into_ir(), lmask.into_ir(), grad_lmask.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionSsdLmaskBwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "metal"))]
+mod tests {
+    use burn::backend::wgpu::WgpuDevice;
+    use burn::backend::{Autodiff, NdArray, Wgpu};
+    use burn::tensor::TensorData;
+
+    use super::*;
+    use crate::conformance::assert_allclose;
+
+    type CpuAd = Autodiff<NdArray<f32>>;
+    type MetalAd = Autodiff<Wgpu<f32, i32>>;
+
+    #[test]
+    fn metal_causal_conv1d_silu_matches_cpu_ref_fwd_and_bwd() {
+        let b = 2usize;
+        let l = 16usize;
+        let c = 32usize;
+        let k = 4usize;
+
+        let x_vals: Vec<f32> = (0..b * l * c)
+            .map(|i| ((i * 19 % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let w_vals: Vec<f32> = (0..c * k)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let b_vals: Vec<f32> = (0..c).map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.05).collect();
+        let go_vals: Vec<f32> = (0..b * l * c)
+            .map(|i| ((i * 23 % 41) as f32 - 20.0) * 0.02)
+            .collect();
+
+        // CPU reference (pure tensor ops)
+        let cpu_dev = Default::default();
+        let x_cpu =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(x_vals.clone(), [b, l, c]), &cpu_dev)
+                .require_grad();
+        let w_cpu =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(w_vals.clone(), [c, 1, k]), &cpu_dev)
+                .require_grad();
+        let b_cpu = Tensor::<CpuAd, 1>::from_data(TensorData::new(b_vals.clone(), [c]), &cpu_dev)
+            .require_grad();
+        let go_cpu =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(go_vals.clone(), [b, l, c]), &cpu_dev);
+
+        let y_cpu = causal_conv1d_silu_ref(x_cpu.clone(), w_cpu.clone(), b_cpu.clone());
+        let loss_cpu = (y_cpu.clone() * go_cpu).sum();
+        let grads_cpu = loss_cpu.backward();
+        let dx_cpu = x_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dw_cpu = w_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let db_cpu = b_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let y_cpu_v = y_cpu.into_data().to_vec::<f32>().unwrap();
+
+        // Metal #[cube(launch)] fused kernel
+        let gpu_dev = WgpuDevice::DefaultDevice;
+        let x_gpu = Tensor::<MetalAd, 3>::from_data(TensorData::new(x_vals, [b, l, c]), &gpu_dev)
+            .require_grad();
+        let w_gpu = Tensor::<MetalAd, 3>::from_data(TensorData::new(w_vals, [c, 1, k]), &gpu_dev)
+            .require_grad();
+        let b_gpu =
+            Tensor::<MetalAd, 1>::from_data(TensorData::new(b_vals, [c]), &gpu_dev).require_grad();
+        let go_gpu = Tensor::<MetalAd, 3>::from_data(TensorData::new(go_vals, [b, l, c]), &gpu_dev);
+
+        let y_gpu = causal_conv1d_silu(x_gpu.clone(), w_gpu.clone(), b_gpu.clone());
+        let loss_gpu = (y_gpu.clone() * go_gpu).sum();
+        let grads_gpu = loss_gpu.backward();
+        let dx_gpu = x_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dw_gpu = w_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let db_gpu = b_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let y_gpu_v = y_gpu.into_data().to_vec::<f32>().unwrap();
+
+        assert_allclose(&y_gpu_v, &y_cpu_v, 1e-4, 1e-4, "causal_conv1d_silu fwd");
+        assert_allclose(&dx_gpu, &dx_cpu, 1e-4, 1e-4, "causal_conv1d_silu dx");
+        assert_allclose(&dw_gpu, &dw_cpu, 1e-4, 1e-4, "causal_conv1d_silu dw");
+        assert_allclose(&db_gpu, &db_cpu, 1e-4, 1e-4, "causal_conv1d_silu db");
+    }
+
+    #[test]
+    fn metal_ssd_prefix_sum_and_lmask_match_cpu_ref_fwd_and_bwd() {
+        let bc = 4usize;
+        let h = 4usize;
+        let q = 16usize;
+
+        // Negative decay inputs matching dt * (-exp(a_log))
+        let g_vals: Vec<f32> = (0..bc * h * q)
+            .map(|i| -0.01 - ((i * 11 % 23) as f32) * 0.005)
+            .collect();
+        let gl_vals: Vec<f32> = (0..bc * h * q * q)
+            .map(|i| ((i * 17 % 31) as f32 - 15.0) * 0.02)
+            .collect();
+
+        // CPU reference
+        let cpu_dev = Default::default();
+        let g_cpu =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(g_vals.clone(), [bc, h, q]), &cpu_dev)
+                .require_grad();
+        let gl_cpu = Tensor::<CpuAd, 4>::from_data(
+            TensorData::new(gl_vals.clone(), [bc, h, q, q]),
+            &cpu_dev,
+        );
+        let tril = Tensor::<CpuAd, 2>::ones([q, q], &cpu_dev).tril(0);
+        let cs_cpu = g_cpu
+            .clone()
+            .reshape([bc * h, q])
+            .matmul(tril.clone().transpose())
+            .reshape([bc, h, q]);
+        let diff_cpu = cs_cpu.clone().unsqueeze_dim::<4>(3) - cs_cpu.clone().unsqueeze_dim::<4>(2);
+        let lm_cpu = diff_cpu.clamp_max(0.0).exp() * tril.reshape([1, 1, q, q]);
+        let loss_cpu = (lm_cpu.clone() * gl_cpu).sum();
+        let grads_cpu = loss_cpu.backward();
+        let dg_cpu = g_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let cs_cpu_v = cs_cpu.into_data().to_vec::<f32>().unwrap();
+        let lm_cpu_v = lm_cpu.into_data().to_vec::<f32>().unwrap();
+
+        // Metal #[cube(launch)] fused split-SSD kernels
+        let gpu_dev = WgpuDevice::DefaultDevice;
+        let g_gpu = Tensor::<MetalAd, 3>::from_data(TensorData::new(g_vals, [bc, h, q]), &gpu_dev)
+            .require_grad();
+        let gl_gpu =
+            Tensor::<MetalAd, 4>::from_data(TensorData::new(gl_vals, [bc, h, q, q]), &gpu_dev);
+        let cs_gpu = ssd_prefix_sum(g_gpu.clone());
+        let lm_gpu = ssd_lmask(cs_gpu.clone());
+        let loss_gpu = (lm_gpu.clone() * gl_gpu).sum();
+        let grads_gpu = loss_gpu.backward();
+        let dg_gpu = g_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let cs_gpu_v = cs_gpu.into_data().to_vec::<f32>().unwrap();
+        let lm_gpu_v = lm_gpu.into_data().to_vec::<f32>().unwrap();
+
+        assert_allclose(&cs_gpu_v, &cs_cpu_v, 1e-4, 1e-4, "ssd_prefix_sum fwd");
+        assert_allclose(&lm_gpu_v, &lm_cpu_v, 1e-4, 1e-4, "ssd_lmask fwd");
+        assert_allclose(&dg_gpu, &dg_cpu, 1e-4, 1e-4, "ssd split bwd dg");
+    }
+}

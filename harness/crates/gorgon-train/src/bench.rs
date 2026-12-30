@@ -8,6 +8,7 @@ use burn::tensor::backend::AutodiffBackend;
 use gorgon_config::ModelConfig;
 
 use crate::data::PackedLoader;
+use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
 use crate::optim::{build_adamw, train_step, CosineSchedule};
 use crate::Result;
@@ -30,7 +31,7 @@ pub struct BenchReport {
 /// Run a deterministic training microbenchmark measuring cold-start step latency,
 /// steady-state `ms/step`, and `tokens/sec`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_benchmark<B: AutodiffBackend>(
+pub fn run_benchmark<B: AutodiffBackend + GorgonKernelBackend>(
     backend_name: &str,
     cfg: &ModelConfig,
     shard: &Path,

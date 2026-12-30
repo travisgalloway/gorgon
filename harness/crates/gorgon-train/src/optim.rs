@@ -11,6 +11,7 @@ use burn::tensor::{Int, TensorData};
 
 use crate::data::TokenBatch;
 use crate::hybrid::ActiveModel;
+use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
 use crate::muon::{is_muon_param, MoEBalancer, MuonGroup};
 
@@ -410,7 +411,7 @@ pub fn train_step_active_accum<B, O>(
     device: &B::Device,
 ) -> (ActiveModel<B>, f32)
 where
-    B: AutodiffBackend,
+    B: AutodiffBackend + GorgonKernelBackend,
     O: Optimizer<ActiveModel<B>, B>,
 {
     assert!(!micro_batches.is_empty(), "micro_batches must be non-empty");
@@ -543,7 +544,7 @@ pub fn train_step_accum<B, O>(
     device: &B::Device,
 ) -> (GorgonMambaLm<B>, f32)
 where
-    B: AutodiffBackend,
+    B: AutodiffBackend + GorgonKernelBackend,
     O: Optimizer<GorgonMambaLm<B>, B>,
 {
     assert!(!micro_batches.is_empty(), "micro_batches must be non-empty");
@@ -596,7 +597,7 @@ pub fn train_step<B, O>(
     device: &B::Device,
 ) -> (GorgonMambaLm<B>, f32)
 where
-    B: AutodiffBackend,
+    B: AutodiffBackend + GorgonKernelBackend,
     O: Optimizer<GorgonMambaLm<B>, B>,
 {
     let inputs = Tensor::<B, 2, Int>::from_data(
