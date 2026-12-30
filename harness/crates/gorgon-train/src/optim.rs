@@ -74,6 +74,57 @@ pub fn cross_entropy_loss<B: Backend>(
     (nll * mask).sum() / denom
 }
 
+/// Memory-efficient chunked linear cross-entropy over `hidden: (B, L, D)` and
+/// `lm_head_weight: (V, D)`, avoiding materializing the full `(B * L, V)` logits tensor.
+pub fn chunked_linear_cross_entropy<B: Backend>(
+    hidden: Tensor<B, 3>,
+    lm_head_weight: Tensor<B, 2>,
+    targets: &[i64],
+    chunk_tokens: usize,
+    device: &B::Device,
+) -> Tensor<B, 1> {
+    let [b, l, d] = hidden.dims();
+    let n = b * l;
+    let chunk = chunk_tokens.max(1).min(n.max(1));
+    let h_flat = hidden.reshape([n, d]);
+    let w_t = lm_head_weight.transpose(); // (D, V)
+
+    let total_valid: f32 = targets.iter().take(n).filter(|&&t| t >= 0).count() as f32;
+    let denom = total_valid.max(1.0);
+
+    let mut total_nll: Option<Tensor<B, 1>> = None;
+    let mut start = 0;
+    while start < n {
+        let end = (start + chunk).min(n);
+        let len = end - start;
+        let h_c = h_flat.clone().slice([start..end, 0..d]);
+        let logits_c = h_c.matmul(w_t.clone()); // (len, V)
+        let log_probs = log_softmax(logits_c, 1);
+
+        let mut safe_t = Vec::with_capacity(len);
+        let mut mask_v = Vec::with_capacity(len);
+        for &t in &targets[start..end] {
+            if t < 0 {
+                safe_t.push(0i64);
+                mask_v.push(0.0f32);
+            } else {
+                safe_t.push(t);
+                mask_v.push(1.0f32);
+            }
+        }
+        let idx = Tensor::<B, 2, Int>::from_data(TensorData::new(safe_t, [len, 1]), device);
+        let nll = log_probs.gather(1, idx).reshape([len]).neg();
+        let mask = Tensor::<B, 1>::from_data(TensorData::new(mask_v, [len]), device);
+        let chunk_sum = (nll * mask).sum();
+        total_nll = Some(match total_nll {
+            Some(acc) => acc + chunk_sum,
+            None => chunk_sum,
+        });
+        start = end;
+    }
+    total_nll.expect("non-empty sequence") / denom
+}
+
 /// Build an AdamW optimizer matching MLX/PyTorch defaults (`betas=(0.9, beta2)`, `eps=1e-8`).
 ///
 /// Note: global L2 grad-norm clipping is applied explicitly in [`train_step`] rather than
@@ -145,7 +196,11 @@ pub fn clip_global_grad_norm<B: AutodiffBackend>(
     }
 
     let sq_sum = match total_sq {
-        Some(t) => t.into_data().to_vec::<f32>().expect("scalar f32 grad norm")[0] as f64,
+        Some(t) => t
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("scalar f32 grad norm")[0] as f64,
         None => 0.0,
     };
 
@@ -213,6 +268,7 @@ where
         let loss_val = loss
             .clone()
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("scalar f32 loss")[0];
         total_loss += loss_val;
@@ -281,6 +337,7 @@ where
     let loss_val = loss
         .clone()
         .into_data()
+        .convert::<f32>()
         .to_vec::<f32>()
         .expect("scalar f32 loss")[0];
     let grads = loss.backward();
@@ -290,4 +347,47 @@ where
     }
     let model = optimizer.step(lr, model, grads_params);
     (model, loss_val)
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod tests {
+    use burn::backend::NdArray;
+
+    use super::*;
+
+    type CpuB = NdArray<f32>;
+
+    #[test]
+    fn chunked_linear_ce_matches_full_ce() {
+        let dev = Default::default();
+        let h_data: Vec<f32> = (0..2 * 10 * 16)
+            .map(|i| ((i * 23 % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let w_data: Vec<f32> = (0..32 * 16)
+            .map(|i| ((i * 17 % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let h = Tensor::<CpuB, 3>::from_data(TensorData::new(h_data, [2, 10, 16]), &dev);
+        let w = Tensor::<CpuB, 2>::from_data(TensorData::new(w_data, [32, 16]), &dev);
+        let mut targets: Vec<i64> = (0..20).map(|i| (i * 5) % 32).collect();
+        targets[3] = -100;
+        targets[17] = -100;
+
+        let logits = h
+            .clone()
+            .reshape([20, 16])
+            .matmul(w.clone().transpose())
+            .reshape([2, 10, 32]);
+        let full = cross_entropy_loss(logits, &targets, &dev)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()[0];
+        let chunked = chunked_linear_cross_entropy(h, w, &targets, 6, &dev)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            (full - chunked).abs() < 1e-5,
+            "chunked CE mismatch: full={full}, chunked={chunked}"
+        );
+    }
 }

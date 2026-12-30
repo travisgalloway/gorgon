@@ -206,13 +206,9 @@ impl<B: Backend> AttentionBlock<B> {
         let scale = (self.head_dim as f32).sqrt().recip();
         let mut scores = q.matmul(k.swap_dims(2, 3)) * scale;
 
-        let mut mask_vals = vec![0.0f32; l * l];
-        for i in 0..l {
-            for j in (i + 1)..l {
-                mask_vals[i * l + j] = -1e9;
-            }
-        }
-        let causal = Tensor::<B, 4>::from_data(TensorData::new(mask_vals, [1, 1, l, l]), &device);
+        // On-device strict causal mask (zero host allocation or H2D transfer).
+        let causal =
+            (Tensor::<B, 2>::ones([l, l], &device).triu(1) * (-1e9_f32)).reshape([1, 1, l, l]);
         scores = scores + causal;
 
         let probs = softmax(scores, 3);
@@ -469,25 +465,24 @@ impl<B: Backend> MoEBlock<B> {
         } else {
             logits
         };
-        let biased_vals = biased
+        // On-device top-k selection & scatter (eliminates B*L*E GPU->CPU sync & CPU sort).
+        let (_vals, topk_idx) = biased.topk_with_indices(self.top_k, 2); // (B, L, top_k)
+        let ones = Tensor::<B, 3>::ones([b, l, self.top_k], &device);
+        let topk_mask = Tensor::<B, 3>::zeros([b, l, self.n_experts], &device).scatter(
+            2,
+            topk_idx,
+            ones,
+            burn::tensor::IndexingUpdateOp::Add,
+        );
+        let loads = topk_mask
+            .clone()
+            .sum_dim(0)
+            .sum_dim(1)
+            .reshape([self.n_experts])
             .into_data()
             .to_vec::<f32>()
-            .expect("router logits f32");
+            .expect("expert loads f32");
 
-        let n_tokens = b * l;
-        let mut mask_vals = vec![0.0f32; n_tokens * self.n_experts];
-        let mut loads = vec![0.0f32; self.n_experts];
-        for tok in 0..n_tokens {
-            let row = &biased_vals[tok * self.n_experts..(tok + 1) * self.n_experts];
-            let mut order: Vec<usize> = (0..self.n_experts).collect();
-            order.sort_by(|&a, &b_idx| row[b_idx].total_cmp(&row[a]));
-            for &e in order.iter().take(self.top_k) {
-                mask_vals[tok * self.n_experts + e] = 1.0;
-                loads[e] += 1.0;
-            }
-        }
-        let topk_mask =
-            Tensor::<B, 3>::from_data(TensorData::new(mask_vals, [b, l, self.n_experts]), &device);
         let masked_probs = probs * topk_mask;
         let denom = masked_probs.clone().sum_dim(2) + 1e-9;
         let weights = masked_probs / denom;

@@ -441,6 +441,11 @@ impl<B: Backend> Mamba2Block<B> {
         let q_sz = self.chunk_size.min(l).max(1);
         let n_chunks = l.div_ceil(q_sz);
 
+        // Precompute full-chunk lower-triangular cumsum matrix once on-device (zero H2D per chunk).
+        let tril_full = Tensor::<B, 2>::ones([q_sz, q_sz], &device).tril(0);
+        let tril_t_full = tril_full.clone().transpose();
+        let lower_mask_full = tril_full.reshape([1, 1, q_sz, q_sz]);
+
         let mut cur_state = Tensor::<B, 4>::zeros([b, h, p, n], &device);
         let mut chunk_outs = Vec::with_capacity(n_chunks);
 
@@ -460,16 +465,11 @@ impl<B: Backend> Mamba2Block<B> {
                                                                                      // x_in: (B, H, len, P)
             let x_in = (x_c * dt_c.unsqueeze_dim(3)).swap_dims(1, 2);
 
-            // Lower-triangular cumsum matrix: tril[i, j] = 1 for i >= j.
-            let mut tril_vals = vec![0.0f32; len * len];
-            for i in 0..len {
-                for j in 0..=i {
-                    tril_vals[i * len + j] = 1.0;
-                }
-            }
-            let tril_t =
-                Tensor::<B, 2>::from_data(TensorData::new(tril_vals.clone(), [len, len]), &device)
-                    .transpose(); // (len, len)
+            let tril_t = if len == q_sz {
+                tril_t_full.clone()
+            } else {
+                tril_t_full.clone().slice([0..len, 0..len])
+            };
 
             // cs: (B, H, len)
             let cs = g_c
@@ -492,8 +492,10 @@ impl<B: Backend> Mamba2Block<B> {
                     }
                 }
                 Tensor::<B, 4>::from_data(TensorData::new(m, [b, 1, len, len]), &device)
+            } else if len == q_sz {
+                lower_mask_full.clone()
             } else {
-                Tensor::<B, 4>::from_data(TensorData::new(tril_vals, [1, 1, len, len]), &device)
+                lower_mask_full.clone().slice([0..1, 0..1, 0..len, 0..len])
             };
             let lmask = diff.clamp_max(0.0).exp() * lower_mask; // (B, H, len, len)
 
