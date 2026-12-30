@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use gorgon_train::bench::run_benchmark;
 use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
 use gorgon_train::data::{
-    DataSource, LengthCurriculum, PackedLoader, R2StreamingLoader, ReplayMixer,
+    DataSource, LengthCurriculum, PackedLoader, R2StreamingLoader, ReplayMixer, StreamState,
 };
 use gorgon_train::hybrid::ActiveModel;
 use gorgon_train::kernels::GorgonKernelBackend;
@@ -19,6 +19,11 @@ use gorgon_train::muon::{
 use gorgon_train::optim::{
     build_fp32_master_adamw, cross_entropy_loss, train_step_active_accum_with_mtp, CosineSchedule,
     MtpStepOptions,
+};
+use gorgon_train::posttrain::{
+    contrastive_sft_loss, dpo_loss, grpo_loss, load_jsonl_records, masked_sft_loss, sdpo_loss,
+    step_posttrain_loss, ContrastiveSftBatch, DpoBatch, GrpoConfig, GrpoRolloutGroup,
+    MaskedSeqBatch, SdpoConfig, SdpoKlMode,
 };
 use gorgon_train::smoke::run_m4_smoke_gate;
 #[allow(unused_imports)]
@@ -55,6 +60,86 @@ enum DecayShapeChoice {
     Linear,
     Sqrt,
     Cosine,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PosttrainMode {
+    Sft,
+    ContrastiveSft,
+    Dpo,
+    Grpo,
+    Sdpo,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SdpoKlChoice {
+    ReverseKl,
+    ForwardKl,
+    Jsd,
+}
+
+#[derive(Debug, Args)]
+struct PosttrainArgs {
+    #[arg(long, value_enum)]
+    mode: PosttrainMode,
+    #[arg(long)]
+    config: PathBuf,
+    /// JSONL dataset of SFT/Contrastive-SFT/DPO/GRPO rollout batches (RLVR scored in Python).
+    #[arg(long)]
+    data: PathBuf,
+    #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
+    backend: BackendChoice,
+    #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
+    precision: PrecisionChoice,
+    #[arg(long, default_value_t = 0)]
+    cuda_device: usize,
+    #[arg(long, default_value_t = 10)]
+    steps: usize,
+    #[arg(long, default_value_t = 1e-4)]
+    lr: f64,
+    #[arg(long, default_value_t = 1.0)]
+    grad_clip: f32,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f32,
+    #[arg(long, default_value_t = 0.999)]
+    beta2: f32,
+    /// DPO / GRPO KL beta coefficient.
+    #[arg(long, default_value_t = 0.1)]
+    beta: f64,
+    /// Contrastive SFT margin.
+    #[arg(long, default_value_t = 1.0)]
+    margin: f64,
+    /// Contrastive SFT auxiliary weight.
+    #[arg(long, default_value_t = 0.5)]
+    aux_weight: f64,
+    /// Enable GSPO clipped sequence importance ratio in `--mode grpo`.
+    #[arg(long, default_value_t = false)]
+    use_gspo: bool,
+    /// SDPO KL divergence mode.
+    #[arg(long, value_enum, default_value_t = SdpoKlChoice::ReverseKl)]
+    sdpo_kl_mode: SdpoKlChoice,
+    /// SDPO distillation temperature.
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f64,
+    /// SDPO CE auxiliary weight.
+    #[arg(long, default_value_t = 0.0)]
+    ce_weight: f64,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Initial policy `weights.safetensors`.
+    #[arg(long)]
+    init_weights: Option<PathBuf>,
+    /// Frozen reference / teacher `weights.safetensors` for DPO / SDPO.
+    #[arg(long)]
+    ref_weights: Option<PathBuf>,
+    /// Output `CheckpointStore` directory (enables resume, metrics.jsonl, heartbeat.json).
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 25)]
+    ckpt_every: usize,
+    /// Optional final portable `weights.safetensors` export path.
+    #[arg(long)]
+    out_weights: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -218,6 +303,8 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// Run post-training (SFT, Contrastive SFT, DPO, GRPO/GSPO from Python RLVR JSONL, or SDPO).
+    Posttrain(Box<PosttrainArgs>),
 }
 
 fn eval_fixed_val_loss<B: AutodiffBackend + GorgonKernelBackend>(
@@ -588,6 +675,262 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
             .unwrap_or_default();
         let bytes = model.to_safetensors_bytes(&biases)?;
+        std::fs::write(out_path, bytes)?;
+    }
+    Ok(())
+}
+
+fn run_posttrain<B: AutodiffBackend + GorgonKernelBackend>(
+    cfg: &ModelConfig,
+    args: &PosttrainArgs,
+    device: &B::Device,
+) -> Result<()> {
+    let mut model = ActiveModel::<B>::init(cfg, args.seed, device);
+    let mut optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
+
+    let mut store = match args.out_dir {
+        Some(ref dir) => Some(CheckpointStore::open(dir)?),
+        None => None,
+    };
+    let metrics_writer = match args.out_dir {
+        Some(ref dir) => Some(MetricsWriter::open(dir)?),
+        None => None,
+    };
+    let heartbeat_writer = match args.out_dir {
+        Some(ref dir) => Some(HeartbeatWriter::open(dir)?),
+        None => None,
+    };
+
+    let mut start_step = 0usize;
+    let mut tokens_seen = 0u64;
+    if let Some(ref s) = store {
+        if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, device)? {
+            optim = loaded_opt;
+            start_step = meta.step;
+            tokens_seen = meta.tokens_seen;
+            println!(
+                "posttrain resumed from slot={} step={} tokens_seen={}",
+                meta.slot, start_step, tokens_seen
+            );
+        } else {
+            optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
+        }
+    }
+    if start_step == 0 {
+        if let Some(ref wpath) = args.init_weights {
+            let bytes = std::fs::read(wpath)?;
+            model.load_safetensors_bytes(&bytes, device)?;
+        }
+    }
+
+    let ref_model = if matches!(args.mode, PosttrainMode::Dpo | PosttrainMode::Sdpo) {
+        let mut rm = ActiveModel::<B>::init(cfg, args.seed, device);
+        if let Some(ref rpath) = args.ref_weights {
+            let bytes = std::fs::read(rpath)?;
+            rm.load_safetensors_bytes(&bytes, device)?;
+        } else if let Some(ref wpath) = args.init_weights {
+            let bytes = std::fs::read(wpath)?;
+            rm.load_safetensors_bytes(&bytes, device)?;
+        }
+        Some(rm)
+    } else {
+        None
+    };
+
+    let sft_recs = if matches!(args.mode, PosttrainMode::Sft | PosttrainMode::Sdpo) {
+        Some(load_jsonl_records::<MaskedSeqBatch>(&args.data)?)
+    } else {
+        None
+    };
+    let csft_recs = if matches!(args.mode, PosttrainMode::ContrastiveSft) {
+        Some(load_jsonl_records::<ContrastiveSftBatch>(&args.data)?)
+    } else {
+        None
+    };
+    let dpo_recs = if matches!(args.mode, PosttrainMode::Dpo) {
+        Some(load_jsonl_records::<DpoBatch>(&args.data)?)
+    } else {
+        None
+    };
+    let grpo_recs = if matches!(args.mode, PosttrainMode::Grpo) {
+        let groups = load_jsonl_records::<GrpoRolloutGroup>(&args.data)?;
+        let batches: Result<Vec<_>> = groups.iter().map(|g| g.into_batch(0)).collect();
+        Some(batches?)
+    } else {
+        None
+    };
+
+    let signal = PreemptionSignal::new();
+    signal.install_os_handlers();
+    let sched = CosineSchedule::new(args.lr, (args.steps / 6).max(1), args.steps);
+    let mut stopped_early = false;
+    let mut last_loss = 0.0f64;
+
+    for step in start_step..args.steps {
+        let t0 = Instant::now();
+        let step_lr = sched.lr_at(step);
+        let (loss_t, step_tokens, cur_seq, cur_bs) = match args.mode {
+            PosttrainMode::Sft => {
+                let recs = sft_recs.as_ref().unwrap();
+                let b = &recs[step % recs.len()];
+                let l = masked_sft_loss(&model, b, &[], device);
+                (
+                    l,
+                    (b.batch_size * b.seq_len) as u64,
+                    b.seq_len,
+                    b.batch_size,
+                )
+            }
+            PosttrainMode::ContrastiveSft => {
+                let recs = csft_recs.as_ref().unwrap();
+                let b = &recs[step % recs.len()];
+                let l = contrastive_sft_loss(&model, b, args.margin, args.aux_weight, &[], device);
+                (
+                    l,
+                    (b.pos.batch_size * b.pos.seq_len) as u64,
+                    b.pos.seq_len,
+                    b.pos.batch_size,
+                )
+            }
+            PosttrainMode::Dpo => {
+                let recs = dpo_recs.as_ref().unwrap();
+                let b = &recs[step % recs.len()];
+                let l = dpo_loss(&model, ref_model.as_ref(), b, args.beta, &[], device)?;
+                (
+                    l,
+                    (b.chosen.batch_size * b.chosen.seq_len) as u64,
+                    b.chosen.seq_len,
+                    b.chosen.batch_size,
+                )
+            }
+            PosttrainMode::Grpo => {
+                let recs = grpo_recs.as_ref().unwrap();
+                let b = &recs[step % recs.len()];
+                let l = grpo_loss(
+                    &model,
+                    b,
+                    GrpoConfig {
+                        beta: args.beta,
+                        use_gspo: args.use_gspo,
+                        ..GrpoConfig::default()
+                    },
+                    &[],
+                    device,
+                );
+                (
+                    l,
+                    (b.seq.batch_size * b.seq.seq_len) as u64,
+                    b.seq.seq_len,
+                    b.seq.batch_size,
+                )
+            }
+            PosttrainMode::Sdpo => {
+                let recs = sft_recs.as_ref().unwrap();
+                let b = &recs[step % recs.len()];
+                let teacher = ref_model.as_ref().expect("SDPO teacher initialized");
+                let kl_mode = match args.sdpo_kl_mode {
+                    SdpoKlChoice::ReverseKl => SdpoKlMode::ReverseKl,
+                    SdpoKlChoice::ForwardKl => SdpoKlMode::ForwardKl,
+                    SdpoKlChoice::Jsd => SdpoKlMode::Jsd,
+                };
+                let l = sdpo_loss(
+                    &model,
+                    teacher,
+                    b,
+                    SdpoConfig {
+                        kl_mode,
+                        temperature: args.temperature,
+                        jsd_beta: 0.5,
+                        ce_weight: args.ce_weight,
+                    },
+                    &[],
+                    device,
+                );
+                (
+                    l,
+                    (b.batch_size * b.seq_len) as u64,
+                    b.seq_len,
+                    b.batch_size,
+                )
+            }
+        };
+
+        let (next_model, loss) =
+            step_posttrain_loss(model, &mut optim, loss_t, step_lr, args.grad_clip);
+        let step_s = t0.elapsed().as_secs_f64().max(1e-9);
+        model = next_model;
+        tokens_seen += step_tokens;
+        let tps = step_tokens as f64 / step_s;
+        last_loss = loss as f64;
+        println!("posttrain step={step} lr={step_lr:.6e} loss={loss:.6}");
+
+        let completed = step + 1;
+        if let Some(ref mw) = metrics_writer {
+            mw.append(&MetricRecord {
+                step,
+                lr: step_lr,
+                loss: loss as f64,
+                val_loss: None,
+                val_ppl: None,
+                tokens_seen,
+                tok_per_sec: tps,
+                moe_load_cv: None,
+                seq_len: cur_seq,
+                batch_size: cur_bs,
+                event: "posttrain".to_string(),
+            })?;
+        }
+        if let Some(ref hb) = heartbeat_writer {
+            hb.write(
+                completed,
+                tokens_seen,
+                "running",
+                Some(loss as f64),
+                Some(tps),
+            )?;
+        }
+
+        let preempted = signal.is_triggered();
+        if preempted
+            || (args.ckpt_every > 0 && completed.is_multiple_of(args.ckpt_every))
+            || completed == args.steps
+        {
+            if let Some(ref mut s) = store {
+                s.save(
+                    &model,
+                    cfg,
+                    &optim,
+                    completed,
+                    tokens_seen,
+                    StreamState {
+                        cursor: completed,
+                        ..StreamState::default()
+                    },
+                )?;
+            }
+        }
+        if preempted {
+            stopped_early = true;
+            if let Some(ref hb) = heartbeat_writer {
+                hb.write(
+                    completed,
+                    tokens_seen,
+                    "preempted",
+                    Some(loss as f64),
+                    Some(tps),
+                )?;
+            }
+            break;
+        }
+    }
+
+    if !stopped_early {
+        if let Some(ref hb) = heartbeat_writer {
+            hb.write(args.steps, tokens_seen, "completed", Some(last_loss), None)?;
+        }
+    }
+    if let Some(ref out_path) = args.out_weights {
+        let bytes = model.to_safetensors_bytes(&[])?;
         std::fs::write(out_path, bytes)?;
     }
     Ok(())
@@ -978,6 +1321,88 @@ fn main() -> Result<()> {
                 report.last_loss
             );
             Ok(())
+        }
+        Command::Posttrain(args) => {
+            let cfg = ModelConfig::from_file(&args.config)?;
+            match args.backend {
+                BackendChoice::Cpu => {
+                    #[cfg(feature = "cpu")]
+                    {
+                        use burn::backend::{Autodiff, NdArray};
+                        let device = Default::default();
+                        run_posttrain::<Autodiff<NdArray<f32>>>(&cfg, &args, &device)
+                    }
+                    #[cfg(not(feature = "cpu"))]
+                    {
+                        let _ = (cfg, args);
+                        Err(TrainError::Invalid(
+                            "binary built without `cpu` feature".to_string(),
+                        ))
+                    }
+                }
+                BackendChoice::Metal => {
+                    #[cfg(feature = "metal")]
+                    {
+                        use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
+                        use burn::backend::wgpu::WgpuDevice;
+                        use burn::backend::{Autodiff, Wgpu};
+                        type MetalFused = Wgpu<f32, i32>;
+                        let device = WgpuDevice::DefaultDevice;
+                        if cfg.grad_checkpoint {
+                            run_posttrain::<Autodiff<MetalFused, BalancedCheckpointing>>(
+                                &cfg, &args, &device,
+                            )
+                        } else {
+                            run_posttrain::<Autodiff<MetalFused>>(&cfg, &args, &device)
+                        }
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        let _ = (cfg, args);
+                        Err(TrainError::Invalid(
+                            "rebuild with `--features metal` to use Apple Silicon Metal"
+                                .to_string(),
+                        ))
+                    }
+                }
+                BackendChoice::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
+                        use burn::backend::cuda::CudaDevice;
+                        use burn::backend::{Autodiff, Cuda};
+                        use burn::tensor::bf16;
+
+                        let device = CudaDevice::new(args.cuda_device);
+                        match (args.precision, cfg.grad_checkpoint) {
+                            (PrecisionChoice::Fp32, true) => {
+                                run_posttrain::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>>(
+                                    &cfg, &args, &device,
+                                )
+                            }
+                            (PrecisionChoice::Fp32, false) => {
+                                run_posttrain::<Autodiff<Cuda<f32, i32>>>(&cfg, &args, &device)
+                            }
+                            (PrecisionChoice::Bf16, true) => {
+                                run_posttrain::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>>(
+                                    &cfg, &args, &device,
+                                )
+                            }
+                            (PrecisionChoice::Bf16, false) => {
+                                run_posttrain::<Autodiff<Cuda<bf16, i32>>>(&cfg, &args, &device)
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = (cfg, args);
+                        Err(TrainError::Invalid(
+                            "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
+                                .to_string(),
+                        ))
+                    }
+                }
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ pub mod model;
 pub mod mtp;
 pub mod muon;
 pub mod optim;
+pub mod posttrain;
 pub mod smoke;
 
 use thiserror::Error;
