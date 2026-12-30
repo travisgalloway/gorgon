@@ -47,6 +47,33 @@ pub trait GorgonKernelBackend: Backend {
         lmask: FloatTensor<Self>,
         grad_lmask: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    /// Inter-chunk SSD state scan: given `s_local: (B, C, H, P, N)` and `chunk_decay: (B, C, H)`,
+    /// returns `prev_states: (B, C, H, P, N)` where `prev_states[:, 0] = 0` and
+    /// `prev_states[:, c+1] = prev_states[:, c] * chunk_decay[:, c] + s_local[:, c]`.
+    fn ssd_state_pass_fwd(
+        s_local: FloatTensor<Self>,
+        chunk_decay: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    /// Backward pass for `ssd_state_pass_fwd` returning `(grad_s_local, grad_chunk_decay)`.
+    fn ssd_state_pass_bwd(
+        prev_states: FloatTensor<Self>,
+        chunk_decay: FloatTensor<Self>,
+        grad_prev_states: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+}
+
+/// High-level differentiable inter-chunk SSD state scan `(B, C, H, P, N), (B, C, H) -> (B, C, H, P, N)`.
+pub fn ssd_state_pass<B: GorgonKernelBackend>(
+    s_local: Tensor<B, 5>,
+    chunk_decay: Tensor<B, 3>,
+) -> Tensor<B, 5> {
+    let out = B::ssd_state_pass_fwd(
+        s_local.into_primitive().tensor(),
+        chunk_decay.into_primitive().tensor(),
+    );
+    Tensor::from_primitive(TensorPrimitive::Float(out))
 }
 
 /// High-level differentiable inclusive prefix sum along dim 2 of `g: (BC, H, Q)`.
@@ -238,6 +265,82 @@ impl GorgonKernelBackend for burn::backend::NdArray<f32> {
         let neg = d_diff.sum_dim(2).reshape([bc, h, q]);
         (pos - neg).into_primitive().tensor()
     }
+
+    fn ssd_state_pass_fwd(
+        s_local: FloatTensor<Self>,
+        chunk_decay: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let sl = Tensor::<Self, 5>::from_primitive(TensorPrimitive::Float(s_local));
+        let cd = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(chunk_decay));
+        let [b, c, h, p, n] = sl.dims();
+        let dev = sl.device();
+        let mut cur = Tensor::<Self, 4>::zeros([b, h, p, n], &dev);
+        let mut outs = Vec::with_capacity(c);
+        for ci in 0..c {
+            outs.push(cur.clone().unsqueeze_dim::<5>(1));
+            if ci + 1 < c {
+                let d_step = cd
+                    .clone()
+                    .slice([0..b, ci..(ci + 1), 0..h])
+                    .reshape([b, h, 1, 1]);
+                let s_step = sl
+                    .clone()
+                    .slice([0..b, ci..(ci + 1), 0..h, 0..p, 0..n])
+                    .reshape([b, h, p, n]);
+                cur = cur * d_step + s_step;
+            }
+        }
+        Tensor::cat(outs, 1).into_primitive().tensor()
+    }
+
+    fn ssd_state_pass_bwd(
+        prev_states: FloatTensor<Self>,
+        chunk_decay: FloatTensor<Self>,
+        grad_prev_states: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let ps = Tensor::<Self, 5>::from_primitive(TensorPrimitive::Float(prev_states));
+        let cd = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(chunk_decay));
+        let gp = Tensor::<Self, 5>::from_primitive(TensorPrimitive::Float(grad_prev_states));
+        let [b, c, h, p, n] = ps.dims();
+        let dev = ps.device();
+
+        let mut a_next = Tensor::<Self, 4>::zeros([b, h, p, n], &dev);
+        let mut d_sl_rev = Vec::with_capacity(c);
+        let mut d_cd_rev = Vec::with_capacity(c);
+
+        for ci in (0..c).rev() {
+            // grad_s_local[:, ci] = a_{ci+1} (0 for ci == C-1)
+            d_sl_rev.push(a_next.clone().unsqueeze_dim::<5>(1));
+            // grad_chunk_decay[:, ci] = sum_{p,n} (a_{ci+1} * prev_states[:, ci])
+            let ps_c = ps
+                .clone()
+                .slice([0..b, ci..(ci + 1), 0..h, 0..p, 0..n])
+                .reshape([b, h, p, n]);
+            let d_cd_c = (a_next.clone() * ps_c)
+                .sum_dim(3)
+                .sum_dim(2)
+                .reshape([b, 1, h]);
+            d_cd_rev.push(d_cd_c);
+
+            // a_ci = grad_prev[:, ci] + a_{ci+1} * chunk_decay[:, ci]
+            let gp_c = gp
+                .clone()
+                .slice([0..b, ci..(ci + 1), 0..h, 0..p, 0..n])
+                .reshape([b, h, p, n]);
+            let cd_c = cd
+                .clone()
+                .slice([0..b, ci..(ci + 1), 0..h])
+                .reshape([b, h, 1, 1]);
+            a_next = gp_c + a_next * cd_c;
+        }
+
+        d_sl_rev.reverse();
+        d_cd_rev.reverse();
+        (
+            Tensor::cat(d_sl_rev, 1).into_primitive().tensor(),
+            Tensor::cat(d_cd_rev, 1).into_primitive().tensor(),
+        )
+    }
 }
 
 impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Autodiff<B, C> {
@@ -377,6 +480,60 @@ impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Auto
         _grad_lmask: FloatTensor<Self>,
     ) -> FloatTensor<Self> {
         panic!("second-order differentiation of ssd_lmask is not supported")
+    }
+
+    fn ssd_state_pass_fwd(
+        s_local: FloatTensor<Self>,
+        chunk_decay: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct SsdStatePassBackward;
+
+        impl<B: GorgonKernelBackend> Backward<B, 2> for SsdStatePassBackward {
+            type State = (B::FloatTensorPrimitive, B::FloatTensorPrimitive);
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 2>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_sl, node_cd] = ops.parents;
+                let grad_out = grads.consume::<B>(&ops.node);
+                let (prev_p, cd_p) = ops.state;
+                let (d_sl, d_cd) = B::ssd_state_pass_bwd(prev_p, cd_p, grad_out);
+                if let Some(node) = node_sl {
+                    grads.register::<B>(node.id, d_sl);
+                }
+                if let Some(node) = node_cd {
+                    grads.register::<B>(node.id, d_cd);
+                }
+            }
+        }
+
+        match SsdStatePassBackward
+            .prepare::<C>([s_local.node.clone(), chunk_decay.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let out = B::ssd_state_pass_fwd(s_local.primitive, chunk_decay.primitive.clone());
+                let state = (out.clone(), chunk_decay.primitive);
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = B::ssd_state_pass_fwd(s_local.primitive, chunk_decay.primitive);
+                prep.finish(out)
+            }
+        }
+    }
+
+    fn ssd_state_pass_bwd(
+        _prev_states: FloatTensor<Self>,
+        _chunk_decay: FloatTensor<Self>,
+        _grad_prev_states: FloatTensor<Self>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("second-order differentiation of ssd_state_pass is not supported")
     }
 }
 
@@ -921,6 +1078,190 @@ mod cube_impl {
         grad_cs
     }
 
+    /// Inter-chunk SSD state pass forward: 1 thread per `(b, h, p, n)` sweeping `c = 0..n_chunks`.
+    #[cube(launch)]
+    fn ssd_state_pass_fwd_kernel<F: Float>(
+        s_local: &Tensor<F>,
+        chunk_decay: &Tensor<F>,
+        prev_states: &mut Tensor<F>,
+        #[comptime] n_chunks: u32,
+        #[comptime] n_heads: u32,
+        #[comptime] pn: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let lane = ABSOLUTE_POS;
+        let h_u = n_heads as usize;
+        let pn_u = pn as usize;
+        let c_u = n_chunks as usize;
+        let total_lanes = s_local.len() / c_u;
+        if lane >= total_lanes {
+            terminate!();
+        }
+        let pn_idx = lane % pn_u;
+        let bh = lane / pn_u;
+        let h = bh % h_u;
+        let b = bh / h_u;
+
+        let stride_c = h_u * pn_u;
+        let base_s = b * c_u * stride_c + h * pn_u + pn_idx;
+        let base_d = b * c_u * h_u + h;
+
+        let mut cur = F::new(0.0_f32);
+        for ci in 0..c_u {
+            let s_idx = base_s + ci * stride_c;
+            prev_states[s_idx] = cur;
+            let d = chunk_decay[base_d + ci * h_u];
+            cur = cur * d + s_local[s_idx];
+        }
+    }
+
+    /// Inter-chunk SSD state pass backward for `grad_s_local`: 1 thread per `(b, h, p, n)`
+    /// sweeping reverse `c = n_chunks-1..=0`.
+    #[cube(launch)]
+    fn ssd_state_pass_bwd_s_kernel<F: Float>(
+        chunk_decay: &Tensor<F>,
+        grad_prev: &Tensor<F>,
+        grad_s_local: &mut Tensor<F>,
+        #[comptime] n_chunks: u32,
+        #[comptime] n_heads: u32,
+        #[comptime] pn: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let lane = ABSOLUTE_POS;
+        let h_u = n_heads as usize;
+        let pn_u = pn as usize;
+        let c_u = n_chunks as usize;
+        let total_lanes = grad_prev.len() / c_u;
+        if lane >= total_lanes {
+            terminate!();
+        }
+        let pn_idx = lane % pn_u;
+        let bh = lane / pn_u;
+        let h = bh % h_u;
+        let b = bh / h_u;
+
+        let stride_c = h_u * pn_u;
+        let base_s = b * c_u * stride_c + h * pn_u + pn_idx;
+        let base_d = b * c_u * h_u + h;
+
+        let mut a_next = F::new(0.0_f32);
+        for rev in 0..c_u {
+            let ci = (c_u - 1) - rev;
+            let s_idx = base_s + ci * stride_c;
+            grad_s_local[s_idx] = a_next;
+            let d = chunk_decay[base_d + ci * h_u];
+            a_next = grad_prev[s_idx] + a_next * d;
+        }
+    }
+
+    /// Inter-chunk SSD state pass backward for `grad_chunk_decay`: 1 thread per `(b, c, h)`
+    /// reducing `sum_{pn} grad_s_local[b, c, h, pn] * prev_states[b, c, h, pn]`.
+    #[cube(launch)]
+    fn ssd_state_pass_bwd_decay_kernel<F: Float>(
+        prev_states: &Tensor<F>,
+        grad_s_local: &Tensor<F>,
+        grad_chunk_decay: &mut Tensor<F>,
+        #[comptime] pn: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let bch = ABSOLUTE_POS;
+        if bch >= grad_chunk_decay.len() {
+            terminate!();
+        }
+        let pn_u = pn as usize;
+        let base = bch * pn_u;
+        let mut acc = F::new(0.0_f32);
+        for i in 0..pn_u {
+            acc += grad_s_local[base + i] * prev_states[base + i];
+        }
+        grad_chunk_decay[bch] = acc;
+    }
+
+    fn cube_ssd_state_pass_fwd<R: CubeRuntime>(
+        s_local: CubeTensor<R>,
+        chunk_decay: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let s_local = into_contiguous(s_local);
+        let chunk_decay = into_contiguous(chunk_decay);
+        let [b, c, h, p, n] = s_local.shape().dims::<5>();
+        let pn = p * n;
+        let total_lanes = b * h * pn;
+        let client = s_local.client.clone();
+        let device = s_local.device.clone();
+        let dtype = s_local.dtype;
+        let prev_states =
+            empty_device_dtype::<R>(client.clone(), device, Shape::new([b, c, h, p, n]), dtype);
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (total_lanes as u32).div_ceil(256).max(1);
+        ssd_state_pass_fwd_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            s_local.into_tensor_arg(),
+            chunk_decay.into_tensor_arg(),
+            prev_states.clone().into_tensor_arg(),
+            c as u32,
+            h as u32,
+            pn as u32,
+            dtype.into(),
+        );
+        prev_states
+    }
+
+    fn cube_ssd_state_pass_bwd<R: CubeRuntime>(
+        prev_states: CubeTensor<R>,
+        chunk_decay: CubeTensor<R>,
+        grad_prev_states: CubeTensor<R>,
+    ) -> (CubeTensor<R>, CubeTensor<R>) {
+        let prev_states = into_contiguous(prev_states);
+        let chunk_decay = into_contiguous(chunk_decay);
+        let grad_prev_states = into_contiguous(grad_prev_states);
+        let [b, c, h, p, n] = prev_states.shape().dims::<5>();
+        let pn = p * n;
+        let total_lanes = b * h * pn;
+        let client = prev_states.client.clone();
+        let device = prev_states.device.clone();
+        let dtype = prev_states.dtype;
+
+        let grad_s_local = empty_device_dtype::<R>(
+            client.clone(),
+            device.clone(),
+            Shape::new([b, c, h, p, n]),
+            dtype,
+        );
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (total_lanes as u32).div_ceil(256).max(1);
+        ssd_state_pass_bwd_s_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            chunk_decay.into_tensor_arg(),
+            grad_prev_states.into_tensor_arg(),
+            grad_s_local.clone().into_tensor_arg(),
+            c as u32,
+            h as u32,
+            pn as u32,
+            dtype.into(),
+        );
+
+        let grad_chunk_decay =
+            empty_device_dtype::<R>(client.clone(), device, Shape::new([b, c, h]), dtype);
+        let bch_total = b * c * h;
+        let cubes_d = (bch_total as u32).div_ceil(256).max(1);
+        ssd_state_pass_bwd_decay_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_d, 1, 1),
+            cube_dim,
+            prev_states.into_tensor_arg(),
+            grad_s_local.clone().into_tensor_arg(),
+            grad_chunk_decay.clone().into_tensor_arg(),
+            pn as u32,
+            dtype.into(),
+        );
+
+        (grad_s_local, grad_chunk_decay)
+    }
+
     impl<R, F, I, BT> GorgonKernelBackend for CubeBackend<R, F, I, BT>
     where
         R: CubeRuntime,
@@ -963,6 +1304,21 @@ mod cube_impl {
             grad_lmask: FloatTensor<Self>,
         ) -> FloatTensor<Self> {
             cube_ssd_lmask_bwd(cs, lmask, grad_lmask)
+        }
+
+        fn ssd_state_pass_fwd(
+            s_local: FloatTensor<Self>,
+            chunk_decay: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_ssd_state_pass_fwd(s_local, chunk_decay)
+        }
+
+        fn ssd_state_pass_bwd(
+            prev_states: FloatTensor<Self>,
+            chunk_decay: FloatTensor<Self>,
+            grad_prev_states: FloatTensor<Self>,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            cube_ssd_state_pass_bwd(prev_states, chunk_decay, grad_prev_states)
         }
     }
 
@@ -1074,6 +1430,44 @@ mod cube_impl {
             let gl = handles.get_float_tensor::<B>(gl_ir);
             let out = B::ssd_lmask_bwd(cs, lm, gl);
             handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionSsdStatePassFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionSsdStatePassFwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([sl_ir, cd_ir], [out_ir]) = self.desc.as_fixed::<2, 1>();
+            let sl = handles.get_float_tensor::<B>(sl_ir);
+            let cd = handles.get_float_tensor::<B>(cd_ir);
+            let out = B::ssd_state_pass_fwd(sl, cd);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionSsdStatePassBwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionSsdStatePassBwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([ps_ir, cd_ir, gp_ir], [dsl_ir, dcd_ir]) = self.desc.as_fixed::<3, 2>();
+            let ps = handles.get_float_tensor::<B>(ps_ir);
+            let cd = handles.get_float_tensor::<B>(cd_ir);
+            let gp = handles.get_float_tensor::<B>(gp_ir);
+            let (d_sl, d_cd) = B::ssd_state_pass_bwd(ps, cd, gp);
+            handles.register_float_tensor::<B>(&dsl_ir.id, d_sl);
+            handles.register_float_tensor::<B>(&dcd_ir.id, d_cd);
         }
     }
 
@@ -1228,6 +1622,74 @@ mod cube_impl {
                     },
                 )
                 .output()
+        }
+
+        fn ssd_state_pass_fwd(
+            s_local: FloatTensor<Self>,
+            chunk_decay: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&s_local, &chunk_decay]);
+            let client = s_local.client.clone();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                s_local.shape.clone(),
+                s_local.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_ssd_state_pass_fwd",
+                &[s_local.into_ir(), chunk_decay.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionSsdStatePassFwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn ssd_state_pass_bwd(
+            prev_states: FloatTensor<Self>,
+            chunk_decay: FloatTensor<Self>,
+            grad_prev_states: FloatTensor<Self>,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            let streams =
+                OperationStreams::with_inputs([&prev_states, &chunk_decay, &grad_prev_states]);
+            let client = prev_states.client.clone();
+            let dsl_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                prev_states.shape.clone(),
+                prev_states.dtype,
+            );
+            let dcd_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                chunk_decay.shape.clone(),
+                chunk_decay.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_ssd_state_pass_bwd",
+                &[
+                    prev_states.into_ir(),
+                    chunk_decay.into_ir(),
+                    grad_prev_states.into_ir(),
+                ],
+                &[dsl_ir, dcd_ir],
+            );
+            let [d_sl, d_cd] = client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionSsdStatePassBwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .outputs::<2>();
+            (d_sl, d_cd)
         }
     }
 }
@@ -1401,5 +1863,85 @@ mod tests {
         assert_allclose(&cs_gpu_v, &cs_cpu_v, 1e-4, 1e-4, "ssd_prefix_sum fwd");
         assert_allclose(&lm_gpu_v, &lm_cpu_v, 1e-4, 1e-4, "ssd_lmask fwd");
         assert_allclose(&dg_gpu, &dg_cpu, 1e-4, 1e-4, "ssd split bwd dg");
+    }
+
+    #[test]
+    fn metal_ssd_state_pass_matches_cpu_ref_fwd_and_bwd() {
+        let b = 2usize;
+        let c = 5usize;
+        let h = 4usize;
+        let p = 8usize;
+        let n = 6usize;
+
+        let sl_vals: Vec<f32> = (0..b * c * h * p * n)
+            .map(|i| ((i * 19 % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let cd_vals: Vec<f32> = (0..b * c * h)
+            .map(|i| 0.4 + ((i * 11 % 19) as f32) * 0.03)
+            .collect();
+        let gp_vals: Vec<f32> = (0..b * c * h * p * n)
+            .map(|i| ((i * 23 % 41) as f32 - 20.0) * 0.03)
+            .collect();
+
+        // CPU reference via ssd_state_pass on NdArray<f32>
+        let cpu_dev = Default::default();
+        let sl_cpu = Tensor::<CpuAd, 5>::from_data(
+            TensorData::new(sl_vals.clone(), [b, c, h, p, n]),
+            &cpu_dev,
+        )
+        .require_grad();
+        let cd_cpu =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(cd_vals.clone(), [b, c, h]), &cpu_dev)
+                .require_grad();
+        let gp_cpu = Tensor::<CpuAd, 5>::from_data(
+            TensorData::new(gp_vals.clone(), [b, c, h, p, n]),
+            &cpu_dev,
+        );
+        let out_cpu = ssd_state_pass(sl_cpu.clone(), cd_cpu.clone());
+        let loss_cpu = (out_cpu.clone() * gp_cpu).sum();
+        let grads_cpu = loss_cpu.backward();
+        let dsl_cpu = sl_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dcd_cpu = cd_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let out_cpu_v = out_cpu.into_data().to_vec::<f32>().unwrap();
+
+        // Metal #[cube(launch)] fused ssd_state_pass
+        let gpu_dev = WgpuDevice::DefaultDevice;
+        let sl_gpu =
+            Tensor::<MetalAd, 5>::from_data(TensorData::new(sl_vals, [b, c, h, p, n]), &gpu_dev)
+                .require_grad();
+        let cd_gpu = Tensor::<MetalAd, 3>::from_data(TensorData::new(cd_vals, [b, c, h]), &gpu_dev)
+            .require_grad();
+        let gp_gpu =
+            Tensor::<MetalAd, 5>::from_data(TensorData::new(gp_vals, [b, c, h, p, n]), &gpu_dev);
+        let out_gpu = ssd_state_pass(sl_gpu.clone(), cd_gpu.clone());
+        let loss_gpu = (out_gpu.clone() * gp_gpu).sum();
+        let grads_gpu = loss_gpu.backward();
+        let dsl_gpu = sl_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dcd_gpu = cd_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let out_gpu_v = out_gpu.into_data().to_vec::<f32>().unwrap();
+
+        assert_allclose(&out_gpu_v, &out_cpu_v, 1e-4, 1e-4, "ssd_state_pass fwd");
+        assert_allclose(&dsl_gpu, &dsl_cpu, 1e-4, 1e-4, "ssd_state_pass bwd d_sl");
+        assert_allclose(&dcd_gpu, &dcd_cpu, 1e-4, 1e-4, "ssd_state_pass bwd d_cd");
     }
 }

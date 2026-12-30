@@ -337,7 +337,11 @@ escalate_ratio = float(sys.argv[4])
 report_path = sys.argv[5]
 
 m_rust = re.search(r"mean_step=([0-9.]+)ms\s+tok/s=([0-9.]+)", rust_txt)
-m_py = re.search(r"([0-9.]+)\s*ms/step", py_txt) or re.search(r"mean[=:\s]+([0-9.]+)\s*s", py_txt)
+m_py = (
+    re.search(r"s/step\s+([0-9.]+)\s+mean", py_txt)
+    or re.search(r"([0-9.]+)\s*ms/step", py_txt)
+    or re.search(r"mean[=:\s]+([0-9.]+)\s*s", py_txt)
+)
 if not m_rust:
     raise SystemExit("Could not parse Rust bench output")
 

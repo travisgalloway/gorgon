@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use burn::module::{Module, Param, ParamId};
 use burn::prelude::*;
 use burn::tensor::activation::silu;
-use burn::tensor::{Int, TensorData};
+use burn::tensor::{FloatDType, Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
-use crate::kernels::{causal_conv1d_silu, ssd_lmask, ssd_prefix_sum, GorgonKernelBackend};
+use crate::kernels::{
+    causal_conv1d_silu, ssd_lmask, ssd_prefix_sum, ssd_state_pass, GorgonKernelBackend,
+};
 use crate::{Result, TrainError};
 
 const RMS_NORM_EPS: f64 = 1e-5;
@@ -117,12 +119,14 @@ impl<B: Backend> RmsNorm<B> {
     }
 
     pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
-        let mean_sq = x.clone().powf_scalar(2.0).mean_dim(D - 1);
+        let dtype: FloatDType = x.dtype().into();
+        let x32 = x.cast(FloatDType::F32);
+        let mean_sq = x32.clone().powf_scalar(2.0).mean_dim(D - 1);
         let denom = (mean_sq + RMS_NORM_EPS).sqrt();
-        let normed = x / denom;
+        let normed = x32 / denom;
         let mut shape = [1usize; D];
         shape[D - 1] = self.weight.val().dims()[0];
-        normed * self.weight.val().reshape(shape)
+        (normed * self.weight.val().cast(FloatDType::F32).reshape(shape)).cast(dtype)
     }
 }
 
@@ -427,6 +431,7 @@ impl<B: Backend> Mamba2Block<B> {
         let p = self.head_dim;
         let n = self.d_state;
         let device = xc.device();
+        let compute_dtype: FloatDType = xc.dtype().into();
 
         let proj = self.x_proj.forward_3d(xc.clone());
         let dt_pre = proj.clone().slice([0..b, 0..l, 0..self.dt_rank]);
@@ -435,31 +440,34 @@ impl<B: Backend> Mamba2Block<B> {
             .slice([0..b, 0..l, self.dt_rank..(self.dt_rank + n)]);
         let c_m = proj.slice([0..b, 0..l, (self.dt_rank + n)..(self.dt_rank + 2 * n)]);
 
-        let mut delta = softplus(self.dt_proj.forward_3d(dt_pre)); // (B, L, H)
+        // Promote softplus / A_log exp / SSD prefix-sum / state-pass to fp32 (matching
+        // PyTorch autocast & mamba_ssm) while keeping all heavy GEMMs in compute_dtype (bf16).
+        let mut delta = softplus(self.dt_proj.forward_3d(dt_pre).cast(FloatDType::F32)); // (B, L, H) fp32
         if (self.long_ctx_factor - 1.0).abs() > f64::EPSILON {
             delta = delta / self.long_ctx_factor;
         }
-        let a = self.a_log.val().exp().neg(); // (H,)
+        let a = self.a_log.val().cast(FloatDType::F32).exp().neg(); // (H,) fp32
 
-        let x_seq = xc.reshape([b, l, h, p]); // (B, L, H, P)
+        let x_seq = xc.reshape([b, l, h, p]); // (B, L, H, P) compute_dtype
         let q_sz = self.chunk_size.min(l).max(1);
         let n_chunks = l.div_ceil(q_sz);
 
-        // Phase 1 fused #[cube] fast path: no document-boundary masks and exact chunk multiple.
+        // Fused #[cube] fast path: no document-boundary masks and exact chunk multiple.
+        // Zero Rust chunk loop: 1 fused ssd_state_pass kernel + 4 batched Tensor Core GEMMs.
         if seg_ids.is_none() && l.is_multiple_of(q_sz) {
             let bc = b * n_chunks;
-            let x_c = x_seq.clone().reshape([bc, q_sz, h, p]); // (BC, Q, H, P)
-            let dt_c = delta.reshape([bc, q_sz, h]); // (BC, Q, H)
-            let b_c = b_m.reshape([bc, q_sz, n]); // (BC, Q, N)
-            let c_c = c_m.reshape([bc, q_sz, n]); // (BC, Q, N)
+            let x_c = x_seq.clone().reshape([bc, q_sz, h, p]); // (BC, Q, H, P) compute_dtype
+            let dt_c = delta.reshape([bc, q_sz, h]); // (BC, Q, H) fp32
+            let b_c = b_m.reshape([bc, q_sz, n]); // (BC, Q, N) compute_dtype
+            let c_c = c_m.reshape([bc, q_sz, n]); // (BC, Q, N) compute_dtype
 
-            let g_c = (dt_c.clone() * a.reshape([1, 1, h])).swap_dims(1, 2); // (BC, H, Q)
-            let x_in = (x_c * dt_c.unsqueeze_dim(3)).swap_dims(1, 2); // (BC, H, Q, P)
+            let g_c = (dt_c.clone() * a.reshape([1, 1, h])).swap_dims(1, 2); // (BC, H, Q) fp32
+            let x_in = (x_c * dt_c.cast(compute_dtype).unsqueeze_dim(3)).swap_dims(1, 2); // (BC, H, Q, P) compute_dtype
 
-            let cs = ssd_prefix_sum(g_c); // (BC, H, Q)
-            let lmask = ssd_lmask(cs.clone()); // (BC, H, Q, Q)
-            let cb = c_c.clone().matmul(b_c.clone().transpose()); // (BC, Q, Q)
-            let y_diag = (lmask * cb.unsqueeze_dim(1)).matmul(x_in.clone()); // (BC, H, Q, P)
+            let cs = ssd_prefix_sum(g_c); // (BC, H, Q) fp32
+            let lmask = ssd_lmask(cs.clone()).cast(compute_dtype); // (BC, H, Q, Q) compute_dtype
+            let cb = c_c.clone().matmul(b_c.clone().transpose()); // (BC, Q, Q) compute_dtype
+            let y_diag = (lmask * cb.unsqueeze_dim(1)).matmul(x_in.clone()); // (BC, H, Q, P) compute_dtype
 
             if n_chunks == 1 {
                 let y_all = y_diag.swap_dims(1, 2); // (B, L, H, P)
@@ -471,60 +479,37 @@ impl<B: Backend> Mamba2Block<B> {
                 .clone()
                 .clamp_max(0.0)
                 .exp()
-                .reshape([b, n_chunks, h, q_sz, 1]);
-            let tot = cs.clone().slice([0..bc, 0..h, (q_sz - 1)..q_sz]); // (BC, H, 1)
-            let chunk_decay_all = tot
-                .clone()
+                .unsqueeze_dim::<4>(3)
+                .cast(compute_dtype); // (BC, H, Q, 1) compute_dtype
+            let tot = cs.clone().slice([0..bc, 0..h, (q_sz - 1)..q_sz]); // (BC, H, 1) fp32
+            let chunk_decay_all = tot.clone().clamp_max(0.0).exp().reshape([b, n_chunks, h]); // (B, C, H) fp32
+            let end_decay = (tot - cs)
                 .clamp_max(0.0)
                 .exp()
-                .reshape([b, n_chunks, h, 1, 1]);
-            let end_decay = (tot - cs).clamp_max(0.0).exp().unsqueeze_dim::<4>(3); // (BC, H, Q, 1)
-            let x_decayed = x_in * end_decay; // (BC, H, Q, P)
+                .unsqueeze_dim::<4>(3)
+                .cast(compute_dtype); // (BC, H, Q, 1) compute_dtype
+            let x_decayed = x_in * end_decay; // (BC, H, Q, P) compute_dtype
             let b_bhln = b_c.unsqueeze_dim::<4>(1).expand([bc, h, q_sz, n]);
             let s_local_all = x_decayed
                 .swap_dims(2, 3)
                 .matmul(b_bhln)
-                .reshape([b, n_chunks, h, p, n]); // (B, C, H, P, N)
+                .cast(FloatDType::F32)
+                .reshape([b, n_chunks, h, p, n]); // (B, C, H, P, N) fp32
 
-            let c_all = c_c.reshape([b, n_chunks, q_sz, n]);
-            let y_diag_all = y_diag.reshape([b, n_chunks, h, q_sz, p]);
+            // Single fused inter-chunk state pass in fp32 (replaces n_chunks Rust loop).
+            let prev_states = ssd_state_pass(s_local_all, chunk_decay_all); // (B, C, H, P, N) fp32
+            let prev_states_bc = prev_states.cast(compute_dtype).reshape([bc, h, p, n]);
+            let c_bhqn = c_c.unsqueeze_dim::<4>(1).expand([bc, h, q_sz, n]); // (BC, H, Q, N)
+            let y_off = c_bhqn.matmul(prev_states_bc.swap_dims(2, 3)) * out_decay_all; // (BC, H, Q, P)
 
-            let mut cur_state = Tensor::<B, 4>::zeros([b, h, p, n], &device);
-            let mut chunk_outs = Vec::with_capacity(n_chunks);
-            for c_idx in 0..n_chunks {
-                let c_step = c_all
-                    .clone()
-                    .slice([0..b, c_idx..(c_idx + 1), 0..q_sz, 0..n])
-                    .reshape([b, 1, q_sz, n])
-                    .expand([b, h, q_sz, n]);
-                let od_step = out_decay_all
-                    .clone()
-                    .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..q_sz, 0..1])
-                    .reshape([b, h, q_sz, 1]);
-                let yd_step = y_diag_all
-                    .clone()
-                    .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..q_sz, 0..p])
-                    .reshape([b, h, q_sz, p]);
-
-                let y_off = c_step.matmul(cur_state.clone().swap_dims(2, 3)) * od_step;
-                chunk_outs.push((yd_step + y_off).swap_dims(1, 2)); // (B, Q, H, P)
-
-                if c_idx + 1 < n_chunks {
-                    let cd_step = chunk_decay_all
-                        .clone()
-                        .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..1, 0..1])
-                        .reshape([b, h, 1, 1]);
-                    let sl_step = s_local_all
-                        .clone()
-                        .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..p, 0..n])
-                        .reshape([b, h, p, n]);
-                    cur_state = cur_state * cd_step + sl_step;
-                }
-            }
-            let y_all = Tensor::cat(chunk_outs, 1); // (B, L, H, P)
+            let y_all = (y_diag + y_off).swap_dims(1, 2).reshape([b, l, h, p]);
             let skip = x_seq * self.d_skip.val().reshape([1, 1, h, 1]);
             return (y_all + skip).reshape([b, l, self.d_inner]);
         }
+
+        // General path (document-boundary seg_ids or partial last chunk): cast delta/a back to compute_dtype.
+        let delta = delta.cast(compute_dtype);
+        let a = a.cast(compute_dtype);
 
         // General path (document-boundary seg_ids or partial last chunk).
         let tril_full = Tensor::<B, 2>::ones([q_sz, q_sz], &device).tril(0);

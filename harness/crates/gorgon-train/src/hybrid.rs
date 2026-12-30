@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use burn::module::{Module, Param};
 use burn::prelude::*;
 use burn::tensor::activation::{sigmoid, silu, softmax};
-use burn::tensor::{Int, TensorData};
+use burn::tensor::{FloatDType, Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::SafeTensors;
 
@@ -236,7 +236,8 @@ impl<B: Backend> AttentionBlock<B> {
         };
         scores = scores + mask;
 
-        let probs = softmax(scores, 3);
+        let score_dtype: FloatDType = scores.dtype().into();
+        let probs = softmax(scores.cast(FloatDType::F32), 3).cast(score_dtype);
         let mut out = probs.matmul(v).swap_dims(1, 2).reshape([b, l, d_model]);
 
         if let Some(ref gate) = self.g_proj {
