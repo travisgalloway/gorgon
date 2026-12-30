@@ -51,8 +51,10 @@ def init_distributed(*, backend: Optional[str] = None) -> None:
     from datetime import timedelta
     sig_params = inspect.signature(dist.init_process_group).parameters
     init_kw: dict[str, Any] = {"backend": backend}
+    timeout_sec = int(os.environ.get("GORGON_DIST_TIMEOUT_SEC", "1800"))
+    if backend == "nccl":
+        os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(timeout_sec))
     if "timeout" in sig_params:
-        timeout_sec = int(os.environ.get("GORGON_DIST_TIMEOUT_SEC", "1800"))
         init_kw["timeout"] = timedelta(seconds=timeout_sec)
     if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
         local_rank = int(os.environ["LOCAL_RANK"])

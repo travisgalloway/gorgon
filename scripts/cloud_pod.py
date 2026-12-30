@@ -974,6 +974,8 @@ class RunPodClient:
                     env_dict[str(item["key"])] = str(item.get("value", ""))
         if gpu_count > 1:
             env_dict.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            env_dict.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+            env_dict.setdefault("GORGON_DIST_TIMEOUT_SEC", "1800")
 
         if self.api_mode == "sdk":
             try:
@@ -1003,6 +1005,8 @@ class RunPodClient:
                 pass
 
         if self.api_mode == "rest":
+            from src.ops.cloud.runpod import _normalize_rest_ports
+
             body: dict[str, Any] = {
                 "name": clean_name,
                 "imageName": clean_image_name,
@@ -1011,7 +1015,7 @@ class RunPodClient:
                 "cloudType": cloud_type,
                 "volumeInGb": volume_in_gb,
                 "containerDiskInGb": container_disk_in_gb,
-                "ports": ports,
+                "ports": _normalize_rest_ports(ports),
                 "env": env_dict,
             }
             if volume_in_gb > 0:
@@ -2824,6 +2828,8 @@ def main() -> None:
                 }
                 if gpu_count > 1:
                     pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+                    pod_env["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] = env.get("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+                    pod_env["GORGON_DIST_TIMEOUT_SEC"] = env.get("GORGON_DIST_TIMEOUT_SEC", "1800")
                 docker_args: str | None = None
                 if getattr(args, "wrap_command", None):
                     key_var = PROVIDER_API_KEY_ENV.get(selected_provider_name)
@@ -3036,6 +3042,8 @@ def main() -> None:
             }
             if gpu_count > 1:
                 pod_env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = env.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+                pod_env["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] = env.get("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+                pod_env["GORGON_DIST_TIMEOUT_SEC"] = env.get("GORGON_DIST_TIMEOUT_SEC", "1800")
             docker_args: str | None = None
             if getattr(args, "wrap_command", None):
                 pod_env["RUNPOD_API_KEY"] = env.get("RUNPOD_API_KEY", "")

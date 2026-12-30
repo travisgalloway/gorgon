@@ -60,6 +60,26 @@ def _stock_label(raw: Any) -> Optional[str]:
     return label
 
 
+def _normalize_rest_ports(ports: Any) -> list[str]:
+    """Normalize RunPod REST v2 `ports` into a list of non-empty port spec strings (#629)."""
+    if ports is None:
+        return []
+    if isinstance(ports, str):
+        return [part.strip() for part in ports.split(",") if part.strip()]
+    if isinstance(ports, (list, tuple)):
+        out: list[str] = []
+        for item in ports:
+            if item is None:
+                continue
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    out.append(cleaned)
+        return out
+    cleaned = str(ports).strip()
+    return [cleaned] if cleaned else []
+
+
 def _extract_pod_ssh(pod: dict[str, Any]) -> tuple[Optional[str], Optional[int]]:
     runtime = pod.get("runtime")
     if isinstance(runtime, dict):
@@ -337,6 +357,8 @@ class RunPodProvider:
         env_dict = {str(k): str(v) for k, v in spec.env.items()}
         if spec.gpu_count > 1:
             env_dict.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            env_dict.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+            env_dict.setdefault("GORGON_DIST_TIMEOUT_SEC", "1800")
 
         body: dict[str, Any] = {
             "name": spec.name.strip(),
@@ -346,7 +368,7 @@ class RunPodProvider:
             "cloudType": str(spec.cloud_type or "ALL").upper(),
             "volumeInGb": spec.volume_gb,
             "containerDiskInGb": spec.disk_gb,
-            "ports": spec.ports,
+            "ports": _normalize_rest_ports(spec.ports),
             "env": env_dict,
         }
         if spec.volume_gb > 0:

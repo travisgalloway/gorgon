@@ -91,6 +91,15 @@ class VastProvider:
         self.timeout = timeout
         self._opener = opener
 
+    def _resolve_url(self, path: str, *, api_version: Optional[str] = None) -> str:
+        base = self.base_url.rstrip("/")
+        if api_version in ("v0", "v1"):
+            if base.endswith("/api/v0") or base.endswith("/api/v1"):
+                base = base[:-2] + api_version
+            elif base.endswith("/v0") or base.endswith("/v1"):
+                base = base[:-2] + api_version
+        return f"{base}/{path.lstrip('/')}"
+
     def _request(
         self,
         path: str,
@@ -99,8 +108,9 @@ class VastProvider:
         params: Optional[dict[str, Any]] = None,
         body: Any = None,
         allow_404: bool = False,
+        api_version: Optional[str] = None,
     ) -> Any:
-        url = f"{self.base_url}/{path.lstrip('/')}"
+        url = self._resolve_url(path, api_version=api_version)
         return request_json(
             url,
             method=method,
@@ -207,6 +217,8 @@ class VastProvider:
         env_dict = {str(k): str(v) for k, v in spec.env.items()}
         if spec.gpu_count > 1:
             env_dict.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            env_dict.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+            env_dict.setdefault("GORGON_DIST_TIMEOUT_SEC", "1800")
 
         body: dict[str, Any] = {
             "client_id": "me",
@@ -237,7 +249,8 @@ class VastProvider:
         )
 
     def list_instances(self) -> list[InstanceInfo]:
-        res = self._request("instances/", method="GET")
+        # Vast.ai retired GET /api/v0/instances/ (410 Gone); use GET /api/v1/instances/ (#629).
+        res = self._request("instances/", method="GET", api_version="v1")
         if isinstance(res, list):
             rows = res
         elif isinstance(res, dict):
@@ -267,7 +280,7 @@ class VastProvider:
         if not clean_id:
             raise ValueError("instance_id must be non-empty")
         quoted = urllib.parse.quote(clean_id, safe="")
-        res = self._request(f"instances/{quoted}/", method="PUT", body={"state": "stopped"})
+        res = self._request(f"instances/{quoted}/", method="PUT", body={"state": "stopped"}, api_version="v0")
         return res if (isinstance(res, dict) and res) else {"id": clean_id, "status": "STOPPED"}
 
     def terminate_instance(self, instance_id: str) -> dict[str, Any]:
@@ -275,7 +288,8 @@ class VastProvider:
         if not clean_id:
             raise ValueError("instance_id must be non-empty")
         quoted = urllib.parse.quote(clean_id, safe="")
-        res = self._request(f"instances/{quoted}/", method="DELETE", allow_404=True)
+        # Vast.ai DELETE /api/v1/instances/{id}/ returns 404; keep DELETE /api/v0/instances/{id}/ (#629).
+        res = self._request(f"instances/{quoted}/", method="DELETE", allow_404=True, api_version="v0")
         return res if (isinstance(res, dict) and res) else {"id": clean_id, "status": "TERMINATED"}
 
     def build_self_terminate_hook(self, *, verify_terminated: bool = True) -> str:

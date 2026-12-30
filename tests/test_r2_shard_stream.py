@@ -1502,6 +1502,46 @@ def test_elastic_8x_to_4x_with_changed_batch_size_and_grad_accum_zero_dups_zero_
             ldr.close()
 
 
+def test_shared_cache_releases_flock_immediately_after_download(tmp_path: Path) -> None:
+    """#629: --r2-cache-shared must release flock immediately after download/rename, never across yields."""
+    import fcntl
+
+    corpus_dir = tmp_path / "corpus"
+    seq_len, batch_size = 8, 2
+    _make_sharded_corpus(corpus_dir, n_shards=4, chunks_per_shard=4, seq_len=seq_len)
+
+    shared_dir = tmp_path / "shared_cache"
+    with R2ShardStreamLoader(
+        corpus_dir.as_uri(),
+        seq_len=seq_len,
+        batch_size=batch_size,
+        cache_dir=shared_dir,
+        max_cache_shards=2,
+        verify_checksums=True,
+        shuffle=False,
+        seed=7,
+        drop_last=False,
+        dp_rank=0,
+        dp_size=1,
+        prefetch=False,
+        shared_cache=True,
+    ) as loader:
+        yielded = 0
+        for _inp, _tgt in loader.epoch():
+            yielded += 1
+            # Every lock file created by shared_cache must be unlocked while the caller
+            # executes a training step / NCCL collective between yields.
+            lock_files = list(shared_dir.glob(".*.lock"))
+            assert lock_files, "expected shard download lock file in shared cache"
+            for lf in lock_files:
+                with open(lf, "a+b") as probe:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+        assert yielded > 0
+        assert not hasattr(loader, "_shared_leases")
+
+
+
 
 
 

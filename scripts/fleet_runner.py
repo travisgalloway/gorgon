@@ -37,6 +37,7 @@ from src.ops.fleet.runner import (  # noqa: E402
     SSHHostExecutor,
 )
 from src.ops.fleet.scheduler import (  # noqa: E402
+    DEFAULT_BAD_HOST_DENYLIST,
     FleetScheduler,
     SchedulerConfig,
 )
@@ -127,6 +128,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hours to quarantine (provider, machine_id) after pre-flight failure (default: 72.0).",
     )
     parser.add_argument(
+        "--denylist",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated extra provider:machine_id entries to deny in addition "
+            "to the default verified bad-host denylist (e.g. 'vast:140139,runpod:caamjkifeh6u')."
+        ),
+    )
+    parser.add_argument(
+        "--no-default-denylist",
+        action="store_true",
+        help="Disable the built-in verified bad-host denylist.",
+    )
+    parser.add_argument(
         "--target-steps",
         type=int,
         default=None,
@@ -198,6 +213,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_denylist(
+    extra_spec: Optional[str],
+    *,
+    include_defaults: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    entries: list[tuple[str, str]] = list(DEFAULT_BAD_HOST_DENYLIST.keys()) if include_defaults else []
+    if extra_spec:
+        for raw in extra_spec.split(","):
+            part = raw.strip()
+            if not part:
+                continue
+            if ":" not in part:
+                raise ValueError(f"--denylist entry must be 'provider:machine_id', got {part!r}")
+            prov, mid = part.split(":", 1)
+            prov_c, mid_c = prov.strip().lower(), mid.strip()
+            if not prov_c or not mid_c:
+                raise ValueError(f"--denylist entry must be 'provider:machine_id', got {part!r}")
+            pair = (prov_c, mid_c)
+            if pair not in entries:
+                entries.append(pair)
+    return tuple(entries)
+
+
 def _resolve_providers(spec: str):
     cleaned = spec.strip().lower()
     if cleaned in ("", "all"):
@@ -212,6 +250,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     providers = _resolve_providers(args.providers)
+    denylist = _resolve_denylist(
+        args.denylist,
+        include_defaults=not args.no_default_denylist,
+    )
     scheduler = FleetScheduler(
         providers,
         SchedulerConfig(
@@ -220,6 +262,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_nvme_gb=args.min_nvme_gb,
             max_hourly_usd=args.max_hourly_usd,
             quarantine_hours=args.quarantine_hours,
+            denylist=denylist,
         ),
     )
     advisor = EscalationAdvisor(

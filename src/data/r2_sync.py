@@ -149,6 +149,56 @@ def r2_boto3_client(endpoint_url: str | None = None):
     return boto3.client("s3", **kwargs)
 
 
+#: Default multipart upload tuning for large `s3://` files via boto3 (#629).
+DEFAULT_MULTIPART_CONCURRENCY = 16
+DEFAULT_MULTIPART_THRESHOLD_BYTES = 64 * 1024 * 1024
+DEFAULT_MULTIPART_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _split_s3_bucket_key(s3_uri: str) -> tuple[str, str]:
+    raw = str(s3_uri)
+    if raw.startswith("s3://"):
+        raw = raw[5:]
+    raw = raw.lstrip("/")
+    bucket, _, key = raw.partition("/")
+    if not bucket or not key:
+        raise ValueError(f"Expected s3://bucket/key URI, got {s3_uri!r}")
+    return bucket, key
+
+
+def upload_file_multipart_boto3(
+    local_path: Path | str,
+    s3_uri: str,
+    *,
+    max_concurrency: int = DEFAULT_MULTIPART_CONCURRENCY,
+    multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD_BYTES,
+    multipart_chunksize: int = DEFAULT_MULTIPART_CHUNK_BYTES,
+    client: Any = None,
+) -> str:
+    """Upload a single file to `s3://bucket/key` using parallel multipart `boto3` TransferConfig."""
+    from boto3.s3.transfer import TransferConfig
+
+    bucket, key = _split_s3_bucket_key(s3_uri)
+    s3_client = client if client is not None else r2_boto3_client()
+    cfg = TransferConfig(
+        max_concurrency=max(1, int(max_concurrency)),
+        multipart_threshold=int(multipart_threshold),
+        multipart_chunksize=int(multipart_chunksize),
+        use_threads=True,
+    )
+    s3_client.upload_file(str(local_path), bucket, key, Config=cfg)
+    return f"{bucket}/{key}"
+
+
+def _is_s3_filesystem(fs: Any) -> bool:
+    proto = getattr(fs, "protocol", ())
+    if isinstance(proto, str):
+        return proto.lower() in ("s3", "s3a")
+    if isinstance(proto, (tuple, list, set, frozenset)):
+        return any(str(p).lower() in ("s3", "s3a") for p in proto)
+    return False
+
+
 def _is_s3_uri(uri: Any) -> bool:
     """Return True when `uri` targets an `s3://` object-store prefix."""
     return str(uri).startswith("s3://")
@@ -276,9 +326,24 @@ def upload_dir(
     for parent in parent_dirs:
         fs.makedirs(parent, exist_ok=True)
 
+    use_boto3_multipart = _is_s3_uri(dst_uri) and _is_s3_filesystem(fs)
+    boto3_client: Any = None
+    boto3_lock = threading.Lock()
+
     def _put_one(p: Path) -> str:
+        nonlocal boto3_client
         rel = p.relative_to(local_dir).as_posix()
         remote = f"{root}/{rel}"
+        if use_boto3_multipart and p.stat().st_size >= DEFAULT_MULTIPART_THRESHOLD_BYTES:
+            try:
+                if boto3_client is None:
+                    with boto3_lock:
+                        if boto3_client is None:
+                            boto3_client = r2_boto3_client()
+                upload_file_multipart_boto3(p, f"s3://{remote}", client=boto3_client)
+                return remote
+            except ImportError:
+                pass
         fs.put_file(str(p), remote)
         return remote
 
