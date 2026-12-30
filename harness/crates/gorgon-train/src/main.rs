@@ -28,6 +28,13 @@ enum OptimizerChoice {
 enum BackendChoice {
     Cpu,
     Metal,
+    Cuda,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PrecisionChoice {
+    Fp32,
+    Bf16,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -69,6 +76,12 @@ enum Command {
         shard: PathBuf,
         #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
         backend: BackendChoice,
+        /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
+        #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
+        precision: PrecisionChoice,
+        /// CUDA GPU index when `--backend cuda` is selected.
+        #[arg(long, default_value_t = 0)]
+        cuda_device: usize,
         #[arg(long, default_value_t = 50)]
         steps: usize,
         #[arg(long, default_value_t = 8)]
@@ -123,6 +136,12 @@ enum Command {
         val_shard: PathBuf,
         #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
         backend: BackendChoice,
+        /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
+        #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
+        precision: PrecisionChoice,
+        /// CUDA GPU index when `--backend cuda` is selected.
+        #[arg(long, default_value_t = 0)]
+        cuda_device: usize,
         #[arg(long, default_value_t = 50)]
         steps: usize,
         #[arg(long, default_value_t = 8)]
@@ -140,6 +159,12 @@ enum Command {
         shard: PathBuf,
         #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
         backend: BackendChoice,
+        /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
+        #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
+        precision: PrecisionChoice,
+        /// CUDA GPU index when `--backend cuda` is selected.
+        #[arg(long, default_value_t = 0)]
+        cuda_device: usize,
         #[arg(long, default_value_t = 2)]
         warmup_steps: usize,
         #[arg(long, default_value_t = 5)]
@@ -348,6 +373,8 @@ fn main() -> Result<()> {
             config,
             shard,
             backend,
+            precision,
+            cuda_device,
             steps,
             batch_size,
             grad_accum,
@@ -515,6 +542,150 @@ fn main() -> Result<()> {
                         ))
                     }
                 }
+                BackendChoice::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
+                        use burn::backend::cuda::CudaDevice;
+                        use burn::backend::{Autodiff, Cuda};
+                        use burn::tensor::bf16;
+
+                        let device = CudaDevice::new(cuda_device);
+                        match (precision, cfg.grad_checkpoint) {
+                            (PrecisionChoice::Fp32, true) => {
+                                run_train::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>>(
+                                    &cfg,
+                                    &shard,
+                                    steps,
+                                    batch_size,
+                                    grad_accum,
+                                    lr_schedule,
+                                    decay_frac,
+                                    decay_shape,
+                                    lr,
+                                    grad_clip,
+                                    weight_decay,
+                                    beta2,
+                                    optimizer,
+                                    chunk_ce_tokens,
+                                    seed,
+                                    init_weights,
+                                    out_weights,
+                                    out_dir,
+                                    ckpt_every,
+                                    r2_ckpt_uri,
+                                    &device,
+                                )
+                            }
+                            (PrecisionChoice::Fp32, false) => {
+                                run_train::<Autodiff<Cuda<f32, i32>>>(
+                                    &cfg,
+                                    &shard,
+                                    steps,
+                                    batch_size,
+                                    grad_accum,
+                                    lr_schedule,
+                                    decay_frac,
+                                    decay_shape,
+                                    lr,
+                                    grad_clip,
+                                    weight_decay,
+                                    beta2,
+                                    optimizer,
+                                    chunk_ce_tokens,
+                                    seed,
+                                    init_weights,
+                                    out_weights,
+                                    out_dir,
+                                    ckpt_every,
+                                    r2_ckpt_uri,
+                                    &device,
+                                )
+                            }
+                            (PrecisionChoice::Bf16, true) => {
+                                run_train::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>>(
+                                    &cfg,
+                                    &shard,
+                                    steps,
+                                    batch_size,
+                                    grad_accum,
+                                    lr_schedule,
+                                    decay_frac,
+                                    decay_shape,
+                                    lr,
+                                    grad_clip,
+                                    weight_decay,
+                                    beta2,
+                                    optimizer,
+                                    chunk_ce_tokens,
+                                    seed,
+                                    init_weights,
+                                    out_weights,
+                                    out_dir,
+                                    ckpt_every,
+                                    r2_ckpt_uri,
+                                    &device,
+                                )
+                            }
+                            (PrecisionChoice::Bf16, false) => {
+                                run_train::<Autodiff<Cuda<bf16, i32>>>(
+                                    &cfg,
+                                    &shard,
+                                    steps,
+                                    batch_size,
+                                    grad_accum,
+                                    lr_schedule,
+                                    decay_frac,
+                                    decay_shape,
+                                    lr,
+                                    grad_clip,
+                                    weight_decay,
+                                    beta2,
+                                    optimizer,
+                                    chunk_ce_tokens,
+                                    seed,
+                                    init_weights,
+                                    out_weights,
+                                    out_dir,
+                                    ckpt_every,
+                                    r2_ckpt_uri,
+                                    &device,
+                                )
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = (
+                            cfg,
+                            shard,
+                            precision,
+                            cuda_device,
+                            steps,
+                            batch_size,
+                            grad_accum,
+                            lr_schedule,
+                            decay_frac,
+                            decay_shape,
+                            lr,
+                            grad_clip,
+                            weight_decay,
+                            beta2,
+                            optimizer,
+                            chunk_ce_tokens,
+                            seed,
+                            init_weights,
+                            out_weights,
+                            out_dir,
+                            ckpt_every,
+                            r2_ckpt_uri,
+                        );
+                        Err(TrainError::Invalid(
+                            "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
+                                .to_string(),
+                        ))
+                    }
+                }
             }
         }
         Command::Smoke {
@@ -522,11 +693,14 @@ fn main() -> Result<()> {
             train_shard,
             val_shard,
             backend,
+            precision,
+            cuda_device,
             steps,
             batch_size,
             atol,
             seed,
         } => {
+            let _ = precision;
             let cfg = ModelConfig::from_file(&config)?;
             let tmp = std::env::temp_dir().join(format!("gorgon-smoke-{}", std::process::id()));
             let report = match backend {
@@ -580,6 +754,33 @@ fn main() -> Result<()> {
                         ));
                     }
                 }
+                BackendChoice::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        use burn::backend::cuda::CudaDevice;
+                        use burn::backend::{Autodiff, Cuda};
+                        let device = CudaDevice::new(cuda_device);
+                        run_m4_smoke_gate::<Autodiff<Cuda<f32, i32>>>(
+                            &cfg,
+                            &train_shard,
+                            &val_shard,
+                            &tmp,
+                            steps,
+                            batch_size,
+                            atol,
+                            seed,
+                            &device,
+                        )?
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = cuda_device;
+                        return Err(TrainError::Invalid(
+                            "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
+                                .to_string(),
+                        ));
+                    }
+                }
             };
             let _ = std::fs::remove_dir_all(&tmp);
             println!(
@@ -597,6 +798,8 @@ fn main() -> Result<()> {
             config,
             shard,
             backend,
+            precision,
+            cuda_device,
             warmup_steps,
             bench_steps,
             batch_size,
@@ -607,6 +810,7 @@ fn main() -> Result<()> {
                 BackendChoice::Cpu => {
                     #[cfg(feature = "cpu")]
                     {
+                        let _ = (precision, cuda_device);
                         use burn::backend::{Autodiff, NdArray};
                         let device = Default::default();
                         run_benchmark::<Autodiff<NdArray<f32>>>(
@@ -622,6 +826,7 @@ fn main() -> Result<()> {
                     }
                     #[cfg(not(feature = "cpu"))]
                     {
+                        let _ = (precision, cuda_device);
                         return Err(TrainError::Invalid(
                             "binary built without `cpu` feature".to_string(),
                         ));
@@ -630,6 +835,7 @@ fn main() -> Result<()> {
                 BackendChoice::Metal => {
                     #[cfg(feature = "metal")]
                     {
+                        let _ = (precision, cuda_device);
                         use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
                         use burn::backend::wgpu::WgpuDevice;
                         use burn::backend::{Autodiff, Wgpu};
@@ -661,8 +867,78 @@ fn main() -> Result<()> {
                     }
                     #[cfg(not(feature = "metal"))]
                     {
+                        let _ = (precision, cuda_device);
                         return Err(TrainError::Invalid(
                             "rebuild with `--features metal` to use Apple Silicon Metal"
+                                .to_string(),
+                        ));
+                    }
+                }
+                BackendChoice::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
+                        use burn::backend::cuda::CudaDevice;
+                        use burn::backend::{Autodiff, Cuda};
+                        use burn::tensor::bf16;
+
+                        let device = CudaDevice::new(cuda_device);
+                        match (precision, cfg.grad_checkpoint) {
+                            (PrecisionChoice::Fp32, true) => {
+                                run_benchmark::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>>(
+                                    "rust-burn-cuda-fp32-ckpt",
+                                    &cfg,
+                                    &shard,
+                                    warmup_steps,
+                                    bench_steps,
+                                    batch_size,
+                                    seed,
+                                    &device,
+                                )?
+                            }
+                            (PrecisionChoice::Fp32, false) => {
+                                run_benchmark::<Autodiff<Cuda<f32, i32>>>(
+                                    "rust-burn-cuda-fp32",
+                                    &cfg,
+                                    &shard,
+                                    warmup_steps,
+                                    bench_steps,
+                                    batch_size,
+                                    seed,
+                                    &device,
+                                )?
+                            }
+                            (PrecisionChoice::Bf16, true) => {
+                                run_benchmark::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>>(
+                                    "rust-burn-cuda-bf16-ckpt",
+                                    &cfg,
+                                    &shard,
+                                    warmup_steps,
+                                    bench_steps,
+                                    batch_size,
+                                    seed,
+                                    &device,
+                                )?
+                            }
+                            (PrecisionChoice::Bf16, false) => {
+                                run_benchmark::<Autodiff<Cuda<bf16, i32>>>(
+                                    "rust-burn-cuda-bf16",
+                                    &cfg,
+                                    &shard,
+                                    warmup_steps,
+                                    bench_steps,
+                                    batch_size,
+                                    seed,
+                                    &device,
+                                )?
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = (precision, cuda_device);
+                        return Err(TrainError::Invalid(
+                            "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
                                 .to_string(),
                         ));
                     }

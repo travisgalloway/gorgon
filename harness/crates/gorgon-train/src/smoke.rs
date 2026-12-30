@@ -33,6 +33,7 @@ pub fn evaluate_val_perplexity<B: GorgonKernelBackend>(
         let loss = cross_entropy_loss(logits, &batch.targets, device);
         let val = loss
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("scalar f32 val loss")[0];
         sum_loss += val as f64;

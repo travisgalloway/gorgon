@@ -1244,6 +1244,7 @@ pub(crate) fn insert_tensor<B: Backend, const D: usize>(
     let shape = t.dims().to_vec();
     let vals = t
         .into_data()
+        .convert::<f32>()
         .to_vec::<f32>()
         .map_err(|e| TrainError::Invalid(format!("tensor {name} f32 read: {e:?}")))?;
     tensors.insert(name.to_string(), (shape, f32_slice_to_le_bytes(&vals)));
