@@ -1,0 +1,166 @@
+{
+  "config": {
+    "batch_size": 4,
+    "blocklist": "/workspace/gorgon/eval_sets/decontam/blocklist.txt",
+    "blocklist_sha256": "81991c0d2c5aef8defb8cdd2c9efa4cd06831b298108ad1685f4b19bf7a01cde",
+    "domains_json": "/workspace/val/domains.json",
+    "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+    "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+    "limit": null,
+    "max_batches": 64,
+    "model": {
+      "checkpoint": "/workspace/ckpt/0.1.0-stage1-run1/weights.safetensors",
+      "config": "/workspace/cfg_0.1.0_stage1.yaml",
+      "kind": "cuda",
+      "vocab_size": 49152
+    },
+    "seed": 0,
+    "seq_len": 2048,
+    "shard_dir": null,
+    "suites": [
+      "domain-bpb"
+    ],
+    "temperature": 0.0,
+    "tokenizer": {
+      "binary": "gorgon-tokenize",
+      "kind": "swift",
+      "tokenizer_json": "/workspace/gorgon/data/tokenizer/tokenizer.json"
+    }
+  },
+  "n_records": 0,
+  "sources": {
+    "domain-bpb": {
+      "domains_json": "/workspace/val/domains.json",
+      "n_domains": 12
+    }
+  },
+  "suites_skipped": {},
+  "summaries": {
+    "domain-bpb": {
+      "by_domain": {
+        "dolci-instruct-sft": {
+          "corpus_n_bytes": 1417925,
+          "corpus_n_tokens": 397434,
+          "n_bytes": 1410183.0925386355,
+          "n_tokens": 395264,
+          "val_bpb": 0.7721266446753646,
+          "val_loss": 1.90942340873066,
+          "val_perplexity": 6.749196148830737
+        },
+        "finemath-4plus": {
+          "corpus_n_bytes": 2230656,
+          "corpus_n_tokens": 665042,
+          "n_bytes": 1758544.8331503875,
+          "n_tokens": 524288,
+          "val_bpb": 0.7362699472635804,
+          "val_loss": 1.7117725680582225,
+          "val_perplexity": 5.538770629260457
+        },
+        "finewiki-anneal": {
+          "corpus_n_bytes": 1143744,
+          "corpus_n_tokens": 317586,
+          "n_bytes": 1135842.5990062533,
+          "n_tokens": 315392,
+          "val_bpb": 0.878286885497095,
+          "val_loss": 2.1924481856358518,
+          "val_perplexity": 8.957114974068912
+        },
+        "official-docs-anneal": {
+          "corpus_n_bytes": 3184001,
+          "corpus_n_tokens": 938353,
+          "n_bytes": 1779003.76115172,
+          "n_tokens": 524288,
+          "val_bpb": 0.4935095771168709,
+          "val_loss": 1.1607214086689055,
+          "val_perplexity": 3.1922353519036806
+        },
+        "opc-annealing": {
+          "corpus_n_bytes": 776624,
+          "corpus_n_tokens": 225382,
+          "n_bytes": 769215.5042017553,
+          "n_tokens": 223232,
+          "val_bpb": 0.3426845238152811,
+          "val_loss": 0.8184865204566115,
+          "val_perplexity": 2.267066081590174
+        },
+        "opencodeinstruct": {
+          "corpus_n_bytes": 987325,
+          "corpus_n_tokens": 281996,
+          "n_bytes": 982353.29295451,
+          "n_tokens": 280576,
+          "val_bpb": 0.3080285423004121,
+          "val_loss": 0.7475385735504818,
+          "val_perplexity": 2.1117955845691365
+        },
+        "openr1-math-220k": {
+          "corpus_n_bytes": 8405035,
+          "corpus_n_tokens": 2981235,
+          "n_bytes": 1478132.0459742355,
+          "n_tokens": 524288,
+          "val_bpb": 0.6957001005975115,
+          "val_loss": 1.3595364075154066,
+          "val_perplexity": 3.894387474478308
+        },
+        "openthoughts3": {
+          "corpus_n_bytes": 26177515,
+          "corpus_n_tokens": 8595614,
+          "n_bytes": 1596693.032553579,
+          "n_tokens": 524288,
+          "val_bpb": 0.9578231362543891,
+          "val_loss": 2.021912219002843,
+          "val_perplexity": 7.552753652888572
+        },
+        "skillmd-138k": {
+          "corpus_n_bytes": 3547594,
+          "corpus_n_tokens": 1005785,
+          "n_bytes": 1849262.9767514926,
+          "n_tokens": 524288,
+          "val_bpb": 0.7796391930499014,
+          "val_loss": 1.906109657138586,
+          "val_perplexity": 6.726868004740857
+        },
+        "smoltalk2-qwen": {
+          "corpus_n_bytes": 2767326,
+          "corpus_n_tokens": 687819,
+          "n_bytes": 2109386.0650665364,
+          "n_tokens": 524288,
+          "val_bpb": 0.6919654038526091,
+          "val_loss": 1.929727552458644,
+          "val_perplexity": 6.887633467127729
+        },
+        "stack-edu-anneal": {
+          "corpus_n_bytes": 1744101,
+          "corpus_n_tokens": 555156,
+          "n_bytes": 1647124.8173270216,
+          "n_tokens": 524288,
+          "val_bpb": 0.3834712745025092,
+          "val_loss": 0.835054635303095,
+          "val_perplexity": 2.3049399759411346
+        },
+        "web": {
+          "corpus_n_bytes": 1920849,
+          "corpus_n_tokens": 448597,
+          "n_bytes": 1911715.7001406606,
+          "n_tokens": 446464,
+          "val_bpb": 0.8002842106827075,
+          "val_loss": 2.3752349254188188,
+          "val_perplexity": 10.753539169049006
+        }
+      },
+      "n_domains": 12,
+      "n_domains_measured": 12,
+      "overall": {
+        "n_bytes": 18427457.72081679,
+        "n_tokens": 5330944,
+        "val_bpb": 0.6754026059103259,
+        "val_loss": 1.6182644587958999,
+        "val_perplexity": 5.044328075925662
+      },
+      "unmeasured_domains": []
+    }
+  },
+  "timing": {
+    "domain-bpb": 155.40968758286908,
+    "total_s": 155.41029571089894
+  }
+}
