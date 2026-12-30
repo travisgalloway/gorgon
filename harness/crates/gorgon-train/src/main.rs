@@ -12,7 +12,7 @@ use gorgon_train::kernels::GorgonKernelBackend;
 use gorgon_train::muon::{
     BalanceMode, DecayShape, MoEBalancer, MuonConfig, MuonGroup, WsdSchedule,
 };
-use gorgon_train::optim::{build_adamw, train_step_active_accum, CosineSchedule};
+use gorgon_train::optim::{build_fp32_master_adamw, train_step_active_accum, CosineSchedule};
 use gorgon_train::smoke::run_m4_smoke_gate;
 #[allow(unused_imports)]
 use gorgon_train::{ModelConfig, Result, TrainError};
@@ -201,7 +201,7 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
     device: &B::Device,
 ) -> Result<()> {
     let mut model = ActiveModel::<B>::init(cfg, seed, device);
-    let mut optim = build_adamw(weight_decay, beta2).init();
+    let mut optim = build_fp32_master_adamw(weight_decay, beta2).init();
     let use_muon = match optimizer_choice {
         OptimizerChoice::Muon => true,
         OptimizerChoice::Adamw => false,
@@ -248,7 +248,7 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
                 meta.slot, start_step, tokens_seen
             );
         } else {
-            optim = build_adamw(weight_decay, beta2).init();
+            optim = build_fp32_master_adamw(weight_decay, beta2).init();
         }
     }
     if start_step == 0 {
@@ -700,11 +700,11 @@ fn main() -> Result<()> {
             atol,
             seed,
         } => {
-            let _ = precision;
             let cfg = ModelConfig::from_file(&config)?;
             let tmp = std::env::temp_dir().join(format!("gorgon-smoke-{}", std::process::id()));
             let report = match backend {
                 BackendChoice::Cpu => {
+                    let _ = precision;
                     #[cfg(feature = "cpu")]
                     {
                         use burn::backend::{Autodiff, NdArray};
@@ -729,6 +729,7 @@ fn main() -> Result<()> {
                     }
                 }
                 BackendChoice::Metal => {
+                    let _ = precision;
                     #[cfg(feature = "metal")]
                     {
                         use burn::backend::wgpu::WgpuDevice;
@@ -759,22 +760,39 @@ fn main() -> Result<()> {
                     {
                         use burn::backend::cuda::CudaDevice;
                         use burn::backend::{Autodiff, Cuda};
+                        use burn::tensor::bf16;
+
                         let device = CudaDevice::new(cuda_device);
-                        run_m4_smoke_gate::<Autodiff<Cuda<f32, i32>>>(
-                            &cfg,
-                            &train_shard,
-                            &val_shard,
-                            &tmp,
-                            steps,
-                            batch_size,
-                            atol,
-                            seed,
-                            &device,
-                        )?
+                        match precision {
+                            PrecisionChoice::Fp32 => run_m4_smoke_gate::<Autodiff<Cuda<f32, i32>>>(
+                                &cfg,
+                                &train_shard,
+                                &val_shard,
+                                &tmp,
+                                steps,
+                                batch_size,
+                                atol,
+                                seed,
+                                &device,
+                            )?,
+                            PrecisionChoice::Bf16 => {
+                                run_m4_smoke_gate::<Autodiff<Cuda<bf16, i32>>>(
+                                    &cfg,
+                                    &train_shard,
+                                    &val_shard,
+                                    &tmp,
+                                    steps,
+                                    batch_size,
+                                    atol,
+                                    seed,
+                                    &device,
+                                )?
+                            }
+                        }
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
-                        let _ = cuda_device;
+                        let _ = (precision, cuda_device);
                         return Err(TrainError::Invalid(
                             "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
                                 .to_string(),

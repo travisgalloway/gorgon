@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
-use burn::module::{ModuleMapper, Param, ParamId};
-use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
+use burn::module::{AutodiffModule, ModuleMapper, Param, ParamId};
+use burn::optim::adaptor::OptimizerAdaptor;
+use burn::optim::{AdamWConfig, GradientsParams, LearningRate, Optimizer, SimpleOptimizer};
 use burn::prelude::*;
+use burn::record::{PrecisionSettings, Record};
 use burn::tensor::activation::log_softmax;
 use burn::tensor::backend::AutodiffBackend;
-use burn::tensor::{Int, TensorData};
+use burn::tensor::{DType, FloatDType, Int, TensorData};
 
 use crate::data::TokenBatch;
 use crate::hybrid::ActiveModel;
@@ -56,7 +58,7 @@ pub fn cross_entropy_loss<B: Backend>(
 ) -> Tensor<B, 1> {
     let [b, l, v] = logits.dims();
     let n = b * l;
-    let log_probs = log_softmax(logits.reshape([n, v]), 1); // (N, V)
+    let log_probs = log_softmax(logits.reshape([n, v]).cast(FloatDType::F32), 1); // (N, V) in fp32
 
     let has_ignore = targets.iter().take(n).any(|&t| t < 0);
     if !has_ignore {
@@ -81,7 +83,7 @@ pub fn cross_entropy_loss<B: Backend>(
 
     let idx = Tensor::<B, 2, Int>::from_data(TensorData::new(safe_targets, [n, 1]), device);
     let nll = log_probs.gather(1, idx).reshape([n]).neg();
-    let mask = Tensor::<B, 1>::from_data(TensorData::new(mask_vals, [n]), device);
+    let mask = Tensor::<B, 1>::from_data(TensorData::new(mask_vals, [n]), (device, DType::F32));
     let denom = valid_count.max(1.0);
     (nll * mask).sum() / denom
 }
@@ -115,7 +117,7 @@ pub fn chunked_linear_cross_entropy<B: Backend>(
         let end = (start + chunk).min(n);
         let len = end - start;
         let h_c = h_flat.clone().slice([start..end, 0..d]);
-        let logits_c = h_c.matmul(w_t.clone()); // (len, V)
+        let logits_c = h_c.matmul(w_t.clone()).cast(FloatDType::F32); // (len, V) in fp32
         let log_probs = log_softmax(logits_c, 1);
 
         let chunk_sum = if !has_ignore {
@@ -138,7 +140,8 @@ pub fn chunked_linear_cross_entropy<B: Backend>(
             }
             let idx = Tensor::<B, 2, Int>::from_data(TensorData::new(safe_t, [len, 1]), device);
             let nll = log_probs.gather(1, idx).reshape([len]).neg();
-            let mask = Tensor::<B, 1>::from_data(TensorData::new(mask_v, [len]), device);
+            let mask =
+                Tensor::<B, 1>::from_data(TensorData::new(mask_v, [len]), (device, DType::F32));
             (nll * mask).sum()
         };
         total_nll = Some(match total_nll {
@@ -160,6 +163,182 @@ pub fn build_adamw(weight_decay: f32, beta_2: f32) -> AdamWConfig {
         .with_beta_2(beta_2)
         .with_epsilon(1e-8)
         .with_weight_decay(weight_decay)
+}
+
+/// Tensor wrapper whose [`Record`] implementation always serializes and restores in `f32`,
+/// preventing `Tensor<B, D>::from_item` from truncating `f32` master weights or optimizer
+/// moments down to `B::FloatElem` (`bf16`/`f16`) on checkpoint reload.
+#[derive(Clone, Debug)]
+pub struct Fp32Tensor<B: Backend, const D: usize>(pub Tensor<B, D>);
+
+impl<B: Backend, const D: usize> Record<B> for Fp32Tensor<B, D> {
+    type Item<S: PrecisionSettings> = TensorData;
+
+    fn into_item<S: PrecisionSettings>(self) -> Self::Item<S> {
+        self.0.into_data().convert::<f32>()
+    }
+
+    fn from_item<S: PrecisionSettings>(item: Self::Item<S>, device: &B::Device) -> Self {
+        Self(Tensor::from_data(
+            item.convert::<f32>(),
+            (device, DType::F32),
+        ))
+    }
+}
+
+/// Configuration for [`Fp32MasterAdamW`], matching PyTorch/MLX AdamW defaults while
+/// keeping `f32` master weights and `f32` AdamW moments on reduced-precision backends (`bf16`/`f16`).
+#[derive(Debug, Clone, Copy)]
+pub struct Fp32MasterAdamWConfig {
+    pub beta_1: f32,
+    pub beta_2: f32,
+    pub epsilon: f32,
+    pub weight_decay: f32,
+}
+
+impl Fp32MasterAdamWConfig {
+    pub fn new(weight_decay: f32, beta_2: f32) -> Self {
+        Self {
+            beta_1: 0.9,
+            beta_2,
+            epsilon: 1e-8,
+            weight_decay,
+        }
+    }
+
+    pub fn build(&self) -> Fp32MasterAdamW {
+        Fp32MasterAdamW {
+            beta_1: self.beta_1,
+            beta_2: self.beta_2,
+            epsilon: self.epsilon,
+            weight_decay: self.weight_decay,
+        }
+    }
+
+    pub fn init<B: AutodiffBackend, M: AutodiffModule<B>>(
+        &self,
+    ) -> OptimizerAdaptor<Fp32MasterAdamW, M, B> {
+        OptimizerAdaptor::from(self.build())
+    }
+}
+
+/// Build an [`Fp32MasterAdamWConfig`] matching Gorgon defaults (`betas=(0.9, beta2)`, `eps=1e-8`).
+///
+/// On `fp32` backends this adds zero extra weight copies; on `bf16`/`f16` backends it maintains
+/// full-precision `f32` master weights and `f32` first/second moments to prevent update underflow.
+pub fn build_fp32_master_adamw(weight_decay: f32, beta_2: f32) -> Fp32MasterAdamWConfig {
+    Fp32MasterAdamWConfig::new(weight_decay, beta_2)
+}
+
+/// Persistent `f32` state for [`Fp32MasterAdamW`].
+#[derive(Record, Clone, Debug)]
+pub struct Fp32MasterAdamWState<B: Backend, const D: usize> {
+    pub time: usize,
+    pub moment_1: Fp32Tensor<B, D>,
+    pub moment_2: Fp32Tensor<B, D>,
+    pub master_weight: Option<Fp32Tensor<B, D>>,
+}
+
+/// Mixed-precision AdamW optimizer that keeps `f32` moments and `f32` master weights on
+/// reduced-precision (`bf16`/`f16`) backends while running with zero extra shadow-weight
+/// memory on `fp32` backends.
+#[derive(Clone, Debug)]
+pub struct Fp32MasterAdamW {
+    beta_1: f32,
+    beta_2: f32,
+    epsilon: f32,
+    weight_decay: f32,
+}
+
+impl<B: Backend> SimpleOptimizer<B> for Fp32MasterAdamW {
+    type State<const D: usize> = Fp32MasterAdamWState<B, D>;
+
+    fn step<const D: usize>(
+        &self,
+        lr: LearningRate,
+        tensor: Tensor<B, D>,
+        grad: Tensor<B, D>,
+        state: Option<Self::State<D>>,
+    ) -> (Tensor<B, D>, Option<Self::State<D>>) {
+        let compute_dtype: FloatDType = tensor.dtype().into();
+        let is_reduced_precision = compute_dtype != FloatDType::F32;
+
+        let grad_f32 = grad.cast(FloatDType::F32);
+        let factor_1 = 1.0 - self.beta_1;
+        let factor_2 = 1.0 - self.beta_2;
+
+        let (time, moment_1, moment_2, prev_master) = if let Some(prev) = state {
+            let m1 = prev
+                .moment_1
+                .0
+                .cast(FloatDType::F32)
+                .mul_scalar(self.beta_1)
+                .add(grad_f32.clone().mul_scalar(factor_1));
+            let m2 = prev
+                .moment_2
+                .0
+                .cast(FloatDType::F32)
+                .mul_scalar(self.beta_2)
+                .add(grad_f32.square().mul_scalar(factor_2));
+            (prev.time + 1, m1, m2, prev.master_weight.map(|w| w.0))
+        } else {
+            let m1 = grad_f32.clone().mul_scalar(factor_1);
+            let m2 = grad_f32.square().mul_scalar(factor_2);
+            (1usize, m1, m2, None)
+        };
+
+        let t_i32 = time as i32;
+        let m1_hat = moment_1
+            .clone()
+            .div_scalar(1.0_f32 - self.beta_1.powi(t_i32));
+        let m2_hat = moment_2
+            .clone()
+            .div_scalar(1.0_f32 - self.beta_2.powi(t_i32));
+        let raw_delta = m1_hat.div(m2_hat.sqrt().add_scalar(self.epsilon));
+
+        let master_w = if is_reduced_precision {
+            match prev_master {
+                Some(mw) => mw.cast(FloatDType::F32),
+                None => tensor.cast(FloatDType::F32),
+            }
+        } else {
+            tensor
+        };
+
+        let decay_rate = lr * (self.weight_decay as f64);
+        let decayed = if decay_rate == 0.0 {
+            master_w
+        } else {
+            master_w.mul_scalar(1.0 - decay_rate)
+        };
+        let updated_f32 = decayed - raw_delta.mul_scalar(lr);
+
+        let (out_tensor, next_master) = if is_reduced_precision {
+            (
+                updated_f32.clone().cast(compute_dtype),
+                Some(Fp32Tensor(updated_f32)),
+            )
+        } else {
+            (updated_f32, None)
+        };
+
+        let next_state = Fp32MasterAdamWState {
+            time,
+            moment_1: Fp32Tensor(moment_1),
+            moment_2: Fp32Tensor(moment_2),
+            master_weight: next_master,
+        };
+        (out_tensor, Some(next_state))
+    }
+
+    fn to_device<const D: usize>(mut state: Self::State<D>, device: &B::Device) -> Self::State<D> {
+        state.moment_1 = Fp32Tensor(state.moment_1.0.to_device(device));
+        state.moment_2 = Fp32Tensor(state.moment_2.0.to_device(device));
+        state.master_weight = state
+            .master_weight
+            .map(|w| Fp32Tensor(w.0.to_device(device)));
+        state
+    }
 }
 
 /// Collect all trainable `(ParamId, rank)` pairs for a `GorgonMambaLm`.
@@ -274,15 +453,18 @@ pub fn clip_global_grad_norm_device<B: AutodiffBackend>(
     let mut total_sq: Option<Tensor<B::InnerBackend, 1>> = None;
     for &(id, rank) in ids {
         let sq: Option<Tensor<B::InnerBackend, 1>> = match rank {
-            1 => grads
-                .get::<B::InnerBackend, 1>(id)
-                .map(|g| (g.clone() * g).sum()),
-            2 => grads
-                .get::<B::InnerBackend, 2>(id)
-                .map(|g| (g.clone() * g).sum()),
-            3 => grads
-                .get::<B::InnerBackend, 3>(id)
-                .map(|g| (g.clone() * g).sum()),
+            1 => grads.get::<B::InnerBackend, 1>(id).map(|g| {
+                let g32 = g.cast(FloatDType::F32);
+                (g32.clone() * g32).sum()
+            }),
+            2 => grads.get::<B::InnerBackend, 2>(id).map(|g| {
+                let g32 = g.cast(FloatDType::F32);
+                (g32.clone() * g32).sum()
+            }),
+            3 => grads.get::<B::InnerBackend, 3>(id).map(|g| {
+                let g32 = g.cast(FloatDType::F32);
+                (g32.clone() * g32).sum()
+            }),
             _ => None,
         };
         if let Some(s) = sq {
@@ -295,28 +477,32 @@ pub fn clip_global_grad_norm_device<B: AutodiffBackend>(
     let Some(sq) = total_sq else {
         return;
     };
-    let scale_1d = (sq.sqrt() + 1e-6_f32)
+    let scale_1d_f32 = (sq.sqrt() + 1e-6_f32)
         .recip()
         .mul_scalar(max_norm)
         .clamp_max(1.0_f32);
-    let scale_2d = scale_1d.clone().reshape([1, 1]);
-    let scale_3d = scale_1d.clone().reshape([1, 1, 1]);
 
     for &(id, rank) in ids {
         match rank {
             1 => {
                 if let Some(g) = grads.remove::<B::InnerBackend, 1>(id) {
-                    grads.register::<B::InnerBackend, 1>(id, g * scale_1d.clone());
+                    let g_dtype: FloatDType = g.dtype().into();
+                    let s = scale_1d_f32.clone().cast(g_dtype);
+                    grads.register::<B::InnerBackend, 1>(id, g * s);
                 }
             }
             2 => {
                 if let Some(g) = grads.remove::<B::InnerBackend, 2>(id) {
-                    grads.register::<B::InnerBackend, 2>(id, g * scale_2d.clone());
+                    let g_dtype: FloatDType = g.dtype().into();
+                    let s = scale_1d_f32.clone().cast(g_dtype).reshape([1, 1]);
+                    grads.register::<B::InnerBackend, 2>(id, g * s);
                 }
             }
             3 => {
                 if let Some(g) = grads.remove::<B::InnerBackend, 3>(id) {
-                    grads.register::<B::InnerBackend, 3>(id, g * scale_3d.clone());
+                    let g_dtype: FloatDType = g.dtype().into();
+                    let s = scale_1d_f32.clone().cast(g_dtype).reshape([1, 1, 1]);
+                    grads.register::<B::InnerBackend, 3>(id, g * s);
                 }
             }
             _ => {}
@@ -771,5 +957,59 @@ mod tests {
         assert_eq!(meta.step, 1);
         assert_eq!(meta.moe_biases, Some(saved_biases));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fp32_master_adamw_matches_burn_adamw_with_zero_shadow_overhead() {
+        use burn::backend::Autodiff;
+
+        use crate::conformance::toy_test_config;
+
+        type AdB = Autodiff<CpuB>;
+        let dev = Default::default();
+
+        // Direct SimpleOptimizer check: on fp32 backend, master_weight stays None (zero extra memory).
+        let opt = build_fp32_master_adamw(0.01, 0.999).build();
+        let w = Tensor::<CpuB, 1>::from_data(TensorData::new(vec![1.0f32, -0.5, 0.25], [3]), &dev);
+        let g = Tensor::<CpuB, 1>::from_data(TensorData::new(vec![0.1f32, -0.2, 0.3], [3]), &dev);
+        let (_, st) = SimpleOptimizer::<CpuB>::step(&opt, 1e-3, w, g, None);
+        let st = st.expect("state initialized");
+        assert!(
+            st.master_weight.is_none(),
+            "fp32 backend should not allocate shadow master_weight"
+        );
+
+        // 4-step end-to-end equivalence vs Burn AdamW on toy GorgonMambaLm
+        let mut cfg = toy_test_config();
+        cfg.seq_len = 16;
+        let mut m_ref = GorgonMambaLm::<AdB>::init(&cfg, 19, &dev);
+        let bytes = m_ref.to_safetensors_bytes().unwrap();
+        let mut m_fp32 = GorgonMambaLm::<AdB>::init(&cfg, 0, &dev);
+        m_fp32.load_safetensors_bytes(&bytes, &dev).unwrap();
+
+        let mut o_ref = build_adamw(0.01, 0.999).init();
+        let mut o_fp32 = build_fp32_master_adamw(0.01, 0.999).init();
+
+        for step in 0..4usize {
+            let batch = TokenBatch {
+                batch_size: 2,
+                seq_len: 16,
+                inputs: (0..32)
+                    .map(|i| ((i * 7 + step * 11) % 256) as i64)
+                    .collect(),
+                targets: (0..32)
+                    .map(|i| ((i * 7 + step * 11 + 1) % 256) as i64)
+                    .collect(),
+                seg_ids: None,
+            };
+            let (mr, lr_loss) = train_step(m_ref, &mut o_ref, &batch, 3e-4, 1.0, &dev);
+            let (mf, lf_loss) = train_step(m_fp32, &mut o_fp32, &batch, 3e-4, 1.0, &dev);
+            m_ref = mr;
+            m_fp32 = mf;
+            assert!(
+                (lr_loss - lf_loss).abs() < 1e-6,
+                "step {step} loss mismatch: ref={lr_loss}, fp32_master={lf_loss}"
+            );
+        }
     }
 }

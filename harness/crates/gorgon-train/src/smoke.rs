@@ -11,7 +11,7 @@ use crate::checkpoint::{CheckpointStore, PreemptionSignal};
 use crate::data::PackedLoader;
 use crate::kernels::GorgonKernelBackend;
 use crate::model::GorgonMambaLm;
-use crate::optim::{build_adamw, cross_entropy_loss, train_step, CosineSchedule};
+use crate::optim::{build_fp32_master_adamw, cross_entropy_loss, train_step, CosineSchedule};
 use crate::Result;
 
 /// Evaluate mean cross-entropy loss and perplexity `(loss, ppl)` over up to `max_batches`.
@@ -78,7 +78,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     // 1. Reference uninterrupted run
     let mut ref_losses = Vec::with_capacity(steps);
     let mut model = GorgonMambaLm::<B>::init(cfg, seed, device);
-    let mut optim = build_adamw(0.01, 0.999).init();
+    let mut optim = build_fp32_master_adamw(0.01, 0.999).init();
     let mut loader = PackedLoader::open(train_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
     for s in 0..steps {
         let batch = loader.next_batch()?;
@@ -92,7 +92,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let mut store = CheckpointStore::open(&resume_dir)?;
     {
         let mut m = GorgonMambaLm::<B>::init(cfg, seed, device);
-        let mut o = build_adamw(0.01, 0.999).init();
+        let mut o = build_fp32_master_adamw(0.01, 0.999).init();
         let mut l = PackedLoader::open(train_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
         let mut tokens_seen = 0u64;
         for s in 0..split {
@@ -105,7 +105,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     }
 
     let mut m_res = GorgonMambaLm::<B>::init(cfg, seed + 999, device);
-    let o_res = build_adamw(0.01, 0.999).init();
+    let o_res = build_fp32_master_adamw(0.01, 0.999).init();
     let (mut o_res, meta) = store
         .load_latest(&mut m_res, o_res, device)?
         .expect("checkpoint just saved");
@@ -134,7 +134,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     let signal = PreemptionSignal::new();
     {
         let mut m = GorgonMambaLm::<B>::init(cfg, seed, device);
-        let mut o = build_adamw(0.01, 0.999).init();
+        let mut o = build_fp32_master_adamw(0.01, 0.999).init();
         let mut l = PackedLoader::open(train_shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
         let mut tokens_seen = 0u64;
         for s in 0..steps {
@@ -153,7 +153,7 @@ pub fn run_m4_smoke_gate<B: AutodiffBackend + GorgonKernelBackend>(
     }
 
     let mut m_p = GorgonMambaLm::<B>::init(cfg, seed + 777, device);
-    let o_p = build_adamw(0.01, 0.999).init();
+    let o_p = build_fp32_master_adamw(0.01, 0.999).init();
     let (mut o_p, p_meta) = p_store
         .load_latest(&mut m_p, o_p, device)?
         .expect("preemption checkpoint saved");
@@ -254,7 +254,7 @@ mod tests {
 
         let device = Default::default();
         let mut model = GorgonMambaLm::<CpuAd>::init(&cfg, 11, &device);
-        let mut optim = build_adamw(0.01, 0.999).init();
+        let mut optim = build_fp32_master_adamw(0.01, 0.999).init();
         let mut loader = PackedLoader::open(&train_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap();
 
         // Train 3 steps, then commit via CheckpointStore

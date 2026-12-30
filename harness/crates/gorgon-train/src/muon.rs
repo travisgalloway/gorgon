@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use burn::module::ParamId;
 use burn::prelude::*;
+use burn::tensor::FloatDType;
 
 const MUON_EXCLUDE_EXACT: &[&str] = &["embedding.weight", "lm_head.weight"];
 const MUON_EXCLUDE_SUFFIX: &[&str] = &[
@@ -105,14 +106,19 @@ impl Default for MuonConfig {
 
 /// Stateful Muon momentum & orthogonalized update helper for 2D weight matrices.
 ///
-/// Used inside a hybrid optimizer alongside Burn's `AdamW`: parameters matching
-/// [`is_muon_param`] are stepped via [`MuonGroup::step_2d`], while embeddings,
+/// Used inside a hybrid optimizer alongside [`crate::optim::Fp32MasterAdamW`]: parameters
+/// matching [`is_muon_param`] are stepped via [`MuonGroup::step_2d`], while embeddings,
 /// norms, biases, Mamba `in_proj`/`x_proj`, `dt_proj`, routers, `attn_res.*`,
 /// and `engram_tables` stay on AdamW.
+///
+/// On reduced-precision (`bf16`/`f16`) backends, `momentum` and `master_weights` are kept
+/// in `FloatDType::F32` and Newton-Schulz orthogonalization runs in `f32` to prevent
+/// small-update underflow.
 #[derive(Debug, Default)]
 pub struct MuonGroup<B: Backend> {
     pub config: MuonConfig,
     momentum: HashMap<ParamId, Tensor<B, 2>>,
+    master_weights: HashMap<ParamId, Tensor<B, 2>>,
 }
 
 impl<B: Backend> MuonGroup<B> {
@@ -120,6 +126,7 @@ impl<B: Backend> MuonGroup<B> {
         Self {
             config,
             momentum: HashMap::new(),
+            master_weights: HashMap::new(),
         }
     }
 
@@ -131,9 +138,13 @@ impl<B: Backend> MuonGroup<B> {
         grad: Tensor<B, 2>,
         base_lr: f64,
     ) -> Tensor<B, 2> {
+        let compute_dtype: FloatDType = weight.dtype().into();
+        let is_reduced_precision = compute_dtype != FloatDType::F32;
+
+        let grad_f32 = grad.cast(FloatDType::F32);
         let buf = match self.momentum.remove(&id) {
-            Some(prev) => prev * self.config.momentum + grad,
-            None => grad,
+            Some(prev) => prev.cast(FloatDType::F32) * self.config.momentum + grad_f32,
+            None => grad_f32,
         };
         self.momentum.insert(id, buf.clone());
 
@@ -142,7 +153,18 @@ impl<B: Backend> MuonGroup<B> {
         let scale = muon_rms_scale(rows, cols, self.config.moonlight_rms);
         let lr = (base_lr * self.config.lr_scale) as f32;
         let wd_factor = 1.0 - lr * self.config.weight_decay;
-        weight * wd_factor - ortho * (lr * scale)
+
+        if is_reduced_precision {
+            let master = match self.master_weights.remove(&id) {
+                Some(prev) => prev.cast(FloatDType::F32),
+                None => weight.cast(FloatDType::F32),
+            };
+            let updated_f32 = master * wd_factor - ortho * (lr * scale);
+            self.master_weights.insert(id, updated_f32.clone());
+            updated_f32.cast(compute_dtype)
+        } else {
+            weight * wd_factor - ortho * (lr * scale)
+        }
     }
 }
 

@@ -509,6 +509,16 @@ impl<B: Backend> MoEBlock<B> {
     ) -> (Tensor<B, 3>, Tensor<B, 1>) {
         let [b, l, d_model] = x.dims();
         let device = x.device();
+        if self.n_experts == 0 {
+            let mut out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
+            if !self.shared_experts.is_empty() {
+                let xn = self.norm.forward(x);
+                for shared in &self.shared_experts {
+                    out = out + shared.forward(xn.clone());
+                }
+            }
+            return (out, Tensor::<B, 1>::zeros([1], &device));
+        }
         let xn = self.norm.forward(x);
 
         let logits = self.router.forward_3d(xn.clone()); // (B, L, E)
