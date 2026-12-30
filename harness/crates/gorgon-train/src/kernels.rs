@@ -757,7 +757,7 @@ mod cube_impl {
     use burn::tensor::ops::FloatTensor;
     use burn::tensor::{Shape, TensorMetadata};
     use burn_cubecl::kernel::into_contiguous;
-    use burn_cubecl::ops::numeric::empty_device_dtype;
+    use burn_cubecl::ops::numeric::empty_device_contiguous_dtype;
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::{BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement};
     use burn_fusion::stream::{Operation, OperationStreams};
@@ -917,7 +917,12 @@ mod cube_impl {
         let device = x.device.clone();
         let dtype = x.dtype;
 
-        let output = empty_device_dtype::<R>(client.clone(), device, Shape::new([b, l, c]), dtype);
+        let output = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([b, l, c]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total as u32).div_ceil(256).max(1);
         let cube_count = CubeCount::Static(cubes, 1, 1);
@@ -957,7 +962,12 @@ mod cube_impl {
         let device = x.device.clone();
         let dtype = x.dtype;
 
-        let d_pre = empty_device_dtype::<R>(client.clone(), device, Shape::new([b, l, c]), dtype);
+        let d_pre = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([b, l, c]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total as u32).div_ceil(256).max(1);
         let cube_count = CubeCount::Static(cubes, 1, 1);
@@ -994,7 +1004,12 @@ mod cube_impl {
         let device = d_pre.device.clone();
         let dtype = d_pre.dtype;
 
-        let dx = empty_device_dtype::<R>(client.clone(), device, Shape::new([b, l, c]), dtype);
+        let dx = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([b, l, c]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total as u32).div_ceil(256).max(1);
         let cube_count = CubeCount::Static(cubes, 1, 1);
@@ -1147,7 +1162,7 @@ mod cube_impl {
         let device = x.device.clone();
         let dtype = x.dtype;
 
-        let partials = empty_device_dtype::<R>(
+        let partials = empty_device_contiguous_dtype::<R>(
             client.clone(),
             device.clone(),
             Shape::new([n_splits * k_size, c]),
@@ -1170,7 +1185,12 @@ mod cube_impl {
             dtype.into(),
         );
 
-        let dw = empty_device_dtype::<R>(client.clone(), device, Shape::new([c, 1, k_size]), dtype);
+        let dw = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([c, 1, k_size]),
+            dtype,
+        );
         let cubes_fin = ((c * k_size) as u32).div_ceil(256).max(1);
         causal_conv1d_silu_bwd_dw_finalize_kernel::launch::<R>(
             &client,
@@ -1196,7 +1216,7 @@ mod cube_impl {
         let device = d_pre.device.clone();
         let dtype = d_pre.dtype;
 
-        let partials = empty_device_dtype::<R>(
+        let partials = empty_device_contiguous_dtype::<R>(
             client.clone(),
             device.clone(),
             Shape::new([n_splits, c]),
@@ -1216,7 +1236,7 @@ mod cube_impl {
             dtype.into(),
         );
 
-        let db = empty_device_dtype::<R>(client.clone(), device, Shape::new([c]), dtype);
+        let db = empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([c]), dtype);
         causal_conv1d_silu_bwd_db_finalize_kernel::launch::<R>(
             &client,
             CubeCount::Static(cubes_c, 1, 1),
@@ -1358,7 +1378,12 @@ mod cube_impl {
         let client = g.client.clone();
         let device = g.device.clone();
         let dtype = g.dtype;
-        let cs = empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q]), dtype);
+        let cs = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([bc, h, q]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(64);
         let cubes = (bh as u32).div_ceil(64).max(1);
         ssd_prefix_sum_fwd_kernel::launch::<R>(
@@ -1381,7 +1406,12 @@ mod cube_impl {
         let client = grad_cs.client.clone();
         let device = grad_cs.device.clone();
         let dtype = grad_cs.dtype;
-        let grad_g = empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q]), dtype);
+        let grad_g = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([bc, h, q]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(64);
         let cubes = (bh as u32).div_ceil(64).max(1);
         ssd_prefix_sum_bwd_kernel::launch::<R>(
@@ -1403,8 +1433,12 @@ mod cube_impl {
         let client = cs.client.clone();
         let device = cs.device.clone();
         let dtype = cs.dtype;
-        let lmask =
-            empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q, q]), dtype);
+        let lmask = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([bc, h, q, q]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total as u32).div_ceil(256).max(1);
         ssd_lmask_fwd_kernel::launch::<R>(
@@ -1432,8 +1466,12 @@ mod cube_impl {
         let client = cs.client.clone();
         let device = cs.device.clone();
         let dtype = cs.dtype;
-        let grad_cs =
-            empty_device_dtype::<R>(client.clone(), device, Shape::new([bc, h, q]), dtype);
+        let grad_cs = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([bc, h, q]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total as u32).div_ceil(256).max(1);
         ssd_lmask_bwd_kernel::launch::<R>(
@@ -1538,8 +1576,12 @@ mod cube_impl {
         let client = s_local.client.clone();
         let device = s_local.device.clone();
         let dtype = s_local.dtype;
-        let prev_states =
-            empty_device_dtype::<R>(client.clone(), device, Shape::new([b, c, h, p, n]), dtype);
+        let prev_states = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([b, c, h, p, n]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total_lanes as u32).div_ceil(256).max(1);
         ssd_state_pass_fwd_kernel::launch::<R>(
@@ -1570,8 +1612,12 @@ mod cube_impl {
         let device = grad_prev_states.device.clone();
         let dtype = grad_prev_states.dtype;
 
-        let grad_s_local =
-            empty_device_dtype::<R>(client.clone(), device, Shape::new([b, c, h, p, n]), dtype);
+        let grad_s_local = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([b, c, h, p, n]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         let cubes = (total_lanes as u32).div_ceil(256).max(1);
         ssd_state_pass_bwd_s_kernel::launch::<R>(
@@ -1794,7 +1840,12 @@ mod cube_impl {
         let client = x.client.clone();
         let device = x.device.clone();
         let dtype = x.dtype;
-        let out = empty_device_dtype::<R>(client.clone(), device, Shape::new([rows, d]), dtype);
+        let out = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([rows, d]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         rms_norm_fwd_kernel::launch::<R>(
             &client,
@@ -1824,7 +1875,12 @@ mod cube_impl {
         let device = x.device.clone();
         let dtype = x.dtype;
 
-        let dx = empty_device_dtype::<R>(client.clone(), device, Shape::new([rows, d]), dtype);
+        let dx = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([rows, d]),
+            dtype,
+        );
         let cube_dim = CubeDim::new_1d(256);
         rms_norm_bwd_dx_kernel::launch::<R>(
             &client,
@@ -1855,7 +1911,7 @@ mod cube_impl {
         let device = x.device.clone();
         let dtype = x.dtype;
 
-        let inv_rms = empty_device_dtype::<R>(
+        let inv_rms = empty_device_contiguous_dtype::<R>(
             client.clone(),
             device.clone(),
             Shape::new([rows]),
@@ -1873,7 +1929,7 @@ mod cube_impl {
             dtype.into(),
         );
 
-        let partials = empty_device_dtype::<R>(
+        let partials = empty_device_contiguous_dtype::<R>(
             client.clone(),
             device.clone(),
             Shape::new([n_splits, d]),
@@ -1893,7 +1949,7 @@ mod cube_impl {
             dtype.into(),
         );
 
-        let dw = empty_device_dtype::<R>(client.clone(), device, Shape::new([d]), dtype);
+        let dw = empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([d]), dtype);
         rms_norm_bwd_dw_finalize_kernel::launch::<R>(
             &client,
             CubeCount::Static(cubes_d, 1, 1),
