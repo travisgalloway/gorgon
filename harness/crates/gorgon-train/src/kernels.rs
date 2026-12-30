@@ -38,6 +38,16 @@ pub trait GorgonKernelBackend: Backend {
         weight: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
 
+    /// Backward pass step 3 for `causal_conv1d_silu`: returns `dw: (C, 1, K)` from `x` and `d_pre`.
+    fn causal_conv1d_silu_bwd_dw(
+        x: FloatTensor<Self>,
+        d_pre: FloatTensor<Self>,
+        k_size: usize,
+    ) -> FloatTensor<Self>;
+
+    /// Backward pass step 4 for `causal_conv1d_silu`: returns `db: (C,)` from `d_pre`.
+    fn causal_conv1d_silu_bwd_db(d_pre: FloatTensor<Self>) -> FloatTensor<Self>;
+
     /// Inclusive prefix sum along the last dimension of `g: (BC, H, Q)`.
     fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self>;
 
@@ -245,6 +255,39 @@ impl GorgonKernelBackend for burn::backend::NdArray<f32> {
         dx.into_primitive().tensor()
     }
 
+    fn causal_conv1d_silu_bwd_dw(
+        x: FloatTensor<Self>,
+        d_pre: FloatTensor<Self>,
+        k_size: usize,
+    ) -> FloatTensor<Self> {
+        let x_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(x));
+        let dp_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(d_pre));
+        let [b, l, c] = x_t.dims();
+        let dev = x_t.device();
+        let pad = Tensor::zeros([b, k_size - 1, c], &dev);
+        let x_ext = Tensor::cat(vec![pad, x_t], 1);
+        let mut dw_taps = Vec::with_capacity(k_size);
+        for tap in 0..k_size {
+            let x_shift = x_ext.clone().slice([0..b, tap..(tap + l), 0..c]);
+            let dw_tap = (dp_t.clone() * x_shift)
+                .sum_dim(0)
+                .sum_dim(1)
+                .reshape([c, 1, 1]);
+            dw_taps.push(dw_tap);
+        }
+        Tensor::cat(dw_taps, 2).into_primitive().tensor()
+    }
+
+    fn causal_conv1d_silu_bwd_db(d_pre: FloatTensor<Self>) -> FloatTensor<Self> {
+        let dp_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(d_pre));
+        let [_, _, c] = dp_t.dims();
+        dp_t.sum_dim(0)
+            .sum_dim(1)
+            .reshape([c])
+            .into_primitive()
+            .tensor()
+    }
+
     fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self> {
         let g_t = Tensor::<Self, 3>::from_primitive(TensorPrimitive::Float(g));
         let [bc, h, q] = g_t.dims();
@@ -442,35 +485,14 @@ impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Auto
                     let dx = B::causal_conv1d_silu_bwd_x(d_pre_p.clone(), w_p.clone());
                     grads.register::<B>(node.id, dx);
                 }
-                let d_pre_t = Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(d_pre_p));
-                let [b, l, c] = d_pre_t.dims();
                 if let Some(node) = node_b {
-                    let db = d_pre_t
-                        .clone()
-                        .sum_dim(0)
-                        .sum_dim(1)
-                        .reshape([c])
-                        .into_primitive()
-                        .tensor();
+                    let db = B::causal_conv1d_silu_bwd_db(d_pre_p.clone());
                     grads.register::<B>(node.id, db);
                 }
                 if let Some(node) = node_w {
-                    let x_t = Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(x_p));
                     let w_t = Tensor::<B, 3>::from_primitive(TensorPrimitive::Float(w_p));
                     let [_, _, k] = w_t.dims();
-                    let dev = x_t.device();
-                    let pad = Tensor::zeros([b, k - 1, c], &dev);
-                    let x_ext = Tensor::cat(vec![pad, x_t], 1);
-                    let mut dw_taps = Vec::with_capacity(k);
-                    for tap in 0..k {
-                        let x_shift = x_ext.clone().slice([0..b, tap..(tap + l), 0..c]);
-                        let dw_tap = (d_pre_t.clone() * x_shift)
-                            .sum_dim(0)
-                            .sum_dim(1)
-                            .reshape([c, 1, 1]);
-                        dw_taps.push(dw_tap);
-                    }
-                    let dw = Tensor::cat(dw_taps, 2).into_primitive().tensor();
+                    let dw = B::causal_conv1d_silu_bwd_dw(x_p, d_pre_p, k);
                     grads.register::<B>(node.id, dw);
                 }
             }
@@ -510,6 +532,18 @@ impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Auto
         _d_pre: FloatTensor<Self>,
         _weight: FloatTensor<Self>,
     ) -> FloatTensor<Self> {
+        panic!("second-order differentiation of causal_conv1d_silu is not supported")
+    }
+
+    fn causal_conv1d_silu_bwd_dw(
+        _x: FloatTensor<Self>,
+        _d_pre: FloatTensor<Self>,
+        _k_size: usize,
+    ) -> FloatTensor<Self> {
+        panic!("second-order differentiation of causal_conv1d_silu is not supported")
+    }
+
+    fn causal_conv1d_silu_bwd_db(_d_pre: FloatTensor<Self>) -> FloatTensor<Self> {
         panic!("second-order differentiation of causal_conv1d_silu is not supported")
     }
 
@@ -981,6 +1015,221 @@ mod cube_impl {
         dx
     }
 
+    /// Stage 1 of coalesced `causal_conv1d_silu` weight gradient: 1 thread per `(ch, split, tap)`.
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_dw_partial_kernel<F: Float>(
+        x: &Tensor<F>,
+        d_pre: &Tensor<F>,
+        partials: &mut Tensor<f32>,
+        #[comptime] total_rows: u32,
+        #[comptime] seq_len: u32,
+        #[comptime] channels: u32,
+        #[comptime] k_size: u32,
+        #[comptime] rows_per_split: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let ch = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+        let c_u = channels as usize;
+        if ch >= c_u {
+            terminate!();
+        }
+        let s = CUBE_POS_Y as usize;
+        let tap = CUBE_POS_Z as usize;
+        let k_u = k_size as usize;
+        let l_u = seq_len as usize;
+        let rows_u = total_rows as usize;
+        let rps = rows_per_split as usize;
+        let lag = (k_u - 1) - tap;
+
+        let r_start = s * rps;
+        let r_end = select(r_start + rps < rows_u, r_start + rps, rows_u);
+
+        let mut acc = 0.0_f32;
+        for row in r_start..r_end {
+            let t = row % l_u;
+            if t >= lag {
+                let dp = f32::cast_from(d_pre[row * c_u + ch]);
+                let xv = f32::cast_from(x[(row - lag) * c_u + ch]);
+                acc += dp * xv;
+            }
+        }
+        partials[(s * k_u + tap) * c_u + ch] = acc;
+    }
+
+    /// Stage 2 of `causal_conv1d_silu` weight gradient: sums `n_splits` partials into `dw: (C, 1, K)`.
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_dw_finalize_kernel<F: Float>(
+        partials: &Tensor<f32>,
+        dw: &mut Tensor<F>,
+        #[comptime] channels: u32,
+        #[comptime] k_size: u32,
+        #[comptime] n_splits: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let idx = ABSOLUTE_POS;
+        let c_u = channels as usize;
+        let k_u = k_size as usize;
+        if idx >= c_u * k_u {
+            terminate!();
+        }
+        let ch = idx / k_u;
+        let tap = idx % k_u;
+        let ns = n_splits as usize;
+        let mut acc = 0.0_f32;
+        for s in 0..ns {
+            acc += partials[(s * k_u + tap) * c_u + ch];
+        }
+        dw[idx] = F::cast_from(acc);
+    }
+
+    /// Stage 1 of coalesced `causal_conv1d_silu` bias gradient: 1 thread per `(ch, split)`.
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_db_partial_kernel<F: Float>(
+        d_pre: &Tensor<F>,
+        partials: &mut Tensor<f32>,
+        #[comptime] total_rows: u32,
+        #[comptime] channels: u32,
+        #[comptime] rows_per_split: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let ch = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+        let c_u = channels as usize;
+        if ch >= c_u {
+            terminate!();
+        }
+        let s = CUBE_POS_Y as usize;
+        let rows_u = total_rows as usize;
+        let rps = rows_per_split as usize;
+        let r_start = s * rps;
+        let r_end = select(r_start + rps < rows_u, r_start + rps, rows_u);
+
+        let mut acc = 0.0_f32;
+        for row in r_start..r_end {
+            acc += f32::cast_from(d_pre[row * c_u + ch]);
+        }
+        partials[s * c_u + ch] = acc;
+    }
+
+    /// Stage 2 of `causal_conv1d_silu` bias gradient: sums `n_splits` partials into `db: (C,)`.
+    #[cube(launch)]
+    fn causal_conv1d_silu_bwd_db_finalize_kernel<F: Float>(
+        partials: &Tensor<f32>,
+        db: &mut Tensor<F>,
+        #[comptime] channels: u32,
+        #[comptime] n_splits: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let ch = ABSOLUTE_POS;
+        let c_u = channels as usize;
+        if ch >= c_u {
+            terminate!();
+        }
+        let ns = n_splits as usize;
+        let mut acc = 0.0_f32;
+        for s in 0..ns {
+            acc += partials[s * c_u + ch];
+        }
+        db[ch] = F::cast_from(acc);
+    }
+
+    fn cube_conv1d_silu_bwd_dw<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        d_pre: CubeTensor<R>,
+        k_size: usize,
+    ) -> CubeTensor<R> {
+        let x = into_contiguous(x);
+        let d_pre = into_contiguous(d_pre);
+        let [b, l, c] = x.shape().dims::<3>();
+        let total_rows = b * l;
+        let n_splits = total_rows.min(64).max(1);
+        let rows_per_split = total_rows.div_ceil(n_splits);
+        let client = x.client.clone();
+        let device = x.device.clone();
+        let dtype = x.dtype;
+
+        let partials = empty_device_dtype::<R>(
+            client.clone(),
+            device.clone(),
+            Shape::new([n_splits * k_size, c]),
+            burn::tensor::DType::F32,
+        );
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes_c = (c as u32).div_ceil(256).max(1);
+        causal_conv1d_silu_bwd_dw_partial_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_c, n_splits as u32, k_size as u32),
+            cube_dim,
+            x.into_tensor_arg(),
+            d_pre.into_tensor_arg(),
+            partials.clone().into_tensor_arg(),
+            total_rows as u32,
+            l as u32,
+            c as u32,
+            k_size as u32,
+            rows_per_split as u32,
+            dtype.into(),
+        );
+
+        let dw = empty_device_dtype::<R>(client.clone(), device, Shape::new([c, 1, k_size]), dtype);
+        let cubes_fin = ((c * k_size) as u32).div_ceil(256).max(1);
+        causal_conv1d_silu_bwd_dw_finalize_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_fin, 1, 1),
+            cube_dim,
+            partials.into_tensor_arg(),
+            dw.clone().into_tensor_arg(),
+            c as u32,
+            k_size as u32,
+            n_splits as u32,
+            dtype.into(),
+        );
+        dw
+    }
+
+    fn cube_conv1d_silu_bwd_db<R: CubeRuntime>(d_pre: CubeTensor<R>) -> CubeTensor<R> {
+        let d_pre = into_contiguous(d_pre);
+        let [b, l, c] = d_pre.shape().dims::<3>();
+        let total_rows = b * l;
+        let n_splits = total_rows.min(64).max(1);
+        let rows_per_split = total_rows.div_ceil(n_splits);
+        let client = d_pre.client.clone();
+        let device = d_pre.device.clone();
+        let dtype = d_pre.dtype;
+
+        let partials = empty_device_dtype::<R>(
+            client.clone(),
+            device.clone(),
+            Shape::new([n_splits, c]),
+            burn::tensor::DType::F32,
+        );
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes_c = (c as u32).div_ceil(256).max(1);
+        causal_conv1d_silu_bwd_db_partial_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_c, n_splits as u32, 1),
+            cube_dim,
+            d_pre.into_tensor_arg(),
+            partials.clone().into_tensor_arg(),
+            total_rows as u32,
+            c as u32,
+            rows_per_split as u32,
+            dtype.into(),
+        );
+
+        let db = empty_device_dtype::<R>(client.clone(), device, Shape::new([c]), dtype);
+        causal_conv1d_silu_bwd_db_finalize_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_c, 1, 1),
+            cube_dim,
+            partials.into_tensor_arg(),
+            db.clone().into_tensor_arg(),
+            c as u32,
+            n_splits as u32,
+            dtype.into(),
+        );
+        db
+    }
+
     /// Inclusive prefix sum along the last dimension of `g: (BC, H, Q)` (supports strided `swap_dims` views).
     #[cube(launch)]
     fn ssd_prefix_sum_fwd_kernel<F: Float>(
@@ -1340,7 +1589,7 @@ mod cube_impl {
         grad_s_local
     }
 
-    /// Fused `f32`-accumulated RMSNorm forward: 1 thread per row over `(rows, d)`.
+    /// Coalesced `f32`-accumulated RMSNorm forward: 1 cube (256 threads) per row with shared-memory reduction.
     #[cube(launch)]
     fn rms_norm_fwd_kernel<F: Float>(
         x: &Tensor<F>,
@@ -1350,27 +1599,42 @@ mod cube_impl {
         eps: f32,
         #[define(F)] _dtype: StorageType,
     ) {
-        let row = ABSOLUTE_POS;
+        let row = CUBE_POS_X as usize;
+        let tid = UNIT_POS_X as usize;
         let d_u = d_size as usize;
-        let rows = x.len() / d_u;
-        if row >= rows {
-            terminate!();
-        }
         let base = row * d_u;
+
+        let mut smem = SharedMemory::<f32>::new(256usize);
         let mut sum_sq = 0.0_f32;
-        for c in 0..d_u {
+        let mut c = tid;
+        while c < d_u {
             let v = f32::cast_from(x[base + c]);
             sum_sq += v * v;
+            c += 256usize;
         }
-        let inv_rms = 1.0_f32 / f32::sqrt(sum_sq / (d_size as f32) + eps);
-        for c in 0..d_u {
-            let v = f32::cast_from(x[base + c]);
-            let w = f32::cast_from(weight[c]);
-            output[base + c] = F::cast_from(v * inv_rms * w);
+        smem[tid] = sum_sq;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                smem[tid] += smem[tid + stride];
+            }
+            sync_cube();
+            stride /= 2usize;
+        }
+
+        let inv_rms = 1.0_f32 / f32::sqrt(smem[0] / (d_size as f32) + eps);
+        let mut c2 = tid;
+        while c2 < d_u {
+            let v = f32::cast_from(x[base + c2]);
+            let w = f32::cast_from(weight[c2]);
+            output[base + c2] = F::cast_from(v * inv_rms * w);
+            c2 += 256usize;
         }
     }
 
-    /// Fused `f32`-accumulated RMSNorm backward (`dx`): 1 thread per row over `(rows, d)`.
+    /// Coalesced `f32`-accumulated RMSNorm backward (`dx`): 1 cube (256 threads) per row with shared-memory reduction.
     #[cube(launch)]
     fn rms_norm_bwd_dx_kernel<F: Float>(
         x: &Tensor<F>,
@@ -1381,34 +1645,52 @@ mod cube_impl {
         eps: f32,
         #[define(F)] _dtype: StorageType,
     ) {
-        let row = ABSOLUTE_POS;
+        let row = CUBE_POS_X as usize;
+        let tid = UNIT_POS_X as usize;
         let d_u = d_size as usize;
-        let rows = x.len() / d_u;
-        if row >= rows {
-            terminate!();
-        }
         let base = row * d_u;
+
+        let mut smem_sq = SharedMemory::<f32>::new(256usize);
+        let mut smem_dot = SharedMemory::<f32>::new(256usize);
         let mut sum_sq = 0.0_f32;
         let mut dot = 0.0_f32;
-        for c in 0..d_u {
+        let mut c = tid;
+        while c < d_u {
             let v = f32::cast_from(x[base + c]);
             let w = f32::cast_from(weight[c]);
             let g = f32::cast_from(grad_out[base + c]);
             sum_sq += v * v;
             dot += g * w * v;
+            c += 256usize;
         }
+        smem_sq[tid] = sum_sq;
+        smem_dot[tid] = dot;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                smem_sq[tid] += smem_sq[tid + stride];
+                smem_dot[tid] += smem_dot[tid + stride];
+            }
+            sync_cube();
+            stride /= 2usize;
+        }
+
         let d_f = d_size as f32;
-        let inv_rms = 1.0_f32 / f32::sqrt(sum_sq / d_f + eps);
-        let coeff = (dot / d_f) * inv_rms * inv_rms * inv_rms;
-        for c in 0..d_u {
-            let v = f32::cast_from(x[base + c]);
-            let w = f32::cast_from(weight[c]);
-            let g = f32::cast_from(grad_out[base + c]);
-            dx[base + c] = F::cast_from(g * w * inv_rms - v * coeff);
+        let inv_rms = 1.0_f32 / f32::sqrt(smem_sq[0] / d_f + eps);
+        let coeff = (smem_dot[0] / d_f) * inv_rms * inv_rms * inv_rms;
+        let mut c2 = tid;
+        while c2 < d_u {
+            let v = f32::cast_from(x[base + c2]);
+            let w = f32::cast_from(weight[c2]);
+            let g = f32::cast_from(grad_out[base + c2]);
+            dx[base + c2] = F::cast_from(g * w * inv_rms - v * coeff);
+            c2 += 256usize;
         }
     }
 
-    /// Computes per-row `inv_rms[row]` in `f32` for `rms_norm_bwd_dw`.
+    /// Coalesced per-row `inv_rms[row]` in `f32` for `rms_norm_bwd_dw`: 1 cube (256 threads) per row.
     #[cube(launch)]
     fn rms_norm_inv_rms_kernel<F: Float>(
         x: &Tensor<F>,
@@ -1417,29 +1699,75 @@ mod cube_impl {
         eps: f32,
         #[define(F)] _dtype: StorageType,
     ) {
-        let row = ABSOLUTE_POS;
+        let row = CUBE_POS_X as usize;
+        let tid = UNIT_POS_X as usize;
         let d_u = d_size as usize;
-        let rows = x.len() / d_u;
-        if row >= rows {
-            terminate!();
-        }
         let base = row * d_u;
+
+        let mut smem = SharedMemory::<f32>::new(256usize);
         let mut sum_sq = 0.0_f32;
-        for c in 0..d_u {
+        let mut c = tid;
+        while c < d_u {
             let v = f32::cast_from(x[base + c]);
             sum_sq += v * v;
+            c += 256usize;
         }
-        inv_rms_out[row] = 1.0_f32 / f32::sqrt(sum_sq / (d_size as f32) + eps);
+        smem[tid] = sum_sq;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                smem[tid] += smem[tid + stride];
+            }
+            sync_cube();
+            stride /= 2usize;
+        }
+
+        if tid == 0 {
+            inv_rms_out[row] = 1.0_f32 / f32::sqrt(smem[0] / (d_size as f32) + eps);
+        }
     }
 
-    /// Fused `f32`-accumulated RMSNorm backward (`dw`): 1 thread per column `c`, summing over `rows`.
+    /// Stage 1 of high-occupancy `rms_norm_bwd_dw`: coalesced split-row partial sums in `f32`.
     #[cube(launch)]
-    fn rms_norm_bwd_dw_kernel<F: Float>(
+    fn rms_norm_bwd_dw_partial_kernel<F: Float>(
         x: &Tensor<F>,
         grad_out: &Tensor<F>,
         inv_rms: &Tensor<f32>,
+        partials: &mut Tensor<f32>,
+        #[comptime] d_size: u32,
+        #[comptime] rows_per_split: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let c = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+        let d_u = d_size as usize;
+        if c >= d_u {
+            terminate!();
+        }
+        let s = CUBE_POS_Y as usize;
+        let rows = inv_rms.len();
+        let rps = rows_per_split as usize;
+        let r_start = s * rps;
+        let r_end = select(r_start + rps < rows, r_start + rps, rows);
+
+        let mut acc = 0.0_f32;
+        for r in r_start..r_end {
+            let idx = r * d_u + c;
+            let v = f32::cast_from(x[idx]);
+            let g = f32::cast_from(grad_out[idx]);
+            acc += g * v * inv_rms[r];
+        }
+        partials[s * d_u + c] = acc;
+    }
+
+    /// Stage 2 of `rms_norm_bwd_dw`: sums `n_splits` partials into `dw: (d,)`.
+    #[cube(launch)]
+    fn rms_norm_bwd_dw_finalize_kernel<F: Float>(
+        partials: &Tensor<f32>,
         dw: &mut Tensor<F>,
         #[comptime] d_size: u32,
+        #[comptime] n_splits: u32,
         #[define(F)] _dtype: StorageType,
     ) {
         let c = ABSOLUTE_POS;
@@ -1447,13 +1775,10 @@ mod cube_impl {
         if c >= d_u {
             terminate!();
         }
-        let rows = inv_rms.len();
+        let ns = n_splits as usize;
         let mut acc = 0.0_f32;
-        for r in 0..rows {
-            let idx = r * d_u + c;
-            let v = f32::cast_from(x[idx]);
-            let g = f32::cast_from(grad_out[idx]);
-            acc += g * v * inv_rms[r];
+        for s in 0..ns {
+            acc += partials[s * d_u + c];
         }
         dw[c] = F::cast_from(acc);
     }
@@ -1471,10 +1796,9 @@ mod cube_impl {
         let dtype = x.dtype;
         let out = empty_device_dtype::<R>(client.clone(), device, Shape::new([rows, d]), dtype);
         let cube_dim = CubeDim::new_1d(256);
-        let cubes = (rows as u32).div_ceil(256).max(1);
         rms_norm_fwd_kernel::launch::<R>(
             &client,
-            CubeCount::Static(cubes, 1, 1),
+            CubeCount::Static(rows as u32, 1, 1),
             cube_dim,
             x.into_tensor_arg(),
             weight.into_tensor_arg(),
@@ -1502,10 +1826,9 @@ mod cube_impl {
 
         let dx = empty_device_dtype::<R>(client.clone(), device, Shape::new([rows, d]), dtype);
         let cube_dim = CubeDim::new_1d(256);
-        let cubes_rows = (rows as u32).div_ceil(256).max(1);
         rms_norm_bwd_dx_kernel::launch::<R>(
             &client,
-            CubeCount::Static(cubes_rows, 1, 1),
+            CubeCount::Static(rows as u32, 1, 1),
             cube_dim,
             x.into_tensor_arg(),
             weight.into_tensor_arg(),
@@ -1526,6 +1849,8 @@ mod cube_impl {
         let x = into_contiguous(x);
         let grad_out = into_contiguous(grad_out);
         let [rows, d] = x.shape().dims::<2>();
+        let n_splits = rows.min(64).max(1);
+        let rows_per_split = rows.div_ceil(n_splits);
         let client = x.client.clone();
         let device = x.device.clone();
         let dtype = x.dtype;
@@ -1537,10 +1862,9 @@ mod cube_impl {
             burn::tensor::DType::F32,
         );
         let cube_dim = CubeDim::new_1d(256);
-        let cubes_rows = (rows as u32).div_ceil(256).max(1);
         rms_norm_inv_rms_kernel::launch::<R>(
             &client,
-            CubeCount::Static(cubes_rows, 1, 1),
+            CubeCount::Static(rows as u32, 1, 1),
             cube_dim,
             x.clone().into_tensor_arg(),
             inv_rms.clone().into_tensor_arg(),
@@ -1549,17 +1873,35 @@ mod cube_impl {
             dtype.into(),
         );
 
-        let dw = empty_device_dtype::<R>(client.clone(), device, Shape::new([d]), dtype);
+        let partials = empty_device_dtype::<R>(
+            client.clone(),
+            device.clone(),
+            Shape::new([n_splits, d]),
+            burn::tensor::DType::F32,
+        );
         let cubes_d = (d as u32).div_ceil(256).max(1);
-        rms_norm_bwd_dw_kernel::launch::<R>(
+        rms_norm_bwd_dw_partial_kernel::launch::<R>(
             &client,
-            CubeCount::Static(cubes_d, 1, 1),
+            CubeCount::Static(cubes_d, n_splits as u32, 1),
             cube_dim,
             x.into_tensor_arg(),
             grad_out.into_tensor_arg(),
             inv_rms.into_tensor_arg(),
+            partials.clone().into_tensor_arg(),
+            d as u32,
+            rows_per_split as u32,
+            dtype.into(),
+        );
+
+        let dw = empty_device_dtype::<R>(client.clone(), device, Shape::new([d]), dtype);
+        rms_norm_bwd_dw_finalize_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_d, 1, 1),
+            cube_dim,
+            partials.into_tensor_arg(),
             dw.clone().into_tensor_arg(),
             d as u32,
+            n_splits as u32,
             dtype.into(),
         );
         dw
@@ -1594,6 +1936,18 @@ mod cube_impl {
             weight: FloatTensor<Self>,
         ) -> FloatTensor<Self> {
             cube_conv1d_silu_bwd_x(d_pre, weight)
+        }
+
+        fn causal_conv1d_silu_bwd_dw(
+            x: FloatTensor<Self>,
+            d_pre: FloatTensor<Self>,
+            k_size: usize,
+        ) -> FloatTensor<Self> {
+            cube_conv1d_silu_bwd_dw(x, d_pre, k_size)
+        }
+
+        fn causal_conv1d_silu_bwd_db(d_pre: FloatTensor<Self>) -> FloatTensor<Self> {
+            cube_conv1d_silu_bwd_db(d_pre)
         }
 
         fn ssd_prefix_sum_fwd(g: FloatTensor<Self>) -> FloatTensor<Self> {
@@ -1710,6 +2064,42 @@ mod cube_impl {
             let w = handles.get_float_tensor::<B>(w_ir);
             let dx = B::causal_conv1d_silu_bwd_x(d_pre, w);
             handles.register_float_tensor::<B>(&dx_ir.id, dx);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionConv1dSiluBwdDwOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        k_size: usize,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionConv1dSiluBwdDwOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([x_ir, dpre_ir], [dw_ir]) = self.desc.as_fixed::<2, 1>();
+            let x = handles.get_float_tensor::<B>(x_ir);
+            let d_pre = handles.get_float_tensor::<B>(dpre_ir);
+            let dw = B::causal_conv1d_silu_bwd_dw(x, d_pre, self.k_size);
+            handles.register_float_tensor::<B>(&dw_ir.id, dw);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionConv1dSiluBwdDbOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionConv1dSiluBwdDbOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([dpre_ir], [db_ir]) = self.desc.as_fixed::<1, 1>();
+            let d_pre = handles.get_float_tensor::<B>(dpre_ir);
+            let db = B::causal_conv1d_silu_bwd_db(d_pre);
+            handles.register_float_tensor::<B>(&db_ir.id, db);
         }
     }
 
@@ -1955,6 +2345,60 @@ mod cube_impl {
                     streams,
                     OperationIr::Custom(desc.clone()),
                     FusionConv1dSiluBwdXOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn causal_conv1d_silu_bwd_dw(
+            x: FloatTensor<Self>,
+            d_pre: FloatTensor<Self>,
+            k_size: usize,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&x, &d_pre]);
+            let client = x.client.clone();
+            let [_, _, c] = x.shape.dims::<3>();
+            let dw_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([c, 1, k_size]),
+                x.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_causal_conv1d_silu_bwd_dw",
+                &[x.into_ir(), d_pre.into_ir()],
+                &[dw_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionConv1dSiluBwdDwOp::<B> {
+                        desc,
+                        k_size,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn causal_conv1d_silu_bwd_db(d_pre: FloatTensor<Self>) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&d_pre]);
+            let client = d_pre.client.clone();
+            let [_, _, c] = d_pre.shape.dims::<3>();
+            let db_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([c]), d_pre.dtype);
+            let desc = CustomOpIr::new(
+                "gorgon_causal_conv1d_silu_bwd_db",
+                &[d_pre.into_ir()],
+                &[db_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionConv1dSiluBwdDbOp::<B> {
                         desc,
                         _b: PhantomData,
                     },
