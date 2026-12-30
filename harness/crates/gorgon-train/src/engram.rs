@@ -52,6 +52,21 @@ pub fn compute_engram_indices_batched(
     n_heads: usize,
     table_size: usize,
 ) -> Vec<Vec<i64>> {
+    compute_engram_indices_batched_segmented(
+        tokens, batch_size, seq_len, orders, n_heads, table_size, None,
+    )
+}
+
+/// Compute batched Engram table indices with optional `seg_ids` document-boundary isolation.
+pub fn compute_engram_indices_batched_segmented(
+    tokens: &[i64],
+    batch_size: usize,
+    seq_len: usize,
+    orders: &[usize],
+    n_heads: usize,
+    table_size: usize,
+    seg_ids: Option<&[Vec<i32>]>,
+) -> Vec<Vec<i64>> {
     let max_order = orders.iter().copied().max().unwrap_or(2);
     let hist_len = max_order.saturating_sub(1);
     let mult = engram_hash_multipliers(n_heads, max_order);
@@ -65,14 +80,23 @@ pub fn compute_engram_indices_batched(
         for t in 0..seq_len {
             full.push(tokens[b * seq_len + t].max(0) as u64);
         }
+        let seg_row = seg_ids.and_then(|s| s.get(b));
         let mut t_idx = 0;
         for &order in orders {
             for mult_k in mult.iter().take(n_heads) {
                 for pos in 0..seq_len {
                     let cur_idx = hist_len + pos;
+                    let cur_seg = seg_row.and_then(|r| r.get(pos)).copied();
                     let mut acc = full[cur_idx].wrapping_mul(mult_k[0]);
                     for (m, &mul) in mult_k.iter().enumerate().take(order).skip(1) {
-                        acc ^= full[cur_idx - m].wrapping_mul(mul);
+                        let same_doc = match (cur_seg, seg_row) {
+                            (Some(cs), Some(r)) if pos >= m => r.get(pos - m).copied() == Some(cs),
+                            (Some(_), Some(_)) => false,
+                            _ => true,
+                        };
+                        if same_doc {
+                            acc ^= full[cur_idx - m].wrapping_mul(mul);
+                        }
                     }
                     out[t_idx][b * seq_len + pos] = (acc % p) as i64;
                 }
@@ -170,6 +194,25 @@ impl<B: Backend> EngramBlock<B> {
             d_model,
             head_dim,
             inv_sqrt_d: (d_model as f32).sqrt().recip(),
+        }
+    }
+
+    pub fn param_specs(&self, prefix: &str, out: &mut Vec<(burn::module::ParamId, String, usize)>) {
+        for (t, tbl) in self.tables.iter().enumerate() {
+            out.push((tbl.id, format!("{prefix}.engram_tables.{t}.weight"), 2));
+        }
+        out.push((self.w_k.weight.id, format!("{prefix}.w_k.weight"), 2));
+        out.push((self.w_v.weight.id, format!("{prefix}.w_v.weight"), 2));
+        out.push((self.norm_h.weight.id, format!("{prefix}.norm_h.weight"), 1));
+        out.push((self.norm_k.weight.id, format!("{prefix}.norm_k.weight"), 1));
+        if let Some(ref nu) = self.norm_u {
+            out.push((nu.weight.id, format!("{prefix}.norm_u.weight"), 1));
+        }
+        if let Some(ref cw) = self.conv_weight {
+            out.push((cw.id, format!("{prefix}.conv.weight"), 3));
+        }
+        if let Some(ref cb) = self.conv_bias {
+            out.push((cb.id, format!("{prefix}.conv.bias"), 1));
         }
     }
 

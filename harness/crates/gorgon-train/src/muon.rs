@@ -248,6 +248,12 @@ impl MoEBalancer {
         &self.biases
     }
 
+    pub fn set_biases(&mut self, biases: Vec<f32>) {
+        if biases.len() == self.n_experts {
+            self.biases = biases;
+        }
+    }
+
     /// Update router biases from per-expert token load counts (`progress` in `[0, 1]`).
     pub fn update(&mut self, loads: &[f32], progress: f32) -> &[f32] {
         if self.frozen || self.n_experts == 0 || loads.len() != self.n_experts {

@@ -7,12 +7,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gorgon_train::bench::run_benchmark;
 use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
 use gorgon_train::data::PackedLoader;
-use gorgon_train::model::GorgonMambaLm;
-use gorgon_train::muon::{DecayShape, WsdSchedule};
-use gorgon_train::optim::{build_adamw, train_step_accum, CosineSchedule};
+use gorgon_train::hybrid::ActiveModel;
+use gorgon_train::muon::{
+    BalanceMode, DecayShape, MoEBalancer, MuonConfig, MuonGroup, WsdSchedule,
+};
+use gorgon_train::optim::{build_adamw, train_step_active_accum, CosineSchedule};
 use gorgon_train::smoke::run_m4_smoke_gate;
 #[allow(unused_imports)]
 use gorgon_train::{ModelConfig, Result, TrainError};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OptimizerChoice {
+    Auto,
+    Adamw,
+    Muon,
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendChoice {
@@ -79,6 +88,12 @@ enum Command {
         weight_decay: f32,
         #[arg(long, default_value_t = 0.999)]
         beta2: f32,
+        /// Optimizer selection: `auto` (honors config), `adamw`, or `muon` (2D Muon + AdamW).
+        #[arg(long, value_enum, default_value_t = OptimizerChoice::Auto)]
+        optimizer: OptimizerChoice,
+        /// Optional chunk size for memory-efficient `chunked_linear_cross_entropy` (0 = full logits).
+        #[arg(long, default_value_t = 0)]
+        chunk_ce_tokens: usize,
         #[arg(long, default_value_t = 0)]
         seed: u64,
         /// Optional initial `weights.safetensors` to load before step 0 (for Python parity).
@@ -149,6 +164,8 @@ fn run_train<B: AutodiffBackend>(
     grad_clip: f32,
     weight_decay: f32,
     beta2: f32,
+    optimizer_choice: OptimizerChoice,
+    chunk_ce_tokens: usize,
     seed: u64,
     init_weights: Option<PathBuf>,
     out_weights: Option<PathBuf>,
@@ -157,8 +174,28 @@ fn run_train<B: AutodiffBackend>(
     r2_ckpt_uri: Option<String>,
     device: &B::Device,
 ) -> Result<()> {
-    let mut model = GorgonMambaLm::<B>::init(cfg, seed, device);
+    let mut model = ActiveModel::<B>::init(cfg, seed, device);
     let mut optim = build_adamw(weight_decay, beta2).init();
+    let use_muon = match optimizer_choice {
+        OptimizerChoice::Muon => true,
+        OptimizerChoice::Adamw => false,
+        OptimizerChoice::Auto => model.is_hybrid(),
+    };
+    let mut muon_group = if use_muon {
+        Some(MuonGroup::<B::InnerBackend>::new(MuonConfig::default()))
+    } else {
+        None
+    };
+    let mut balancers: Option<Vec<MoEBalancer>> = if model.is_hybrid() && cfg.n_experts > 1 {
+        Some(
+            (0..cfg.n_layers)
+                .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let chunk_ce = (chunk_ce_tokens > 0).then_some(chunk_ce_tokens);
     let mut loader = PackedLoader::open(shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
 
     let mut store = match out_dir {
@@ -173,6 +210,11 @@ fn run_train<B: AutodiffBackend>(
         if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, device)? {
             optim = loaded_opt;
             loader.load_state(&meta.stream_state);
+            if let (Some(ref mut bals), Some(saved_biases)) = (&mut balancers, meta.moe_biases) {
+                for (bal, b) in bals.iter_mut().zip(saved_biases) {
+                    bal.set_biases(b);
+                }
+            }
             start_step = meta.step;
             tokens_seen = meta.tokens_seen;
             println!(
@@ -220,12 +262,17 @@ fn run_train<B: AutodiffBackend>(
             ScheduleChoice::Cosine => cos_sched.lr_at(step),
             ScheduleChoice::Wsd => wsd_sched.lr_at(step),
         };
-        let (next_model, loss) = train_step_accum(
+        let progress = (step as f32) / (steps.max(1) as f32);
+        let (next_model, loss) = train_step_active_accum(
             model,
             &mut optim,
+            muon_group.as_mut(),
+            balancers.as_deref_mut(),
+            progress,
             &micro_batches,
             step_lr,
             grad_clip,
+            chunk_ce,
             device,
         );
         model = next_model;
@@ -242,7 +289,18 @@ fn run_train<B: AutodiffBackend>(
                 if let Some(ref mut up) = uploader {
                     up.flush()?;
                 }
-                s.save(&model, cfg, &optim, completed, tokens_seen, loader.state())?;
+                let saved_biases = balancers
+                    .as_ref()
+                    .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect());
+                s.save_with_biases(
+                    &model,
+                    cfg,
+                    &optim,
+                    completed,
+                    tokens_seen,
+                    loader.state(),
+                    saved_biases,
+                )?;
                 if let Some(ref mut up) = uploader {
                     up.enqueue(s.root().to_path_buf())?;
                 }
@@ -258,7 +316,11 @@ fn run_train<B: AutodiffBackend>(
         up.flush()?;
     }
     if let Some(ref out_path) = out_weights {
-        let bytes = model.to_safetensors_bytes()?;
+        let biases: Vec<Vec<f32>> = balancers
+            .as_ref()
+            .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
+            .unwrap_or_default();
+        let bytes = model.to_safetensors_bytes(&biases)?;
         std::fs::write(out_path, bytes)?;
     }
     Ok(())
@@ -295,6 +357,8 @@ fn main() -> Result<()> {
             grad_clip,
             weight_decay,
             beta2,
+            optimizer,
+            chunk_ce_tokens,
             seed,
             init_weights,
             out_weights,
@@ -322,6 +386,8 @@ fn main() -> Result<()> {
                             grad_clip,
                             weight_decay,
                             beta2,
+                            optimizer,
+                            chunk_ce_tokens,
                             seed,
                             init_weights,
                             out_weights,
@@ -346,6 +412,8 @@ fn main() -> Result<()> {
                             grad_clip,
                             weight_decay,
                             beta2,
+                            optimizer,
+                            chunk_ce_tokens,
                             seed,
                             init_weights,
                             out_weights,
@@ -380,6 +448,8 @@ fn main() -> Result<()> {
                                 grad_clip,
                                 weight_decay,
                                 beta2,
+                                optimizer,
+                                chunk_ce_tokens,
                                 seed,
                                 init_weights,
                                 out_weights,
@@ -402,6 +472,8 @@ fn main() -> Result<()> {
                                 grad_clip,
                                 weight_decay,
                                 beta2,
+                                optimizer,
+                                chunk_ce_tokens,
                                 seed,
                                 init_weights,
                                 out_weights,
@@ -427,6 +499,8 @@ fn main() -> Result<()> {
                             grad_clip,
                             weight_decay,
                             beta2,
+                            optimizer,
+                            chunk_ce_tokens,
                             seed,
                             init_weights,
                             out_weights,

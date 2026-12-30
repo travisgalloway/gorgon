@@ -14,10 +14,10 @@ use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::SafeTensors;
 
-use crate::engram::{compute_engram_indices_batched, EngramBlock};
+use crate::engram::{compute_engram_indices_batched_segmented, EngramBlock};
 use crate::model::{
     f32_slice_to_le_bytes, init_embedding_param, insert_tensor, load_st_1d, load_st_2d,
-    make_named_param, LinearParam, Mamba2Block, RawTensorView, RmsNorm,
+    make_named_param, GorgonMambaLm, LinearParam, Mamba2Block, RawTensorView, RmsNorm,
 };
 use crate::{Result, TrainError};
 
@@ -152,8 +152,13 @@ impl<B: Backend> AttentionBlock<B> {
         }
     }
 
-    /// Compute the attention residual delta (before adding `x`).
-    pub fn forward_delta(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    /// Compute the attention residual delta (before adding `x`) with optional cached RoPE and `seg_ids`.
+    pub fn forward_delta_with_rope(
+        &self,
+        x: Tensor<B, 3>,
+        rope: Option<&(Tensor<B, 4>, Tensor<B, 4>)>,
+        seg_ids: Option<&[Vec<i32>]>,
+    ) -> Tensor<B, 3> {
         let [b, l, d_model] = x.dims();
         let device = x.device();
         let xn = self.norm.forward(x);
@@ -184,9 +189,14 @@ impl<B: Backend> AttentionBlock<B> {
             k = kn.forward(k);
         }
 
-        let (cos, sin) = rope_cos_sin::<B>(l, self.head_dim, self.rope_base, &device);
-        q = apply_rope(q, &cos, &sin);
-        k = apply_rope(k, &cos, &sin);
+        if let Some((cos, sin)) = rope {
+            q = apply_rope(q, cos, sin);
+            k = apply_rope(k, cos, sin);
+        } else {
+            let (cos, sin) = rope_cos_sin::<B>(l, self.head_dim, self.rope_base, &device);
+            q = apply_rope(q, &cos, &sin);
+            k = apply_rope(k, &cos, &sin);
+        }
 
         let repeat = self.n_heads / self.n_kv_heads;
         let (k, v) = if repeat > 1 {
@@ -206,10 +216,24 @@ impl<B: Backend> AttentionBlock<B> {
         let scale = (self.head_dim as f32).sqrt().recip();
         let mut scores = q.matmul(k.swap_dims(2, 3)) * scale;
 
-        // On-device strict causal mask (zero host allocation or H2D transfer).
-        let causal =
-            (Tensor::<B, 2>::ones([l, l], &device).triu(1) * (-1e9_f32)).reshape([1, 1, l, l]);
-        scores = scores + causal;
+        // Causal + optional document-boundary mask.
+        let mask = if let Some(sids) = seg_ids {
+            let mut m = vec![-1e9_f32; b * l * l];
+            for (bi, row) in sids.iter().enumerate().take(b) {
+                for i in 0..l {
+                    let si = row[i];
+                    for j in 0..=i {
+                        if row[j] == si {
+                            m[bi * l * l + i * l + j] = 0.0;
+                        }
+                    }
+                }
+            }
+            Tensor::<B, 4>::from_data(TensorData::new(m, [b, 1, l, l]), &device)
+        } else {
+            (Tensor::<B, 2>::ones([l, l], &device).triu(1) * (-1e9_f32)).reshape([1, 1, l, l])
+        };
+        scores = scores + mask;
 
         let probs = softmax(scores, 3);
         let mut out = probs.matmul(v).swap_dims(1, 2).reshape([b, l, d_model]);
@@ -220,9 +244,37 @@ impl<B: Backend> AttentionBlock<B> {
         self.o_proj.forward_3d(out)
     }
 
+    /// Compute the attention residual delta (before adding `x`).
+    pub fn forward_delta(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        self.forward_delta_with_rope(x, None, None)
+    }
+
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let delta = self.forward_delta(x.clone());
         x + delta
+    }
+
+    pub(crate) fn param_specs(
+        &self,
+        prefix: &str,
+        out: &mut Vec<(burn::module::ParamId, String, usize)>,
+    ) {
+        out.push((self.norm.weight.id, format!("{prefix}.norm.weight"), 1));
+        out.push((
+            self.qkv_proj.weight.id,
+            format!("{prefix}.qkv_proj.weight"),
+            2,
+        ));
+        if let Some(ref qn) = self.q_norm {
+            out.push((qn.weight.id, format!("{prefix}.q_norm.weight"), 1));
+        }
+        if let Some(ref kn) = self.k_norm {
+            out.push((kn.weight.id, format!("{prefix}.k_norm.weight"), 1));
+        }
+        if let Some(ref g) = self.g_proj {
+            out.push((g.weight.id, format!("{prefix}.g_proj.weight"), 2));
+        }
+        out.push((self.o_proj.weight.id, format!("{prefix}.o_proj.weight"), 2));
     }
 
     fn write_safetensors(
@@ -447,8 +499,13 @@ impl<B: Backend> MoEBlock<B> {
         }
     }
 
-    /// Compute MoE residual delta `(routed_out + shared_out, per_expert_loads)`.
-    pub fn forward_delta(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
+    /// Compute MoE residual delta `(routed_out + shared_out, on_device_expert_loads)`
+    /// with zero mid-forward GPU->CPU sync.
+    pub fn forward_delta_device(
+        &self,
+        x: Tensor<B, 3>,
+        route_bias: &[f32],
+    ) -> (Tensor<B, 3>, Tensor<B, 1>) {
         let [b, l, d_model] = x.dims();
         let device = x.device();
         let xn = self.norm.forward(x);
@@ -465,7 +522,7 @@ impl<B: Backend> MoEBlock<B> {
         } else {
             logits
         };
-        // On-device top-k selection & scatter (eliminates B*L*E GPU->CPU sync & CPU sort).
+        // On-device top-k selection & scatter (zero GPU->CPU sync).
         let (_vals, topk_idx) = biased.topk_with_indices(self.top_k, 2); // (B, L, top_k)
         let ones = Tensor::<B, 3>::ones([b, l, self.top_k], &device);
         let topk_mask = Tensor::<B, 3>::zeros([b, l, self.n_experts], &device).scatter(
@@ -478,10 +535,7 @@ impl<B: Backend> MoEBlock<B> {
             .clone()
             .sum_dim(0)
             .sum_dim(1)
-            .reshape([self.n_experts])
-            .into_data()
-            .to_vec::<f32>()
-            .expect("expert loads f32");
+            .reshape([self.n_experts]);
 
         let masked_probs = probs * topk_mask;
         let denom = masked_probs.clone().sum_dim(2) + 1e-9;
@@ -501,9 +555,63 @@ impl<B: Backend> MoEBlock<B> {
         (routed_out + shared_out, loads)
     }
 
+    /// Compute MoE residual delta `(routed_out + shared_out, per_expert_loads)`.
+    pub fn forward_delta(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
+        let (delta, loads_t) = self.forward_delta_device(x, route_bias);
+        let loads = loads_t
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("expert loads f32");
+        (delta, loads)
+    }
+
     pub fn forward(&self, x: Tensor<B, 3>, route_bias: &[f32]) -> (Tensor<B, 3>, Vec<f32>) {
         let (delta, loads) = self.forward_delta(x.clone(), route_bias);
         (x + delta, loads)
+    }
+
+    pub(crate) fn param_specs(
+        &self,
+        prefix: &str,
+        out: &mut Vec<(burn::module::ParamId, String, usize)>,
+    ) {
+        out.push((self.norm.weight.id, format!("{prefix}.norm.weight"), 1));
+        out.push((self.router.weight.id, format!("{prefix}.router.weight"), 2));
+        for (e, exp) in self.experts.iter().enumerate() {
+            out.push((
+                exp.gate.weight.id,
+                format!("{prefix}.experts.{e}.gate.weight"),
+                2,
+            ));
+            out.push((
+                exp.up.weight.id,
+                format!("{prefix}.experts.{e}.up.weight"),
+                2,
+            ));
+            out.push((
+                exp.down.weight.id,
+                format!("{prefix}.experts.{e}.down.weight"),
+                2,
+            ));
+        }
+        for (s, exp) in self.shared_experts.iter().enumerate() {
+            out.push((
+                exp.gate.weight.id,
+                format!("{prefix}.shared_experts.{s}.gate.weight"),
+                2,
+            ));
+            out.push((
+                exp.up.weight.id,
+                format!("{prefix}.shared_experts.{s}.up.weight"),
+                2,
+            ));
+            out.push((
+                exp.down.weight.id,
+                format!("{prefix}.shared_experts.{s}.down.weight"),
+                2,
+            ));
+        }
     }
 
     fn write_safetensors(
@@ -767,15 +875,62 @@ impl<B: Backend> GorgonHybridLm<B> {
         }
     }
 
-    /// Forward pass returning `(logits: (B, L, V), per_layer_moe_loads)`.
-    pub fn forward(
+    pub fn lm_head_weight(&self) -> Tensor<B, 2> {
+        match &self.lm_head {
+            Some(head) => head.weight.val(),
+            None => self.embedding.val(),
+        }
+    }
+
+    /// Collect `(ParamId, canonical_name, rank)` for all trainable parameters.
+    pub fn param_specs(&self) -> Vec<(burn::module::ParamId, String, usize)> {
+        let mut specs = vec![
+            (self.embedding.id, "embedding.weight".to_string(), 2),
+            (self.final_norm.weight.id, "norm_f.weight".to_string(), 1),
+        ];
+        if let Some(ref head) = self.lm_head {
+            specs.push((head.weight.id, "lm_head.weight".to_string(), 2));
+            if let Some(ref b) = head.bias {
+                specs.push((b.id, "lm_head.bias".to_string(), 1));
+            }
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            let prefix = format!("layers.{i}");
+            if let Some(ref mamba) = layer.mamba {
+                mamba.param_specs(&format!("{prefix}.mixer"), &mut specs);
+            }
+            if let Some(ref attn) = layer.attn {
+                attn.param_specs(&format!("{prefix}.mixer"), &mut specs);
+            }
+            layer.moe.param_specs(&format!("{prefix}.moe"), &mut specs);
+        }
+        for (e_idx, eb) in self.engram_blocks.iter().enumerate() {
+            eb.param_specs(&format!("engram_blocks.{e_idx}"), &mut specs);
+        }
+        if let Some(ref ar) = self.attn_res {
+            specs.push((
+                ar.key_norm.weight.id,
+                "attn_res.key_norm.weight".to_string(),
+                1,
+            ));
+            for (i, q) in ar.queries.iter().enumerate() {
+                specs.push((q.id, format!("attn_res.queries.{i}.weight"), 1));
+            }
+        }
+        specs
+    }
+
+    /// Forward pass returning `(post_norm_hidden: (B, L, D), on_device_moe_loads)` with
+    /// zero mid-forward GPU->CPU sync, shared RoPE cache, and optional `seg_ids`.
+    pub fn forward_hidden_device(
         &self,
         tokens: &[i64],
         batch_size: usize,
         seq_len: usize,
+        seg_ids: Option<&[Vec<i32>]>,
         route_biases: &[Vec<f32>],
         device: &B::Device,
-    ) -> (Tensor<B, 3>, Vec<Vec<f32>>) {
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
         let tok_t = Tensor::<B, 1, Int>::from_data(
             TensorData::new(tokens.to_vec(), [batch_size * seq_len]),
             device,
@@ -787,17 +942,25 @@ impl<B: Backend> GorgonHybridLm<B> {
             .reshape([batch_size, seq_len, self.d_model]);
 
         let engram_indices = if !self.engram_blocks.is_empty() {
-            Some(compute_engram_indices_batched(
+            Some(compute_engram_indices_batched_segmented(
                 tokens,
                 batch_size,
                 seq_len,
                 &self.engram_orders,
                 self.engram_n_heads,
                 self.engram_table_size,
+                seg_ids,
             ))
         } else {
             None
         };
+
+        // Compute RoPE (cos, sin) once per forward pass across all attention layers.
+        let shared_rope = self
+            .layers
+            .iter()
+            .find_map(|l| l.attn.as_ref())
+            .map(|a| rope_cos_sin::<B>(seq_len, a.head_dim, a.rope_base, device));
 
         let mut all_loads = Vec::with_capacity(self.layers.len());
         let h_final = if let Some(ref ar) = self.attn_res {
@@ -816,14 +979,14 @@ impl<B: Backend> GorgonHybridLm<B> {
                     e_delta = Some(ed);
                 }
                 let d_mix = if let Some(ref mamba) = layer.mamba {
-                    mamba.forward_delta(h_in.clone(), None)
+                    mamba.forward_delta(h_in.clone(), seg_ids)
                 } else if let Some(ref attn) = layer.attn {
-                    attn.forward_delta(h_in.clone())
+                    attn.forward_delta_with_rope(h_in.clone(), shared_rope.as_ref(), seg_ids)
                 } else {
                     Tensor::zeros([batch_size, seq_len, self.d_model], device)
                 };
                 let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-                let (d_moe, loads) = layer.moe.forward_delta(h_in + d_mix.clone(), bias);
+                let (d_moe, loads) = layer.moe.forward_delta_device(h_in + d_mix.clone(), bias);
                 all_loads.push(loads);
 
                 let mut delta = d_mix + d_moe;
@@ -850,19 +1013,33 @@ impl<B: Backend> GorgonHybridLm<B> {
                     h = h + ed;
                 }
                 if let Some(ref mamba) = layer.mamba {
-                    h = mamba.forward(h, None);
+                    h = mamba.forward(h, seg_ids);
                 } else if let Some(ref attn) = layer.attn {
-                    h = attn.forward(h);
+                    let d = attn.forward_delta_with_rope(h.clone(), shared_rope.as_ref(), seg_ids);
+                    h = h + d;
                 }
                 let bias = route_biases.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-                let (h_next, loads) = layer.moe.forward(h, bias);
-                h = h_next;
+                let (d_moe, loads) = layer.moe.forward_delta_device(h.clone(), bias);
+                h = h + d_moe;
                 all_loads.push(loads);
             }
             h
         };
 
-        let h_norm = self.final_norm.forward(h_final);
+        (self.final_norm.forward(h_final), all_loads)
+    }
+
+    /// Forward pass returning `(logits: (B, L, V), per_layer_moe_loads)`.
+    pub fn forward(
+        &self,
+        tokens: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        route_biases: &[Vec<f32>],
+        device: &B::Device,
+    ) -> (Tensor<B, 3>, Vec<Vec<f32>>) {
+        let (h_norm, loads_dev) =
+            self.forward_hidden_device(tokens, batch_size, seq_len, None, route_biases, device);
         let logits = match &self.lm_head {
             Some(head) => head.forward_3d(h_norm),
             None => h_norm
@@ -870,6 +1047,15 @@ impl<B: Backend> GorgonHybridLm<B> {
                 .matmul(self.embedding.val().transpose())
                 .reshape([batch_size, seq_len, self.vocab_size]),
         };
+        let all_loads = loads_dev
+            .into_iter()
+            .map(|t| {
+                t.into_data()
+                    .convert::<f32>()
+                    .to_vec::<f32>()
+                    .expect("expert loads f32")
+            })
+            .collect();
         (logits, all_loads)
     }
 
@@ -960,6 +1146,108 @@ impl<B: Backend> GorgonHybridLm<B> {
             ar.load_safetensors(&st, device)?;
         }
         Ok(())
+    }
+}
+
+/// Unified trainable model dispatching cleanly between pure-Mamba (`GorgonMambaLm`)
+/// and paired hybrid (`GorgonHybridLm`: Mamba2/GQA + MoE + Engram + BlockAttnRes).
+#[derive(Module, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum ActiveModel<B: Backend> {
+    Mamba(GorgonMambaLm<B>),
+    Hybrid(GorgonHybridLm<B>),
+}
+
+impl<B: Backend> ActiveModel<B> {
+    /// Returns `true` when `cfg` activates hybrid paired layers (MoE, GQA, Engram, or BlockAttnRes).
+    pub fn is_hybrid_config(cfg: &ModelConfig) -> bool {
+        cfg.n_experts > 1
+            || cfg.use_engram
+            || cfg.use_block_attn_res
+            || (0..cfg.n_layers).any(|i| cfg.is_attention_layer(i))
+    }
+
+    pub fn init(cfg: &ModelConfig, seed: u64, device: &B::Device) -> Self {
+        if Self::is_hybrid_config(cfg) {
+            Self::Hybrid(GorgonHybridLm::init(cfg, seed, device))
+        } else {
+            Self::Mamba(GorgonMambaLm::init(cfg, seed, device))
+        }
+    }
+
+    pub fn is_hybrid(&self) -> bool {
+        matches!(self, Self::Hybrid(_))
+    }
+
+    pub fn lm_head_weight(&self) -> Tensor<B, 2> {
+        match self {
+            Self::Mamba(m) => m.lm_head_weight(),
+            Self::Hybrid(h) => h.lm_head_weight(),
+        }
+    }
+
+    pub fn param_specs(&self) -> Vec<(burn::module::ParamId, String, usize)> {
+        match self {
+            Self::Mamba(m) => m.param_specs(),
+            Self::Hybrid(h) => h.param_specs(),
+        }
+    }
+
+    pub fn forward_hidden_device(
+        &self,
+        tokens: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        seg_ids: Option<&[Vec<i32>]>,
+        route_biases: &[Vec<f32>],
+        device: &B::Device,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+        match self {
+            Self::Mamba(m) => {
+                let inputs = Tensor::<B, 2, Int>::from_data(
+                    TensorData::new(tokens.to_vec(), [batch_size, seq_len]),
+                    device,
+                );
+                (m.forward_hidden(inputs, seg_ids), Vec::new())
+            }
+            Self::Hybrid(h) => {
+                h.forward_hidden_device(tokens, batch_size, seq_len, seg_ids, route_biases, device)
+            }
+        }
+    }
+
+    pub fn forward_logits_device(
+        &self,
+        tokens: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        seg_ids: Option<&[Vec<i32>]>,
+        route_biases: &[Vec<f32>],
+        device: &B::Device,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+        let (h_norm, loads) =
+            self.forward_hidden_device(tokens, batch_size, seq_len, seg_ids, route_biases, device);
+        let w = self.lm_head_weight();
+        let [v, d] = w.dims();
+        let logits = h_norm
+            .reshape([batch_size * seq_len, d])
+            .matmul(w.transpose())
+            .reshape([batch_size, seq_len, v]);
+        (logits, loads)
+    }
+
+    pub fn to_safetensors_bytes(&self, route_biases: &[Vec<f32>]) -> Result<Vec<u8>> {
+        match self {
+            Self::Mamba(m) => m.to_safetensors_bytes(),
+            Self::Hybrid(h) => h.to_safetensors_bytes(route_biases),
+        }
+    }
+
+    pub fn load_safetensors_bytes(&mut self, bytes: &[u8], device: &B::Device) -> Result<()> {
+        match self {
+            Self::Mamba(m) => m.load_safetensors_bytes(bytes, device),
+            Self::Hybrid(h) => h.load_safetensors_bytes(bytes, device),
+        }
     }
 }
 

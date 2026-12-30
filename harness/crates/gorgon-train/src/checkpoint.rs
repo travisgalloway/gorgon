@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use burn::module::AutodiffModule;
 use burn::optim::Optimizer;
 use burn::record::{FullPrecisionSettings, NamedMpkFileRecorder, Recorder};
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::backend::{AutodiffBackend, Backend};
 use gorgon_config::ModelConfig;
 use gorgon_io_core::r2::{
     build_s3_store, parse_s3_uri, upload_dir_to_store, R2Config, UploadOptions,
@@ -20,8 +21,65 @@ use gorgon_io_core::r2::{
 use serde::{Deserialize, Serialize};
 
 use crate::data::StreamState;
+use crate::hybrid::{ActiveModel, GorgonHybridLm};
 use crate::model::GorgonMambaLm;
 use crate::{Result, TrainError};
+
+/// Portable `safetensors` serialization contract shared by `GorgonMambaLm`,
+/// `GorgonHybridLm`, and `ActiveModel`.
+pub trait PortableModel<B: Backend> {
+    fn to_portable_safetensors(&self, route_biases: &[Vec<f32>]) -> Result<Vec<u8>>;
+    fn load_portable_safetensors(
+        &mut self,
+        bytes: &[u8],
+        device: &B::Device,
+    ) -> Result<Option<Vec<Vec<f32>>>>;
+}
+
+impl<B: Backend> PortableModel<B> for GorgonMambaLm<B> {
+    fn to_portable_safetensors(&self, _route_biases: &[Vec<f32>]) -> Result<Vec<u8>> {
+        self.to_safetensors_bytes()
+    }
+
+    fn load_portable_safetensors(
+        &mut self,
+        bytes: &[u8],
+        device: &B::Device,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        self.load_safetensors_bytes(bytes, device)?;
+        Ok(None)
+    }
+}
+
+impl<B: Backend> PortableModel<B> for GorgonHybridLm<B> {
+    fn to_portable_safetensors(&self, route_biases: &[Vec<f32>]) -> Result<Vec<u8>> {
+        self.to_safetensors_bytes(route_biases)
+    }
+
+    fn load_portable_safetensors(
+        &mut self,
+        bytes: &[u8],
+        device: &B::Device,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        self.load_safetensors_bytes(bytes, device)?;
+        Ok(None)
+    }
+}
+
+impl<B: Backend> PortableModel<B> for ActiveModel<B> {
+    fn to_portable_safetensors(&self, route_biases: &[Vec<f32>]) -> Result<Vec<u8>> {
+        self.to_safetensors_bytes(route_biases)
+    }
+
+    fn load_portable_safetensors(
+        &mut self,
+        bytes: &[u8],
+        device: &B::Device,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        self.load_safetensors_bytes(bytes, device)?;
+        Ok(None)
+    }
+}
 
 const LATEST_FILE: &str = "LATEST";
 const WEIGHTS_FILE: &str = "weights.safetensors";
@@ -125,9 +183,9 @@ impl CheckpointStore {
 
     /// Commit portable weights, `.config.json` sidecar, optimizer record, and `resume_meta.json`
     /// into the inactive slot, then atomically flip `LATEST`.
-    pub fn save<B, O>(
+    pub fn save<B, M, O>(
         &mut self,
-        model: &GorgonMambaLm<B>,
+        model: &M,
         cfg: &ModelConfig,
         optimizer: &O,
         step: usize,
@@ -136,7 +194,29 @@ impl CheckpointStore {
     ) -> Result<PathBuf>
     where
         B: AutodiffBackend,
-        O: Optimizer<GorgonMambaLm<B>, B>,
+        M: AutodiffModule<B> + PortableModel<B>,
+        O: Optimizer<M, B>,
+    {
+        self.save_with_biases(model, cfg, optimizer, step, tokens_seen, stream_state, None)
+    }
+
+    /// Commit portable weights (including optional MoE routing biases), `.config.json` sidecar,
+    /// optimizer record, and `resume_meta.json` into the inactive slot, then atomically flip `LATEST`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_with_biases<B, M, O>(
+        &mut self,
+        model: &M,
+        cfg: &ModelConfig,
+        optimizer: &O,
+        step: usize,
+        tokens_seen: u64,
+        stream_state: StreamState,
+        moe_biases: Option<Vec<Vec<f32>>>,
+    ) -> Result<PathBuf>
+    where
+        B: AutodiffBackend,
+        M: AutodiffModule<B> + PortableModel<B>,
+        O: Optimizer<M, B>,
     {
         let slot = self.next_slot;
         let slot_dir = self.root.join(slot.dir_name());
@@ -144,7 +224,8 @@ impl CheckpointStore {
 
         // 1. Portable weights + config sidecar (loadable by gorgon-serve & Python)
         let weights_path = slot_dir.join(WEIGHTS_FILE);
-        let weights_bytes = model.to_safetensors_bytes()?;
+        let bias_slice = moe_biases.as_deref().unwrap_or(&[]);
+        let weights_bytes = model.to_portable_safetensors(bias_slice)?;
         write_atomic(&weights_path, &weights_bytes)?;
 
         let sidecar_path = ModelConfig::sidecar_path_for(&weights_path);
@@ -168,7 +249,7 @@ impl CheckpointStore {
             tokens_seen,
             stream_state,
             slot: slot.dir_name().to_string(),
-            moe_biases: None,
+            moe_biases,
         };
         let meta_json = serde_json::to_vec_pretty(&meta)
             .map_err(|e| TrainError::Invalid(format!("resume_meta json serialize: {e}")))?;
@@ -186,15 +267,16 @@ impl CheckpointStore {
 
     /// Load the latest committed slot into `model` and `optimizer`, returning updated
     /// `(optimizer, ResumeMeta)` or `None` if no checkpoint exists yet.
-    pub fn load_latest<B, O>(
+    pub fn load_latest<B, M, O>(
         &self,
-        model: &mut GorgonMambaLm<B>,
+        model: &mut M,
         optimizer: O,
         device: &B::Device,
     ) -> Result<Option<(O, ResumeMeta)>>
     where
         B: AutodiffBackend,
-        O: Optimizer<GorgonMambaLm<B>, B>,
+        M: AutodiffModule<B> + PortableModel<B>,
+        O: Optimizer<M, B>,
     {
         let Some(slot) = Self::read_latest_slot(&self.root)? else {
             return Ok(None);
@@ -202,7 +284,7 @@ impl CheckpointStore {
         let slot_dir = self.root.join(slot.dir_name());
 
         let weights_bytes = std::fs::read(slot_dir.join(WEIGHTS_FILE))?;
-        model.load_safetensors_bytes(&weights_bytes, device)?;
+        model.load_portable_safetensors(&weights_bytes, device)?;
 
         let recorder = NamedMpkFileRecorder::<FullPrecisionSettings>::new();
         let optim_record = recorder

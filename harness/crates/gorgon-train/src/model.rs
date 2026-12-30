@@ -446,6 +446,94 @@ impl<B: Backend> Mamba2Block<B> {
         let tril_t_full = tril_full.clone().transpose();
         let lower_mask_full = tril_full.reshape([1, 1, q_sz, q_sz]);
 
+        // Phase 0 fast path: when there are no document-boundary masks and `L` is an exact
+        // multiple of `chunk_size`, vectorize all intra-chunk work across `[B * n_chunks, ...]`
+        // in one batched pass so only the tiny `(B, H, P, N)` state recurrence loops.
+        if seg_ids.is_none() && l.is_multiple_of(q_sz) {
+            let bc = b * n_chunks;
+            let x_c = x_seq.clone().reshape([bc, q_sz, h, p]); // (BC, Q, H, P)
+            let dt_c = delta.reshape([bc, q_sz, h]); // (BC, Q, H)
+            let b_c = b_m.reshape([bc, q_sz, n]); // (BC, Q, N)
+            let c_c = c_m.reshape([bc, q_sz, n]); // (BC, Q, N)
+
+            let g_c = (dt_c.clone() * a.reshape([1, 1, h])).swap_dims(1, 2); // (BC, H, Q)
+            let x_in = (x_c * dt_c.unsqueeze_dim(3)).swap_dims(1, 2); // (BC, H, Q, P)
+
+            let cs = g_c
+                .reshape([bc * h, q_sz])
+                .matmul(tril_t_full)
+                .reshape([bc, h, q_sz]); // (BC, H, Q)
+
+            let diff = cs.clone().unsqueeze_dim(3) - cs.clone().unsqueeze_dim(2); // (BC, H, Q, Q)
+            let lmask = diff.clamp_max(0.0).exp() * lower_mask_full; // (BC, H, Q, Q)
+            let cb = c_c.clone().matmul(b_c.clone().transpose()); // (BC, Q, Q)
+            let y_diag = (lmask * cb.unsqueeze_dim(1)).matmul(x_in.clone()); // (BC, H, Q, P)
+
+            if n_chunks == 1 {
+                let y_all = y_diag.swap_dims(1, 2); // (B, L, H, P)
+                let skip = x_seq * self.d_skip.val().reshape([1, 1, h, 1]);
+                return (y_all + skip).reshape([b, l, self.d_inner]);
+            }
+
+            let out_decay_all = cs
+                .clone()
+                .clamp_max(0.0)
+                .exp()
+                .reshape([b, n_chunks, h, q_sz, 1]);
+            let tot = cs.clone().slice([0..bc, 0..h, (q_sz - 1)..q_sz]); // (BC, H, 1)
+            let chunk_decay_all = tot
+                .clone()
+                .clamp_max(0.0)
+                .exp()
+                .reshape([b, n_chunks, h, 1, 1]);
+            let end_decay = (tot - cs).clamp_max(0.0).exp().unsqueeze_dim::<4>(3); // (BC, H, Q, 1)
+            let x_decayed = x_in * end_decay; // (BC, H, Q, P)
+            let b_bhln = b_c.unsqueeze_dim::<4>(1).expand([bc, h, q_sz, n]);
+            let s_local_all = x_decayed
+                .swap_dims(2, 3)
+                .matmul(b_bhln)
+                .reshape([b, n_chunks, h, p, n]); // (B, C, H, P, N)
+
+            let c_all = c_c.reshape([b, n_chunks, q_sz, n]);
+            let y_diag_all = y_diag.reshape([b, n_chunks, h, q_sz, p]);
+
+            let mut cur_state = Tensor::<B, 4>::zeros([b, h, p, n], &device);
+            let mut chunk_outs = Vec::with_capacity(n_chunks);
+            for c_idx in 0..n_chunks {
+                let c_step = c_all
+                    .clone()
+                    .slice([0..b, c_idx..(c_idx + 1), 0..q_sz, 0..n])
+                    .reshape([b, 1, q_sz, n])
+                    .expand([b, h, q_sz, n]);
+                let od_step = out_decay_all
+                    .clone()
+                    .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..q_sz, 0..1])
+                    .reshape([b, h, q_sz, 1]);
+                let yd_step = y_diag_all
+                    .clone()
+                    .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..q_sz, 0..p])
+                    .reshape([b, h, q_sz, p]);
+
+                let y_off = c_step.matmul(cur_state.clone().swap_dims(2, 3)) * od_step;
+                chunk_outs.push((yd_step + y_off).swap_dims(1, 2)); // (B, Q, H, P)
+
+                if c_idx + 1 < n_chunks {
+                    let cd_step = chunk_decay_all
+                        .clone()
+                        .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..1, 0..1])
+                        .reshape([b, h, 1, 1]);
+                    let sl_step = s_local_all
+                        .clone()
+                        .slice([0..b, c_idx..(c_idx + 1), 0..h, 0..p, 0..n])
+                        .reshape([b, h, p, n]);
+                    cur_state = cur_state * cd_step + sl_step;
+                }
+            }
+            let y_all = Tensor::cat(chunk_outs, 1); // (B, L, H, P)
+            let skip = x_seq * self.d_skip.val().reshape([1, 1, h, 1]);
+            return (y_all + skip).reshape([b, l, self.d_inner]);
+        }
+
         let mut cur_state = Tensor::<B, 4>::zeros([b, h, p, n], &device);
         let mut chunk_outs = Vec::with_capacity(n_chunks);
 
@@ -604,6 +692,37 @@ impl<B: Backend> Mamba2Block<B> {
     pub fn forward(&self, x: Tensor<B, 3>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
         let delta = self.forward_delta(x.clone(), seg_ids);
         x + delta
+    }
+
+    pub(crate) fn param_specs(&self, prefix: &str, out: &mut Vec<(ParamId, String, usize)>) {
+        out.push((self.norm.weight.id, format!("{prefix}.norm.weight"), 1));
+        out.push((
+            self.in_proj.weight.id,
+            format!("{prefix}.in_proj.weight"),
+            2,
+        ));
+        out.push((self.conv_weight.id, format!("{prefix}.conv.weight"), 3));
+        out.push((self.conv_bias.id, format!("{prefix}.conv.bias"), 1));
+        out.push((
+            self.x_proj.weight.id,
+            format!("{prefix}.ssm.x_proj.weight"),
+            2,
+        ));
+        out.push((
+            self.dt_proj.weight.id,
+            format!("{prefix}.ssm.dt_proj.weight"),
+            2,
+        ));
+        if let Some(ref b) = self.dt_proj.bias {
+            out.push((b.id, format!("{prefix}.ssm.dt_proj.bias"), 1));
+        }
+        out.push((self.a_log.id, format!("{prefix}.ssm.A_log"), 1));
+        out.push((self.d_skip.id, format!("{prefix}.ssm.D"), 1));
+        out.push((
+            self.out_proj.weight.id,
+            format!("{prefix}.out_proj.weight"),
+            2,
+        ));
     }
 
     pub(crate) fn write_safetensors(
@@ -851,8 +970,19 @@ impl<B: Backend> GorgonMambaLm<B> {
         self.vocab_size
     }
 
-    /// Parallel forward pass: `tokens: (B, L)` -> `logits: (B, L, V)`.
-    pub fn forward(&self, tokens: Tensor<B, 2, Int>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+    pub fn lm_head_weight(&self) -> Tensor<B, 2> {
+        match &self.lm_head {
+            Some(head) => head.weight.val(),
+            None => self.embedding.val(),
+        }
+    }
+
+    /// Parallel forward pass returning post-final-norm hidden states `(B, L, D)`.
+    pub fn forward_hidden(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        seg_ids: Option<&[Vec<i32>]>,
+    ) -> Tensor<B, 3> {
         let [b, l] = tokens.dims();
         let flat = tokens.reshape([b * l]);
         let mut h = self
@@ -863,7 +993,13 @@ impl<B: Backend> GorgonMambaLm<B> {
         for layer in &self.layers {
             h = layer.forward(h, seg_ids);
         }
-        h = self.final_norm.forward(h);
+        self.final_norm.forward(h)
+    }
+
+    /// Parallel forward pass: `tokens: (B, L)` -> `logits: (B, L, V)`.
+    pub fn forward(&self, tokens: Tensor<B, 2, Int>, seg_ids: Option<&[Vec<i32>]>) -> Tensor<B, 3> {
+        let [b, l] = tokens.dims();
+        let h = self.forward_hidden(tokens, seg_ids);
         match &self.lm_head {
             Some(head) => head.forward_3d(h),
             None => h
@@ -871,6 +1007,24 @@ impl<B: Backend> GorgonMambaLm<B> {
                 .matmul(self.embedding.val().transpose())
                 .reshape([b, l, self.vocab_size]),
         }
+    }
+
+    /// Collect `(ParamId, canonical_name, rank)` for all trainable parameters.
+    pub fn param_specs(&self) -> Vec<(ParamId, String, usize)> {
+        let mut specs = vec![
+            (self.embedding.id, "embedding.weight".to_string(), 2),
+            (self.final_norm.weight.id, "norm_f.weight".to_string(), 1),
+        ];
+        if let Some(ref head) = self.lm_head {
+            specs.push((head.weight.id, "lm_head.weight".to_string(), 2));
+            if let Some(ref b) = head.bias {
+                specs.push((b.id, "lm_head.bias".to_string(), 1));
+            }
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer.param_specs(&format!("layers.{i}"), &mut specs);
+        }
+        specs
     }
 
     /// Recurrent single-token step over `(B,)` token IDs.

@@ -7,13 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, TrainError};
 
-/// One `(inputs, targets)` microbatch of shape `[batch_size, seq_len]`.
+/// One `(inputs, targets)` microbatch of shape `[batch_size, seq_len]` with optional document `seg_ids`.
 #[derive(Debug, Clone)]
 pub struct TokenBatch {
     pub batch_size: usize,
     pub seq_len: usize,
     pub inputs: Vec<i64>,
     pub targets: Vec<i64>,
+    pub seg_ids: Option<Vec<Vec<i32>>>,
 }
 
 /// Serializable cursor state for byte-exact training resume.
@@ -108,6 +109,7 @@ impl PackedLoader {
             seq_len: self.seq_len,
             inputs,
             targets,
+            seg_ids: None,
         })
     }
 }
