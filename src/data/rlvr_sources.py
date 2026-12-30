@@ -54,6 +54,7 @@ def load_deepcoder_preview(
     split: str = "train",
     max_examples: Optional[int] = None,
     *,
+    config: str = "primeintellect",
     rows: Optional[Iterable[Dict[str, Any]]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream `agentica-org/DeepCoder-Preview-Dataset` (MIT) verifiable coding prompts."""
@@ -61,7 +62,7 @@ def load_deepcoder_preview(
     assert_dataset_allowed(dataset)
     if rows is None:
         from datasets import load_dataset
-        rows = load_dataset(dataset, split=split, streaming=True)
+        rows = load_dataset(dataset, config, split=split, streaming=True)
     n = 0
     for i, row in enumerate(rows):
         prompt = str(row.get("prompt") or row.get("problem") or row.get("question") or "").strip()
@@ -525,7 +526,7 @@ def load_commit0_tasks(
 
 
 def load_ultraterminal_tasks(
-    split: str = "train",
+    split: str = "coding",
     max_examples: Optional[int] = None,
     *,
     rows: Optional[Iterable[Dict[str, Any]]] = None,
