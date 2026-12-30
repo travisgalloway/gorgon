@@ -62,6 +62,32 @@ pub trait GorgonKernelBackend: Backend {
         chunk_decay: FloatTensor<Self>,
         grad_prev_states: FloatTensor<Self>,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    /// Fused `f32`-accumulated RMSNorm forward over `x: (rows, d)` and `weight: (d,)`.
+    fn rms_norm_fwd(x: FloatTensor<Self>, weight: FloatTensor<Self>, eps: f32)
+        -> FloatTensor<Self>;
+
+    /// Fused `f32`-accumulated RMSNorm backward returning `(dx, dweight)`.
+    fn rms_norm_bwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        grad_out: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+}
+
+/// High-level differentiable `f32`-accumulated fused RMSNorm over `(rows, d)` and `(d,)`.
+pub fn rms_norm_2d<B: GorgonKernelBackend>(
+    x: Tensor<B, 2>,
+    weight: Tensor<B, 1>,
+    eps: f32,
+) -> Tensor<B, 2> {
+    let out = B::rms_norm_fwd(
+        x.into_primitive().tensor(),
+        weight.into_primitive().tensor(),
+        eps,
+    );
+    Tensor::from_primitive(TensorPrimitive::Float(out))
 }
 
 /// High-level differentiable inter-chunk SSD state scan `(B, C, H, P, N), (B, C, H) -> (B, C, H, P, N)`.
@@ -341,6 +367,42 @@ impl GorgonKernelBackend for burn::backend::NdArray<f32> {
             Tensor::cat(d_cd_rev, 1).into_primitive().tensor(),
         )
     }
+
+    fn rms_norm_fwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        let x_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(x));
+        let w_t = Tensor::<Self, 1>::from_primitive(TensorPrimitive::Float(weight));
+        let [_, d] = x_t.dims();
+        let mean_sq = x_t.clone().powf_scalar(2.0).mean_dim(1);
+        let inv_rms = (mean_sq + eps).sqrt().recip();
+        (x_t * inv_rms * w_t.reshape([1, d]))
+            .into_primitive()
+            .tensor()
+    }
+
+    fn rms_norm_bwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        grad_out: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let x_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(x));
+        let w_t = Tensor::<Self, 1>::from_primitive(TensorPrimitive::Float(weight));
+        let go_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(grad_out));
+        let [_, d] = x_t.dims();
+        let w_row = w_t.reshape([1, d]);
+        let mean_sq = x_t.clone().powf_scalar(2.0).mean_dim(1);
+        let inv_rms = (mean_sq + eps).sqrt().recip(); // (rows, 1)
+        let go_w = go_t.clone() * w_row;
+        let dot_mean = (go_w.clone() * x_t.clone()).mean_dim(1); // (rows, 1)
+        let inv_rms_3 = inv_rms.clone() * inv_rms.clone() * inv_rms.clone();
+        let dx = go_w * inv_rms.clone() - x_t.clone() * (dot_mean * inv_rms_3);
+        let dw = (go_t * x_t * inv_rms).sum_dim(0).reshape([d]);
+        (dx.into_primitive().tensor(), dw.into_primitive().tensor())
+    }
 }
 
 impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Autodiff<B, C> {
@@ -534,6 +596,65 @@ impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Auto
         _grad_prev_states: FloatTensor<Self>,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         panic!("second-order differentiation of ssd_state_pass is not supported")
+    }
+
+    fn rms_norm_fwd(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct RmsNormBackward {
+            eps: f32,
+        }
+
+        impl<B: GorgonKernelBackend> Backward<B, 2> for RmsNormBackward {
+            type State = (B::FloatTensorPrimitive, B::FloatTensorPrimitive);
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 2>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_w] = ops.parents;
+                let grad_out = grads.consume::<B>(&ops.node);
+                let (x_p, w_p) = ops.state;
+                let (dx, dw) = B::rms_norm_bwd(x_p, w_p, grad_out, self.eps);
+                if let Some(node) = node_x {
+                    grads.register::<B>(node.id, dx);
+                }
+                if let Some(node) = node_w {
+                    grads.register::<B>(node.id, dw);
+                }
+            }
+        }
+
+        let bwd = RmsNormBackward { eps };
+        match bwd
+            .prepare::<C>([x.node.clone(), weight.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let state = (x.primitive.clone(), weight.primitive.clone());
+                let out = B::rms_norm_fwd(x.primitive, weight.primitive, eps);
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = B::rms_norm_fwd(x.primitive, weight.primitive, eps);
+                prep.finish(out)
+            }
+        }
+    }
+
+    fn rms_norm_bwd(
+        _x: FloatTensor<Self>,
+        _weight: FloatTensor<Self>,
+        _grad_out: FloatTensor<Self>,
+        _eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("second-order differentiation of rms_norm is not supported")
     }
 }
 
@@ -1262,6 +1383,185 @@ mod cube_impl {
         (grad_s_local, grad_chunk_decay)
     }
 
+    /// Fused `f32`-accumulated RMSNorm forward: 1 thread per row over `(rows, d)`.
+    #[cube(launch)]
+    fn rms_norm_fwd_kernel<F: Float>(
+        x: &Tensor<F>,
+        weight: &Tensor<F>,
+        output: &mut Tensor<F>,
+        #[comptime] d_size: u32,
+        eps: f32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let row = ABSOLUTE_POS;
+        let d_u = d_size as usize;
+        let rows = x.len() / d_u;
+        if row >= rows {
+            terminate!();
+        }
+        let base = row * d_u;
+        let mut sum_sq = 0.0_f32;
+        for c in 0..d_u {
+            let v = f32::cast_from(x[base + c]);
+            sum_sq += v * v;
+        }
+        let inv_rms = 1.0_f32 / f32::sqrt(sum_sq / (d_size as f32) + eps);
+        for c in 0..d_u {
+            let v = f32::cast_from(x[base + c]);
+            let w = f32::cast_from(weight[c]);
+            output[base + c] = F::cast_from(v * inv_rms * w);
+        }
+    }
+
+    /// Fused `f32`-accumulated RMSNorm backward (`dx` + per-row `inv_rms_out` in `f32`).
+    #[cube(launch)]
+    fn rms_norm_bwd_dx_kernel<F: Float>(
+        x: &Tensor<F>,
+        weight: &Tensor<F>,
+        grad_out: &Tensor<F>,
+        dx: &mut Tensor<F>,
+        inv_rms_out: &mut Tensor<f32>,
+        #[comptime] d_size: u32,
+        eps: f32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let row = ABSOLUTE_POS;
+        let d_u = d_size as usize;
+        let rows = x.len() / d_u;
+        if row >= rows {
+            terminate!();
+        }
+        let base = row * d_u;
+        let mut sum_sq = 0.0_f32;
+        let mut dot = 0.0_f32;
+        for c in 0..d_u {
+            let v = f32::cast_from(x[base + c]);
+            let w = f32::cast_from(weight[c]);
+            let g = f32::cast_from(grad_out[base + c]);
+            sum_sq += v * v;
+            dot += g * w * v;
+        }
+        let d_f = d_size as f32;
+        let inv_rms = 1.0_f32 / f32::sqrt(sum_sq / d_f + eps);
+        inv_rms_out[row] = inv_rms;
+        let coeff = (dot / d_f) * inv_rms * inv_rms * inv_rms;
+        for c in 0..d_u {
+            let v = f32::cast_from(x[base + c]);
+            let w = f32::cast_from(weight[c]);
+            let g = f32::cast_from(grad_out[base + c]);
+            dx[base + c] = F::cast_from(g * w * inv_rms - v * coeff);
+        }
+    }
+
+    /// Fused `f32`-accumulated RMSNorm backward (`dw`): 1 thread per column `c`, summing over `rows`.
+    #[cube(launch)]
+    fn rms_norm_bwd_dw_kernel<F: Float>(
+        x: &Tensor<F>,
+        grad_out: &Tensor<F>,
+        inv_rms: &Tensor<f32>,
+        dw: &mut Tensor<F>,
+        #[comptime] d_size: u32,
+        #[define(F)] _dtype: StorageType,
+    ) {
+        let c = ABSOLUTE_POS;
+        let d_u = d_size as usize;
+        if c >= d_u {
+            terminate!();
+        }
+        let rows = inv_rms.len();
+        let mut acc = 0.0_f32;
+        for r in 0..rows {
+            let idx = r * d_u + c;
+            let v = f32::cast_from(x[idx]);
+            let g = f32::cast_from(grad_out[idx]);
+            acc += g * v * inv_rms[r];
+        }
+        dw[c] = F::cast_from(acc);
+    }
+
+    fn cube_rms_norm_fwd<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        weight: CubeTensor<R>,
+        eps: f32,
+    ) -> CubeTensor<R> {
+        let x = into_contiguous(x);
+        let weight = into_contiguous(weight);
+        let [rows, d] = x.shape().dims::<2>();
+        let client = x.client.clone();
+        let device = x.device.clone();
+        let dtype = x.dtype;
+        let out = empty_device_dtype::<R>(client.clone(), device, Shape::new([rows, d]), dtype);
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes = (rows as u32).div_ceil(256).max(1);
+        rms_norm_fwd_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes, 1, 1),
+            cube_dim,
+            x.into_tensor_arg(),
+            weight.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            d as u32,
+            eps,
+            dtype.into(),
+        );
+        out
+    }
+
+    fn cube_rms_norm_bwd<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        weight: CubeTensor<R>,
+        grad_out: CubeTensor<R>,
+        eps: f32,
+    ) -> (CubeTensor<R>, CubeTensor<R>) {
+        let x = into_contiguous(x);
+        let weight = into_contiguous(weight);
+        let grad_out = into_contiguous(grad_out);
+        let [rows, d] = x.shape().dims::<2>();
+        let client = x.client.clone();
+        let device = x.device.clone();
+        let dtype = x.dtype;
+
+        let dx =
+            empty_device_dtype::<R>(client.clone(), device.clone(), Shape::new([rows, d]), dtype);
+        let inv_rms = empty_device_dtype::<R>(
+            client.clone(),
+            device.clone(),
+            Shape::new([rows]),
+            burn::tensor::DType::F32,
+        );
+        let cube_dim = CubeDim::new_1d(256);
+        let cubes_rows = (rows as u32).div_ceil(256).max(1);
+        rms_norm_bwd_dx_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_rows, 1, 1),
+            cube_dim,
+            x.clone().into_tensor_arg(),
+            weight.into_tensor_arg(),
+            grad_out.clone().into_tensor_arg(),
+            dx.clone().into_tensor_arg(),
+            inv_rms.clone().into_tensor_arg(),
+            d as u32,
+            eps,
+            dtype.into(),
+        );
+
+        let dw = empty_device_dtype::<R>(client.clone(), device, Shape::new([d]), dtype);
+        let cubes_d = (d as u32).div_ceil(256).max(1);
+        rms_norm_bwd_dw_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(cubes_d, 1, 1),
+            cube_dim,
+            x.into_tensor_arg(),
+            grad_out.into_tensor_arg(),
+            inv_rms.into_tensor_arg(),
+            dw.clone().into_tensor_arg(),
+            d as u32,
+            dtype.into(),
+        );
+
+        (dx, dw)
+    }
+
     impl<R, F, I, BT> GorgonKernelBackend for CubeBackend<R, F, I, BT>
     where
         R: CubeRuntime,
@@ -1319,6 +1619,23 @@ mod cube_impl {
             grad_prev_states: FloatTensor<Self>,
         ) -> (FloatTensor<Self>, FloatTensor<Self>) {
             cube_ssd_state_pass_bwd(prev_states, chunk_decay, grad_prev_states)
+        }
+
+        fn rms_norm_fwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            eps: f32,
+        ) -> FloatTensor<Self> {
+            cube_rms_norm_fwd(x, weight, eps)
+        }
+
+        fn rms_norm_bwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            grad_out: FloatTensor<Self>,
+            eps: f32,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            cube_rms_norm_bwd(x, weight, grad_out, eps)
         }
     }
 
@@ -1468,6 +1785,42 @@ mod cube_impl {
             let (d_sl, d_cd) = B::ssd_state_pass_bwd(ps, cd, gp);
             handles.register_float_tensor::<B>(&dsl_ir.id, d_sl);
             handles.register_float_tensor::<B>(&dcd_ir.id, d_cd);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionRmsNormFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        eps: f32,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime> for FusionRmsNormFwdOp<B> {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([x_ir, w_ir], [out_ir]) = self.desc.as_fixed::<2, 1>();
+            let x = handles.get_float_tensor::<B>(x_ir);
+            let w = handles.get_float_tensor::<B>(w_ir);
+            let out = B::rms_norm_fwd(x, w, self.eps);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionRmsNormBwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        eps: f32,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime> for FusionRmsNormBwdOp<B> {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([x_ir, w_ir, go_ir], [dx_ir, dw_ir]) = self.desc.as_fixed::<3, 2>();
+            let x = handles.get_float_tensor::<B>(x_ir);
+            let w = handles.get_float_tensor::<B>(w_ir);
+            let go = handles.get_float_tensor::<B>(go_ir);
+            let (dx, dw) = B::rms_norm_bwd(x, w, go, self.eps);
+            handles.register_float_tensor::<B>(&dx_ir.id, dx);
+            handles.register_float_tensor::<B>(&dw_ir.id, dw);
         }
     }
 
@@ -1690,6 +2043,65 @@ mod cube_impl {
                 )
                 .outputs::<2>();
             (d_sl, d_cd)
+        }
+
+        fn rms_norm_fwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            eps: f32,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&x, &weight]);
+            let client = x.client.clone();
+            let out_ir = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), x.dtype);
+            let desc = CustomOpIr::new(
+                "gorgon_rms_norm_fwd",
+                &[x.into_ir(), weight.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionRmsNormFwdOp::<B> {
+                        desc,
+                        eps,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn rms_norm_bwd(
+            x: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            grad_out: FloatTensor<Self>,
+            eps: f32,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            let streams = OperationStreams::with_inputs([&x, &weight, &grad_out]);
+            let client = x.client.clone();
+            let dx_ir = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), x.dtype);
+            let dw_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                weight.shape.clone(),
+                weight.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_rms_norm_bwd",
+                &[x.into_ir(), weight.into_ir(), grad_out.into_ir()],
+                &[dx_ir, dw_ir],
+            );
+            let [dx, dw] = client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionRmsNormBwdOp::<B> {
+                        desc,
+                        eps,
+                        _b: PhantomData,
+                    },
+                )
+                .outputs::<2>();
+            (dx, dw)
         }
     }
 }
@@ -1943,5 +2355,72 @@ mod tests {
         assert_allclose(&out_gpu_v, &out_cpu_v, 1e-4, 1e-4, "ssd_state_pass fwd");
         assert_allclose(&dsl_gpu, &dsl_cpu, 1e-4, 1e-4, "ssd_state_pass bwd d_sl");
         assert_allclose(&dcd_gpu, &dcd_cpu, 1e-4, 1e-4, "ssd_state_pass bwd d_cd");
+    }
+
+    #[test]
+    fn metal_rms_norm_matches_cpu_ref_fwd_and_bwd() {
+        let rows = 12usize;
+        let d = 64usize;
+        let eps = 1e-5_f32;
+
+        let x_vals: Vec<f32> = (0..rows * d)
+            .map(|i| ((i * 19 % 41) as f32 - 20.0) * 0.08)
+            .collect();
+        let w_vals: Vec<f32> = (0..d)
+            .map(|i| 0.8 + ((i * 13 % 23) as f32) * 0.02)
+            .collect();
+        let go_vals: Vec<f32> = (0..rows * d)
+            .map(|i| ((i * 29 % 37) as f32 - 18.0) * 0.05)
+            .collect();
+
+        let cpu_dev = Default::default();
+        let x_cpu =
+            Tensor::<CpuAd, 2>::from_data(TensorData::new(x_vals.clone(), [rows, d]), &cpu_dev)
+                .require_grad();
+        let w_cpu = Tensor::<CpuAd, 1>::from_data(TensorData::new(w_vals.clone(), [d]), &cpu_dev)
+            .require_grad();
+        let go_cpu =
+            Tensor::<CpuAd, 2>::from_data(TensorData::new(go_vals.clone(), [rows, d]), &cpu_dev);
+        let out_cpu = rms_norm_2d(x_cpu.clone(), w_cpu.clone(), eps);
+        let grads_cpu = (out_cpu.clone() * go_cpu).sum().backward();
+        let dx_cpu = x_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dw_cpu = w_cpu
+            .grad(&grads_cpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let out_cpu_v = out_cpu.into_data().to_vec::<f32>().unwrap();
+
+        let gpu_dev = WgpuDevice::DefaultDevice;
+        let x_gpu = Tensor::<MetalAd, 2>::from_data(TensorData::new(x_vals, [rows, d]), &gpu_dev)
+            .require_grad();
+        let w_gpu =
+            Tensor::<MetalAd, 1>::from_data(TensorData::new(w_vals, [d]), &gpu_dev).require_grad();
+        let go_gpu = Tensor::<MetalAd, 2>::from_data(TensorData::new(go_vals, [rows, d]), &gpu_dev);
+        let out_gpu = rms_norm_2d(x_gpu.clone(), w_gpu.clone(), eps);
+        let grads_gpu = (out_gpu.clone() * go_gpu).sum().backward();
+        let dx_gpu = x_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dw_gpu = w_gpu
+            .grad(&grads_gpu)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let out_gpu_v = out_gpu.into_data().to_vec::<f32>().unwrap();
+
+        assert_allclose(&out_gpu_v, &out_cpu_v, 1e-4, 1e-4, "rms_norm fwd");
+        assert_allclose(&dx_gpu, &dx_cpu, 1e-4, 1e-4, "rms_norm bwd dx");
+        assert_allclose(&dw_gpu, &dw_cpu, 1e-4, 1e-4, "rms_norm bwd dw");
     }
 }

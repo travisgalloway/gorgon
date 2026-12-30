@@ -13,7 +13,7 @@ use gorgon_config::ModelConfig;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
 use crate::kernels::{
-    causal_conv1d_silu, ssd_lmask, ssd_prefix_sum, ssd_state_pass, GorgonKernelBackend,
+    causal_conv1d_silu, rms_norm_2d, ssd_lmask, ssd_prefix_sum, ssd_state_pass, GorgonKernelBackend,
 };
 use crate::{Result, TrainError};
 
@@ -125,6 +125,18 @@ impl<B: Backend> RmsNorm<B> {
         let mut shape = [1usize; D];
         shape[D - 1] = self.weight.val().dims()[0];
         normed * self.weight.val().reshape(shape)
+    }
+
+    /// Fused `f32`-accumulated RMSNorm using [`rms_norm_2d`] (safe under `bf16`/`f16`
+    /// without triggering Burn's mixed-dtype `FusedReduceLaunch` bug).
+    pub fn forward_fused<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D>
+    where
+        B: GorgonKernelBackend,
+    {
+        let dims = x.dims();
+        let d = dims[D - 1];
+        let rows: usize = dims[..D - 1].iter().product();
+        rms_norm_2d(x.reshape([rows, d]), self.weight.val(), RMS_NORM_EPS as f32).reshape(dims)
     }
 }
 
@@ -658,7 +670,7 @@ impl<B: Backend> Mamba2Block<B> {
         B: GorgonKernelBackend,
     {
         let [b, l, _] = x.dims();
-        let xn = self.norm.forward(x);
+        let xn = self.norm.forward_fused(x);
         let xz = self.in_proj.forward_3d(xn);
         let x_main = xz.clone().slice([0..b, 0..l, 0..self.d_inner]);
         let z = xz.slice([0..b, 0..l, self.d_inner..(2 * self.d_inner)]);
@@ -984,7 +996,7 @@ impl<B: Backend> GorgonMambaLm<B> {
         for layer in &self.layers {
             h = layer.forward(h, seg_ids);
         }
-        self.final_norm.forward(h)
+        self.final_norm.forward_fused(h)
     }
 
     /// Parallel forward pass: `tokens: (B, L)` -> `logits: (B, L, V)`.

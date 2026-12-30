@@ -393,6 +393,7 @@ if [[ "$SKIP_STABILITY" -eq 0 ]]; then
       --cuda-device "$CUDA_DEVICE" \
       --steps "$STABILITY_STEPS" \
       --batch-size "$STABILITY_BATCH" \
+      --chunk-ce-tokens 1024 \
       --lr 3e-4 \
       --grad-clip 1.0 \
       --seed 0 \
