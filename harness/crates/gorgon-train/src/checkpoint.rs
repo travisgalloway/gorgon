@@ -126,6 +126,8 @@ pub struct ResumeMeta {
     pub slot: String,
     #[serde(default)]
     pub moe_biases: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub moe_prev_errs: Option<Vec<Vec<f32>>>,
 }
 
 /// Atomic file write via `<path>.tmp` + rename.
@@ -218,6 +220,37 @@ impl CheckpointStore {
         M: AutodiffModule<B> + PortableModel<B>,
         O: Optimizer<M, B>,
     {
+        self.save_with_moe_state(
+            model,
+            cfg,
+            optimizer,
+            step,
+            tokens_seen,
+            stream_state,
+            moe_biases,
+            None,
+        )
+    }
+
+    /// Commit portable weights, optimizer record, and full MoE balancer state (`biases` + ID
+    /// `prev_err`) for byte-exact hybrid MoE resume.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_with_moe_state<B, M, O>(
+        &mut self,
+        model: &M,
+        cfg: &ModelConfig,
+        optimizer: &O,
+        step: usize,
+        tokens_seen: u64,
+        stream_state: StreamState,
+        moe_biases: Option<Vec<Vec<f32>>>,
+        moe_prev_errs: Option<Vec<Vec<f32>>>,
+    ) -> Result<PathBuf>
+    where
+        B: AutodiffBackend,
+        M: AutodiffModule<B> + PortableModel<B>,
+        O: Optimizer<M, B>,
+    {
         let slot = self.next_slot;
         let slot_dir = self.root.join(slot.dir_name());
         std::fs::create_dir_all(&slot_dir)?;
@@ -250,6 +283,7 @@ impl CheckpointStore {
             stream_state,
             slot: slot.dir_name().to_string(),
             moe_biases,
+            moe_prev_errs,
         };
         let meta_json = serde_json::to_vec_pretty(&meta)
             .map_err(|e| TrainError::Invalid(format!("resume_meta json serialize: {e}")))?;

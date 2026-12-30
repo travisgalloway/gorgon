@@ -943,6 +943,7 @@ mod tests {
                 StreamState {
                     cursor: 1,
                     epoch: 0,
+                    ..StreamState::default()
                 },
                 Some(saved_biases.clone()),
             )

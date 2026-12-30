@@ -320,4 +320,260 @@ mod tests {
             "burn_train_vs_candle_serve_step",
         );
     }
+
+    #[test]
+    fn m10_hybrid_moe_run_ops_sigterm_resume_and_telemetry() {
+        use crate::checkpoint::PreemptionSignal;
+        use crate::data::{DataSource, ReplayMixer};
+        use crate::hybrid::ActiveModel;
+        use crate::metrics::{
+            mean_moe_load_cv, HeartbeatPayload, HeartbeatWriter, MetricRecord, MetricsWriter,
+        };
+        use crate::muon::{BalanceMode, DecayShape, MoEBalancer, WsdSchedule};
+        use crate::optim::train_step_active_accum;
+
+        let mut cfg = toy_test_config();
+        cfg.block_mode = "paired".to_string();
+        cfg.n_layers = 2;
+        cfg.d_model = 32;
+        cfg.head_dim = 16;
+        cfg.d_state = 8;
+        cfg.attn_every = Some(2);
+        cfg.n_attn_heads = Some(2);
+        cfg.n_kv_heads = Some(1);
+        cfg.n_experts = 4;
+        cfg.top_k = 2;
+        cfg.n_shared_experts = 1;
+        cfg.moe_d_ff = Some(32);
+        cfg.vocab_size = 128;
+        cfg.seq_len = 16;
+        cfg.chunk_size = Some(8);
+        cfg.validate().unwrap();
+
+        let dir = tempdir().unwrap();
+        let main_bin = dir.path().join("train.bin");
+        let rep_bin = dir.path().join("replay.bin");
+        write_synthetic_u16_shard(&main_bin, 2048, cfg.vocab_size, 31).unwrap();
+        write_synthetic_u16_shard(&rep_bin, 2048, cfg.vocab_size, 47).unwrap();
+
+        let device = Default::default();
+        let total_steps = 20usize;
+        let split_step = 10usize;
+        let sched = WsdSchedule::new(3e-4, 0.0, 3, total_steps, 0.3, DecayShape::Linear);
+        let decay_start = sched.decay_start_step();
+
+        // 1. Uninterrupted 20-step reference trajectory
+        let mut ref_model = ActiveModel::<CpuAd>::init(&cfg, 9, &device);
+        let mut ref_optim = build_fp32_master_adamw(0.01, 0.999).init();
+        let mut ref_bals: Vec<MoEBalancer> = (0..cfg.n_layers)
+            .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+            .collect();
+        let mut ref_loader = ReplayMixer::new(
+            DataSource::Local(
+                PackedLoader::open(&main_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap(),
+            ),
+            Some(PackedLoader::open(&rep_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap()),
+            0.25,
+        )
+        .unwrap();
+        let mut ref_losses = Vec::with_capacity(total_steps);
+        for step in 0..total_steps {
+            let in_decay = sched.in_decay(step);
+            let batch = ref_loader
+                .next_batch(in_decay, step.saturating_sub(decay_start))
+                .unwrap();
+            let (m_next, loss) = train_step_active_accum(
+                ref_model,
+                &mut ref_optim,
+                None,
+                Some(&mut ref_bals),
+                step as f32 / total_steps as f32,
+                &[batch],
+                sched.lr_at(step),
+                1.0,
+                None,
+                &device,
+            );
+            ref_model = m_next;
+            ref_losses.push(loss);
+        }
+
+        // 2. Run steps 0..10 with simulated SIGTERM drain at step 10 + metrics/heartbeat
+        let out_dir = dir.path().join("run_out");
+        let mut store = CheckpointStore::open(&out_dir).unwrap();
+        let mw = MetricsWriter::open(&out_dir).unwrap();
+        let hb = HeartbeatWriter::open(&out_dir).unwrap();
+        let sig = PreemptionSignal::new();
+
+        let mut model = ActiveModel::<CpuAd>::init(&cfg, 9, &device);
+        let mut optim = build_fp32_master_adamw(0.01, 0.999).init();
+        let mut bals: Vec<MoEBalancer> = (0..cfg.n_layers)
+            .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+            .collect();
+        let mut loader = ReplayMixer::new(
+            DataSource::Local(
+                PackedLoader::open(&main_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap(),
+            ),
+            Some(PackedLoader::open(&rep_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap()),
+            0.25,
+        )
+        .unwrap();
+        let mut tokens_seen = 0u64;
+        for step in 0..total_steps {
+            if step + 1 == split_step {
+                sig.trigger();
+            }
+            let in_decay = sched.in_decay(step);
+            let batch = loader
+                .next_batch(in_decay, step.saturating_sub(decay_start))
+                .unwrap();
+            tokens_seen += (batch.batch_size * batch.seq_len) as u64;
+            let (m_next, loss) = train_step_active_accum(
+                model,
+                &mut optim,
+                None,
+                Some(&mut bals),
+                step as f32 / total_steps as f32,
+                &[batch],
+                sched.lr_at(step),
+                1.0,
+                None,
+                &device,
+            );
+            model = m_next;
+            mw.append(&MetricRecord {
+                step,
+                lr: sched.lr_at(step),
+                loss: loss as f64,
+                val_loss: None,
+                val_ppl: None,
+                tokens_seen,
+                tok_per_sec: 1000.0,
+                moe_load_cv: mean_moe_load_cv(Some(&bals)),
+                seq_len: cfg.seq_len,
+                batch_size: 2,
+                event: "train".to_string(),
+            })
+            .unwrap();
+            if sig.is_triggered() {
+                let saved_biases: Vec<Vec<f32>> =
+                    bals.iter().map(|b| b.biases().to_vec()).collect();
+                let saved_prev_errs: Vec<Vec<f32>> =
+                    bals.iter().map(|b| b.prev_err().to_vec()).collect();
+                store
+                    .save_with_moe_state(
+                        &model,
+                        &cfg,
+                        &optim,
+                        step + 1,
+                        tokens_seen,
+                        loader.state(),
+                        Some(saved_biases),
+                        Some(saved_prev_errs),
+                    )
+                    .unwrap();
+                hb.write(
+                    step + 1,
+                    tokens_seen,
+                    "preempted",
+                    Some(loss as f64),
+                    Some(1000.0),
+                )
+                .unwrap();
+                break;
+            }
+        }
+        let hb_pre: HeartbeatPayload =
+            serde_json::from_str(&std::fs::read_to_string(hb.path()).unwrap()).unwrap();
+        assert_eq!(hb_pre.status, "preempted");
+        assert_eq!(hb_pre.step, split_step);
+
+        // 3. Reload from CheckpointStore and run steps 10..20
+        let mut res_model = ActiveModel::<CpuAd>::init(&cfg, 999, &device);
+        let res_optim_init = build_fp32_master_adamw(0.01, 0.999).init();
+        let (mut res_optim, meta) = store
+            .load_latest(&mut res_model, res_optim_init, &device)
+            .unwrap()
+            .expect("checkpoint exists");
+        assert_eq!(meta.step, split_step);
+        let mut res_bals: Vec<MoEBalancer> = (0..cfg.n_layers)
+            .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+            .collect();
+        for (b, saved) in res_bals.iter_mut().zip(meta.moe_biases.unwrap()) {
+            b.set_biases(saved);
+        }
+        for (b, saved) in res_bals.iter_mut().zip(meta.moe_prev_errs.unwrap()) {
+            b.set_prev_err(saved);
+        }
+        let mut res_loader = ReplayMixer::new(
+            DataSource::Local(
+                PackedLoader::open(&main_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap(),
+            ),
+            Some(PackedLoader::open(&rep_bin, cfg.vocab_size, cfg.seq_len, 2).unwrap()),
+            0.25,
+        )
+        .unwrap();
+        res_loader.load_state(&meta.stream_state).unwrap();
+        let mut res_tokens = meta.tokens_seen;
+        let mut max_diff = 0.0f64;
+        for (step, &ref_loss) in ref_losses
+            .iter()
+            .enumerate()
+            .take(total_steps)
+            .skip(meta.step)
+        {
+            let in_decay = sched.in_decay(step);
+            let batch = res_loader
+                .next_batch(in_decay, step.saturating_sub(decay_start))
+                .unwrap();
+            res_tokens += (batch.batch_size * batch.seq_len) as u64;
+            let (m_next, loss) = train_step_active_accum(
+                res_model,
+                &mut res_optim,
+                None,
+                Some(&mut res_bals),
+                step as f32 / total_steps as f32,
+                &[batch],
+                sched.lr_at(step),
+                1.0,
+                None,
+                &device,
+            );
+            res_model = m_next;
+            let diff = (loss as f64 - ref_loss as f64).abs();
+            max_diff = max_diff.max(diff);
+            mw.append(&MetricRecord {
+                step,
+                lr: sched.lr_at(step),
+                loss: loss as f64,
+                val_loss: None,
+                val_ppl: None,
+                tokens_seen: res_tokens,
+                tok_per_sec: 1000.0,
+                moe_load_cv: mean_moe_load_cv(Some(&res_bals)),
+                seq_len: cfg.seq_len,
+                batch_size: 2,
+                event: "train".to_string(),
+            })
+            .unwrap();
+        }
+        hb.write(total_steps, res_tokens, "completed", None, None)
+            .unwrap();
+
+        assert!(
+            max_diff <= 1e-4,
+            "M10 hybrid MoE resume trajectory drift {max_diff:.3e} > 1e-4"
+        );
+        let records: Vec<MetricRecord> = std::fs::read_to_string(mw.path())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), total_steps);
+        assert!(records.iter().all(|r| r.moe_load_cv.is_some()));
+        let hb_done: HeartbeatPayload =
+            serde_json::from_str(&std::fs::read_to_string(hb.path()).unwrap()).unwrap();
+        assert_eq!(hb_done.status, "completed");
+        assert_eq!(hb_done.step, total_steps);
+    }
 }

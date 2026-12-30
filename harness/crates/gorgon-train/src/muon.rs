@@ -251,6 +251,7 @@ pub struct MoEBalancer {
     pub frozen: bool,
     biases: Vec<f32>,
     prev_err: Vec<f32>,
+    last_load_cv: Option<f64>,
 }
 
 impl MoEBalancer {
@@ -263,6 +264,7 @@ impl MoEBalancer {
             frozen: false,
             biases: vec![0.0; n_experts],
             prev_err: vec![0.0; n_experts],
+            last_load_cv: None,
         }
     }
 
@@ -270,9 +272,23 @@ impl MoEBalancer {
         &self.biases
     }
 
+    pub fn last_load_cv(&self) -> Option<f64> {
+        self.last_load_cv
+    }
+
     pub fn set_biases(&mut self, biases: Vec<f32>) {
         if biases.len() == self.n_experts {
             self.biases = biases;
+        }
+    }
+
+    pub fn prev_err(&self) -> &[f32] {
+        &self.prev_err
+    }
+
+    pub fn set_prev_err(&mut self, prev_err: Vec<f32>) {
+        if prev_err.len() == self.n_experts {
+            self.prev_err = prev_err;
         }
     }
 
@@ -292,6 +308,16 @@ impl MoEBalancer {
             return &self.biases;
         }
         let target = total / self.n_experts as f32;
+        let mean_f64 = target as f64;
+        let var_f64 = loads
+            .iter()
+            .map(|&l| {
+                let d = l as f64 - mean_f64;
+                d * d
+            })
+            .sum::<f64>()
+            / self.n_experts as f64;
+        self.last_load_cv = Some(var_f64.sqrt() / mean_f64.max(1e-12));
         for (i, &load) in loads.iter().enumerate() {
             let err = target - load; // positive => underloaded => increase bias
             let delta = match self.mode {

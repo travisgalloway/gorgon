@@ -10,6 +10,7 @@ pub mod data;
 pub mod engram;
 pub mod hybrid;
 pub mod kernels;
+pub mod metrics;
 pub mod model;
 pub mod muon;
 pub mod optim;

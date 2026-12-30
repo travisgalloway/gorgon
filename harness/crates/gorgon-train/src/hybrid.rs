@@ -398,6 +398,11 @@ impl<B: Backend> SwiGluExpert<B> {
         self.down.forward_3d(h)
     }
 
+    fn forward_2d(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        let h = silu(self.gate.forward_2d(x.clone())) * self.up.forward_2d(x);
+        self.down.forward_2d(h)
+    }
+
     fn write_safetensors(
         &self,
         prefix: &str,
@@ -534,12 +539,12 @@ impl<B: Backend> MoEBlock<B> {
         } else {
             logits
         };
-        // On-device top-k selection & scatter (zero GPU->CPU sync).
+        // On-device top-k selection & scatter.
         let (_vals, topk_idx) = biased.topk_with_indices(self.top_k, 2); // (B, L, top_k)
         let ones = Tensor::<B, 3>::ones([b, l, self.top_k], &device);
         let topk_mask = Tensor::<B, 3>::zeros([b, l, self.n_experts], &device).scatter(
             2,
-            topk_idx,
+            topk_idx.clone(),
             ones,
             burn::tensor::IndexingUpdateOp::Add,
         );
@@ -553,17 +558,108 @@ impl<B: Backend> MoEBlock<B> {
         let denom = masked_probs.clone().sum_dim(2) + 1e-9;
         let weights = masked_probs / denom;
 
-        let mut routed_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
-        for (e, expert) in self.experts.iter().enumerate() {
-            let w_e = weights.clone().slice([0..b, 0..l, e..(e + 1)]);
-            routed_out = routed_out + expert.forward(xn.clone()) * w_e;
+        // Sparse token-permuted top-k dispatch: gather only active tokens per expert,
+        // run 2D SwiGLU on [m_e, d_model], weight by router prob, and scatter-add back.
+        let n_tok = b * l;
+        let x_flat = xn.clone().reshape([n_tok, d_model]);
+        let weights_flat = weights.reshape([n_tok, self.n_experts]);
+        let topk_flat: Vec<i64> = topk_idx
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("topk indices i64");
+
+        let mut active_tokens: Vec<Vec<i64>> = vec![Vec::new(); self.n_experts];
+        for tok in 0..n_tok {
+            let base = tok * self.top_k;
+            for k_i in 0..self.top_k {
+                let e = topk_flat[base + k_i] as usize;
+                if e < self.n_experts {
+                    active_tokens[e].push(tok as i64);
+                }
+            }
         }
+
+        let mut routed_flat = Tensor::<B, 2>::zeros([n_tok, d_model], &device);
+        for (e, expert) in self.experts.iter().enumerate() {
+            let toks = &active_tokens[e];
+            if toks.is_empty() {
+                continue;
+            }
+            let m_e = toks.len();
+            let idx_t =
+                Tensor::<B, 1, Int>::from_data(TensorData::new(toks.clone(), [m_e]), &device);
+            let x_e = x_flat.clone().select(0, idx_t.clone());
+            let y_e = expert.forward_2d(x_e);
+            let w_e = weights_flat
+                .clone()
+                .slice([0..n_tok, e..(e + 1)])
+                .select(0, idx_t.clone());
+            let weighted_e = y_e * w_e;
+            routed_flat = routed_flat.select_assign(
+                0,
+                idx_t,
+                weighted_e,
+                burn::tensor::IndexingUpdateOp::Add,
+            );
+        }
+        let routed_out = routed_flat.reshape([b, l, d_model]);
 
         let mut shared_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
         for shared in &self.shared_experts {
             shared_out = shared_out + shared.forward(xn.clone());
         }
 
+        (routed_out + shared_out, loads)
+    }
+
+    /// Dense all-expert reference path used to verify sparse dispatch forward & backward parity.
+    #[cfg(test)]
+    pub(crate) fn forward_delta_dense(
+        &self,
+        x: Tensor<B, 3>,
+        route_bias: &[f32],
+    ) -> (Tensor<B, 3>, Tensor<B, 1>) {
+        let [b, l, d_model] = x.dims();
+        let device = x.device();
+        let xn = self.norm.forward(x);
+        let logits = self.router.forward_3d(xn.clone());
+        let probs = softmax(logits.clone(), 2);
+        let biased = if route_bias.len() == self.n_experts {
+            let bias_t = Tensor::<B, 3>::from_data(
+                TensorData::new(route_bias.to_vec(), [1, 1, self.n_experts]),
+                &device,
+            );
+            logits + bias_t
+        } else {
+            logits
+        };
+        let (_vals, topk_idx) = biased.topk_with_indices(self.top_k, 2);
+        let ones = Tensor::<B, 3>::ones([b, l, self.top_k], &device);
+        let topk_mask = Tensor::<B, 3>::zeros([b, l, self.n_experts], &device).scatter(
+            2,
+            topk_idx,
+            ones,
+            burn::tensor::IndexingUpdateOp::Add,
+        );
+        let loads = topk_mask
+            .clone()
+            .sum_dim(0)
+            .sum_dim(1)
+            .reshape([self.n_experts]);
+        let masked_probs = probs * topk_mask;
+        let denom = masked_probs.clone().sum_dim(2) + 1e-9;
+        let weights = masked_probs / denom;
+
+        let mut routed_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
+        for (e, expert) in self.experts.iter().enumerate() {
+            let w_e = weights.clone().slice([0..b, 0..l, e..(e + 1)]);
+            routed_out = routed_out + expert.forward(xn.clone()) * w_e;
+        }
+        let mut shared_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
+        for shared in &self.shared_experts {
+            shared_out = shared_out + shared.forward(xn.clone());
+        }
         (routed_out + shared_out, loads)
     }
 
@@ -1421,5 +1517,102 @@ mod tests {
             FP32_ATOL,
             "hybrid_burn_train_vs_candle_serve_step",
         );
+    }
+
+    #[test]
+    fn sparse_moe_matches_dense_fwd_and_bwd_fp32() {
+        let mut cfg = mini_010_config();
+        cfg.n_experts = 8;
+        cfg.top_k = 2;
+        cfg.n_shared_experts = 1;
+        cfg.validate().unwrap();
+        let dev = Default::default();
+        let moe = MoEBlock::<CpuAd>::init("moe", &cfg, 77, &dev);
+        let bias = vec![0.05f32, -0.02, 0.01, -0.04, 0.03, 0.0, -0.01, 0.02];
+
+        let b = 2usize;
+        let l = 12usize;
+        let d = cfg.d_model;
+        let x_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 17 % 43) as f32 - 21.0) * 0.05)
+            .collect();
+        let w_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 29 % 37) as f32 - 18.0) * 0.03)
+            .collect();
+
+        let x_sp = Tensor::<CpuAd, 3>::from_data(TensorData::new(x_vals.clone(), [b, l, d]), &dev)
+            .require_grad();
+        let w_sp = Tensor::<CpuAd, 3>::from_data(TensorData::new(w_vals.clone(), [b, l, d]), &dev);
+        let (y_sp, loads_sp) = moe.forward_delta_device(x_sp.clone(), &bias);
+        let g_sp = (y_sp.clone() * w_sp).sum().backward();
+
+        let x_dn =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(x_vals, [b, l, d]), &dev).require_grad();
+        let w_dn = Tensor::<CpuAd, 3>::from_data(TensorData::new(w_vals, [b, l, d]), &dev);
+        let (y_dn, loads_dn) = moe.forward_delta_dense(x_dn.clone(), &bias);
+        let g_dn = (y_dn.clone() * w_dn).sum().backward();
+
+        assert_allclose(
+            &y_sp.into_data().to_vec::<f32>().unwrap(),
+            &y_dn.into_data().to_vec::<f32>().unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "sparse_vs_dense_moe_fwd",
+        );
+        assert_allclose(
+            &loads_sp.into_data().to_vec::<f32>().unwrap(),
+            &loads_dn.into_data().to_vec::<f32>().unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "sparse_vs_dense_moe_loads",
+        );
+        assert_allclose(
+            &x_sp
+                .grad(&g_sp)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &x_dn
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "sparse_vs_dense_moe_dx",
+        );
+        assert_allclose(
+            &moe.router
+                .weight
+                .grad(&g_sp)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &moe.router
+                .weight
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "sparse_vs_dense_moe_drouter",
+        );
+        for (e, exp) in moe.experts.iter().enumerate() {
+            if let Some(sp_g) = exp.down.weight.grad(&g_sp) {
+                let dn_g = exp.down.weight.grad(&g_dn).unwrap();
+                assert_allclose(
+                    &sp_g.into_data().to_vec::<f32>().unwrap(),
+                    &dn_g.into_data().to_vec::<f32>().unwrap(),
+                    FP32_RTOL,
+                    FP32_ATOL,
+                    &format!("sparse_vs_dense_moe_expert_{e}_down_grad"),
+                );
+            }
+        }
     }
 }

@@ -1,18 +1,24 @@
 //! CLI entry point for `gorgon-train`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use burn::tensor::backend::AutodiffBackend;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use gorgon_train::bench::run_benchmark;
 use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
-use gorgon_train::data::PackedLoader;
+use gorgon_train::data::{
+    DataSource, LengthCurriculum, PackedLoader, R2StreamingLoader, ReplayMixer,
+};
 use gorgon_train::hybrid::ActiveModel;
 use gorgon_train::kernels::GorgonKernelBackend;
+use gorgon_train::metrics::{mean_moe_load_cv, HeartbeatWriter, MetricRecord, MetricsWriter};
 use gorgon_train::muon::{
     BalanceMode, DecayShape, MoEBalancer, MuonConfig, MuonGroup, WsdSchedule,
 };
-use gorgon_train::optim::{build_fp32_master_adamw, train_step_active_accum, CosineSchedule};
+use gorgon_train::optim::{
+    build_fp32_master_adamw, cross_entropy_loss, train_step_active_accum, CosineSchedule,
+};
 use gorgon_train::smoke::run_m4_smoke_gate;
 #[allow(unused_imports)]
 use gorgon_train::{ModelConfig, Result, TrainError};
@@ -60,6 +66,90 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct TrainArgs {
+    #[arg(long)]
+    config: PathBuf,
+    /// Local packed `.bin` training shard (mutually exclusive with `--stream-r2-shards`).
+    #[arg(long)]
+    shard: Option<PathBuf>,
+    /// Optional `s3://bucket/prefix` R2 URI or local multi-shard directory for streaming prefetch.
+    #[arg(long)]
+    stream_r2_shards: Option<String>,
+    /// Local ring-buffer cache directory for `--stream-r2-shards` (default: `<out-dir>/r2_cache`).
+    #[arg(long)]
+    r2_cache_dir: Option<PathBuf>,
+    /// Number of shards to prefetch ahead in the local ring buffer.
+    #[arg(long, default_value_t = 2)]
+    r2_prefetch: usize,
+    /// Optional replay data directory or `.bin` shard mixed during WSD decay phase.
+    #[arg(long)]
+    replay_data_dir: Option<PathBuf>,
+    /// Fraction of decay-phase microbatches drawn from `--replay-data-dir` (in `[0.0, 1.0]`).
+    #[arg(long, default_value_t = 0.0)]
+    decay_replay_ratio: f64,
+    /// Optional length curriculum spec `'until_frac:seq_len[:batch_size],...'`.
+    #[arg(long)]
+    curriculum: Option<String>,
+    /// Optional validation `.bin` shard evaluated at fixed `cfg.seq_len`.
+    #[arg(long)]
+    val_shard: Option<PathBuf>,
+    /// Evaluate `--val-shard` every N steps (0 = only when `--val-shard` is unset).
+    #[arg(long, default_value_t = 0)]
+    eval_every: usize,
+    #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
+    backend: BackendChoice,
+    /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
+    #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
+    precision: PrecisionChoice,
+    /// CUDA GPU index when `--backend cuda` is selected.
+    #[arg(long, default_value_t = 0)]
+    cuda_device: usize,
+    #[arg(long, default_value_t = 50)]
+    steps: usize,
+    #[arg(long, default_value_t = 8)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 1)]
+    grad_accum: usize,
+    #[arg(long, value_enum, default_value_t = ScheduleChoice::Cosine)]
+    lr_schedule: ScheduleChoice,
+    #[arg(long, default_value_t = 0.10)]
+    decay_frac: f64,
+    #[arg(long, value_enum, default_value_t = DecayShapeChoice::Linear)]
+    decay_shape: DecayShapeChoice,
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    #[arg(long, default_value_t = 1.0)]
+    grad_clip: f32,
+    #[arg(long, default_value_t = 0.01)]
+    weight_decay: f32,
+    #[arg(long, default_value_t = 0.999)]
+    beta2: f32,
+    /// Optimizer selection: `auto` (honors config), `adamw`, or `muon` (2D Muon + AdamW).
+    #[arg(long, value_enum, default_value_t = OptimizerChoice::Auto)]
+    optimizer: OptimizerChoice,
+    /// Optional chunk size for memory-efficient `chunked_linear_cross_entropy` (0 = full logits).
+    #[arg(long, default_value_t = 0)]
+    chunk_ce_tokens: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Optional initial `weights.safetensors` to load before step 0 (for Python parity).
+    #[arg(long)]
+    init_weights: Option<PathBuf>,
+    /// Optional path to write final portable `weights.safetensors`.
+    #[arg(long)]
+    out_weights: Option<PathBuf>,
+    /// Optional double-buffered `CheckpointStore` directory (enables resume, metrics.jsonl, heartbeat.json, SIGTERM drain).
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Save a checkpoint every N steps when `--out-dir` is set.
+    #[arg(long, default_value_t = 25)]
+    ckpt_every: usize,
+    /// Optional `s3://bucket/prefix` R2 destination for non-blocking background uploads.
+    #[arg(long)]
+    r2_ckpt_uri: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Validate a Gorgon model config and print resolved dimensions.
@@ -68,64 +158,8 @@ enum Command {
         config: PathBuf,
     },
     /// Run a local training loop with double-buffered checkpointing,
-    /// `SIGTERM` graceful drain, and optional async R2 upload.
-    Train {
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        shard: PathBuf,
-        #[arg(long, value_enum, default_value_t = BackendChoice::Cpu)]
-        backend: BackendChoice,
-        /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
-        #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
-        precision: PrecisionChoice,
-        /// CUDA GPU index when `--backend cuda` is selected.
-        #[arg(long, default_value_t = 0)]
-        cuda_device: usize,
-        #[arg(long, default_value_t = 50)]
-        steps: usize,
-        #[arg(long, default_value_t = 8)]
-        batch_size: usize,
-        #[arg(long, default_value_t = 1)]
-        grad_accum: usize,
-        #[arg(long, value_enum, default_value_t = ScheduleChoice::Cosine)]
-        lr_schedule: ScheduleChoice,
-        #[arg(long, default_value_t = 0.10)]
-        decay_frac: f64,
-        #[arg(long, value_enum, default_value_t = DecayShapeChoice::Linear)]
-        decay_shape: DecayShapeChoice,
-        #[arg(long, default_value_t = 3e-4)]
-        lr: f64,
-        #[arg(long, default_value_t = 1.0)]
-        grad_clip: f32,
-        #[arg(long, default_value_t = 0.01)]
-        weight_decay: f32,
-        #[arg(long, default_value_t = 0.999)]
-        beta2: f32,
-        /// Optimizer selection: `auto` (honors config), `adamw`, or `muon` (2D Muon + AdamW).
-        #[arg(long, value_enum, default_value_t = OptimizerChoice::Auto)]
-        optimizer: OptimizerChoice,
-        /// Optional chunk size for memory-efficient `chunked_linear_cross_entropy` (0 = full logits).
-        #[arg(long, default_value_t = 0)]
-        chunk_ce_tokens: usize,
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        /// Optional initial `weights.safetensors` to load before step 0 (for Python parity).
-        #[arg(long)]
-        init_weights: Option<PathBuf>,
-        /// Optional path to write final portable `weights.safetensors`.
-        #[arg(long)]
-        out_weights: Option<PathBuf>,
-        /// Optional double-buffered `CheckpointStore` directory (enables resume + SIGTERM drain).
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-        /// Save a checkpoint every N steps when `--out-dir` is set.
-        #[arg(long, default_value_t = 25)]
-        ckpt_every: usize,
-        /// Optional `s3://bucket/prefix` R2 destination for non-blocking background uploads.
-        #[arg(long)]
-        r2_ckpt_uri: Option<String>,
-    },
+    /// `SIGTERM` graceful drain, R2 streaming/upload, replay, curriculum, and JSONL telemetry.
+    Train(Box<TrainArgs>),
     /// Run the M4 smoke gate (50-step resume exactness, SIGTERM drain, val perplexity).
     Smoke {
         #[arg(long)]
@@ -176,33 +210,44 @@ enum Command {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
+fn eval_fixed_val_loss<B: AutodiffBackend + GorgonKernelBackend>(
+    model: &ActiveModel<B>,
+    val_loader: &mut PackedLoader,
+    route_biases: &[Vec<f32>],
+    n_batches: usize,
+    device: &B::Device,
+) -> Result<(f64, f64)> {
+    let mut sum = 0.0f64;
+    let iters = n_batches.max(1);
+    for _ in 0..iters {
+        let b = val_loader.next_batch()?;
+        let (logits, _) = model.forward_logits_device(
+            &b.inputs,
+            b.batch_size,
+            b.seq_len,
+            b.seg_ids.as_deref(),
+            route_biases,
+            device,
+        );
+        let loss = cross_entropy_loss(logits, &b.targets, device)
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("scalar val loss")[0] as f64;
+        sum += loss;
+    }
+    let val_loss = sum / iters as f64;
+    Ok((val_loss, val_loss.min(20.0).exp()))
+}
+
 fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
     cfg: &ModelConfig,
-    shard: &Path,
-    steps: usize,
-    batch_size: usize,
-    grad_accum: usize,
-    lr_schedule: ScheduleChoice,
-    decay_frac: f64,
-    decay_shape: DecayShapeChoice,
-    lr: f64,
-    grad_clip: f32,
-    weight_decay: f32,
-    beta2: f32,
-    optimizer_choice: OptimizerChoice,
-    chunk_ce_tokens: usize,
-    seed: u64,
-    init_weights: Option<PathBuf>,
-    out_weights: Option<PathBuf>,
-    out_dir: Option<PathBuf>,
-    ckpt_every: usize,
-    r2_ckpt_uri: Option<String>,
+    args: &TrainArgs,
     device: &B::Device,
 ) -> Result<()> {
-    let mut model = ActiveModel::<B>::init(cfg, seed, device);
-    let mut optim = build_fp32_master_adamw(weight_decay, beta2).init();
-    let use_muon = match optimizer_choice {
+    let mut model = ActiveModel::<B>::init(cfg, args.seed, device);
+    let mut optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
+    let use_muon = match args.optimizer {
         OptimizerChoice::Muon => true,
         OptimizerChoice::Adamw => false,
         OptimizerChoice::Auto => model.is_hybrid(),
@@ -221,24 +266,111 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
     } else {
         None
     };
-    let chunk_ce = (chunk_ce_tokens > 0).then_some(chunk_ce_tokens);
-    let mut loader = PackedLoader::open(shard, cfg.vocab_size, cfg.seq_len, batch_size)?;
+    let chunk_ce = (args.chunk_ce_tokens > 0).then_some(args.chunk_ce_tokens);
 
-    let mut store = match out_dir {
+    let curriculum = match args.curriculum {
+        Some(ref spec) => Some(LengthCurriculum::parse(
+            spec,
+            cfg.seq_len,
+            args.batch_size,
+            args.steps,
+        )?),
+        None => None,
+    };
+    let total_steps = curriculum
+        .as_ref()
+        .map(LengthCurriculum::total_steps)
+        .unwrap_or(args.steps);
+    let (init_seq, init_bs) = curriculum
+        .as_ref()
+        .map(|c| (c.stages[0].seq_len, c.stages[0].batch_size))
+        .unwrap_or((cfg.seq_len, args.batch_size));
+
+    let primary = if let Some(ref uri) = args.stream_r2_shards {
+        let cache_dir = args.r2_cache_dir.clone().unwrap_or_else(|| {
+            args.out_dir
+                .as_ref()
+                .map(|d| d.join("r2_cache"))
+                .unwrap_or_else(|| std::env::temp_dir().join("gorgon_r2_cache"))
+        });
+        DataSource::Streaming(R2StreamingLoader::open(
+            uri,
+            &cache_dir,
+            args.r2_prefetch,
+            cfg.vocab_size,
+            init_seq,
+            init_bs,
+        )?)
+    } else if let Some(ref shard) = args.shard {
+        DataSource::Local(PackedLoader::open(
+            shard,
+            cfg.vocab_size,
+            init_seq,
+            init_bs,
+        )?)
+    } else {
+        return Err(TrainError::Invalid(
+            "either --shard or --stream-r2-shards must be provided".to_string(),
+        ));
+    };
+
+    let replay_loader = match args.replay_data_dir {
+        Some(ref dir) if args.decay_replay_ratio > 0.0 => Some(ReplayMixer::open_replay_dir(
+            dir,
+            cfg.vocab_size,
+            init_seq,
+            init_bs,
+        )?),
+        _ => None,
+    };
+    let mut loader = ReplayMixer::new(primary, replay_loader, args.decay_replay_ratio)?;
+
+    // Fixed-seq_len validation loader (never changes shape across curriculum stages).
+    let mut val_loader = match args.val_shard {
+        Some(ref p) => Some(PackedLoader::open(
+            p,
+            cfg.vocab_size,
+            cfg.seq_len,
+            args.batch_size,
+        )?),
+        None => None,
+    };
+
+    let mut store = match args.out_dir {
         Some(ref dir) => Some(CheckpointStore::open(dir)?),
         None => None,
     };
-    let mut uploader = r2_ckpt_uri.map(|uri| AsyncR2Uploader::new(uri, None));
+    let metrics_writer = match args.out_dir {
+        Some(ref dir) => Some(MetricsWriter::open(dir)?),
+        None => None,
+    };
+    let heartbeat_writer = match args.out_dir {
+        Some(ref dir) => Some(HeartbeatWriter::open(dir)?),
+        None => None,
+    };
+    let mut uploader = args
+        .r2_ckpt_uri
+        .clone()
+        .map(|uri| AsyncR2Uploader::new(uri, None));
 
     let mut start_step = 0usize;
     let mut tokens_seen = 0u64;
     if let Some(ref s) = store {
         if let Some((loaded_opt, meta)) = s.load_latest(&mut model, optim, device)? {
             optim = loaded_opt;
-            loader.load_state(&meta.stream_state);
+            if let Some(ref cur) = curriculum {
+                let st = cur.stage_at(meta.step);
+                loader.reconfigure(st.seq_len, st.batch_size)?;
+            }
+            loader.load_state(&meta.stream_state)?;
             if let (Some(ref mut bals), Some(saved_biases)) = (&mut balancers, meta.moe_biases) {
                 for (bal, b) in bals.iter_mut().zip(saved_biases) {
                     bal.set_biases(b);
+                }
+            }
+            if let (Some(ref mut bals), Some(saved_errs)) = (&mut balancers, meta.moe_prev_errs) {
+                for (bal, e) in bals.iter_mut().zip(saved_errs) {
+                    bal.set_prev_err(e);
                 }
             }
             start_step = meta.step;
@@ -248,11 +380,11 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
                 meta.slot, start_step, tokens_seen
             );
         } else {
-            optim = build_fp32_master_adamw(weight_decay, beta2).init();
+            optim = build_fp32_master_adamw(args.weight_decay, args.beta2).init();
         }
     }
     if start_step == 0 {
-        if let Some(ref wpath) = init_weights {
+        if let Some(ref wpath) = args.init_weights {
             let bytes = std::fs::read(wpath)?;
             model.load_safetensors_bytes(&bytes, device)?;
         }
@@ -260,35 +392,58 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
 
     let signal = PreemptionSignal::new();
     signal.install_os_handlers();
-    let warmup = (steps / 6).max(1);
-    let cos_sched = CosineSchedule::new(lr, warmup, steps);
+    let warmup = (total_steps / 6).max(1);
+    let cos_sched = CosineSchedule::new(args.lr, warmup, total_steps);
     let wsd_sched = WsdSchedule::new(
-        lr,
+        args.lr,
         0.0,
         warmup,
-        steps,
-        decay_frac,
-        match decay_shape {
+        total_steps,
+        args.decay_frac,
+        match args.decay_shape {
             DecayShapeChoice::Linear => DecayShape::Linear,
             DecayShapeChoice::Sqrt => DecayShape::Sqrt,
             DecayShapeChoice::Cosine => DecayShape::Cosine,
         },
     );
-    let accum = grad_accum.max(1);
+    let accum = args.grad_accum.max(1);
+    let decay_start = wsd_sched.decay_start_step();
+    let mut active_stage_idx = curriculum
+        .as_ref()
+        .map(|c| c.stage_index_at(start_step))
+        .unwrap_or(0);
+    let mut stopped_early = false;
+    let mut last_loss = 0.0f64;
+    let mut last_tps = 0.0f64;
 
-    for step in start_step..steps {
+    for step in start_step..total_steps {
+        let (cur_seq, cur_bs) = if let Some(ref cur) = curriculum {
+            let idx = cur.stage_index_at(step);
+            let st = cur.stage_at(step);
+            if idx != active_stage_idx {
+                active_stage_idx = idx;
+                loader.reconfigure(st.seq_len, st.batch_size)?;
+            }
+            (st.seq_len, st.batch_size)
+        } else {
+            (cfg.seq_len, args.batch_size)
+        };
+
+        let in_decay = matches!(args.lr_schedule, ScheduleChoice::Wsd) && wsd_sched.in_decay(step);
+        let t_step = Instant::now();
         let mut micro_batches = Vec::with_capacity(accum);
         let mut step_tokens = 0u64;
-        for _ in 0..accum {
-            let batch = loader.next_batch()?;
+        for m_i in 0..accum {
+            let decay_micro_idx = step.saturating_sub(decay_start) * accum + m_i;
+            let batch = loader.next_batch(in_decay, decay_micro_idx)?;
             step_tokens += (batch.batch_size * batch.seq_len) as u64;
             micro_batches.push(batch);
         }
-        let step_lr = match lr_schedule {
+        let step_lr = match args.lr_schedule {
             ScheduleChoice::Cosine => cos_sched.lr_at(step),
             ScheduleChoice::Wsd => wsd_sched.lr_at(step),
         };
-        let progress = (step as f32) / (steps.max(1) as f32);
+        let progress = (step as f32) / (total_steps.max(1) as f32);
         let (next_model, loss) = train_step_active_accum(
             model,
             &mut optim,
@@ -297,19 +452,65 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             progress,
             &micro_batches,
             step_lr,
-            grad_clip,
+            args.grad_clip,
             chunk_ce,
             device,
         );
+        let step_s = t_step.elapsed().as_secs_f64().max(1e-9);
         model = next_model;
         tokens_seen += step_tokens;
+        let tok_per_sec = step_tokens as f64 / step_s;
+        last_loss = loss as f64;
+        last_tps = tok_per_sec;
         println!("step={step} lr={step_lr:.6e} loss={loss:.6}");
 
         let completed = step + 1;
+        let (val_loss, val_ppl, event) = if let Some(ref mut vl) = val_loader {
+            if args.eval_every > 0
+                && (completed.is_multiple_of(args.eval_every) || completed == total_steps)
+            {
+                let biases: Vec<Vec<f32>> = balancers
+                    .as_ref()
+                    .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
+                    .unwrap_or_default();
+                let (v_l, v_p) = eval_fixed_val_loss(&model, vl, &biases, 2, device)?;
+                (Some(v_l), Some(v_p), "eval")
+            } else {
+                (None, None, "train")
+            }
+        } else {
+            (None, None, "train")
+        };
+
+        if let Some(ref mw) = metrics_writer {
+            mw.append(&MetricRecord {
+                step,
+                lr: step_lr,
+                loss: loss as f64,
+                val_loss,
+                val_ppl,
+                tokens_seen,
+                tok_per_sec,
+                moe_load_cv: mean_moe_load_cv(balancers.as_deref()),
+                seq_len: cur_seq,
+                batch_size: cur_bs,
+                event: event.to_string(),
+            })?;
+        }
+        if let Some(ref hb) = heartbeat_writer {
+            hb.write(
+                completed,
+                tokens_seen,
+                "running",
+                Some(loss as f64),
+                Some(tok_per_sec),
+            )?;
+        }
+
         let preempted = signal.is_triggered();
         let should_ckpt = preempted
-            || (ckpt_every > 0 && completed.is_multiple_of(ckpt_every))
-            || completed == steps;
+            || (args.ckpt_every > 0 && completed.is_multiple_of(args.ckpt_every))
+            || completed == total_steps;
         if should_ckpt {
             if let Some(ref mut s) = store {
                 if let Some(ref mut up) = uploader {
@@ -318,7 +519,10 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
                 let saved_biases = balancers
                     .as_ref()
                     .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect());
-                s.save_with_biases(
+                let saved_prev_errs = balancers
+                    .as_ref()
+                    .map(|bs| bs.iter().map(|b| b.prev_err().to_vec()).collect());
+                s.save_with_moe_state(
                     &model,
                     cfg,
                     &optim,
@@ -326,6 +530,7 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
                     tokens_seen,
                     loader.state(),
                     saved_biases,
+                    saved_prev_errs,
                 )?;
                 if let Some(ref mut up) = uploader {
                     up.enqueue(s.root().to_path_buf())?;
@@ -333,15 +538,36 @@ fn run_train<B: AutodiffBackend + GorgonKernelBackend>(
             }
         }
         if preempted {
+            stopped_early = true;
+            if let Some(ref hb) = heartbeat_writer {
+                hb.write(
+                    completed,
+                    tokens_seen,
+                    "preempted",
+                    Some(loss as f64),
+                    Some(tok_per_sec),
+                )?;
+            }
             eprintln!("gorgon-train: SIGTERM/SIGINT received; drained cleanly at step {completed}");
             break;
         }
     }
 
+    if !stopped_early {
+        if let Some(ref hb) = heartbeat_writer {
+            hb.write(
+                total_steps,
+                tokens_seen,
+                "completed",
+                Some(last_loss),
+                Some(last_tps),
+            )?;
+        }
+    }
     if let Some(ref mut up) = uploader {
         up.flush()?;
     }
-    if let Some(ref out_path) = out_weights {
+    if let Some(ref out_path) = args.out_weights {
         let biases: Vec<Vec<f32>> = balancers
             .as_ref()
             .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
@@ -369,86 +595,19 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Train {
-            config,
-            shard,
-            backend,
-            precision,
-            cuda_device,
-            steps,
-            batch_size,
-            grad_accum,
-            lr_schedule,
-            decay_frac,
-            decay_shape,
-            lr,
-            grad_clip,
-            weight_decay,
-            beta2,
-            optimizer,
-            chunk_ce_tokens,
-            seed,
-            init_weights,
-            out_weights,
-            out_dir,
-            ckpt_every,
-            r2_ckpt_uri,
-        } => {
-            let cfg = ModelConfig::from_file(&config)?;
-            match backend {
+        Command::Train(args) => {
+            let cfg = ModelConfig::from_file(&args.config)?;
+            match args.backend {
                 BackendChoice::Cpu => {
                     #[cfg(feature = "cpu")]
                     {
                         use burn::backend::{Autodiff, NdArray};
                         let device = Default::default();
-                        run_train::<Autodiff<NdArray<f32>>>(
-                            &cfg,
-                            &shard,
-                            steps,
-                            batch_size,
-                            grad_accum,
-                            lr_schedule,
-                            decay_frac,
-                            decay_shape,
-                            lr,
-                            grad_clip,
-                            weight_decay,
-                            beta2,
-                            optimizer,
-                            chunk_ce_tokens,
-                            seed,
-                            init_weights,
-                            out_weights,
-                            out_dir,
-                            ckpt_every,
-                            r2_ckpt_uri,
-                            &device,
-                        )
+                        run_train::<Autodiff<NdArray<f32>>>(&cfg, &args, &device)
                     }
                     #[cfg(not(feature = "cpu"))]
                     {
-                        let _ = (
-                            cfg,
-                            shard,
-                            steps,
-                            batch_size,
-                            grad_accum,
-                            lr_schedule,
-                            decay_frac,
-                            decay_shape,
-                            lr,
-                            grad_clip,
-                            weight_decay,
-                            beta2,
-                            optimizer,
-                            chunk_ce_tokens,
-                            seed,
-                            init_weights,
-                            out_weights,
-                            out_dir,
-                            ckpt_every,
-                            r2_ckpt_uri,
-                        );
+                        let _ = (cfg, args);
                         Err(TrainError::Invalid(
                             "binary built without `cpu` feature".to_string(),
                         ))
@@ -464,78 +623,15 @@ fn main() -> Result<()> {
                         let device = WgpuDevice::DefaultDevice;
                         if cfg.grad_checkpoint {
                             run_train::<Autodiff<MetalFused, BalancedCheckpointing>>(
-                                &cfg,
-                                &shard,
-                                steps,
-                                batch_size,
-                                grad_accum,
-                                lr_schedule,
-                                decay_frac,
-                                decay_shape,
-                                lr,
-                                grad_clip,
-                                weight_decay,
-                                beta2,
-                                optimizer,
-                                chunk_ce_tokens,
-                                seed,
-                                init_weights,
-                                out_weights,
-                                out_dir,
-                                ckpt_every,
-                                r2_ckpt_uri,
-                                &device,
+                                &cfg, &args, &device,
                             )
                         } else {
-                            run_train::<Autodiff<MetalFused>>(
-                                &cfg,
-                                &shard,
-                                steps,
-                                batch_size,
-                                grad_accum,
-                                lr_schedule,
-                                decay_frac,
-                                decay_shape,
-                                lr,
-                                grad_clip,
-                                weight_decay,
-                                beta2,
-                                optimizer,
-                                chunk_ce_tokens,
-                                seed,
-                                init_weights,
-                                out_weights,
-                                out_dir,
-                                ckpt_every,
-                                r2_ckpt_uri,
-                                &device,
-                            )
+                            run_train::<Autodiff<MetalFused>>(&cfg, &args, &device)
                         }
                     }
                     #[cfg(not(feature = "metal"))]
                     {
-                        let _ = (
-                            cfg,
-                            shard,
-                            steps,
-                            batch_size,
-                            grad_accum,
-                            lr_schedule,
-                            decay_frac,
-                            decay_shape,
-                            lr,
-                            grad_clip,
-                            weight_decay,
-                            beta2,
-                            optimizer,
-                            chunk_ce_tokens,
-                            seed,
-                            init_weights,
-                            out_weights,
-                            out_dir,
-                            ckpt_every,
-                            r2_ckpt_uri,
-                        );
+                        let _ = (cfg, args);
                         Err(TrainError::Invalid(
                             "rebuild with `--features metal` to use Apple Silicon Metal"
                                 .to_string(),
@@ -550,136 +646,29 @@ fn main() -> Result<()> {
                         use burn::backend::{Autodiff, Cuda};
                         use burn::tensor::bf16;
 
-                        let device = CudaDevice::new(cuda_device);
-                        match (precision, cfg.grad_checkpoint) {
+                        let device = CudaDevice::new(args.cuda_device);
+                        match (args.precision, cfg.grad_checkpoint) {
                             (PrecisionChoice::Fp32, true) => {
                                 run_train::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>>(
-                                    &cfg,
-                                    &shard,
-                                    steps,
-                                    batch_size,
-                                    grad_accum,
-                                    lr_schedule,
-                                    decay_frac,
-                                    decay_shape,
-                                    lr,
-                                    grad_clip,
-                                    weight_decay,
-                                    beta2,
-                                    optimizer,
-                                    chunk_ce_tokens,
-                                    seed,
-                                    init_weights,
-                                    out_weights,
-                                    out_dir,
-                                    ckpt_every,
-                                    r2_ckpt_uri,
-                                    &device,
+                                    &cfg, &args, &device,
                                 )
                             }
                             (PrecisionChoice::Fp32, false) => {
-                                run_train::<Autodiff<Cuda<f32, i32>>>(
-                                    &cfg,
-                                    &shard,
-                                    steps,
-                                    batch_size,
-                                    grad_accum,
-                                    lr_schedule,
-                                    decay_frac,
-                                    decay_shape,
-                                    lr,
-                                    grad_clip,
-                                    weight_decay,
-                                    beta2,
-                                    optimizer,
-                                    chunk_ce_tokens,
-                                    seed,
-                                    init_weights,
-                                    out_weights,
-                                    out_dir,
-                                    ckpt_every,
-                                    r2_ckpt_uri,
-                                    &device,
-                                )
+                                run_train::<Autodiff<Cuda<f32, i32>>>(&cfg, &args, &device)
                             }
                             (PrecisionChoice::Bf16, true) => {
                                 run_train::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>>(
-                                    &cfg,
-                                    &shard,
-                                    steps,
-                                    batch_size,
-                                    grad_accum,
-                                    lr_schedule,
-                                    decay_frac,
-                                    decay_shape,
-                                    lr,
-                                    grad_clip,
-                                    weight_decay,
-                                    beta2,
-                                    optimizer,
-                                    chunk_ce_tokens,
-                                    seed,
-                                    init_weights,
-                                    out_weights,
-                                    out_dir,
-                                    ckpt_every,
-                                    r2_ckpt_uri,
-                                    &device,
+                                    &cfg, &args, &device,
                                 )
                             }
                             (PrecisionChoice::Bf16, false) => {
-                                run_train::<Autodiff<Cuda<bf16, i32>>>(
-                                    &cfg,
-                                    &shard,
-                                    steps,
-                                    batch_size,
-                                    grad_accum,
-                                    lr_schedule,
-                                    decay_frac,
-                                    decay_shape,
-                                    lr,
-                                    grad_clip,
-                                    weight_decay,
-                                    beta2,
-                                    optimizer,
-                                    chunk_ce_tokens,
-                                    seed,
-                                    init_weights,
-                                    out_weights,
-                                    out_dir,
-                                    ckpt_every,
-                                    r2_ckpt_uri,
-                                    &device,
-                                )
+                                run_train::<Autodiff<Cuda<bf16, i32>>>(&cfg, &args, &device)
                             }
                         }
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
-                        let _ = (
-                            cfg,
-                            shard,
-                            precision,
-                            cuda_device,
-                            steps,
-                            batch_size,
-                            grad_accum,
-                            lr_schedule,
-                            decay_frac,
-                            decay_shape,
-                            lr,
-                            grad_clip,
-                            weight_decay,
-                            beta2,
-                            optimizer,
-                            chunk_ce_tokens,
-                            seed,
-                            init_weights,
-                            out_weights,
-                            out_dir,
-                            ckpt_every,
-                            r2_ckpt_uri,
-                        );
+                        let _ = (cfg, args);
                         Err(TrainError::Invalid(
                             "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
                                 .to_string(),
