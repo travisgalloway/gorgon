@@ -704,7 +704,7 @@ mod cube_impl {
         let sx1 = x.stride(1);
         let sx2 = x.stride(2);
 
-        let mut acc = bias[c];
+        let mut acc = f32::cast_from(bias[c]);
         let base_w = c * k_u;
         let base_b = b * sx0 + c * sx2;
 
@@ -713,12 +713,12 @@ mod cube_impl {
             let lag = (k_u - 1) - tap;
             if t >= lag {
                 let x_idx = base_b + (t - lag) * sx1;
-                acc += x[x_idx] * weight[base_w + tap];
+                acc += f32::cast_from(x[x_idx]) * f32::cast_from(weight[base_w + tap]);
             }
         }
 
-        let sig = F::new(1.0) / (F::new(1.0) + F::exp(-acc));
-        output[idx] = acc * sig;
+        let sig = 1.0_f32 / (1.0_f32 + f32::exp(-acc));
+        output[idx] = F::cast_from(acc * sig);
     }
 
     /// Computes `d_pre[b, t, c] = grad_out[b, t, c] * d_silu(pre[b, t, c])` in one coalesced pass (supports strided `x`).
@@ -751,7 +751,7 @@ mod cube_impl {
         let sx1 = x.stride(1);
         let sx2 = x.stride(2);
 
-        let mut pre = bias[c];
+        let mut pre = f32::cast_from(bias[c]);
         let base_w = c * k_u;
         let base_b = b * sx0 + c * sx2;
 
@@ -760,14 +760,13 @@ mod cube_impl {
             let lag = (k_u - 1) - tap;
             if t >= lag {
                 let x_idx = base_b + (t - lag) * sx1;
-                pre += x[x_idx] * weight[base_w + tap];
+                pre += f32::cast_from(x[x_idx]) * f32::cast_from(weight[base_w + tap]);
             }
         }
 
-        let one = F::new(1.0);
-        let sig = one / (one + F::exp(-pre));
-        let d_silu = sig * (one + pre * (one - sig));
-        d_pre[idx] = grad_out[idx] * d_silu;
+        let sig = 1.0_f32 / (1.0_f32 + f32::exp(-pre));
+        let d_silu = sig * (1.0_f32 + pre * (1.0_f32 - sig));
+        d_pre[idx] = F::cast_from(f32::cast_from(grad_out[idx]) * d_silu);
     }
 
     /// Computes `dx[b, t, c] = sum_{lag=0..K} d_pre[b, t + lag, c] * weight[c, 0, K - 1 - lag]`.
@@ -794,7 +793,7 @@ mod cube_impl {
         let t = bl % l_u;
         let b = bl / l_u;
 
-        let mut acc = F::new(0.0);
+        let mut acc = 0.0_f32;
         let base_w = c * k_u;
         let base_b = b * l_u * c_u;
 
@@ -804,10 +803,10 @@ mod cube_impl {
             let t_out = t + lag;
             if t_out < l_u {
                 let dp_idx = base_b + t_out * c_u + c;
-                acc += d_pre[dp_idx] * weight[base_w + tap];
+                acc += f32::cast_from(d_pre[dp_idx]) * f32::cast_from(weight[base_w + tap]);
             }
         }
-        dx[idx] = acc;
+        dx[idx] = F::cast_from(acc);
     }
 
     /// Computes `dw[c, 0, tap]` and `db[c]` with zero atomics (1 thread per `(c, tap)`).
@@ -839,26 +838,26 @@ mod cube_impl {
         let sx1 = x.stride(1);
         let sx2 = x.stride(2);
 
-        let mut acc_w = F::new(0.0);
-        let mut acc_b = F::new(0.0);
+        let mut acc_w = 0.0_f32;
+        let mut acc_b = 0.0_f32;
 
         for b in 0..b_u {
             let base_dp = b * l_u * c_u + c;
             let base_x = b * sx0 + c * sx2;
             for t in 0..l_u {
-                let dp = d_pre[base_dp + t * c_u];
+                let dp = f32::cast_from(d_pre[base_dp + t * c_u]);
                 if tap == 0 {
                     acc_b += dp;
                 }
                 if t >= lag {
-                    let xv = x[base_x + (t - lag) * sx1];
+                    let xv = f32::cast_from(x[base_x + (t - lag) * sx1]);
                     acc_w += dp * xv;
                 }
             }
         }
-        dw[idx] = acc_w;
+        dw[idx] = F::cast_from(acc_w);
         if tap == 0 {
-            db[c] = acc_b;
+            db[c] = F::cast_from(acc_b);
         }
     }
 
@@ -998,10 +997,10 @@ mod cube_impl {
         let g_base = bc_i * g.stride(0) + h_i * g.stride(1);
         let g_sq = g.stride(2);
         let cs_base = bh * q_u;
-        let mut acc = F::new(0.0);
+        let mut acc = 0.0_f32;
         for t in 0..q_u {
-            acc += g[g_base + t * g_sq];
-            cs[cs_base + t] = acc;
+            acc += f32::cast_from(g[g_base + t * g_sq]);
+            cs[cs_base + t] = F::cast_from(acc);
         }
     }
 
@@ -1019,11 +1018,11 @@ mod cube_impl {
             terminate!();
         }
         let base = bh * q_u;
-        let mut acc = F::new(0.0);
+        let mut acc = 0.0_f32;
         for rev in 0..q_u {
             let t = (q_u - 1) - rev;
-            acc += grad_cs[base + t];
-            grad_g[base + t] = acc;
+            acc += f32::cast_from(grad_cs[base + t]);
+            grad_g[base + t] = F::cast_from(acc);
         }
     }
 
@@ -1048,12 +1047,11 @@ mod cube_impl {
 
         if j <= i {
             let base = bh * q_u;
-            let diff = cs[base + i] - cs[base + j];
-            let zero = F::new(0.0);
-            let clamped = select(diff < zero, diff, zero);
-            lmask[idx] = F::exp(clamped);
+            let diff = f32::cast_from(cs[base + i]) - f32::cast_from(cs[base + j]);
+            let clamped = select(diff < 0.0_f32, diff, 0.0_f32);
+            lmask[idx] = F::cast_from(f32::exp(clamped));
         } else {
-            lmask[idx] = F::new(0.0);
+            lmask[idx] = F::cast_from(0.0_f32);
         }
     }
 
@@ -1077,27 +1075,27 @@ mod cube_impl {
         let k = idx % q_u;
         let cs_base = bh * q_u;
         let lm_base = bh * q_u * q_u;
-        let cs_k = cs[cs_base + k];
-        let zero = F::new(0.0);
+        let cs_k = f32::cast_from(cs[cs_base + k]);
 
-        let mut acc = F::new(0.0);
+        let mut acc = 0.0_f32;
         // Row k: j in 0..k (since j == k cancels between row and col)
         let row_base = lm_base + k * q_u;
         for j in 0..k {
-            let diff = cs_k - cs[cs_base + j];
-            if diff <= zero {
-                acc += grad_lmask[row_base + j] * lmask[row_base + j];
+            let diff = cs_k - f32::cast_from(cs[cs_base + j]);
+            if diff <= 0.0_f32 {
+                acc +=
+                    f32::cast_from(grad_lmask[row_base + j]) * f32::cast_from(lmask[row_base + j]);
             }
         }
         // Col k: i in (k + 1)..q_u
         for i in (k + 1)..q_u {
-            let diff = cs[cs_base + i] - cs_k;
-            if diff <= zero {
+            let diff = f32::cast_from(cs[cs_base + i]) - cs_k;
+            if diff <= 0.0_f32 {
                 let off = lm_base + i * q_u + k;
-                acc -= grad_lmask[off] * lmask[off];
+                acc -= f32::cast_from(grad_lmask[off]) * f32::cast_from(lmask[off]);
             }
         }
-        grad_cs[idx] = acc;
+        grad_cs[idx] = F::cast_from(acc);
     }
 
     fn cube_ssd_prefix_sum_fwd<R: CubeRuntime>(g: CubeTensor<R>) -> CubeTensor<R> {
@@ -1227,12 +1225,12 @@ mod cube_impl {
         let base_s = b * c_u * stride_c + h * pn_u + pn_idx;
         let base_d = b * c_u * h_u + h;
 
-        let mut cur = F::new(0.0_f32);
+        let mut cur = 0.0_f32;
         for ci in 0..c_u {
             let s_idx = base_s + ci * stride_c;
-            prev_states[s_idx] = cur;
-            let d = chunk_decay[base_d + ci * h_u];
-            cur = cur * d + s_local[s_idx];
+            prev_states[s_idx] = F::cast_from(cur);
+            let d = f32::cast_from(chunk_decay[base_d + ci * h_u]);
+            cur = cur * d + f32::cast_from(s_local[s_idx]);
         }
     }
 
@@ -1265,13 +1263,13 @@ mod cube_impl {
         let base_s = b * c_u * stride_c + h * pn_u + pn_idx;
         let base_d = b * c_u * h_u + h;
 
-        let mut a_next = F::new(0.0_f32);
+        let mut a_next = 0.0_f32;
         for rev in 0..c_u {
             let ci = (c_u - 1) - rev;
             let s_idx = base_s + ci * stride_c;
-            grad_s_local[s_idx] = a_next;
-            let d = chunk_decay[base_d + ci * h_u];
-            a_next = grad_prev[s_idx] + a_next * d;
+            grad_s_local[s_idx] = F::cast_from(a_next);
+            let d = f32::cast_from(chunk_decay[base_d + ci * h_u]);
+            a_next = f32::cast_from(grad_prev[s_idx]) + a_next * d;
         }
     }
 
@@ -1291,11 +1289,11 @@ mod cube_impl {
         }
         let pn_u = pn as usize;
         let base = bch * pn_u;
-        let mut acc = F::new(0.0_f32);
+        let mut acc = 0.0_f32;
         for i in 0..pn_u {
-            acc += grad_s_local[base + i] * prev_states[base + i];
+            acc += f32::cast_from(grad_s_local[base + i]) * f32::cast_from(prev_states[base + i]);
         }
-        grad_chunk_decay[bch] = acc;
+        grad_chunk_decay[bch] = F::cast_from(acc);
     }
 
     fn cube_ssd_state_pass_fwd<R: CubeRuntime>(

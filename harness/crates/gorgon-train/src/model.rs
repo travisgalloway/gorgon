@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use burn::module::{Module, Param, ParamId};
 use burn::prelude::*;
 use burn::tensor::activation::silu;
-use burn::tensor::{FloatDType, Int, TensorData};
+use burn::tensor::{Int, TensorData};
 use gorgon_config::ModelConfig;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
@@ -441,7 +441,6 @@ impl<B: Backend> Mamba2Block<B> {
         let p = self.head_dim;
         let n = self.d_state;
         let device = xc.device();
-        let compute_dtype: FloatDType = xc.dtype().into();
 
         let proj = self.x_proj.forward_3d(xc.clone());
         let dt_pre = proj.clone().slice([0..b, 0..l, 0..self.dt_rank]);
@@ -450,15 +449,15 @@ impl<B: Backend> Mamba2Block<B> {
             .slice([0..b, 0..l, self.dt_rank..(self.dt_rank + n)]);
         let c_m = proj.slice([0..b, 0..l, (self.dt_rank + n)..(self.dt_rank + 2 * n)]);
 
-        // Promote softplus / A_log exp / SSD prefix-sum / state-pass to fp32 (matching
-        // PyTorch autocast & mamba_ssm) while keeping all heavy GEMMs in compute_dtype (bf16).
-        let mut delta = softplus(self.dt_proj.forward_3d(dt_pre).cast(FloatDType::F32)); // (B, L, H) fp32
+        // Precision-critical prefix-sum, lmask exp(), and state-pass accumulate in f32
+        // inside our fused CubeCL kernels while keeping graph tensors in compute_dtype.
+        let mut delta = softplus(self.dt_proj.forward_3d(dt_pre)); // (B, L, H)
         if (self.long_ctx_factor - 1.0).abs() > f64::EPSILON {
             delta = delta / self.long_ctx_factor;
         }
-        let a = self.a_log.val().cast(FloatDType::F32).exp().neg(); // (H,) fp32
+        let a = self.a_log.val().exp().neg(); // (H,)
 
-        let x_seq = xc.reshape([b, l, h, p]); // (B, L, H, P) compute_dtype
+        let x_seq = xc.reshape([b, l, h, p]); // (B, L, H, P)
         let q_sz = self.chunk_size.min(l).max(1);
         let n_chunks = l.div_ceil(q_sz);
 
@@ -466,18 +465,18 @@ impl<B: Backend> Mamba2Block<B> {
         // Zero Rust chunk loop: 1 fused ssd_state_pass kernel + 4 batched Tensor Core GEMMs.
         if seg_ids.is_none() && l.is_multiple_of(q_sz) {
             let bc = b * n_chunks;
-            let x_c = x_seq.clone().reshape([bc, q_sz, h, p]); // (BC, Q, H, P) compute_dtype
-            let dt_c = delta.reshape([bc, q_sz, h]); // (BC, Q, H) fp32
-            let b_c = b_m.reshape([bc, q_sz, n]); // (BC, Q, N) compute_dtype
-            let c_c = c_m.reshape([bc, q_sz, n]); // (BC, Q, N) compute_dtype
+            let x_c = x_seq.clone().reshape([bc, q_sz, h, p]); // (BC, Q, H, P)
+            let dt_c = delta.reshape([bc, q_sz, h]); // (BC, Q, H)
+            let b_c = b_m.reshape([bc, q_sz, n]); // (BC, Q, N)
+            let c_c = c_m.reshape([bc, q_sz, n]); // (BC, Q, N)
 
-            let g_c = (dt_c.clone() * a.reshape([1, 1, h])).swap_dims(1, 2); // (BC, H, Q) fp32
-            let x_in = (x_c * dt_c.cast(compute_dtype).unsqueeze_dim(3)).swap_dims(1, 2); // (BC, H, Q, P) compute_dtype
+            let g_c = (dt_c.clone() * a.reshape([1, 1, h])).swap_dims(1, 2); // (BC, H, Q)
+            let x_in = (x_c * dt_c.unsqueeze_dim(3)).swap_dims(1, 2); // (BC, H, Q, P)
 
-            let cs = ssd_prefix_sum(g_c); // (BC, H, Q) fp32
-            let lmask = ssd_lmask(cs.clone()).cast(compute_dtype); // (BC, H, Q, Q) compute_dtype
-            let cb = c_c.clone().matmul(b_c.clone().transpose()); // (BC, Q, Q) compute_dtype
-            let y_diag = (lmask * cb.unsqueeze_dim(1)).matmul(x_in.clone()); // (BC, H, Q, P) compute_dtype
+            let cs = ssd_prefix_sum(g_c); // (BC, H, Q)
+            let lmask = ssd_lmask(cs.clone()); // (BC, H, Q, Q)
+            let cb = c_c.clone().matmul(b_c.clone().transpose()); // (BC, Q, Q)
+            let y_diag = (lmask * cb.unsqueeze_dim(1)).matmul(x_in.clone()); // (BC, H, Q, P)
 
             if n_chunks == 1 {
                 let y_all = y_diag.swap_dims(1, 2); // (B, L, H, P)
@@ -485,30 +484,20 @@ impl<B: Backend> Mamba2Block<B> {
                 return (y_all + skip).reshape([b, l, self.d_inner]);
             }
 
-            let out_decay_all = cs
-                .clone()
-                .clamp_max(0.0)
-                .exp()
-                .unsqueeze_dim::<4>(3)
-                .cast(compute_dtype); // (BC, H, Q, 1) compute_dtype
-            let tot = cs.clone().slice([0..bc, 0..h, (q_sz - 1)..q_sz]); // (BC, H, 1) fp32
-            let chunk_decay_all = tot.clone().clamp_max(0.0).exp().reshape([b, n_chunks, h]); // (B, C, H) fp32
-            let end_decay = (tot - cs)
-                .clamp_max(0.0)
-                .exp()
-                .unsqueeze_dim::<4>(3)
-                .cast(compute_dtype); // (BC, H, Q, 1) compute_dtype
-            let x_decayed = x_in * end_decay; // (BC, H, Q, P) compute_dtype
+            let out_decay_all = cs.clone().clamp_max(0.0).exp().unsqueeze_dim::<4>(3); // (BC, H, Q, 1)
+            let tot = cs.clone().slice([0..bc, 0..h, (q_sz - 1)..q_sz]); // (BC, H, 1)
+            let chunk_decay_all = tot.clone().clamp_max(0.0).exp().reshape([b, n_chunks, h]); // (B, C, H)
+            let end_decay = (tot - cs).clamp_max(0.0).exp().unsqueeze_dim::<4>(3); // (BC, H, Q, 1)
+            let x_decayed = x_in * end_decay; // (BC, H, Q, P)
             let b_bhln = b_c.unsqueeze_dim::<4>(1).expand([bc, h, q_sz, n]);
             let s_local_all = x_decayed
                 .swap_dims(2, 3)
                 .matmul(b_bhln)
-                .cast(FloatDType::F32)
-                .reshape([b, n_chunks, h, p, n]); // (B, C, H, P, N) fp32
+                .reshape([b, n_chunks, h, p, n]); // (B, C, H, P, N)
 
-            // Single fused inter-chunk state pass in fp32 (replaces n_chunks Rust loop).
-            let prev_states = ssd_state_pass(s_local_all, chunk_decay_all); // (B, C, H, P, N) fp32
-            let prev_states_bc = prev_states.cast(compute_dtype).reshape([bc, h, p, n]);
+            // Single fused inter-chunk state pass (replaces n_chunks Rust loop).
+            let prev_states = ssd_state_pass(s_local_all, chunk_decay_all); // (B, C, H, P, N)
+            let prev_states_bc = prev_states.reshape([bc, h, p, n]);
             let c_bhqn = c_c.unsqueeze_dim::<4>(1).expand([bc, h, q_sz, n]); // (BC, H, Q, N)
             let y_off = c_bhqn.matmul(prev_states_bc.swap_dims(2, 3)) * out_decay_all; // (BC, H, Q, P)
 
@@ -516,10 +505,6 @@ impl<B: Backend> Mamba2Block<B> {
             let skip = x_seq * self.d_skip.val().reshape([1, 1, h, 1]);
             return (y_all + skip).reshape([b, l, self.d_inner]);
         }
-
-        // General path (document-boundary seg_ids or partial last chunk): cast delta/a back to compute_dtype.
-        let delta = delta.cast(compute_dtype);
-        let a = a.cast(compute_dtype);
 
         // General path (document-boundary seg_ids or partial last chunk).
         let tril_full = Tensor::<B, 2>::ones([q_sz, q_sz], &device).tril(0);
