@@ -64,8 +64,11 @@ fn read_f32_tensors(path: &Path) -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
         assert_eq!(view.dtype(), Dtype::F32, "expected F32 tensor for {name}");
         let vals: Vec<f32> = view
             .data()
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect();
         out.insert(name.to_string(), (view.shape().to_vec(), vals));
     }
