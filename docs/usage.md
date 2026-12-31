@@ -1396,7 +1396,7 @@ small-rung.
     positive integer), `attn_res_granularity` (`"layer"` default, or `"sublayer"` — requires
     `block_mode: "paired"`).
   - Run the 3-arm A/B gate (`baseline` vs. `layer` vs. `sublayer`, using
-    `config/ablation-v2-attnres-{baseline,layer,sublayer}.yaml`):
+    `config/ablations/ablation-v2-attnres-{baseline,layer,sublayer}.yaml`):
     ```bash
     .venv/bin/python scripts/eval_attnres_ablation.py \
         --backend auto --steps 30 --seq-len 128 --prompt-len 128 \
@@ -1413,7 +1413,7 @@ small-rung.
     post-aggregation `RMSNorm(l)` before `l -> d_model` up-projection, and keeps the router and
     `shared_experts` at full `d_model`.
   - Run the 2-arm matched-budget A/B gate (`baseline_32top4` vs. `latent_64top8` at `l = d // 2`,
-    using `config/ablation-v2-latent-moe-{baseline,64top8}.yaml`):
+    using `config/ablations/ablation-v2-latent-moe-{baseline,64top8}.yaml`):
     ```bash
     .venv/bin/python scripts/eval_latent_moe_ablation.py \
         --backend auto --steps 30 --seq-len 128 --prompt-len 128 \
@@ -1447,7 +1447,7 @@ loss disabled by default) pending Stage 2 GPU/M1 Pro full small-rung A/B sign-of
     Full-sequence Mamba-2 forward recurrence runs with zero token skipping, and controller state
     round-trips through exact checkpoint resume.
   - Run the 3-arm Stage 2 stability gate (`off` vs. `eslm` vs. `rho1`, using
-    `config/ablation-v2-attnres-baseline.yaml` by default):
+    `config/ablations/ablation-v2-attnres-baseline.yaml` by default):
     ```bash
     .venv/bin/python scripts/eval_selective_loss_gate.py \
         --backend auto --steps 30 --seq-len 128 --batch-size 2 \
@@ -1480,12 +1480,12 @@ loss disabled by default) pending Stage 2 GPU/M1 Pro full small-rung A/B sign-of
     from src.model.blocks import load_config
     from src.train.checkpoint import load_weights
 
-    cfg = load_config("config/ablation-v2-engram-20pct.yaml")
+    cfg = load_config("config/ablations/ablation-v2-engram-20pct.yaml")
     model = get_backend("auto").model_cls(cfg)
     load_weights(model, "runs/poc/weights.engram_i8.safetensors", keep_engram_int8=True)
     ```
   - Run the 3-arm Stage 2 Engram scaling & INT8 serving A/B gate (`engram_6pct` vs.
-    `engram_20pct` vs. `engram_20pct_int8`, using `config/ablation-v2-engram-{6pct,20pct}.yaml`
+    `engram_20pct` vs. `engram_20pct_int8`, using `config/ablations/ablation-v2-engram-{6pct,20pct}.yaml`
     plus `1,048,573` scale accounting):
     ```bash
     .venv/bin/python scripts/eval_engram_scale_ablation.py \

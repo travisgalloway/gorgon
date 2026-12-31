@@ -414,7 +414,7 @@ def test_syntactically_malformed_payload_is_a_named_outcome(tmp_path):
     `tool_sft._iter_calls` skips unparseable blocks, so the row declares zero calls and passes the
     schema gate vacuously: it is kept and trained verbatim. That is the observed behaviour and it
     is pinned here so a future change to the builder has to face it — `n_schema_invalid` does NOT
-    count syntactically malformed payloads (parked, see docs/parked-findings.md). The contract
+    count syntactically malformed payloads. The contract
     this test does enforce is that the builder neither raises nor silently drops the row.
     """
     row = build_tool_messages([_WEATHER], "weather in Paris?",

@@ -2,8 +2,8 @@
 """Stage 2 Engram sparse-share scaling (6% -> ~20%) & INT8 table serving A/B gate (#550).
 
 Compares matched small-rung arms locally:
-  1. `engram_6pct`:  Baseline 6.0% Engram sparse share (`config/ablation-v2-engram-6pct.yaml`)
-  2. `engram_20pct`: Scaled 20.0% Engram sparse share (`config/ablation-v2-engram-20pct.yaml`)
+  1. `engram_6pct`:  Baseline 6.0% Engram sparse share (`config/ablations/ablation-v2-engram-6pct.yaml`)
+  2. `engram_20pct`: Scaled 20.0% Engram sparse share (`config/ablations/ablation-v2-engram-20pct.yaml`)
   3. `engram_20pct_int8`: Same trained 20% arm exported to per-row symmetric INT8 Engram
      tables (`scripts/quantize_checkpoint.py --engram-int8-only`) and served via
      `load_weights(..., keep_engram_int8=True)`.
@@ -43,8 +43,8 @@ from src.model.blocks import MambaConfig, load_config
 from src.model.engram import MmapEngramTableStore
 from src.train.checkpoint import load_weights, load_weights_dict
 
-CFG_6PCT = "config/ablation-v2-engram-6pct.yaml"
-CFG_20PCT = "config/ablation-v2-engram-20pct.yaml"
+CFG_6PCT = "config/ablations/ablation-v2-engram-6pct.yaml"
+CFG_20PCT = "config/ablations/ablation-v2-engram-20pct.yaml"
 DECODE_OVERHEAD_GATE_PCT = 3.0
 INT8_REL_BPB_GATE = 0.02
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Regenerate the tiny checked-in Parquet fixtures used by `gorgon-tok`'s `MARK: parquet`
-section (see swift/Sources/gorgon-tok/main.swift) and by tests/test_swift_parquet.py.
+"""Regenerate the tiny checked-in Parquet fixtures used by `gorgon-tok`'s Parquet reader
+(see harness/crates/gorgon-tok/src/parquet/mod.rs) and parity tests.
 
-Requires pyarrow (`.venv/bin/python swift/Fixtures/make-parquet-fixtures.py`, from the repo
-root). Each fixture is a deliberately narrow probe of one corner of the pure-Swift reader
-(swift/Sources/gorgon-tok/Parquet/) — see the #247 plan for the byte-level rationale.
+Requires pyarrow (`.venv/bin/python harness/crates/gorgon-tok/fixtures/make-parquet-fixtures.py`,
+from the repo root). Each fixture is a deliberately narrow probe of one corner of the reader —
+see the #247 plan for the byte-level rationale.
 
     parquet-snappy-dict.parquet       7 rows, nulls, single row group, dictionary-encoded,
                                        snappy. This is the exact worked example in the #247

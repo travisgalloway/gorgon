@@ -1,6 +1,10 @@
-# Gorgon
+<p align="center">
+  <img src="assets/img/gorgon.png" alt="Gorgon logo" width="160" />
+</p>
 
-**Gorgon** is a hobby project, learning exercise, and engineering experiment to build and train a coding model from scratch that runs locally with low memory usage and high tokens/second on an Apple M1 Pro laptop.
+<h1 align="center">Gorgon</h1>
+
+**Gorgon** is a hobby project, learning exercise, and experiment to build and train a coding model capable of running with low memory usage and high tokens/second on consumer hardware. The project goals have shifted over time, but is now primarily implemented by Gemini in Rust.
 
 Gorgon implements the full stack end to end rather than wrapping an existing pretrained model. The project covers clean-license data preparation, a custom tokenizer, a hybrid model architecture designed for small memory footprints, training and post-training, 4-bit quantization, a local model server, and a standalone coding-agent CLI. All active components live in a single cross-platform **Rust workspace** (`harness/`).
 
@@ -13,6 +17,7 @@ Gorgon implements the full stack end to end rather than wrapping an existing pre
 Standard coding models (pure Transformers) keep a growing memory buffer (**KV cache**) for every token in the prompt and conversation. That cache consumes laptop RAM and slows down generation on long files.
 
 Gorgon uses a **hybrid SSM / Attention Mixture-of-Experts (MoE)** design.
+
 - **State-Space layers (Mamba-2, ~86%).** These layers keep a small, fixed-size running summary so memory stays low and generation stays fast.
 - **Attention layers (Gated GQA, ~14%).** These layers preserve exact lookup for variable names and cross-file references.
 - **Sparse MoE and Engram memory.** These components store ~5.1B parameters of coding knowledge with only ~1.1B active parameters per token.
@@ -22,15 +27,15 @@ Gorgon uses a **hybrid SSM / Attention Mixture-of-Experts (MoE)** design.
 
 ## Documentation Map
 
-| Guide | Contents |
-|---|---|
-| **[Primer & Glossary](docs/primer.md)** | Newcomer overview of how Gorgon works and explanations of every acronym |
-| **[Prior Art & Related Works](docs/prior-art.md)** | Links to Mamba, Mamba-2, Jamba, DeepSeek-V3, OLMo, Muon, Burn, CubeCL, Candle, and more |
-| **[Design Docs (`docs/design/`)](docs/design/README.md)** | Streamlined living architecture and engineering specs (`01`–`07`) and Locked Decisions |
-| **[Project History](docs/history.md)** | Chronological evolution from early Python/MLX PoC to Rust `v0.1.0` and retired tracks (`swift/`, `src/agent/`) |
-| **[Usage Guide](docs/usage.md)** & **[Cloud Runbook](docs/infrastructure.md)** | Commands for local development, serving, and cloud GPU training pods |
-| **[Roadmap](docs/roadmap.md)** & **[Benchmarks](docs/benchmarks.md)** | Active milestones (`0.1.0` → `0.5.0`), training run logs (`docs/training-runs/`), and measured results |
-| **[Changelog](CHANGELOG.md)** | SemVer `0.1.0` release history (kept in lockstep across Rust and Python manifests) |
+| Guide                                                                          | Contents                                                                                                       |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| **[Primer & Glossary](docs/primer.md)**                                        | Newcomer overview of how Gorgon works and explanations of every acronym                                        |
+| **[Prior Art & Related Works](docs/prior-art.md)**                             | Links to Mamba, Mamba-2, Jamba, DeepSeek-V3, OLMo, Muon, Burn, CubeCL, Candle, and more                        |
+| **[Design Docs (`docs/design/`)](docs/design/README.md)**                      | Streamlined living architecture and engineering specs (`01`–`07`) and Locked Decisions                         |
+| **[Project History](docs/history.md)**                                         | Chronological evolution from early Python/MLX PoC to Rust `v0.1.0` and retired tracks (`swift/`, `src/agent/`) |
+| **[Usage Guide](docs/usage.md)** & **[Cloud Runbook](docs/infrastructure.md)** | Commands for local development, serving, and cloud GPU training pods                                           |
+| **[Roadmap](docs/roadmap.md)** & **[Benchmarks](docs/benchmarks.md)**          | Active milestones (`0.1.0` → `0.5.0`), training run logs (`docs/training-runs/`), and measured results         |
+| **[Changelog](CHANGELOG.md)**                                                  | SemVer `0.1.0` release history (kept in lockstep across Rust and Python manifests)                             |
 
 ### Design Specs (`docs/design/`)
 

@@ -3,12 +3,12 @@
 
 Compares three matched-budget (~9.1M-9.5M total, ~4.1M-4.7M active) arms locally:
   1. `paired_mamba2`: From-scratch paired [Mamba-2 (d_state=128) + MoE] with 6:1 Gated GQA
-     (`config/ablation-v2-paired-mamba2.yaml`).
+     (`config/ablations/ablation-v2-paired-mamba2.yaml`).
   2. `paired_gdn2`: From-scratch paired [Phase-GDN-2 + MoE] with 3:1 Gated GQA
-     (`config/ablation-v2-paired-gdn2.yaml`).
+     (`config/ablations/ablation-v2-paired-gdn2.yaml`).
   3. `seq_upcycle`: Sequential Mamba-2 (d_state=16, 7:1 MHA, moe_every=3) Drop-Upcycled
      (`r=0.5`) from a matched dense `n_experts=1` checkpoint
-     (`config/ablation-v2-seq-upcycle.yaml`).
+     (`config/ablations/ablation-v2-seq-upcycle.yaml`).
 
 Evaluates held-out TypeScript validation BPB, `src/eval/code_recall.py`,
 `src/eval/code_needle.py`, and batch-1 decode / parallel prefill tok/s on MLX/CPU,
@@ -296,9 +296,9 @@ def run_ablation(
     cfg_dir = Path(config_dir)
 
     arm_specs = [
-        ("paired_mamba2", cfg_dir / "ablation-v2-paired-mamba2.yaml", None),
-        ("paired_gdn2", cfg_dir / "ablation-v2-paired-gdn2.yaml", None),
-        ("seq_upcycle", cfg_dir / "ablation-v2-seq-upcycle.yaml", 0.5),
+        ("paired_mamba2", cfg_dir / "ablations" / "ablation-v2-paired-mamba2.yaml", None),
+        ("paired_gdn2", cfg_dir / "ablations" / "ablation-v2-paired-gdn2.yaml", None),
+        ("seq_upcycle", cfg_dir / "ablations" / "ablation-v2-seq-upcycle.yaml", 0.5),
     ]
 
     train_batches, val_batches = _build_code_batches(tok, seq_len=seq_len, batch_size=batch_size)

@@ -174,9 +174,9 @@ def test_config_code_large_v2_and_ablation_configs():
 
     # Small-rung ablation configs load, validate, and stay within matched ~9M-10M budget
     for name in (
-        "ablation-v2-paired-mamba2.yaml",
-        "ablation-v2-paired-gdn2.yaml",
-        "ablation-v2-seq-upcycle.yaml",
+        "ablations/ablation-v2-paired-mamba2.yaml",
+        "ablations/ablation-v2-paired-gdn2.yaml",
+        "ablations/ablation-v2-seq-upcycle.yaml",
     ):
         acfg = load_config(CONFIG_DIR / name)
         assert acfg.muon_rms_scale is True

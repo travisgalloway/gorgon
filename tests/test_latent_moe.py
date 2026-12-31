@@ -105,8 +105,8 @@ def test_latent_moe_config_defaults_and_validation():
 
 def test_latent_moe_param_breakdown_and_muon_taxonomy():
     # Matched routed budget: 32 top-4 at d=192 vs 64 top-8 at l=96
-    c_base = load_config("config/ablation-v2-latent-moe-baseline.yaml")
-    c_lat = load_config("config/ablation-v2-latent-moe-64top8.yaml")
+    c_base = load_config("config/ablations/ablation-v2-latent-moe-baseline.yaml")
+    c_lat = load_config("config/ablations/ablation-v2-latent-moe-64top8.yaml")
     assert c_base.moe_latent_dim is None
     assert c_lat.moe_latent_dim == c_lat.d_model // 2
 
@@ -304,8 +304,8 @@ def test_latent_moe_norm_position_shared_isolation_and_edge_dims():
 
 def test_latent_moe_ablation_gate_configs():
     for name in (
-        "config/ablation-v2-latent-moe-baseline.yaml",
-        "config/ablation-v2-latent-moe-64top8.yaml",
+        "config/ablations/ablation-v2-latent-moe-baseline.yaml",
+        "config/ablations/ablation-v2-latent-moe-64top8.yaml",
     ):
         cfg = load_config(name)
         cfg.validate()

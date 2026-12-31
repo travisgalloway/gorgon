@@ -2,9 +2,9 @@
 """Stage 2 small-rung Block Attention Residuals (Block AttnRes) A/B gate (#547).
 
 Compares three matched small-rung arms locally:
-  1. `baseline`: Standard PreNorm paired [Mamba-2 + MoE] (`config/ablation-v2-attnres-baseline.yaml`)
-  2. `layer`: Paired-layer Block AttnRes (`config/ablation-v2-attnres-layer.yaml`)
-  3. `sublayer`: Sublayer (Mixer / MoE) Block AttnRes (`config/ablation-v2-attnres-sublayer.yaml`)
+  1. `baseline`: Standard PreNorm paired [Mamba-2 + MoE] (`config/ablations/ablation-v2-attnres-baseline.yaml`)
+  2. `layer`: Paired-layer Block AttnRes (`config/ablations/ablation-v2-attnres-layer.yaml`)
+  3. `sublayer`: Sublayer (Mixer / MoE) Block AttnRes (`config/ablations/ablation-v2-attnres-sublayer.yaml`)
 
 Evaluates held-out TypeScript validation BPB, `src/eval/code_recall.py`, training step
 wall-clock overhead (`< 4%` gate), and local `M=1` decode overhead (`< 2%` gate),
@@ -229,9 +229,9 @@ def run_ablation(
     cfg_dir = Path(config_dir)
 
     arm_specs = [
-        ("baseline", cfg_dir / "ablation-v2-attnres-baseline.yaml"),
-        ("layer", cfg_dir / "ablation-v2-attnres-layer.yaml"),
-        ("sublayer", cfg_dir / "ablation-v2-attnres-sublayer.yaml"),
+        ("baseline", cfg_dir / "ablations" / "ablation-v2-attnres-baseline.yaml"),
+        ("layer", cfg_dir / "ablations" / "ablation-v2-attnres-layer.yaml"),
+        ("sublayer", cfg_dir / "ablations" / "ablation-v2-attnres-sublayer.yaml"),
     ]
 
     train_batches, val_batches = _build_code_batches(tok, seq_len=seq_len, batch_size=batch_size)

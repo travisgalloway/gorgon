@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gorgon"
 version = "0.1.0"
-description = "Mamba (selective SSM) LM proof-of-concept: develop on Apple Silicon (MLX), migrate to CUDA behind one seam."
+description = "Gorgon: hybrid SSM / Transformer MoE coding model (Python data, RLVR verifiers, and fp32 parity suite; primary training/serving in Rust harness/)."
 requires-python = ">=3.10"
 # Portable deps (run anywhere, incl. this Linux container).
 dependencies = [

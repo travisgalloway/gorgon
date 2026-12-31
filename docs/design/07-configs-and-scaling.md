@@ -10,7 +10,7 @@ All training (`gorgon-train`), serving (`gorgon-serve`), and Python parity tools
 | `config/poc.yaml`, `config/code-small-dense.yaml`, `config/code-small-moe.yaml` | Local/small-rung ablations and sparse upcycling | Dense and ~685M Small MoE |
 | `config/code-large-v2.yaml` | Paired `[Mixer + MoE]` v2 MVP architecture | `1536d/28L`, 4 Gated GQA, `32 top-4 + 1 shared` MoE, Engram (`1.14B` active / `5.11B` total) |
 | `config/gorgon-0.1.0.yaml` | **Shipped `v0.1.0` GA config** (`4abea69`) | Frozen `code-large-v2` + `30B` WSD (`2k->4k->8k` warmup), Block AttnRes, Engram, Soft-MTP |
-| `config/ablation-v2-*.yaml` | Stage 2 capacity ablations | Block AttnRes (`layer`/`sublayer`), `20%` INT8 Engram, LatentMoE |
+| `config/ablations/ablation-v2-*.yaml` | Stage 2 capacity ablations | Block AttnRes (`layer`/`sublayer`), `20%` INT8 Engram, LatentMoE |
 
 *(Legacy `config/code-large-a.yaml` is superseded by `code-large-v2.yaml` and `gorgon-0.1.0.yaml`.)*
 
