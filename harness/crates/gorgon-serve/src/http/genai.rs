@@ -9,6 +9,7 @@
 //! - Opaque `thoughtSignature` preservation/echo
 //! - `responseMimeType = "application/json"` + `responseSchema` logit masking
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 use axum::body::Bytes;
@@ -24,7 +25,7 @@ use tokio_stream::StreamExt;
 
 use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, ToolSpec};
 use crate::error::ServeError;
-use crate::http::AppState;
+use crate::http::{apply_tool_policy, deserialize_null_default, AppState, ToolPolicy};
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
 use crate::think_guard::ReasoningEffort;
@@ -38,21 +39,39 @@ pub struct StreamQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GenAiRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     contents: Vec<GenAiContent>,
     #[serde(default)]
     system_instruction: Option<GenAiContent>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tools: Vec<GenAiToolWrapper>,
     #[serde(default)]
+    tool_config: Option<GenAiToolConfig>,
+    #[serde(default)]
     generation_config: Option<GenAiGenerationConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GenAiToolConfig {
+    #[serde(default)]
+    function_calling_config: Option<GenAiFunctionCallingConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GenAiFunctionCallingConfig {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    allowed_function_names: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct GenAiContent {
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     parts: Vec<GenAiPart>,
 }
 
@@ -73,6 +92,8 @@ struct GenAiPart {
 
 #[derive(Debug, Deserialize)]
 struct GenAiFunctionCall {
+    #[serde(default)]
+    id: Option<String>,
     name: String,
     #[serde(default)]
     args: Value,
@@ -80,6 +101,9 @@ struct GenAiFunctionCall {
 
 #[derive(Debug, Deserialize)]
 struct GenAiFunctionResponse {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
     #[serde(default)]
     response: Value,
@@ -88,7 +112,7 @@ struct GenAiFunctionResponse {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GenAiToolWrapper {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     function_declarations: Vec<GenAiFunctionDecl>,
 }
 
@@ -119,7 +143,7 @@ struct GenAiGenerationConfig {
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stop_sequences: Vec<String>,
     #[serde(default)]
     response_mime_type: Option<String>,
@@ -210,9 +234,46 @@ pub async fn model_action(
     }
 }
 
-fn build_turns_and_tools(req: &GenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>, Option<String>) {
+fn parse_tool_config(cfg: Option<&GenAiToolConfig>) -> Result<ToolPolicy, String> {
+    let Some(fcc) = cfg.and_then(|c| c.function_calling_config.as_ref()) else {
+        return Ok(ToolPolicy::Auto);
+    };
+    let mode = fcc.mode.as_deref().unwrap_or("AUTO").to_ascii_uppercase();
+    match mode.as_str() {
+        "AUTO" | "MODE_UNSPECIFIED" => {
+            if fcc.allowed_function_names.is_empty() {
+                Ok(ToolPolicy::Auto)
+            } else {
+                Ok(ToolPolicy::Allowed {
+                    names: fcc.allowed_function_names.clone(),
+                    required: false,
+                })
+            }
+        }
+        "NONE" => Ok(ToolPolicy::None),
+        "ANY" => {
+            if fcc.allowed_function_names.is_empty() {
+                Ok(ToolPolicy::Required)
+            } else {
+                Ok(ToolPolicy::Allowed {
+                    names: fcc.allowed_function_names.clone(),
+                    required: true,
+                })
+            }
+        }
+        other => Err(format!(
+            "invalid toolConfig.functionCallingConfig.mode '{other}': expected AUTO, ANY, NONE, or MODE_UNSPECIFIED"
+        )),
+    }
+}
+
+fn build_turns_and_tools(
+    req: &GenAiRequest,
+    tool_policy: &ToolPolicy,
+) -> (Vec<ChatTurn>, Vec<ToolSpec>, Option<String>) {
     let mut turns = Vec::new();
     let mut last_thought_sig: Option<String> = None;
+    let mut tool_call_names: HashMap<String, String> = HashMap::new();
 
     if let Some(ref sys) = req.system_instruction {
         let sys_text: String = sys
@@ -238,14 +299,24 @@ fn build_turns_and_tools(req: &GenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>, O
                 last_thought_sig = Some(sig.clone());
             }
             if let Some(ref fc) = part.function_call {
+                if let Some(ref id) = fc.id {
+                    tool_call_names.insert(id.clone(), fc.name.clone());
+                }
                 tool_calls.push(ToolCallTurn {
-                    id: None,
+                    id: fc.id.clone(),
                     name: fc.name.clone(),
                     arguments: fc.args.clone(),
                     thought_signature: part.thought_signature.clone(),
                 });
             } else if let Some(ref fr) = part.function_response {
-                tool_responses.push((fr.name.clone(), fr.response.to_string()));
+                let resolved_name = if !fr.name.trim().is_empty() {
+                    Some(fr.name.clone())
+                } else {
+                    fr.id
+                        .as_ref()
+                        .and_then(|id| tool_call_names.get(id).cloned())
+                };
+                tool_responses.push((fr.id.clone(), resolved_name, fr.response.to_string()));
             } else if let Some(ref txt) = part.text {
                 if part.thought == Some(true) {
                     thought_parts.push(txt.as_str());
@@ -256,14 +327,14 @@ fn build_turns_and_tools(req: &GenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>, O
         }
 
         let had_tool_responses = !tool_responses.is_empty();
-        for (name, resp) in tool_responses {
+        for (id, name, resp) in tool_responses {
             turns.push(ChatTurn {
                 role: ChatRole::Tool,
                 content: resp,
                 thought: None,
                 tool_calls: Vec::new(),
-                tool_call_id: None,
-                tool_name: Some(name),
+                tool_call_id: id,
+                tool_name: name,
             });
         }
 
@@ -292,16 +363,17 @@ fn build_turns_and_tools(req: &GenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>, O
         }
     }
 
-    let mut tools = Vec::new();
+    let mut raw_tools = Vec::new();
     for wrapper in &req.tools {
         for decl in &wrapper.function_declarations {
-            tools.push(ToolSpec {
+            raw_tools.push(ToolSpec {
                 name: decl.name.clone(),
                 description: decl.description.clone(),
                 parameters: decl.parameters.clone(),
             });
         }
     }
+    let tools = apply_tool_policy(&mut turns, raw_tools, tool_policy, true);
 
     (turns, tools, last_thought_sig)
 }
@@ -377,7 +449,11 @@ fn handle_count_tokens(state: &AppState, req: GenAiRequest) -> Response {
             "contents must be non-empty",
         );
     }
-    let (turns, tools, _) = build_turns_and_tools(&req);
+    let tool_policy = match parse_tool_config(req.tool_config.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg),
+    };
+    let (turns, tools, _) = build_turns_and_tools(&req, &tool_policy);
     let rendered = render_chatml(&turns, &tools, true);
     match state.scheduler.tokenizer().encode(&rendered) {
         Ok(ids) => Json(json!({ "totalTokens": ids.len() })).into_response(),
@@ -393,7 +469,12 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
             "contents must be non-empty",
         );
     }
-    let (turns, tools, thought_sig) = build_turns_and_tools(&req);
+    let tool_policy = match parse_tool_config(req.tool_config.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg),
+    };
+    let max_tool_calls = tool_policy.max_tool_calls(true);
+    let (turns, tools, thought_sig) = build_turns_and_tools(&req, &tool_policy);
     let rendered = render_chatml(&turns, &tools, true);
     let prompt_tokens = match state.scheduler.tokenizer().encode(&rendered) {
         Ok(ids) => ids,
@@ -441,7 +522,13 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
                     match fev {
                         StreamFsmEvent::ThoughtDelta(d) => thought_acc.push_str(&d),
                         StreamFsmEvent::TextDelta(d) => text_acc.push_str(&d),
-                        StreamFsmEvent::ToolCall(tc) => tool_calls.push(tc),
+                        StreamFsmEvent::ToolCall(tc) => {
+                            if tool_policy.allows_tool(&tc.name)
+                                && max_tool_calls.is_none_or(|cap| tool_calls.len() < cap)
+                            {
+                                tool_calls.push(tc);
+                            }
+                        }
                     }
                 }
             }
@@ -467,7 +554,13 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
         match fev {
             StreamFsmEvent::ThoughtDelta(d) => thought_acc.push_str(&d),
             StreamFsmEvent::TextDelta(d) => text_acc.push_str(&d),
-            StreamFsmEvent::ToolCall(tc) => tool_calls.push(tc),
+            StreamFsmEvent::ToolCall(tc) => {
+                if tool_policy.allows_tool(&tc.name)
+                    && max_tool_calls.is_none_or(|cap| tool_calls.len() < cap)
+                {
+                    tool_calls.push(tc);
+                }
+            }
         }
     }
 
@@ -483,8 +576,10 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
         parts.push(p);
     }
     for tc in tool_calls {
+        let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
         let mut p = json!({
             "functionCall": {
+                "id": call_id,
                 "name": tc.name,
                 "args": tc.arguments,
             }
@@ -522,7 +617,12 @@ async fn handle_stream_generate_content(state: &AppState, req: GenAiRequest) -> 
             "contents must be non-empty",
         );
     }
-    let (turns, tools, thought_sig) = build_turns_and_tools(&req);
+    let tool_policy = match parse_tool_config(req.tool_config.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg),
+    };
+    let max_tool_calls = tool_policy.max_tool_calls(true);
+    let (turns, tools, thought_sig) = build_turns_and_tools(&req, &tool_policy);
     let rendered = render_chatml(&turns, &tools, true);
     let prompt_tokens = match state.scheduler.tokenizer().encode(&rendered) {
         Ok(ids) => ids,
@@ -559,11 +659,20 @@ async fn handle_stream_generate_content(state: &AppState, req: GenAiRequest) -> 
     tokio::spawn(async move {
         let mut rx = rx;
         let mut fsm = StreamTagFsm::new();
+        let mut tool_call_count = 0usize;
 
         while let Some(ev) = rx.recv().await {
             match ev {
                 GenerationEvent::Token { text, .. } => {
                     for fev in fsm.push(&text) {
+                        if let StreamFsmEvent::ToolCall(ref tc) = fev {
+                            if !tool_policy.allows_tool(&tc.name)
+                                || max_tool_calls.is_some_and(|cap| tool_call_count >= cap)
+                            {
+                                continue;
+                            }
+                            tool_call_count += 1;
+                        }
                         if let Some(chunk) = format_genai_chunk(fev, thought_sig.as_deref()) {
                             if sse_tx
                                 .send(Ok(Event::default().data(chunk.to_string())))
@@ -581,6 +690,14 @@ async fn handle_stream_generate_content(state: &AppState, req: GenAiRequest) -> 
                     completion_tokens,
                 } => {
                     for fev in fsm.finish() {
+                        if let StreamFsmEvent::ToolCall(ref tc) = fev {
+                            if !tool_policy.allows_tool(&tc.name)
+                                || max_tool_calls.is_some_and(|cap| tool_call_count >= cap)
+                            {
+                                continue;
+                            }
+                            tool_call_count += 1;
+                        }
                         if let Some(chunk) = format_genai_chunk(fev, thought_sig.as_deref()) {
                             if sse_tx
                                 .send(Ok(Event::default().data(chunk.to_string())))
@@ -642,8 +759,10 @@ fn format_genai_chunk(ev: StreamFsmEvent, thought_sig: Option<&str>) -> Option<V
             let sig = thought_sig
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("gorgon-sig-{}", uuid::Uuid::new_v4()));
+            let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
             json!({
                 "functionCall": {
+                    "id": call_id,
                     "name": tc.name,
                     "args": tc.arguments,
                 },
@@ -688,11 +807,79 @@ mod tests {
         }))
         .unwrap();
 
-        let (turns, _, _) = build_turns_and_tools(&req);
+        let (turns, _, _) = build_turns_and_tools(&req, &ToolPolicy::Auto);
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].role, ChatRole::Tool);
         assert_eq!(turns[0].tool_name.as_deref(), Some("read_file"));
         assert_eq!(turns[1].role, ChatRole::User);
         assert_eq!(turns[1].content, "Explain what you found.");
+    }
+
+    #[test]
+    fn genai_tool_config_none_and_id_resolution_work_with_null_arrays() {
+        let req: GenAiRequest = serde_json::from_value(json!({
+            "tools": [{
+                "functionDeclarations": [
+                    { "name": "read_file", "parameters": {} },
+                    { "name": "edit_file", "parameters": {} }
+                ]
+            }],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": "NONE",
+                    "allowedFunctionNames": null
+                }
+            },
+            "generationConfig": { "stopSequences": null },
+            "contents": [
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": { "id": "fc_1", "name": "read_file", "args": { "path": "a.rs" } }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": { "id": "fc_1", "name": null, "response": { "content": "fn main(){}" } }
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let policy = parse_tool_config(req.tool_config.as_ref()).unwrap();
+        assert_eq!(policy, ToolPolicy::None);
+        let (turns, tools, _) = build_turns_and_tools(&req, &policy);
+        assert!(tools.is_empty());
+        assert_eq!(turns[1].role, ChatRole::Tool);
+        assert_eq!(turns[1].tool_call_id.as_deref(), Some("fc_1"));
+        assert_eq!(turns[1].tool_name.as_deref(), Some("read_file"));
+    }
+
+    #[test]
+    fn genai_tool_config_accepts_mode_unspecified_as_auto() {
+        let cfg: GenAiToolConfig = serde_json::from_value(json!({
+            "functionCallingConfig": {
+                "mode": "MODE_UNSPECIFIED"
+            }
+        }))
+        .unwrap();
+        assert_eq!(parse_tool_config(Some(&cfg)).unwrap(), ToolPolicy::Auto);
+
+        let restricted: GenAiToolConfig = serde_json::from_value(json!({
+            "functionCallingConfig": {
+                "mode": "MODE_UNSPECIFIED",
+                "allowedFunctionNames": ["read_file"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_tool_config(Some(&restricted)).unwrap(),
+            ToolPolicy::Allowed {
+                names: vec!["read_file".to_string()],
+                required: false,
+            }
+        );
     }
 }
