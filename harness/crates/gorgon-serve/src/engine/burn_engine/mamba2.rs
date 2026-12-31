@@ -1102,3 +1102,125 @@ pub mod gpu {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{BurnMambaReplay, CpuMambaBlock};
+    use crate::engine::burn_engine::build_random_safetensors_for_test;
+    use crate::engine::burn_engine::quant::BurnWeightStore;
+    use crate::engine::config::ModelConfig;
+
+    fn max_rel_err(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let scale = a
+            .iter()
+            .chain(b.iter())
+            .map(|v| v.abs())
+            .fold(1e-6_f32, f32::max);
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs() / scale)
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn toy_mamba_config() -> ModelConfig {
+        serde_json::from_str(
+            r#"{
+                "d_model": 64,
+                "n_layers": 1,
+                "d_state": 8,
+                "expand": 2,
+                "d_conv": 4,
+                "head_dim": 16,
+                "vocab_size": 64,
+                "chunk_size": 4,
+                "block_mode": "paired",
+                "n_experts": 2,
+                "top_k": 1,
+                "n_shared_experts": 0,
+                "moe_d_ff": 64
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cpu_mamba2_step_with_trace_rollback_and_return_delta_parity() {
+        for quantize_w4 in [false, true] {
+            let mut cfg = toy_mamba_config();
+            let bytes = build_random_safetensors_for_test(&mut cfg, quantize_w4, 4242);
+            let store = BurnWeightStore::from_bytes(bytes, cfg.quant.clone()).unwrap();
+            let block = CpuMambaBlock::load(&store, "layers.0.mixer", &cfg).unwrap();
+
+            let make_x = |t: usize| -> Vec<f32> {
+                (0..cfg.d_model)
+                    .map(|i| (((t * 17 + i * 3 + 1) as f32) * 0.07).sin() * 0.5)
+                    .collect()
+            };
+
+            let mut base_state = block.init_state();
+            for t in 0..2 {
+                let _ = block.step(&make_x(t), &mut base_state, false);
+            }
+
+            // return_delta == true + x matches return_delta == false
+            let x_probe = make_x(99);
+            let mut st_full = base_state.clone();
+            let mut st_delta = base_state.clone();
+            let y_full = block.step(&x_probe, &mut st_full, false);
+            let delta = block.step(&x_probe, &mut st_delta, true);
+            let y_reconstructed: Vec<f32> = delta
+                .iter()
+                .zip(x_probe.iter())
+                .map(|(d, x)| d + x)
+                .collect();
+            assert!(
+                max_rel_err(&y_reconstructed, &y_full) <= 1e-5,
+                "return_delta mismatch (w4={quantize_w4})"
+            );
+
+            // Capture M=4 ReplaySSM trace from base_state
+            let seq_xs: Vec<Vec<f32>> = (2..6).map(make_x).collect();
+            let pre_state = base_state.clone();
+            let mut trace_state = base_state.clone();
+            let mut x_main_seq = Vec::with_capacity(seq_xs.len());
+            let mut xc_seq = Vec::with_capacity(seq_xs.len());
+            for x in &seq_xs {
+                let (_, xm, xc) = block.step_with_trace(x, &mut trace_state, false);
+                x_main_seq.push(xm);
+                xc_seq.push(xc);
+            }
+            let replay = BurnMambaReplay {
+                pre_state,
+                x_main_seq,
+                xc_seq,
+            };
+
+            // Verify rollback_state for accepted = 0, 2, M
+            let follow_x = make_x(20);
+            for accepted in [0usize, 2, seq_xs.len()] {
+                let mut rolled = block.rollback_state(&replay, accepted);
+                let mut seq_ref = base_state.clone();
+                for x in seq_xs.iter().take(accepted) {
+                    let _ = block.step(x, &mut seq_ref, false);
+                }
+
+                assert!(
+                    max_rel_err(&rolled.conv_state, &seq_ref.conv_state) <= 1e-5,
+                    "conv_state rollback mismatch at accepted={accepted} (w4={quantize_w4})"
+                );
+                assert!(
+                    max_rel_err(&rolled.ssm_state, &seq_ref.ssm_state) <= 1e-5,
+                    "ssm_state rollback mismatch at accepted={accepted} (w4={quantize_w4})"
+                );
+
+                let y_rolled = block.step(&follow_x, &mut rolled, false);
+                let y_ref = block.step(&follow_x, &mut seq_ref, false);
+                assert!(
+                    max_rel_err(&y_rolled, &y_ref) <= 1e-5,
+                    "post-rollback step mismatch at accepted={accepted} (w4={quantize_w4})"
+                );
+            }
+        }
+    }
+}

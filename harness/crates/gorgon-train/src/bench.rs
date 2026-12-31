@@ -711,7 +711,7 @@ mod ddp_bench_tests {
     }
 }
 
-#[cfg(all(test, feature = "metal"))]
+#[cfg(all(test, feature = "metal", feature = "cpu"))]
 mod metal_tests {
     use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
     use burn::backend::wgpu::WgpuDevice;

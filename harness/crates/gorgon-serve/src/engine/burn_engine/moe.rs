@@ -794,3 +794,148 @@ pub mod gpu {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CpuMoEBlock;
+    use crate::engine::burn_engine::build_random_safetensors_for_test;
+    use crate::engine::burn_engine::quant::BurnWeightStore;
+    use crate::engine::config::ModelConfig;
+
+    fn max_rel_err(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let scale = a
+            .iter()
+            .chain(b.iter())
+            .map(|v| v.abs())
+            .fold(1e-6_f32, f32::max);
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs() / scale)
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn toy_moe_config(n_shared: usize, latent_dim: Option<usize>) -> ModelConfig {
+        let latent_json = match latent_dim {
+            Some(d) => d.to_string(),
+            None => "null".to_string(),
+        };
+        serde_json::from_str(&format!(
+            r#"{{
+                "d_model": 64,
+                "n_layers": 1,
+                "d_state": 8,
+                "expand": 2,
+                "d_conv": 4,
+                "head_dim": 16,
+                "vocab_size": 64,
+                "chunk_size": 4,
+                "block_mode": "paired",
+                "n_experts": 4,
+                "top_k": 2,
+                "n_shared_experts": {n_shared},
+                "moe_d_ff": 64,
+                "moe_latent_dim": {latent_json}
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cpu_moe_dense_w4_latent_step_vs_seq_and_budget_cap() {
+        let cases = [
+            (
+                "dense_shared1",
+                false,
+                1usize,
+                None,
+                Some(vec![0.1, -0.2, 0.05, 0.15]),
+            ),
+            (
+                "w4_shared1",
+                true,
+                1usize,
+                None,
+                Some(vec![-0.1, 0.2, -0.05, 0.0]),
+            ),
+            ("w4_shared0", true, 0usize, None, None),
+            (
+                "latent_shared1",
+                false,
+                1usize,
+                Some(32usize),
+                Some(vec![0.05, -0.1, 0.2, -0.05]),
+            ),
+        ];
+
+        for (label, quantize_w4, n_shared, latent_dim, route_bias) in cases {
+            let mut cfg = toy_moe_config(n_shared, latent_dim);
+            let bytes = build_random_safetensors_for_test(&mut cfg, quantize_w4, 6262);
+            let store = BurnWeightStore::from_bytes(bytes, cfg.quant.clone()).unwrap();
+            let block = CpuMoEBlock::load(&store, "layers.0.moe", &cfg, route_bias).unwrap();
+
+            let xs: Vec<Vec<f32>> = (0..6usize)
+                .map(|t| {
+                    (0..cfg.d_model)
+                        .map(|i| (((t * 31 + i * 7 + 3) as f32) * 0.11).sin() * 0.8)
+                        .collect()
+                })
+                .collect();
+
+            // Unbudgeted forward_seq_with_budget matches single-token step
+            let (seq_outs, active_unbudgeted, seq_routes) =
+                block.forward_seq_with_budget(&xs, false, None);
+            assert!(active_unbudgeted >= cfg.top_k && active_unbudgeted <= cfg.n_experts);
+            assert_eq!(seq_outs.len(), xs.len());
+            assert_eq!(seq_routes.len(), xs.len());
+
+            for (t, x) in xs.iter().enumerate() {
+                let (step_out, step_route) = block.step(x, false);
+                let (step_delta, _) = block.step(x, true);
+                let recon: Vec<f32> = step_delta
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(d, v)| d + v)
+                    .collect();
+                assert!(
+                    max_rel_err(&recon, &step_out) <= 1e-5,
+                    "{label}: return_delta mismatch at t={t}"
+                );
+                assert!(
+                    max_rel_err(&seq_outs[t], &step_out) <= 1e-4,
+                    "{label}: step vs forward_seq_with_budget mismatch at t={t}"
+                );
+                assert_eq!(step_route.len(), cfg.top_k);
+                assert!(step_route.iter().all(|&id| (id as usize) < cfg.n_experts));
+                let mut sorted_step = step_route.clone();
+                sorted_step.sort_unstable();
+                assert_eq!(
+                    seq_routes[t], sorted_step,
+                    "{label}: captured u16 route IDs mismatch at t={t}"
+                );
+            }
+
+            // Setting moe_budget < n_experts caps active unique routed experts
+            let budget = 2usize;
+            assert!(
+                active_unbudgeted > budget,
+                "{label}: active_unbudgeted={active_unbudgeted} did not exceed budget={budget}; budget cap would be vacuous"
+            );
+            let (budget_outs, active_budgeted, budget_routes) =
+                block.forward_seq_with_budget(&xs, false, Some(budget));
+            assert!(
+                active_budgeted <= budget,
+                "{label}: active_budgeted={active_budgeted} exceeded budget={budget}"
+            );
+            assert!(budget_outs
+                .iter()
+                .all(|row| row.iter().all(|v| v.is_finite())));
+            assert!(
+                budget_routes
+                    .iter()
+                    .all(|r| r.len() == cfg.top_k
+                        && r.iter().all(|&id| (id as usize) < cfg.n_experts))
+            );
+        }
+    }
+}

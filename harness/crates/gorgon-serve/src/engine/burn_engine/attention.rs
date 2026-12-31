@@ -752,6 +752,111 @@ pub mod gpu {
     }
 }
 
+#[cfg(test)]
+mod cpu_tests {
+    use super::CpuAttentionBlock;
+    use crate::engine::burn_engine::build_random_safetensors_for_test;
+    use crate::engine::burn_engine::quant::BurnWeightStore;
+    use crate::engine::config::ModelConfig;
+
+    fn max_rel_err(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let scale = a
+            .iter()
+            .chain(b.iter())
+            .map(|v| v.abs())
+            .fold(1e-6_f32, f32::max);
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs() / scale)
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn cpu_attention_kv_growth_truncate_rollback_and_return_delta_parity() {
+        let mut cfg: ModelConfig = serde_json::from_str(
+            r#"{
+                "d_model": 64,
+                "n_layers": 1,
+                "d_state": 8,
+                "expand": 2,
+                "d_conv": 4,
+                "head_dim": 16,
+                "vocab_size": 64,
+                "chunk_size": 4,
+                "block_mode": "paired",
+                "attn_layers": [0],
+                "n_attn_heads": 4,
+                "n_kv_heads": 2,
+                "attn_qk_norm": true,
+                "attn_output_gate": true,
+                "rope_base": 1000000.0,
+                "n_experts": 2,
+                "top_k": 1,
+                "n_shared_experts": 0,
+                "moe_d_ff": 64
+            }"#,
+        )
+        .unwrap();
+
+        let bytes = build_random_safetensors_for_test(&mut cfg, false, 7373);
+        let store = BurnWeightStore::from_bytes(bytes, cfg.quant.clone()).unwrap();
+        let block = CpuAttentionBlock::load(&store, "layers.0.mixer", &cfg).unwrap();
+        let kv_dim = block.n_kv_heads * block.head_dim;
+
+        let make_x = |t: usize| -> Vec<f32> {
+            (0..cfg.d_model)
+                .map(|i| (((t * 29 + i * 5 + 1) as f32) * 0.08).sin() * 0.6)
+                .collect()
+        };
+
+        let mut state = block.init_state();
+        for t in 0..3 {
+            let y = block.step(&make_x(t), &mut state, false);
+            assert!(y.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(state.seq_len, 3);
+        assert_eq!(state.k_cache.len(), 3 * kv_dim);
+        assert_eq!(state.v_cache.len(), 3 * kv_dim);
+
+        let mut ref_state = state.clone();
+
+        // return_delta == true + x matches return_delta == false
+        let x_probe = make_x(50);
+        let mut st_full = state.clone();
+        let mut st_delta = state.clone();
+        let y_full = block.step(&x_probe, &mut st_full, false);
+        let delta = block.step(&x_probe, &mut st_delta, true);
+        let y_recon: Vec<f32> = delta
+            .iter()
+            .zip(x_probe.iter())
+            .map(|(d, x)| d + x)
+            .collect();
+        assert!(max_rel_err(&y_recon, &y_full) <= 1e-5);
+
+        // Speculatively advance 4 steps then truncate back to prefix length 3
+        for t in 3..7 {
+            let _ = block.step(&make_x(t), &mut state, false);
+        }
+        assert_eq!(state.seq_len, 7);
+        state.truncate(3);
+        assert_eq!(state.seq_len, 3);
+        assert_eq!(state.k_cache.len(), 3 * kv_dim);
+        assert_eq!(state.v_cache.len(), 3 * kv_dim);
+
+        // Follow-up steps must match unbranched sequential run from prefix
+        for t in 10..12 {
+            let x = make_x(t);
+            let y_trunc = block.step(&x, &mut state, false);
+            let y_ref = block.step(&x, &mut ref_state, false);
+            assert!(
+                max_rel_err(&y_trunc, &y_ref) <= 1e-5,
+                "post-truncate attention output diverged at t={t}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, feature = "burn-metal"))]
 mod tests {
     use burn::backend::wgpu::{WgpuDevice, WgpuRuntime};
