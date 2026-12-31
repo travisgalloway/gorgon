@@ -9,7 +9,6 @@ use std::sync::{mpsc as std_mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-use candle_core::IndexOp;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::engine::{Engine, EngineState};
@@ -341,11 +340,7 @@ impl ActiveSession {
         self.apply_think_mask(&mut masked);
 
         if self.sampling.temperature <= 1e-5 {
-            return masked
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map_or(0, |(idx, _)| idx as u32);
+            return crate::engine::greedy_argmax_f32(&masked);
         }
 
         let inv_t = 1.0 / self.sampling.temperature;
@@ -537,15 +532,6 @@ fn execute_quantum(
         cache.insert(prompt.clone(), engine.snapshot(&state));
         sess.state = Some(state);
 
-        let last_idx = logits.dim(1).unwrap_or(1).saturating_sub(1);
-        let last_logits = match logits.i((0, last_idx, ..)).and_then(|t| t.to_vec1::<f32>()) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = sess.tx.try_send(GenerationEvent::Error(e.to_string()));
-                return true;
-            }
-        };
-
         if sess.sampling.max_tokens == 0 {
             let _ = sess.tx.try_send(GenerationEvent::Finished {
                 finish_reason: FinishReason::Length,
@@ -555,7 +541,7 @@ fn execute_quantum(
             return true;
         }
 
-        let next_tok = sess.sample_logits(&last_logits);
+        let next_tok = sess.sample_logits(logits.last_row());
         return emit_and_advance(engine, cache, tokenizer, sess, next_tok);
     }
 
@@ -587,9 +573,13 @@ fn execute_quantum(
         } else if use_spec {
             let mut spec = sess.spec.clone();
             let history = sess.all_tokens.clone();
-            let round = spec.decode_round(engine, &mut state, last_tok, &history, |logits| {
-                sess.sample_logits(logits)
-            });
+            let round = if sess.sampling.temperature <= 1e-5 {
+                spec.decode_round_greedy(engine, &mut state, last_tok, &history)
+            } else {
+                spec.decode_round(engine, &mut state, last_tok, &history, |logits| {
+                    sess.sample_logits(logits)
+                })
+            };
             sess.spec = spec;
             match round {
                 Ok(out) => out.emitted_tokens,
@@ -598,15 +588,21 @@ fn execute_quantum(
                     return true;
                 }
             }
+        } else if sess.json_mask.is_none()
+            && !sess.think_disabled
+            && sess.thinking_budget.is_none()
+            && sess.sampling.temperature <= 1e-5
+        {
+            match engine.step_greedy(last_tok, &mut state) {
+                Ok(tok) => vec![tok],
+                Err(e) => {
+                    let _ = sess.tx.try_send(GenerationEvent::Error(e.to_string()));
+                    return true;
+                }
+            }
         } else {
             match engine.step(last_tok, &mut state) {
-                Ok(logits) => match logits.squeeze(0).and_then(|t| t.to_vec1::<f32>()) {
-                    Ok(v) => vec![sess.sample_logits(&v)],
-                    Err(e) => {
-                        let _ = sess.tx.try_send(GenerationEvent::Error(e.to_string()));
-                        return true;
-                    }
-                },
+                Ok(logits) => vec![sess.sample_logits(logits.as_slice())],
                 Err(e) => {
                     let _ = sess.tx.try_send(GenerationEvent::Error(e.to_string()));
                     return true;
@@ -631,8 +627,9 @@ fn execute_quantum(
 
 fn cache_turn_snapshot(engine: &dyn Engine, cache: &mut PrefixStateCache, sess: &ActiveSession) {
     if let Some(ref st) = sess.state {
-        if st.position > 0 && st.position <= sess.all_tokens.len() {
-            cache.insert(sess.all_tokens[..st.position].to_vec(), engine.snapshot(st));
+        let pos = st.position();
+        if pos > 0 && pos <= sess.all_tokens.len() {
+            cache.insert(sess.all_tokens[..pos].to_vec(), engine.snapshot(st));
         }
     }
 }
@@ -1118,57 +1115,51 @@ mod tests {
     }
 
     impl ScriptedByteEngine {
-        fn logits_for(&self, tok: u32, shape: &[usize]) -> Result<candle_core::Tensor> {
+        fn logits_for(&self, tok: u32, seq_len: usize) -> crate::engine::EngineLogits {
             let v = self.cfg.vocab_size;
-            let n_rows: usize = shape[..shape.len() - 1].iter().product();
-            let mut buf = vec![-10.0f32; n_rows * v];
-            let last_row = (n_rows - 1) * v;
+            let mut buf = vec![-10.0f32; seq_len * v];
+            let last_row = (seq_len - 1) * v;
             buf[last_row + (tok as usize)] = 10.0;
-            Ok(candle_core::Tensor::from_vec(
-                buf,
-                shape,
-                &candle_core::Device::Cpu,
-            )?)
+            crate::engine::EngineLogits::new(buf, seq_len, v)
         }
     }
 
     impl Engine for ScriptedByteEngine {
         fn init_state(&self) -> Result<EngineState> {
-            Ok(EngineState {
-                layer_states: Vec::new(),
-                engram_states: Vec::new(),
-                engram_token_history: Vec::new(),
-                position: 0,
-                last_trunk_hidden: None,
-            })
+            Ok(EngineState::empty_candle())
         }
 
-        fn prefill(&mut self, tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+        fn prefill(
+            &mut self,
+            tokens: &[u32],
+        ) -> Result<(crate::engine::EngineLogits, EngineState)> {
             let mut st = self.init_state()?;
-            st.position = tokens.len();
+            st.as_candle_mut()?.position = tokens.len();
             let next = *self.output_tokens.first().unwrap_or(&0);
-            Ok((
-                self.logits_for(next, &[1, tokens.len(), self.cfg.vocab_size])?,
-                st,
-            ))
+            Ok((self.logits_for(next, tokens.len()), st))
         }
 
         fn prefill_with_state(
             &mut self,
             tokens: &[u32],
             state: &mut EngineState,
-        ) -> Result<candle_core::Tensor> {
-            state.position += tokens.len();
+        ) -> Result<crate::engine::EngineLogits> {
+            state.as_candle_mut()?.position += tokens.len();
             let next = *self.output_tokens.first().unwrap_or(&0);
-            self.logits_for(next, &[1, tokens.len(), self.cfg.vocab_size])
+            Ok(self.logits_for(next, tokens.len()))
         }
 
-        fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<candle_core::Tensor> {
-            state.position += 1;
+        fn step(
+            &mut self,
+            _token: u32,
+            state: &mut EngineState,
+        ) -> Result<crate::engine::EngineLogits> {
+            let st = state.as_candle_mut()?;
+            st.position += 1;
             // `position` starts at prompt_len (1); first step produces output_tokens[1], etc.
-            let idx = state.position - 1;
+            let idx = st.position - 1;
             let next = self.output_tokens.get(idx).copied().unwrap_or(0);
-            self.logits_for(next, &[1, self.cfg.vocab_size])
+            Ok(self.logits_for(next, 1))
         }
 
         fn verify_block(
@@ -1276,68 +1267,62 @@ mod tests {
 
     impl Engine for ThinkWrapUpEngine {
         fn init_state(&self) -> Result<EngineState> {
-            Ok(EngineState {
-                layer_states: Vec::new(),
-                engram_states: Vec::new(),
-                engram_token_history: Vec::new(),
-                position: 0,
-                last_trunk_hidden: None,
-            })
+            Ok(EngineState::empty_candle())
         }
 
-        fn prefill(&mut self, _tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+        fn prefill(
+            &mut self,
+            _tokens: &[u32],
+        ) -> Result<(crate::engine::EngineLogits, EngineState)> {
             let mut st = self.init_state()?;
             // engram_token_history[0] = mode (0 = think stream, 1 = answer stream), position = idx
-            st.engram_token_history = vec![0];
-            st.position = 1;
+            {
+                let cst = st.as_candle_mut()?;
+                cst.engram_token_history = vec![0];
+                cst.position = 1;
+            }
             let first = self.think_tokens.first().copied().unwrap_or(0);
             let mut v = vec![-10.0f32; self.cfg.vocab_size];
             v[first as usize] = 10.0;
-            Ok((
-                candle_core::Tensor::from_vec(
-                    v,
-                    (1, 1, self.cfg.vocab_size),
-                    &candle_core::Device::Cpu,
-                )?,
-                st,
-            ))
+            Ok((crate::engine::EngineLogits::from_step_vec(v), st))
         }
 
         fn prefill_with_state(
             &mut self,
             tokens: &[u32],
             state: &mut EngineState,
-        ) -> Result<candle_core::Tensor> {
+        ) -> Result<crate::engine::EngineLogits> {
             let (l, new_st) = self.prefill(tokens)?;
             *state = new_st;
             Ok(l)
         }
 
-        fn step(&mut self, token: u32, state: &mut EngineState) -> Result<candle_core::Tensor> {
-            let mode = state.engram_token_history.first().copied().unwrap_or(0);
-            if mode == 0 && token == b'>' as u32 && state.position > "<think>".len() {
+        fn step(
+            &mut self,
+            token: u32,
+            state: &mut EngineState,
+        ) -> Result<crate::engine::EngineLogits> {
+            let st = state.as_candle_mut()?;
+            let mode = st.engram_token_history.first().copied().unwrap_or(0);
+            if mode == 0 && token == b'>' as u32 && st.position > "<think>".len() {
                 // Saw closing `>` of `</think>`, wait for trailing `\n` to start answer stream.
-                state.engram_token_history[0] = 2;
+                st.engram_token_history[0] = 2;
             } else if mode == 2 && token == b'\n' as u32 {
-                state.engram_token_history[0] = 1;
-                state.position = 0;
+                st.engram_token_history[0] = 1;
+                st.position = 0;
             }
-            let tok = if state.engram_token_history.first().copied().unwrap_or(0) == 1 {
-                let t = self.answer_tokens.get(state.position).copied().unwrap_or(0);
-                state.position += 1;
+            let tok = if st.engram_token_history.first().copied().unwrap_or(0) == 1 {
+                let t = self.answer_tokens.get(st.position).copied().unwrap_or(0);
+                st.position += 1;
                 t
             } else {
-                let t = self.think_tokens.get(state.position).copied().unwrap_or(0);
-                state.position += 1;
+                let t = self.think_tokens.get(st.position).copied().unwrap_or(0);
+                st.position += 1;
                 t
             };
             let mut v = vec![-10.0f32; self.cfg.vocab_size];
             v[tok as usize] = 10.0;
-            Ok(candle_core::Tensor::from_vec(
-                v,
-                (1, self.cfg.vocab_size),
-                &candle_core::Device::Cpu,
-            )?)
+            Ok(crate::engine::EngineLogits::from_step_vec(v))
         }
 
         fn verify_block(
@@ -1547,34 +1532,24 @@ mod tests {
 
         impl Engine for PreferThinkThenFallbackEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState {
-                    layer_states: Vec::new(),
-                    engram_states: Vec::new(),
-                    engram_token_history: Vec::new(),
-                    position: 0,
-                    last_trunk_hidden: None,
-                })
+                Ok(EngineState::empty_candle())
             }
-            fn prefill(&mut self, _tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+            fn prefill(
+                &mut self,
+                _tokens: &[u32],
+            ) -> Result<(crate::engine::EngineLogits, EngineState)> {
                 let mut st = self.init_state()?;
-                st.position = 1;
+                st.as_candle_mut()?.position = 1;
                 let mut v = vec![-10.0f32; self.cfg.vocab_size];
                 v[self.think_id as usize] = 10.0;
                 v[self.fallback_id as usize] = 5.0;
-                Ok((
-                    candle_core::Tensor::from_vec(
-                        v,
-                        (1, 1, self.cfg.vocab_size),
-                        &candle_core::Device::Cpu,
-                    )?,
-                    st,
-                ))
+                Ok((crate::engine::EngineLogits::from_step_vec(v), st))
             }
             fn prefill_with_state(
                 &mut self,
                 tokens: &[u32],
                 state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 let (l, new_st) = self.prefill(tokens)?;
                 *state = new_st;
                 Ok(l)
@@ -1583,14 +1558,10 @@ mod tests {
                 &mut self,
                 _token: u32,
                 _state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 let mut v = vec![-10.0f32; self.cfg.vocab_size];
                 v[self.eos_id as usize] = 10.0;
-                Ok(candle_core::Tensor::from_vec(
-                    v,
-                    (1, self.cfg.vocab_size),
-                    &candle_core::Device::Cpu,
-                )?)
+                Ok(crate::engine::EngineLogits::from_step_vec(v))
             }
             fn verify_block(
                 &mut self,
@@ -1810,58 +1781,52 @@ mod tests {
 
         impl Engine for HfThinkBudgetEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState {
-                    layer_states: Vec::new(),
-                    engram_states: Vec::new(),
-                    engram_token_history: Vec::new(),
-                    position: 0,
-                    last_trunk_hidden: None,
-                })
+                Ok(EngineState::empty_candle())
             }
-            fn prefill(&mut self, _tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+            fn prefill(
+                &mut self,
+                _tokens: &[u32],
+            ) -> Result<(crate::engine::EngineLogits, EngineState)> {
                 let mut st = self.init_state()?;
-                st.engram_token_history = vec![0]; // 0 = think, 1 = saw close, 2 = answer emitted
-                st.position = 1;
+                {
+                    let cst = st.as_candle_mut()?;
+                    cst.engram_token_history = vec![0]; // 0 = think, 1 = saw close, 2 = answer emitted
+                    cst.position = 1;
+                }
                 let mut v = vec![-10.0f32; self.cfg.vocab_size];
                 v[self.think_open as usize] = 10.0;
-                Ok((
-                    candle_core::Tensor::from_vec(
-                        v,
-                        (1, 1, self.cfg.vocab_size),
-                        &candle_core::Device::Cpu,
-                    )?,
-                    st,
-                ))
+                Ok((crate::engine::EngineLogits::from_step_vec(v), st))
             }
             fn prefill_with_state(
                 &mut self,
                 tokens: &[u32],
                 state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 let (l, s) = self.prefill(tokens)?;
                 *state = s;
                 Ok(l)
             }
-            fn step(&mut self, token: u32, state: &mut EngineState) -> Result<candle_core::Tensor> {
+            fn step(
+                &mut self,
+                token: u32,
+                state: &mut EngineState,
+            ) -> Result<crate::engine::EngineLogits> {
+                let st = state.as_candle_mut()?;
                 if token == self.think_close {
-                    state.engram_token_history[0] = 1;
-                } else if state.engram_token_history[0] == 1 {
-                    state.engram_token_history[0] = 2;
-                } else if state.engram_token_history[0] == 2 {
-                    state.engram_token_history[0] = 3;
+                    st.engram_token_history[0] = 1;
+                } else if st.engram_token_history[0] == 1 {
+                    st.engram_token_history[0] = 2;
+                } else if st.engram_token_history[0] == 2 {
+                    st.engram_token_history[0] = 3;
                 }
-                let next = match state.engram_token_history[0] {
+                let next = match st.engram_token_history[0] {
                     0 => self.thought_word,
                     1 | 2 => self.answer_word,
                     _ => self.eos_id,
                 };
                 let mut v = vec![-10.0f32; self.cfg.vocab_size];
                 v[next as usize] = 10.0;
-                Ok(candle_core::Tensor::from_vec(
-                    v,
-                    (1, self.cfg.vocab_size),
-                    &candle_core::Device::Cpu,
-                )?)
+                Ok(crate::engine::EngineLogits::from_step_vec(v))
             }
             fn verify_block(
                 &mut self,
@@ -1966,6 +1931,260 @@ mod tests {
         assert!(
             answer.contains(&expected_answer),
             "expected HF forced </think> to route answer deltas, got thoughts={thoughts:?} answer={answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_routes_greedy_spec_vs_sampled_and_constrained_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::engine::{
+            EngineLogits, ReplayBuffer, VerifyBlockGreedyOutput, VerifyBlockOutput,
+        };
+
+        #[derive(Default)]
+        struct RouteCounts {
+            verify_block: AtomicUsize,
+            verify_block_greedy: AtomicUsize,
+            step: AtomicUsize,
+            step_greedy: AtomicUsize,
+        }
+
+        struct RoutingSpyEngine {
+            cfg: ModelConfig,
+            counts: Arc<RouteCounts>,
+        }
+
+        impl RoutingSpyEngine {
+            fn logits_for(&self, tok: u32, rows: usize) -> EngineLogits {
+                let mut data = vec![-5.0_f32; rows * self.cfg.vocab_size];
+                for r in 0..rows {
+                    data[r * self.cfg.vocab_size + (tok as usize)] = 5.0;
+                }
+                EngineLogits::new(data, rows, self.cfg.vocab_size)
+            }
+        }
+
+        impl Engine for RoutingSpyEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState::empty_candle())
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
+                let mut st = self.init_state()?;
+                st.as_candle_mut()?.position = tokens.len();
+                Ok((self.logits_for(b'a' as u32, tokens.len()), st))
+            }
+            fn prefill_with_state(
+                &mut self,
+                tokens: &[u32],
+                state: &mut EngineState,
+            ) -> Result<EngineLogits> {
+                state.as_candle_mut()?.position += tokens.len();
+                Ok(self.logits_for(b'a' as u32, tokens.len()))
+            }
+            fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<EngineLogits> {
+                self.counts.step.fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += 1;
+                Ok(self.logits_for(b'b' as u32, 1))
+            }
+            fn step_greedy(&mut self, _token: u32, state: &mut EngineState) -> Result<u32> {
+                self.counts.step_greedy.fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += 1;
+                Ok(b'b' as u32)
+            }
+            fn verify_block(
+                &mut self,
+                tokens: &[u32],
+                state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockOutput> {
+                self.counts.verify_block.fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += tokens.len();
+                Ok(VerifyBlockOutput {
+                    logits: self.logits_for(b'b' as u32, tokens.len()),
+                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
+                        pre_position: 0,
+                        tokens: tokens.to_vec(),
+                        layer_replays: Vec::new(),
+                        engram_replays: Vec::new(),
+                        pre_engram_history: Vec::new(),
+                        pre_last_trunk_hidden: None,
+                        trunk_hiddens: None,
+                    }),
+                    max_active_experts: 0,
+                })
+            }
+            fn verify_block_greedy(
+                &mut self,
+                tokens: &[u32],
+                state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockGreedyOutput> {
+                self.counts
+                    .verify_block_greedy
+                    .fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += tokens.len();
+                Ok(VerifyBlockGreedyOutput {
+                    argmax_tokens: vec![b'b' as u32; tokens.len()],
+                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
+                        pre_position: 0,
+                        tokens: tokens.to_vec(),
+                        layer_replays: Vec::new(),
+                        engram_replays: Vec::new(),
+                        pre_engram_history: Vec::new(),
+                        pre_last_trunk_hidden: None,
+                        trunk_hiddens: None,
+                    }),
+                    max_active_experts: 0,
+                })
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &ReplayBuffer,
+                _accepted: usize,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                max_k: usize,
+            ) -> Result<Vec<u32>> {
+                Ok(vec![b'b' as u32; max_k.min(2)])
+            }
+            fn snapshot(&self, state: &EngineState) -> crate::engine::StateSnapshot {
+                crate::engine::StateSnapshot {
+                    state: state.clone(),
+                }
+            }
+            fn restore(&self, snapshot: &crate::engine::StateSnapshot) -> EngineState {
+                snapshot.state.clone()
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+        }
+
+        async fn run_case(max_k: usize, sampling: SamplingParams) -> (usize, usize, usize, usize) {
+            let counts = Arc::new(RouteCounts::default());
+            let engine = RoutingSpyEngine {
+                cfg: test_config(),
+                counts: Arc::clone(&counts),
+            };
+            let handle = SchedulerHandle::spawn(
+                Box::new(engine),
+                ServeTokenizer::byte_fallback(256),
+                SchedulerConfig {
+                    speculative: SpeculativeConfig {
+                        max_k,
+                        min_k: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut rx = handle
+                .submit(GenerationRequest {
+                    prompt_tokens: vec![b'>' as u32],
+                    sampling,
+                })
+                .unwrap();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenerationEvent::Finished { .. } => break,
+                    GenerationEvent::Error(e) => panic!("unexpected error: {e}"),
+                    _ => {}
+                }
+            }
+            (
+                counts.verify_block_greedy.load(Ordering::SeqCst),
+                counts.verify_block.load(Ordering::SeqCst),
+                counts.step_greedy.load(Ordering::SeqCst),
+                counts.step.load(Ordering::SeqCst),
+            )
+        }
+
+        // 1. Greedy + use_spec -> verify_block_greedy only
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            vbg > 0 && vb == 0 && sg == 0 && st == 0,
+            "greedy spec: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 2. Non-greedy (temperature > 1e-5) + use_spec -> verify_block only
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.8,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            vb > 0 && vbg == 0 && sg == 0 && st == 0,
+            "sampled spec: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 3. JSON constraint + greedy -> step only (disables spec and step_greedy)
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                json_mode: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            st > 0 && vbg == 0 && vb == 0 && sg == 0,
+            "json_mode: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 4. thinking_budget + greedy -> step only
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                thinking_budget: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            st > 0 && vbg == 0 && vb == 0 && sg == 0,
+            "thinking_budget: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 5. use_spec == false (max_k == 0) + greedy -> step_greedy only
+        let (vbg, vb, sg, st) = run_case(
+            0,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            sg > 0 && vbg == 0 && vb == 0 && st == 0,
+            "no spec greedy: ({vbg},{vb},{sg},{st})"
         );
     }
 }

@@ -246,6 +246,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     from src.model.blocks import load_config
     from src.train.checkpoint import load_config_sidecar, load_weights
 
+    preloaded_cfg = None
+    if args.train_local_steps == 0:
+        try:
+            if args.config is not None:
+                preloaded_cfg = load_config(str(args.config))
+            else:
+                preloaded_cfg = load_config_sidecar(str(args.checkpoint))
+                if preloaded_cfg is None:
+                    raise ValueError(f"No .config.json sidecar found for {args.checkpoint}; pass --config")
+            preloaded_cfg.validate()
+        except (ValueError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from exc
+        if preloaded_cfg.mtp_depth < 1:
+            raise SystemExit(
+                f"MTP code benchmark requires mtp_depth >= 1, got mtp_depth={preloaded_cfg.mtp_depth} "
+                f"in {args.config or args.checkpoint}. Refusing to fall back to prompt-lookup drafting."
+            )
+        if args.checkpoint is None:
+            raise SystemExit(
+                "--checkpoint is required when evaluating with --config "
+                "(refusing untrained_init benchmark; pass --checkpoint or --train-local-steps > 0)"
+            )
+
     backend_obj = get_backend(args.backend)
     extra_meta: dict = {}
 
@@ -276,16 +299,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         checkpoint_str = train_meta.get("saved_checkpoint") or "in_memory_local_smoke"
         extra_meta["local_training"] = train_meta
     else:
-        try:
-            if args.config is not None:
-                cfg = load_config(str(args.config))
-            else:
-                cfg = load_config_sidecar(str(args.checkpoint))
-                if cfg is None:
-                    raise ValueError(f"No .config.json sidecar found for {args.checkpoint}; pass --config")
-            cfg.validate()
-        except (ValueError, FileNotFoundError) as exc:
-            raise SystemExit(str(exc)) from exc
+        cfg = preloaded_cfg
         if cfg.mtp_depth < 1:
             raise SystemExit(
                 f"MTP code benchmark requires mtp_depth >= 1, got mtp_depth={cfg.mtp_depth} "

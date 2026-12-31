@@ -1088,6 +1088,7 @@ print("PYTHON_POSTTRAIN_PARITY_OK")
         let mut serve = CandleGorgonEngine::load_from_files(&weights_path, None, CandleDevice::Cpu)
             .expect("gorgon-serve loads post-trained checkpoint");
         let (prefill_logits, _) = serve.prefill(&[1, 2, 3, 4]).unwrap();
-        assert_eq!(prefill_logits.dims(), &[1, 4, cfg.vocab_size]);
+        assert_eq!(prefill_logits.seq_len, 4);
+        assert_eq!(prefill_logits.vocab_size, cfg.vocab_size);
     }
 }

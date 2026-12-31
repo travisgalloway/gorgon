@@ -70,7 +70,14 @@ def _tiny_v2_config() -> MambaConfig:
     )
 
 
-def _export_and_verify(tmp_path: Path, *, quantize: bool) -> None:
+def _export_and_verify(
+    tmp_path: Path,
+    *,
+    quantize: bool,
+    engine: str = "candle",
+    group_size: int = 32,
+    f16_scales: bool = False,
+) -> None:
     torch.manual_seed(42)
     cfg = _tiny_v2_config()
     model = CUDAMambaModel(cfg, device="cpu")
@@ -85,8 +92,12 @@ def _export_and_verify(tmp_path: Path, *, quantize: bool) -> None:
     ref_model = model
 
     if quantize:
-        targets = w4_kv8_quant_targets(sd, group_size=32)
-        sd_q, quant_block = quantize_portable_state_dict(sd, targets, group_size=32)
+        targets = w4_kv8_quant_targets(sd, group_size=group_size)
+        sd_q, quant_block = quantize_portable_state_dict(sd, targets, group_size=group_size)
+        if f16_scales:
+            for k in list(sd_q.keys()):
+                if k.endswith(".scales") or k.endswith(".biases"):
+                    sd_q[k] = sd_q[k].astype(np.float16)
         sd_q, engram_q = quantize_engram_int8_state_dict(sd_q, scale_dtype="float16")
         quant_block["engram_int8"] = engram_q
         save_weights(sd_q, str(tmp_path / "model.safetensors"), config=cfg, quant=quant_block)
@@ -159,6 +170,8 @@ def _export_and_verify(tmp_path: Path, *, quantize: bool) -> None:
             "--bin",
             "gorgon-serve",
             "--",
+            "--engine",
+            engine,
             "--parity-fixture",
             str(tmp_path),
         ],
@@ -168,16 +181,26 @@ def _export_and_verify(tmp_path: Path, *, quantize: bool) -> None:
         check=False,
     )
     assert proc.returncode == 0, (
-        f"gorgon-serve parity check failed (rc={proc.returncode}):\n"
+        f"gorgon-serve ({engine}) parity check failed (rc={proc.returncode}):\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
 
 
 @pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")
 def test_gorgon_serve_fp32_python_parity(tmp_path: Path) -> None:
-    _export_and_verify(tmp_path, quantize=False)
+    _export_and_verify(tmp_path, quantize=False, engine="candle")
 
 
 @pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")
 def test_gorgon_serve_w4_engram_int8_python_parity(tmp_path: Path) -> None:
-    _export_and_verify(tmp_path, quantize=True)
+    _export_and_verify(tmp_path, quantize=True, engine="candle", group_size=32)
+
+
+@pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")
+def test_gorgon_serve_burn_fp32_python_parity(tmp_path: Path) -> None:
+    _export_and_verify(tmp_path, quantize=False, engine="burn")
+
+
+@pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")
+def test_gorgon_serve_burn_w4_engram_int8_python_parity(tmp_path: Path) -> None:
+    _export_and_verify(tmp_path, quantize=True, engine="burn", group_size=64, f16_scales=True)

@@ -390,17 +390,8 @@ mod tests {
         let burn_after_step = &burn_logits[12 * v..13 * v];
 
         let (serve_prefill_t, mut state) = serve_engine.prefill(&prompt_u32).unwrap();
-        let serve_prefill_all = serve_prefill_t
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
-        let serve_step_t = serve_engine.step(next_tok_u32, &mut state).unwrap();
-        let serve_step_logits = serve_step_t
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let serve_prefill_all = serve_prefill_t.data;
+        let serve_step_logits = serve_engine.step(next_tok_u32, &mut state).unwrap().data;
 
         assert_allclose(
             burn_prefill_all,

@@ -897,6 +897,8 @@ class AsyncDCPCheckpointer:
             dcp.save(state, **save_kw)
             self._pending_commit = (root_str, target_dir, meta, on_committed, pointer_file)
             self._commit_pending_metadata()
+            if dist.is_initialized():
+                dist.barrier()
         return target_dir
 
 
@@ -918,6 +920,8 @@ def save_resume_dcp(model, optimizer, path: str, *, step: int, world_size: int,
             meta.update(extra)
         os.makedirs(str(path), exist_ok=True)
         _atomic_write_text(_meta_path(path), json.dumps(meta))
+    if dist.is_initialized():
+        dist.barrier()
 
 
 def load_resume_dcp(model, optimizer, path: str, *, ep_size: int) -> dict:

@@ -189,20 +189,8 @@ mod tests {
 
         // Oracle: fresh full-prompt prefill on turn2.
         let (fresh_logits, _) = engine.prefill(&turn2).unwrap();
-        let fresh_suffix = fresh_logits
-            .narrow(1, matched, turn2.len() - matched)
-            .unwrap();
-
-        let a = cached_suffix_logits
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
-        let b = fresh_suffix
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let a = cached_suffix_logits.as_slice();
+        let b = &fresh_logits.as_slice()[matched * fresh_logits.vocab_size..];
 
         let max_diff = a
             .iter()

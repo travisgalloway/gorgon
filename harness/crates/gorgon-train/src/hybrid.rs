@@ -1852,18 +1852,8 @@ mod tests {
         let v = cfg.vocab_size;
 
         let (serve_prefill_t, mut state) = serve.prefill(&prompt_u32).unwrap();
-        let serve_prefill = serve_prefill_t
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
-        let serve_step = serve
-            .step(next_tok, &mut state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let serve_prefill = serve_prefill_t.data;
+        let serve_step = serve.step(next_tok, &mut state).unwrap().data;
 
         assert_allclose(
             &burn_logits[0..10 * v],

@@ -7,8 +7,6 @@
 
 use std::collections::VecDeque;
 
-use candle_core::IndexOp;
-
 use crate::engine::{Engine, EngineState};
 use crate::error::Result;
 
@@ -249,8 +247,7 @@ impl SpeculativeDecoder {
             self.propose_with_source(engine, state, last_token, history)?;
         if drafts.is_empty() {
             let logits = engine.step(last_token, state)?;
-            let logits_vec = logits.squeeze(0)?.to_vec1::<f32>()?;
-            let next_tok = sampler(&logits_vec);
+            let next_tok = sampler(logits.as_slice());
             self.stats.rounds += 1;
             self.stats.total_emitted += 1;
             return Ok(SpecRoundOutcome {
@@ -277,8 +274,7 @@ impl SpeculativeDecoder {
         let mut emitted = Vec::with_capacity(k + 1);
         let mut accepted = 0usize;
         for (i, &draft_tok) in drafts.iter().enumerate() {
-            let row = vout.logits.i((0, i, ..))?.to_vec1::<f32>()?;
-            let sampled = sampler(&row);
+            let sampled = sampler(vout.logits.row(i));
             if sampled == draft_tok {
                 emitted.push(draft_tok);
                 accepted += 1;
@@ -288,9 +284,94 @@ impl SpeculativeDecoder {
             }
         }
         if accepted == k {
-            let bonus_row = vout.logits.i((0, k, ..))?.to_vec1::<f32>()?;
-            let bonus = sampler(&bonus_row);
+            let bonus = sampler(vout.logits.row(k));
             emitted.push(bonus);
+        }
+
+        // Commit strictly the `accepted + 1` consumed tokens (`last_token` + `drafts[..accepted]`).
+        engine.commit_verify_block(state, &vout.replay, accepted + 1)?;
+        self.record_acceptance(accepted, k);
+        self.stats.rounds += 1;
+        self.stats.total_emitted += emitted.len();
+        match draft_source {
+            DraftSource::Suffix => {
+                self.stats.suffix_drafted += k;
+                self.stats.suffix_accepted += accepted;
+            }
+            DraftSource::SoftMtp => {
+                self.stats.mtp_drafted += k;
+                self.stats.mtp_accepted += accepted;
+            }
+            DraftSource::None => {}
+        }
+
+        Ok(SpecRoundOutcome {
+            emitted_tokens: emitted,
+            drafted: k,
+            accepted_drafts: accepted,
+            max_active_experts: vout.max_active_experts,
+            draft_source,
+        })
+    }
+
+    /// Execute one greedy speculative decode round using `step_greedy` / `verify_block_greedy`
+    /// (allowing GPU engines to run batched argmax on-device and read back `4 * M` bytes
+    /// instead of full `(M, vocab_size)` `f32` logits).
+    pub fn decode_round_greedy(
+        &mut self,
+        engine: &mut dyn Engine,
+        state: &mut EngineState,
+        last_token: u32,
+        history: &[u32],
+    ) -> Result<SpecRoundOutcome> {
+        let (drafts, draft_source) =
+            self.propose_with_source(engine, state, last_token, history)?;
+        if drafts.is_empty() {
+            let next_tok = engine.step_greedy(last_token, state)?;
+            self.stats.rounds += 1;
+            self.stats.total_emitted += 1;
+            return Ok(SpecRoundOutcome {
+                emitted_tokens: vec![next_tok],
+                drafted: 0,
+                accepted_drafts: 0,
+                max_active_experts: 0,
+                draft_source: DraftSource::None,
+            });
+        }
+
+        let k = drafts.len();
+        let mut block = Vec::with_capacity(k + 1);
+        block.push(last_token);
+        block.extend_from_slice(&drafts);
+
+        let budget = if k >= 3 {
+            self.cfg.moe_spec_budget
+        } else {
+            None
+        };
+        let vout = engine.verify_block_greedy(&block, state, budget)?;
+        if vout.argmax_tokens.len() != block.len() {
+            return Err(crate::error::ServeError::State(format!(
+                "verify_block_greedy returned {} tokens for block of length {}",
+                vout.argmax_tokens.len(),
+                block.len()
+            )));
+        }
+
+        let mut emitted = Vec::with_capacity(k + 1);
+        let mut accepted = 0usize;
+        for (i, &draft_tok) in drafts.iter().enumerate() {
+            let sampled = vout.argmax_tokens[i];
+            if sampled == draft_tok {
+                emitted.push(draft_tok);
+                accepted += 1;
+            } else {
+                emitted.push(sampled);
+                break;
+            }
+        }
+        if accepted == k {
+            emitted.push(vout.argmax_tokens[k]);
         }
 
         // Commit strictly the `accepted + 1` consumed tokens (`last_token` + `drafts[..accepted]`).
@@ -406,13 +487,7 @@ mod tests {
         let prompt = [3u32, 11, 29, 7, 15];
 
         let (prefill_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
-        let first_tok = argmax(
-            &prefill_logits
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap(),
-        );
+        let first_tok = argmax(prefill_logits.last_row());
 
         // Force a 4-token verify_block where drafts are intentionally wrong after the first token.
         let block = [first_tok, 127, 126, 125];
@@ -422,34 +497,24 @@ mod tests {
             .commit_verify_block(&mut spec_state, &vout.replay, 2)
             .unwrap();
         let probe_tok = 42u32;
-        let after_rb = engine
-            .step(probe_tok, &mut spec_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let after_rb = engine.step(probe_tok, &mut spec_state).unwrap();
 
         // Oracle: exact unspeculated sequential decode of prompt + [first_tok, 127, probe_tok].
         let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
         let _ = engine.step(first_tok, &mut seq_state).unwrap();
         let _ = engine.step(127, &mut seq_state).unwrap();
-        let oracle = engine
-            .step(probe_tok, &mut seq_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let oracle = engine.step(probe_tok, &mut seq_state).unwrap();
 
         let max_diff = after_rb
+            .as_slice()
             .iter()
-            .zip(oracle.iter())
+            .zip(oracle.as_slice().iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         let max_ref = after_rb
+            .as_slice()
             .iter()
-            .zip(oracle.iter())
+            .zip(oracle.as_slice().iter())
             .map(|(a, b)| a.abs().max(b.abs()))
             .fold(1e-6f32, f32::max);
         assert!(
@@ -533,35 +598,25 @@ mod tests {
                     );
                 }
 
-                let after_rb = engine
-                    .step(probe_tok, &mut spec_state)
-                    .unwrap()
-                    .flatten_all()
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap();
+                let after_rb = engine.step(probe_tok, &mut spec_state).unwrap();
 
                 // Oracle: fresh prefill + sequential steps for block[..accepted] + probe_tok
                 let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
                 for &tok in &block[..accepted] {
                     let _ = engine.step(tok, &mut seq_state).unwrap();
                 }
-                let oracle = engine
-                    .step(probe_tok, &mut seq_state)
-                    .unwrap()
-                    .flatten_all()
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap();
+                let oracle = engine.step(probe_tok, &mut seq_state).unwrap();
 
                 let max_diff = after_rb
+                    .as_slice()
                     .iter()
-                    .zip(oracle.iter())
+                    .zip(oracle.as_slice().iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
                 let max_ref = after_rb
+                    .as_slice()
                     .iter()
-                    .zip(oracle.iter())
+                    .zip(oracle.as_slice().iter())
                     .map(|(a, b)| a.abs().max(b.abs()))
                     .fold(1e-6f32, f32::max);
                 assert!(
@@ -618,29 +673,26 @@ mod tests {
 
         impl Engine for CountingMtpEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState {
-                    layer_states: Vec::new(),
-                    engram_states: Vec::new(),
-                    engram_token_history: Vec::new(),
-                    position: 0,
-                    last_trunk_hidden: None,
-                })
+                Ok(EngineState::empty_candle())
             }
-            fn prefill(&mut self, _tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+            fn prefill(
+                &mut self,
+                _tokens: &[u32],
+            ) -> Result<(crate::engine::EngineLogits, EngineState)> {
                 unreachable!()
             }
             fn prefill_with_state(
                 &mut self,
                 _tokens: &[u32],
                 _state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 unreachable!()
             }
             fn step(
                 &mut self,
                 _token: u32,
                 _state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 unreachable!()
             }
             fn verify_block(
@@ -782,15 +834,11 @@ mod tests {
             let mut rng_base = 0x9E37_79B9_7F4A_7C15u64;
 
             let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
-            let first_row = pf_logits
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap();
+            let first_row = pf_logits.last_row();
             let first_tok = if sampled_mode {
-                deterministic_sampled(&first_row, 0.8, &mut rng_spec)
+                deterministic_sampled(first_row, 0.8, &mut rng_spec)
             } else {
-                argmax(&first_row)
+                argmax(first_row)
             };
 
             let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
@@ -829,30 +877,20 @@ mod tests {
 
             // Unspeculated baseline with identical sampler stream.
             let (base_pf, mut base_state) = engine.prefill(&prompt).unwrap();
-            let base_first_row = base_pf
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap();
+            let base_first_row = base_pf.last_row();
             let base_first = if sampled_mode {
-                deterministic_sampled(&base_first_row, 0.8, &mut rng_base)
+                deterministic_sampled(base_first_row, 0.8, &mut rng_base)
             } else {
-                argmax(&base_first_row)
+                argmax(base_first_row)
             };
             let mut base_emitted = vec![base_first];
             let mut prev = base_first;
             while base_emitted.len() < target_new {
-                let logits = engine
-                    .step(prev, &mut base_state)
-                    .unwrap()
-                    .squeeze(0)
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap();
+                let logits = engine.step(prev, &mut base_state).unwrap();
                 let next_tok = if sampled_mode {
-                    deterministic_sampled(&logits, 0.8, &mut rng_base)
+                    deterministic_sampled(logits.as_slice(), 0.8, &mut rng_base)
                 } else {
-                    argmax(&logits)
+                    argmax(logits.as_slice())
                 };
                 base_emitted.push(next_tok);
                 prev = next_tok;
@@ -882,13 +920,7 @@ mod tests {
         let prompt = [5u32, 13, 21, 34, 55];
 
         let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
-        let first_tok = argmax(
-            &pf_logits
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap(),
-        );
+        let first_tok = argmax(pf_logits.last_row());
         let mtp_drafts = engine.draft_mtp(&spec_state, first_tok, 2).unwrap();
         assert_eq!(mtp_drafts.len(), 2);
 
@@ -899,27 +931,19 @@ mod tests {
             .commit_verify_block(&mut spec_state, &vout.replay, 2)
             .unwrap();
         let probe = 19u32;
-        let spec_after = engine
-            .step(probe, &mut spec_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let spec_after = engine.step(probe, &mut spec_state).unwrap();
 
         let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
         let _ = engine.step(first_tok, &mut seq_state).unwrap();
         let _ = engine.step(mtp_drafts[0], &mut seq_state).unwrap();
-        let seq_after = engine
-            .step(probe, &mut seq_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let seq_after = engine.step(probe, &mut seq_state).unwrap();
 
         let mut max_rel = 0.0f32;
-        for (a, b) in spec_after.iter().zip(seq_after.iter()) {
+        for (a, b) in spec_after
+            .as_slice()
+            .iter()
+            .zip(seq_after.as_slice().iter())
+        {
             let denom = b.abs().max(1e-5);
             max_rel = max_rel.max((a - b).abs() / denom);
         }
@@ -927,5 +951,154 @@ mod tests {
             max_rel <= 1e-4,
             "ReplaySSM + Soft-MTP rollback fp32 max_rel={max_rel:.3e} exceeded 1e-4"
         );
+    }
+
+    #[test]
+    fn decode_round_greedy_and_default_argmax_ties_nan_and_full_accept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::engine::{greedy_argmax_f32, EngineLogits, ReplayBuffer, VerifyBlockOutput};
+
+        // 1. Host greedy_argmax_f32 matches GPU argmax_f32_kernel on ties, NaNs, and empty slices.
+        assert_eq!(greedy_argmax_f32(&[]), 0);
+        assert_eq!(greedy_argmax_f32(&[f32::NAN, f32::NAN]), 0);
+        assert_eq!(greedy_argmax_f32(&[f32::NAN, -2.0, -5.0]), 1);
+        assert_eq!(greedy_argmax_f32(&[1.0, 5.0, 5.0, 2.0]), 1);
+
+        struct TieNanMockEngine {
+            cfg: ModelConfig,
+            drafts: Vec<u32>,
+            verify_logits: Vec<f32>,
+            step_calls: AtomicUsize,
+            commit_accepted: AtomicUsize,
+        }
+
+        impl Engine for TieNanMockEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState::empty_candle())
+            }
+            fn prefill(&mut self, _tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
+                unreachable!()
+            }
+            fn prefill_with_state(
+                &mut self,
+                _tokens: &[u32],
+                _state: &mut EngineState,
+            ) -> Result<EngineLogits> {
+                unreachable!()
+            }
+            fn step(&mut self, _token: u32, _state: &mut EngineState) -> Result<EngineLogits> {
+                self.step_calls.fetch_add(1, Ordering::SeqCst);
+                let mut row = vec![-1.0_f32; self.cfg.vocab_size];
+                row[0] = f32::NAN;
+                row[7] = 4.0;
+                row[9] = 4.0;
+                Ok(EngineLogits::new(row, 1, self.cfg.vocab_size))
+            }
+            fn verify_block(
+                &mut self,
+                tokens: &[u32],
+                _state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockOutput> {
+                Ok(VerifyBlockOutput {
+                    logits: EngineLogits::new(
+                        self.verify_logits.clone(),
+                        tokens.len(),
+                        self.cfg.vocab_size,
+                    ),
+                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
+                        pre_position: 0,
+                        tokens: tokens.to_vec(),
+                        layer_replays: Vec::new(),
+                        engram_replays: Vec::new(),
+                        pre_engram_history: Vec::new(),
+                        pre_last_trunk_hidden: None,
+                        trunk_hiddens: None,
+                    }),
+                    max_active_experts: 2,
+                })
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &ReplayBuffer,
+                accepted: usize,
+            ) -> Result<()> {
+                self.commit_accepted.store(accepted, Ordering::SeqCst);
+                Ok(())
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                max_k: usize,
+            ) -> Result<Vec<u32>> {
+                Ok(self.drafts.iter().copied().take(max_k).collect())
+            }
+            fn snapshot(&self, _state: &EngineState) -> crate::engine::StateSnapshot {
+                unreachable!()
+            }
+            fn restore(&self, _snap: &crate::engine::StateSnapshot) -> EngineState {
+                unreachable!()
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+        }
+
+        let cfg = test_config();
+        let v = cfg.vocab_size;
+
+        // 2. Empty drafts route through step_greedy with tie-to-smallest-index & NaN-skip.
+        let mut eng_empty = TieNanMockEngine {
+            cfg: cfg.clone(),
+            drafts: Vec::new(),
+            verify_logits: Vec::new(),
+            step_calls: AtomicUsize::new(0),
+            commit_accepted: AtomicUsize::new(0),
+        };
+        let mut st = eng_empty.init_state().unwrap();
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+            max_k: 2,
+            min_k: 1,
+            ..Default::default()
+        });
+        let out = dec
+            .decode_round_greedy(&mut eng_empty, &mut st, 1, &[1])
+            .unwrap();
+        assert_eq!(out.emitted_tokens, vec![7]);
+        assert_eq!(eng_empty.step_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Full acceptance (accepted == k) via default verify_block_greedy:
+        // row 0 ties at 3 & 8 -> picks 3 (matches draft[0]);
+        // row 1 has NaN at 0 and max at 5 -> picks 5 (matches draft[1]);
+        // row 2 (bonus) ties at 11 & 12 -> picks 11.
+        let mut logits = vec![-5.0_f32; 3 * v];
+        logits[3] = 2.0;
+        logits[8] = 2.0;
+        logits[v] = f32::NAN;
+        logits[v + 5] = 1.0;
+        logits[2 * v + 11] = 3.0;
+        logits[2 * v + 12] = 3.0;
+
+        let mut eng_full = TieNanMockEngine {
+            cfg,
+            drafts: vec![3, 5],
+            verify_logits: logits,
+            step_calls: AtomicUsize::new(0),
+            commit_accepted: AtomicUsize::new(0),
+        };
+        let mut st2 = eng_full.init_state().unwrap();
+        let out2 = dec
+            .decode_round_greedy(&mut eng_full, &mut st2, 1, &[1])
+            .unwrap();
+        assert_eq!(out2.emitted_tokens, vec![3, 5, 11]);
+        assert_eq!(out2.accepted_drafts, 2);
+        assert_eq!(out2.drafted, 2);
+        assert_eq!(eng_full.commit_accepted.load(Ordering::SeqCst), 3);
     }
 }
