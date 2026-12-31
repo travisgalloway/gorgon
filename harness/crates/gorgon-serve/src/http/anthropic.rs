@@ -1,5 +1,7 @@
-//! Phase 2: Anthropic Messages API (`POST /v1/messages`) adapter compatible with Claude Code.
+//! Phase 2: Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`)
+//! adapter compatible with Claude Code.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 use axum::body::Bytes;
@@ -14,7 +16,10 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, ToolSpec};
 use crate::error::ServeError;
-use crate::http::AppState;
+use crate::http::{
+    apply_tool_policy, chunk_utf8_str, deserialize_null_default, AppState, ToolPolicy,
+    TOOL_ARG_CHUNK_BYTES,
+};
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
 use crate::think_guard::ReasoningEffort;
@@ -33,32 +38,30 @@ struct AnthropicRequest {
     model: String,
     #[serde(default)]
     system: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     messages: Vec<AnthropicMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tools: Vec<AnthropicTool>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stop_sequences: Vec<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     thinking: Option<AnthropicThinking>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stream: bool,
 }
 
 fn default_model() -> String {
     "gorgon-0.1.0".to_string()
-}
-
-fn default_max_tokens() -> usize {
-    256
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,8 +93,86 @@ fn anthropic_error(status: StatusCode, err_type: &str, msg: impl Into<String>) -
         .into_response()
 }
 
-fn build_turns(req: &AnthropicRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
+fn parse_tool_choice(val: Option<&Value>) -> Result<(ToolPolicy, bool), String> {
+    match val {
+        None | Some(Value::Null) => Ok((ToolPolicy::Auto, true)),
+        Some(Value::Object(map)) => {
+            let disable_parallel = map
+                .get("disable_parallel_tool_use")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let allow_parallel = !disable_parallel;
+            let kind = map
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "auto" => Ok((ToolPolicy::Auto, allow_parallel)),
+                "none" => Ok((ToolPolicy::None, false)),
+                "any" => Ok((ToolPolicy::Required, allow_parallel)),
+                "tool" => {
+                    let name = map
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|n| !n.trim().is_empty())
+                        .ok_or_else(|| {
+                            "invalid tool_choice: type 'tool' requires non-empty 'name'".to_string()
+                        })?;
+                    Ok((
+                        ToolPolicy::Allowed {
+                            names: vec![name.to_string()],
+                            required: true,
+                        },
+                        allow_parallel,
+                    ))
+                }
+                other => Err(format!(
+                    "invalid tool_choice.type '{other}': expected 'auto', 'any', 'none', or 'tool'"
+                )),
+            }
+        }
+        Some(_) => Err("invalid tool_choice: expected object".to_string()),
+    }
+}
+
+fn extract_tool_result_content(block: &Value) -> String {
+    let raw = match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|item| {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    t.to_string()
+                } else {
+                    item.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    };
+    let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+    if is_error {
+        if raw.is_empty() {
+            "[error]".to_string()
+        } else {
+            format!("[error] {raw}")
+        }
+    } else {
+        raw
+    }
+}
+
+fn build_turns(
+    req: &AnthropicRequest,
+    tool_policy: &ToolPolicy,
+    allow_parallel: bool,
+) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
     let mut turns = Vec::new();
+    let mut tool_use_names: HashMap<String, String> = HashMap::new();
+
     if let Some(ref sys) = req.system {
         let sys_text = match sys {
             Value::String(s) => s.clone(),
@@ -150,6 +231,9 @@ fn build_turns(req: &AnthropicRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
                                 .unwrap_or("tool")
                                 .to_string();
                             let id = block.get("id").and_then(Value::as_str).map(str::to_string);
+                            if let Some(ref tool_id) = id {
+                                tool_use_names.insert(tool_id.clone(), name.clone());
+                            }
                             let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
                             tool_calls.push(ToolCallTurn {
                                 id,
@@ -163,26 +247,25 @@ fn build_turns(req: &AnthropicRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
-                            let content_str = match block.get("content") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => other.to_string(),
-                                None => String::new(),
-                            };
-                            tool_results.push((id, content_str));
+                            let content_str = extract_tool_result_content(block);
+                            let resolved_name = id
+                                .as_ref()
+                                .and_then(|tool_id| tool_use_names.get(tool_id).cloned());
+                            tool_results.push((id, resolved_name, content_str));
                         }
                         _ => {}
                     }
                 }
 
                 let had_tool_results = !tool_results.is_empty();
-                for (id, content) in tool_results {
+                for (id, tool_name, content) in tool_results {
                     turns.push(ChatTurn {
                         role: ChatRole::Tool,
                         content,
                         thought: None,
                         tool_calls: Vec::new(),
                         tool_call_id: id,
-                        tool_name: None,
+                        tool_name,
                     });
                 }
                 if !had_tool_results
@@ -213,7 +296,7 @@ fn build_turns(req: &AnthropicRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
         }
     }
 
-    let tools = req
+    let raw_tools: Vec<ToolSpec> = req
         .tools
         .iter()
         .map(|t| ToolSpec {
@@ -222,8 +305,47 @@ fn build_turns(req: &AnthropicRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
             parameters: t.input_schema.clone(),
         })
         .collect();
+    let tools = apply_tool_policy(&mut turns, raw_tools, tool_policy, allow_parallel);
 
     (turns, tools)
+}
+
+/// `POST /v1/messages/count_tokens`
+pub async fn count_tokens(State(state): State<AppState>, body: Bytes) -> Response {
+    let req: AnthropicRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("malformed JSON payload: {e}"),
+            );
+        }
+    };
+    if req.messages.is_empty() {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "messages must be non-empty",
+        );
+    }
+    let (tool_policy, allow_parallel) = match parse_tool_choice(req.tool_choice.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
+
+    let (turns, tools) = build_turns(&req, &tool_policy, allow_parallel);
+    let rendered = render_chatml(&turns, &tools, true);
+    match state.scheduler.tokenizer().encode(&rendered) {
+        Ok(ids) => Json(json!({ "input_tokens": ids.len() })).into_response(),
+        Err(e) => anthropic_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            e.to_string(),
+        ),
+    }
 }
 
 /// `POST /v1/messages`
@@ -245,8 +367,15 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
             "messages must be non-empty",
         );
     }
+    let (tool_policy, allow_parallel) = match parse_tool_choice(req.tool_choice.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
+    let max_tool_calls = tool_policy.max_tool_calls(allow_parallel);
 
-    let (turns, tools) = build_turns(&req);
+    let (turns, tools) = build_turns(&req, &tool_policy, allow_parallel);
     let rendered = render_chatml(&turns, &tools, true);
     let prompt_tokens = match state.scheduler.tokenizer().encode(&rendered) {
         Ok(ids) => ids,
@@ -276,13 +405,18 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
     };
     let thinking_budget = match req.thinking.as_ref() {
         Some(t) if t.kind.eq_ignore_ascii_case("disabled") => Some(0),
-        Some(t) if t.kind.eq_ignore_ascii_case("enabled") => t.budget_tokens,
+        Some(t)
+            if t.kind.eq_ignore_ascii_case("enabled")
+                || t.kind.eq_ignore_ascii_case("adaptive") =>
+        {
+            t.budget_tokens
+        }
         Some(t) => {
             return anthropic_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 format!(
-                    "invalid thinking.type '{}': expected 'enabled' or 'disabled'",
+                    "invalid thinking.type '{}': expected 'enabled', 'disabled', or 'adaptive'",
                     t.kind
                 ),
             );
@@ -291,7 +425,7 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
     };
 
     let sampling = SamplingParams {
-        max_tokens: req.max_tokens,
+        max_tokens: req.max_tokens.unwrap_or(256),
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
         stop_sequences: req.stop_sequences.clone(),
@@ -328,7 +462,7 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
     let model_name = req.model;
 
     if !req.stream {
-        return collect_non_streaming(rx, msg_id, model_name).await;
+        return collect_non_streaming(rx, msg_id, model_name, &tool_policy, max_tool_calls).await;
     }
 
     let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
@@ -343,7 +477,7 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
             Text,
         }
         let mut open_block = OpenBlock::None;
-        let mut saw_tool_use = false;
+        let mut tool_call_count = 0usize;
 
         let start_ev = json!({
             "type": "message_start",
@@ -388,7 +522,7 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
         let handle_fsm_ev = |fev: StreamFsmEvent,
                              open: &mut OpenBlock,
                              idx: &mut usize,
-                             saw_tool: &mut bool|
+                             tool_count: &mut usize|
          -> Vec<Event> {
             let mut out = Vec::new();
             match fev {
@@ -449,7 +583,12 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
                     );
                 }
                 StreamFsmEvent::ToolCall(tc) => {
-                    *saw_tool = true;
+                    if !tool_policy.allows_tool(&tc.name)
+                        || max_tool_calls.is_some_and(|cap| *tool_count >= cap)
+                    {
+                        return out;
+                    }
+                    *tool_count += 1;
                     if let Some(ev) = close_open(open, idx) {
                         out.push(ev);
                     }
@@ -469,19 +608,22 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
                             .to_string(),
                         ),
                     );
-                    out.push(
-                        Event::default().event("content_block_delta").data(
-                            json!({
-                                "type": "content_block_delta",
-                                "index": *idx,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": tc.arguments.to_string()
-                                }
-                            })
-                            .to_string(),
-                        ),
-                    );
+                    let args_str = tc.arguments.to_string();
+                    for slice in chunk_utf8_str(&args_str, TOOL_ARG_CHUNK_BYTES) {
+                        out.push(
+                            Event::default().event("content_block_delta").data(
+                                json!({
+                                    "type": "content_block_delta",
+                                    "index": *idx,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": slice
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                        );
+                    }
                     out.push(
                         Event::default().event("content_block_stop").data(
                             json!({
@@ -502,9 +644,12 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
             match ev {
                 GenerationEvent::Token { text, .. } => {
                     for fev in fsm.push(&text) {
-                        for sse_ev in
-                            handle_fsm_ev(fev, &mut open_block, &mut block_index, &mut saw_tool_use)
-                        {
+                        for sse_ev in handle_fsm_ev(
+                            fev,
+                            &mut open_block,
+                            &mut block_index,
+                            &mut tool_call_count,
+                        ) {
                             if sse_tx.send(Ok(sse_ev)).await.is_err() {
                                 return;
                             }
@@ -517,9 +662,12 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
                     ..
                 } => {
                     for fev in fsm.finish() {
-                        for sse_ev in
-                            handle_fsm_ev(fev, &mut open_block, &mut block_index, &mut saw_tool_use)
-                        {
+                        for sse_ev in handle_fsm_ev(
+                            fev,
+                            &mut open_block,
+                            &mut block_index,
+                            &mut tool_call_count,
+                        ) {
                             if sse_tx.send(Ok(sse_ev)).await.is_err() {
                                 return;
                             }
@@ -530,7 +678,7 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
                             return;
                         }
                     }
-                    let stop_reason = if saw_tool_use {
+                    let stop_reason = if tool_call_count > 0 {
                         "tool_use"
                     } else {
                         match finish_reason {
@@ -574,6 +722,8 @@ async fn collect_non_streaming(
     mut rx: tokio::sync::mpsc::Receiver<GenerationEvent>,
     msg_id: String,
     model_name: String,
+    tool_policy: &ToolPolicy,
+    max_tool_calls: Option<usize>,
 ) -> Response {
     let mut fsm = StreamTagFsm::new();
     let mut thinking = String::new();
@@ -590,7 +740,13 @@ async fn collect_non_streaming(
                     match fev {
                         StreamFsmEvent::ThoughtDelta(d) => thinking.push_str(&d),
                         StreamFsmEvent::TextDelta(d) => text.push_str(&d),
-                        StreamFsmEvent::ToolCall(tc) => tool_calls.push(tc),
+                        StreamFsmEvent::ToolCall(tc) => {
+                            if tool_policy.allows_tool(&tc.name)
+                                && max_tool_calls.is_none_or(|cap| tool_calls.len() < cap)
+                            {
+                                tool_calls.push(tc);
+                            }
+                        }
                     }
                 }
             }
@@ -613,7 +769,13 @@ async fn collect_non_streaming(
         match fev {
             StreamFsmEvent::ThoughtDelta(d) => thinking.push_str(&d),
             StreamFsmEvent::TextDelta(d) => text.push_str(&d),
-            StreamFsmEvent::ToolCall(tc) => tool_calls.push(tc),
+            StreamFsmEvent::ToolCall(tc) => {
+                if tool_policy.allows_tool(&tc.name)
+                    && max_tool_calls.is_none_or(|cap| tool_calls.len() < cap)
+                {
+                    tool_calls.push(tc);
+                }
+            }
         }
     }
 
@@ -685,12 +847,58 @@ mod tests {
         }))
         .unwrap();
 
-        let (turns, _) = build_turns(&req);
+        let (turns, _) = build_turns(&req, &ToolPolicy::Auto, true);
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].role, ChatRole::Tool);
         assert_eq!(turns[0].tool_call_id.as_deref(), Some("toolu_123"));
         assert_eq!(turns[0].content, "42");
         assert_eq!(turns[1].role, ChatRole::User);
         assert_eq!(turns[1].content, "Now summarize the tool output.");
+    }
+
+    #[test]
+    fn array_tool_result_resolves_name_and_preserves_is_error() {
+        let req: AnthropicRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5",
+            "tools": null,
+            "stop_sequences": null,
+            "thinking": { "type": "adaptive" },
+            "tool_choice": { "type": "auto", "disable_parallel_tool_use": true },
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_read_1",
+                        "name": "read_file",
+                        "input": { "path": "src/main.rs" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_read_1",
+                        "is_error": true,
+                        "content": [
+                            { "type": "text", "text": "Permission denied" },
+                            { "type": "text", "text": "Check file mode" }
+                        ]
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let (policy, allow_parallel) = parse_tool_choice(req.tool_choice.as_ref()).unwrap();
+        assert_eq!(policy, ToolPolicy::Auto);
+        assert!(!allow_parallel);
+        let (turns, _) = build_turns(&req, &policy, allow_parallel);
+        assert_eq!(turns[1].role, ChatRole::Tool);
+        assert_eq!(turns[1].tool_name.as_deref(), Some("read_file"));
+        assert_eq!(
+            turns[1].content,
+            "[error] Permission denied\nCheck file mode"
+        );
     }
 }

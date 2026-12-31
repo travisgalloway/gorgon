@@ -1720,25 +1720,79 @@ and `~3.2 GiB` GPU packed W4A16/W8A16 footprint (no weight materialization) with
 runtime dependency. Full profiling numbers and provenance are recorded in
 [`benchmarks.md`](benchmarks.md) and [`results/burn_throughput.json`](../results/burn_throughput.json).
 
-Connecting external agents & clients:
-- **Antigravity CLI / Gemini CLI (Phase 1 — Google GenAI `v1beta`):**
+Connecting external coding-agent harnesses & clients (`#668`):
+- **OpenCode (Phase 3 — OpenAI Chat Completions, `@ai-sdk/openai-compatible`):**
+  Save `opencode.json` in your workspace (or `~/.config/opencode/opencode.json`):
+  ```json
+  {
+    "$schema": "https://opencode.ai/config.json",
+    "provider": {
+      "gorgon": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Gorgon Local",
+        "options": {
+          "baseURL": "http://127.0.0.1:8080/v1",
+          "apiKey": "local"
+        },
+        "models": {
+          "gorgon-0.1.0": {
+            "name": "Gorgon 0.1.0 (Local Burn)"
+          }
+        }
+      }
+    },
+    "model": "gorgon/gorgon-0.1.0"
+  }
+  ```
+  Endpoints: `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`. Supports
+  `max_completion_tokens`, `tool_choice` (`none`/`auto`/`required`/named function),
+  `parallel_tool_calls`, `stream_options.include_usage` (dedicated trailing `choices: []` usage
+  chunk), multi-frame `delta.tool_calls` streaming, `tool_call_id -> name` ChatML resolution,
+  `developer` role messages, null-tolerant optional fields, and JSON-string-safe `</tool_call>`
+  parsing.
+- **Claude Code (Phase 2 — Anthropic Messages):**
+  ```bash
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+  export ANTHROPIC_API_KEY="local"
+  export ANTHROPIC_MODEL="gorgon-0.1.0"
+  claude
+  ```
+  Endpoints: `POST /v1/messages` and `POST /v1/messages/count_tokens` (`{"input_tokens": N}`).
+  Supports `thinking.type` (`enabled`/`disabled`/`adaptive`), `tool_choice`
+  (`auto`/`any`/`none`/`tool`/`disable_parallel_tool_use`), array-encoded `tool_result.content`
+  with `is_error` preservation, `tool_use_id -> name` ChatML resolution, and chunked
+  `input_json_delta` streaming.
+- **Antigravity / Gemini CLI (Phase 1 — Google GenAI `v1beta`):**
   ```bash
   export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8080"
   export GEMINI_API_KEY="local"
   ```
   Endpoints: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`,
-  `POST /v1beta/models/{model}:streamGenerateContent?alt=sse`, `POST /v1beta/models/{model}:countTokens`
-  (aliases any `gemini-*` model slug, echoes opaque `thoughtSignature`, supports
+  `POST /v1beta/models/{model}:streamGenerateContent?alt=sse`,
+  `POST /v1beta/models/{model}:countTokens` (aliases any `gemini-*` model slug, honors
+  `toolConfig.functionCallingConfig` (`AUTO`/`ANY`/`NONE`/`allowedFunctionNames`), round-trips
+  optional `functionCall`/`functionResponse` `id` and opaque `thoughtSignature`, and supports
   `responseMimeType: "application/json"` + `responseSchema`).
-- **Claude Code (Phase 2 — Anthropic Messages):**
-  ```bash
-  export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
-  export ANTHROPIC_API_KEY="local"
-  ```
-  Endpoint: `POST /v1/messages` (streaming SSE `thinking`/`text`/`tool_use` lifecycle + non-streaming JSON).
-- **OpenAI-compatible clients & Antigravity SDK (Phase 3 — OpenAI Chat Completions):**
-  Point `base_url` to `http://127.0.0.1:8080/v1` (e.g., `OPENAI_BASE_URL="http://127.0.0.1:8080/v1"`,
-  `OPENAI_API_KEY="local"`). Endpoints: `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`.
+- **Generic OpenAI-compatible SDKs:**
+  Point `OPENAI_BASE_URL="http://127.0.0.1:8080/v1"` and `OPENAI_API_KEY="local"` at the same
+  `/v1/chat/completions` endpoint.
+
+Live local-weights E2E codebase-edit verification (requires materialized `0.1.0` bundle at
+`runs/releases/0.1.0/` containing `weights.q4.safetensors` or `weights.safetensors`,
+`.config.json`, and `tokenizer.json`; not checked into git):
+```bash
+# 1. Start local Burn server on Metal (or `--device cuda` / `--device cpu`):
+./harness/target/release/gorgon-serve \
+    --engine burn --bundle runs/releases/0.1.0 --device metal --port 8080
+
+# 2. Verify health + model listing:
+curl -sf http://127.0.0.1:8080/healthz && curl -sf http://127.0.0.1:8080/v1/models
+
+# 3. Drive a multi-turn read -> edit -> verify session from OpenCode, Claude Code, or Antigravity
+#    using the configs above. For deterministic CI/offline wire-protocol verification without local
+#    weights, run:
+(cd harness && cargo test -p gorgon-serve --test http_protocols)
+```
 
 Cross-language Python → Rust fp32 parity verification (`<= 1e-4` rel across dense fp32 and W4A16 + INT8 Engram checkpoints):
 ```bash

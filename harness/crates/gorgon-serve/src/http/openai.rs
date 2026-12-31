@@ -1,5 +1,6 @@
 //! Phase 3: OpenAI Chat Completions API (`POST /v1/chat/completions`, `GET /v1/models`).
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 use axum::body::Bytes;
@@ -14,21 +15,36 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, ToolSpec};
 use crate::error::ServeError;
-use crate::http::AppState;
+use crate::http::{
+    apply_tool_policy, chunk_utf8_str, deserialize_null_default, unix_timestamp_secs, AppState,
+    ToolPolicy, TOOL_ARG_CHUNK_BYTES,
+};
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
 use crate::think_guard::ReasoningEffort;
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenAiStreamOptions {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    include_usage: bool,
+}
 
 #[derive(Debug, Deserialize)]
 struct OpenAiRequest {
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     messages: Vec<OpenAiMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tools: Vec<OpenAiTool>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -41,8 +57,10 @@ struct OpenAiRequest {
     reasoning_effort: Option<String>,
     #[serde(default)]
     thinking_budget: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stream: bool,
+    #[serde(default)]
+    stream_options: Option<OpenAiStreamOptions>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,7 +72,7 @@ struct OpenAiMessage {
     name: Option<String>,
     #[serde(default)]
     tool_call_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tool_calls: Vec<OpenAiToolCall>,
 }
 
@@ -69,7 +87,7 @@ struct OpenAiToolCall {
 struct OpenAiFunctionRef {
     name: String,
     #[serde(default)]
-    arguments: String,
+    arguments: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,14 +131,68 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Value> {
         "data": [{
             "id": model_id,
             "object": "model",
-            "created": 0,
+            "created": unix_timestamp_secs(),
             "owned_by": "gorgon",
         }]
     }))
 }
 
-fn build_turns(req: &OpenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
+fn parse_tool_choice(val: Option<&Value>) -> Result<ToolPolicy, String> {
+    match val {
+        None | Some(Value::Null) => Ok(ToolPolicy::Auto),
+        Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(ToolPolicy::Auto),
+            "none" => Ok(ToolPolicy::None),
+            "required" => Ok(ToolPolicy::Required),
+            other => Err(format!(
+                "invalid tool_choice '{other}': expected 'none', 'auto', 'required', or function object"
+            )),
+        },
+        Some(Value::Object(map)) => {
+            let is_function_type = map.get("type").and_then(Value::as_str) == Some("function");
+            if let Some(name) = is_function_type
+                .then(|| {
+                    map.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|n| !n.trim().is_empty())
+                })
+                .flatten()
+            {
+                Ok(ToolPolicy::Allowed {
+                    names: vec![name.to_string()],
+                    required: true,
+                })
+            } else {
+                Err(
+                    "invalid tool_choice object: expected {\"type\":\"function\",\"function\":{\"name\":\"...\"}}"
+                        .to_string(),
+                )
+            }
+        }
+        Some(_) => Err("invalid tool_choice: expected string or object".to_string()),
+    }
+}
+
+fn parse_function_arguments(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+            }
+        }
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
+        Some(Value::Null) | None => json!({}),
+        Some(other) => other.clone(),
+    }
+}
+
+fn build_turns(req: &OpenAiRequest, tool_policy: &ToolPolicy) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
     let mut turns = Vec::new();
+    let mut tool_call_names: HashMap<String, String> = HashMap::new();
+
     for msg in &req.messages {
         let content_str = match &msg.content {
             Some(Value::String(s)) => s.clone(),
@@ -138,28 +210,41 @@ fn build_turns(req: &OpenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
             "tool" => ChatRole::Tool,
             _ => ChatRole::User,
         };
-        let tool_calls = msg
+        let tool_calls: Vec<ToolCallTurn> = msg
             .tool_calls
             .iter()
-            .map(|tc| ToolCallTurn {
-                id: tc.id.clone(),
-                name: tc.function.name.clone(),
-                arguments: serde_json::from_str(&tc.function.arguments)
-                    .unwrap_or_else(|_| json!({})),
-                thought_signature: None,
+            .map(|tc| {
+                if let Some(ref id) = tc.id {
+                    tool_call_names.insert(id.clone(), tc.function.name.clone());
+                }
+                ToolCallTurn {
+                    id: tc.id.clone(),
+                    name: tc.function.name.clone(),
+                    arguments: parse_function_arguments(tc.function.arguments.as_ref()),
+                    thought_signature: None,
+                }
             })
             .collect();
+        let tool_name = msg.name.clone().or_else(|| {
+            if role == ChatRole::Tool {
+                msg.tool_call_id
+                    .as_ref()
+                    .and_then(|id| tool_call_names.get(id).cloned())
+            } else {
+                None
+            }
+        });
         turns.push(ChatTurn {
             role,
             content: content_str,
             thought: None,
             tool_calls,
             tool_call_id: msg.tool_call_id.clone(),
-            tool_name: msg.name.clone(),
+            tool_name,
         });
     }
 
-    let tools = req
+    let raw_tools: Vec<ToolSpec> = req
         .tools
         .iter()
         .map(|t| ToolSpec {
@@ -168,6 +253,8 @@ fn build_turns(req: &OpenAiRequest) -> (Vec<ChatTurn>, Vec<ToolSpec>) {
             parameters: t.function.parameters.clone(),
         })
         .collect();
+    let allow_parallel = req.parallel_tool_calls.unwrap_or(true);
+    let tools = apply_tool_policy(&mut turns, raw_tools, tool_policy, allow_parallel);
     (turns, tools)
 }
 
@@ -191,7 +278,14 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
         );
     }
 
-    let (turns, tools) = build_turns(&req);
+    let tool_policy = match parse_tool_choice(req.tool_choice.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => return openai_error(StatusCode::BAD_REQUEST, "invalid_tool_choice", msg),
+    };
+    let allow_parallel = req.parallel_tool_calls.unwrap_or(true);
+    let max_tool_calls = tool_policy.max_tool_calls(allow_parallel);
+
+    let (turns, tools) = build_turns(&req, &tool_policy);
     let rendered = render_chatml(&turns, &tools, true);
     let prompt_tokens = match state.scheduler.tokenizer().encode(&rendered) {
         Ok(ids) => ids,
@@ -249,8 +343,10 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
         None => None,
     };
 
+    let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256);
+
     let sampling = SamplingParams {
-        max_tokens: req.max_tokens.unwrap_or(256),
+        max_tokens,
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
         stop_sequences,
@@ -286,12 +382,25 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
     };
 
     let comp_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+    let created = unix_timestamp_secs();
     let model_name = req
         .model
         .unwrap_or_else(|| state.scheduler.model_id().to_string());
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|opts| opts.include_usage);
 
     if !req.stream {
-        return collect_non_streaming(rx, comp_id, model_name).await;
+        return collect_non_streaming(
+            rx,
+            comp_id,
+            created,
+            model_name,
+            &tool_policy,
+            max_tool_calls,
+        )
+        .await;
     }
 
     let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
@@ -303,7 +412,7 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
         let role_chunk = json!({
             "id": comp_id,
             "object": "chat.completion.chunk",
-            "created": 0,
+            "created": created,
             "model": model_name,
             "choices": [{
                 "index": 0,
@@ -319,49 +428,72 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
             return;
         }
 
-        let make_chunk = |fev: StreamFsmEvent, tidx: &mut usize| -> Option<Value> {
-            let delta = match fev {
+        let make_chunks = |fev: StreamFsmEvent, tidx: &mut usize| -> Vec<Value> {
+            let wrap = |delta: Value| {
+                json!({
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": Value::Null,
+                    }]
+                })
+            };
+            match fev {
                 StreamFsmEvent::ThoughtDelta(d) if !d.is_empty() => {
-                    json!({ "reasoning_content": d })
+                    vec![wrap(json!({ "reasoning_content": d }))]
                 }
                 StreamFsmEvent::TextDelta(d) if !d.is_empty() => {
-                    json!({ "content": d })
+                    vec![wrap(json!({ "content": d }))]
                 }
                 StreamFsmEvent::ToolCall(tc) => {
+                    if !tool_policy.allows_tool(&tc.name)
+                        || max_tool_calls.is_some_and(|cap| *tidx >= cap)
+                    {
+                        return Vec::new();
+                    }
                     let idx = *tidx;
                     *tidx += 1;
-                    json!({
+                    let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+                    let args_str = tc.arguments.to_string();
+                    let mut out = Vec::new();
+                    // Opening frame with stable id, index, type, name, and empty arguments.
+                    out.push(wrap(json!({
                         "tool_calls": [{
                             "index": idx,
-                            "id": format!("call_{}", uuid::Uuid::new_v4().simple()),
+                            "id": call_id,
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                "arguments": tc.arguments.to_string(),
+                                "arguments": "",
                             }
                         }]
-                    })
+                    })));
+                    // One or more argument delta frames carrying matching index.
+                    for slice in chunk_utf8_str(&args_str, TOOL_ARG_CHUNK_BYTES) {
+                        out.push(wrap(json!({
+                            "tool_calls": [{
+                                "index": idx,
+                                "function": {
+                                    "arguments": slice,
+                                }
+                            }]
+                        })));
+                    }
+                    out
                 }
-                _ => return None,
-            };
-            Some(json!({
-                "id": comp_id,
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": model_name,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": Value::Null,
-                }]
-            }))
+                _ => Vec::new(),
+            }
         };
 
         while let Some(ev) = rx.recv().await {
             match ev {
                 GenerationEvent::Token { text, .. } => {
                     for fev in fsm.push(&text) {
-                        if let Some(chunk) = make_chunk(fev, &mut tool_idx) {
+                        for chunk in make_chunks(fev, &mut tool_idx) {
                             if sse_tx
                                 .send(Ok(Event::default().data(chunk.to_string())))
                                 .await
@@ -378,7 +510,7 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
                     completion_tokens,
                 } => {
                     for fev in fsm.finish() {
-                        if let Some(chunk) = make_chunk(fev, &mut tool_idx) {
+                        for chunk in make_chunks(fev, &mut tool_idx) {
                             if sse_tx
                                 .send(Ok(Event::default().data(chunk.to_string())))
                                 .await
@@ -396,25 +528,55 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
                             FinishReason::Length => "length",
                         }
                     };
-                    let end_chunk = json!({
-                        "id": comp_id,
-                        "object": "chat.completion.chunk",
-                        "created": 0,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": fr,
-                        }],
-                        "usage": {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                        }
+                    let usage_obj = json!({
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
                     });
-                    let _ = sse_tx
-                        .send(Ok(Event::default().data(end_chunk.to_string())))
-                        .await;
+                    if include_usage {
+                        let end_chunk = json!({
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": fr,
+                            }],
+                            "usage": Value::Null,
+                        });
+                        let _ = sse_tx
+                            .send(Ok(Event::default().data(end_chunk.to_string())))
+                            .await;
+                        let usage_chunk = json!({
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [],
+                            "usage": usage_obj,
+                        });
+                        let _ = sse_tx
+                            .send(Ok(Event::default().data(usage_chunk.to_string())))
+                            .await;
+                    } else {
+                        let end_chunk = json!({
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": fr,
+                            }],
+                            "usage": usage_obj,
+                        });
+                        let _ = sse_tx
+                            .send(Ok(Event::default().data(end_chunk.to_string())))
+                            .await;
+                    }
                     let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
                 }
                 GenerationEvent::Telemetry(_) => {}
@@ -435,7 +597,10 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
 async fn collect_non_streaming(
     mut rx: tokio::sync::mpsc::Receiver<GenerationEvent>,
     comp_id: String,
+    created: u64,
     model_name: String,
+    tool_policy: &ToolPolicy,
+    max_tool_calls: Option<usize>,
 ) -> Response {
     let mut fsm = StreamTagFsm::new();
     let mut reasoning = String::new();
@@ -452,7 +617,13 @@ async fn collect_non_streaming(
                     match fev {
                         StreamFsmEvent::ThoughtDelta(d) => reasoning.push_str(&d),
                         StreamFsmEvent::TextDelta(d) => content.push_str(&d),
-                        StreamFsmEvent::ToolCall(tc) => tool_calls.push(tc),
+                        StreamFsmEvent::ToolCall(tc) => {
+                            if tool_policy.allows_tool(&tc.name)
+                                && max_tool_calls.is_none_or(|cap| tool_calls.len() < cap)
+                            {
+                                tool_calls.push(tc);
+                            }
+                        }
                     }
                 }
             }
@@ -475,7 +646,13 @@ async fn collect_non_streaming(
         match fev {
             StreamFsmEvent::ThoughtDelta(d) => reasoning.push_str(&d),
             StreamFsmEvent::TextDelta(d) => content.push_str(&d),
-            StreamFsmEvent::ToolCall(tc) => tool_calls.push(tc),
+            StreamFsmEvent::ToolCall(tc) => {
+                if tool_policy.allows_tool(&tc.name)
+                    && max_tool_calls.is_none_or(|cap| tool_calls.len() < cap)
+                {
+                    tool_calls.push(tc);
+                }
+            }
         }
     }
 
@@ -516,7 +693,7 @@ async fn collect_non_streaming(
     Json(json!({
         "id": comp_id,
         "object": "chat.completion",
-        "created": 0,
+        "created": created,
         "model": model_name,
         "choices": [{
             "index": 0,
@@ -550,5 +727,89 @@ mod tests {
         let bad_bytes = to_bytes(bad.into_body(), 4096).await.unwrap();
         let bad_val: Value = serde_json::from_slice(&bad_bytes).unwrap();
         assert_eq!(bad_val["error"]["type"], "invalid_request_error");
+    }
+
+    #[test]
+    fn openai_resolves_tool_call_id_and_tolerates_null_fields() {
+        let req: OpenAiRequest = serde_json::from_value(json!({
+            "model": "gorgon-0.1.0",
+            "max_completion_tokens": 512,
+            "max_tokens": 64,
+            "tools": null,
+            "tool_choice": "auto",
+            "parallel_tool_calls": false,
+            "stop": null,
+            "stream_options": { "include_usage": true },
+            "messages": [
+                { "role": "developer", "content": "Be concise." },
+                { "role": "user", "content": "Read Cargo.toml" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_abc",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": { "path": "Cargo.toml" }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_abc",
+                    "content": "[package]"
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(req.max_completion_tokens, Some(512));
+        let policy = parse_tool_choice(req.tool_choice.as_ref()).unwrap();
+        let (turns, tools) = build_turns(&req, &policy);
+        assert!(tools.is_empty());
+        assert_eq!(turns[0].role, ChatRole::System);
+        assert_eq!(turns[2].tool_calls[0].arguments["path"], "Cargo.toml");
+        assert_eq!(turns[3].role, ChatRole::Tool);
+        assert_eq!(turns[3].tool_name.as_deref(), Some("read_file"));
+    }
+
+    #[test]
+    fn openai_tool_choice_none_and_named_function_filter_tools() {
+        let req: OpenAiRequest = serde_json::from_value(json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "parameters": {} } },
+                { "type": "function", "function": { "name": "edit_file", "parameters": {} } }
+            ],
+            "tool_choice": "none"
+        }))
+        .unwrap();
+        let policy = parse_tool_choice(req.tool_choice.as_ref()).unwrap();
+        let (_, tools) = build_turns(&req, &policy);
+        assert!(tools.is_empty());
+
+        let named_policy = parse_tool_choice(Some(&json!({
+            "type": "function",
+            "function": { "name": "edit_file" }
+        })))
+        .unwrap();
+        let (turns, filtered) = build_turns(&req, &named_policy);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "edit_file");
+        assert!(turns[0].content.contains("edit_file"));
+
+        // Object form requires explicit `"type": "function"`.
+        assert!(parse_tool_choice(Some(&json!({
+            "function": { "name": "edit_file" }
+        })))
+        .is_err());
+        assert!(parse_tool_choice(Some(&json!({
+            "type": "tool",
+            "function": { "name": "edit_file" }
+        })))
+        .is_err());
     }
 }
