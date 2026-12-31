@@ -18,7 +18,7 @@ POC_STEPS ?= 50
 POC_BATCH_SIZE ?= 2
 POC_BASE_LR ?= 3e-4
 
-.PHONY: help smoke smoke-cuda train train-poc train-cuda quantize-poc generate generate-poc generate-q4 build-tokenizer build-swift eval-ar eval-diagnostic eval-cross-path eval-code eval-code-cuda eval e2e e2e-poc e2e-cuda test-ssi clean
+.PHONY: help smoke smoke-cuda train train-poc train-cuda quantize-poc generate generate-poc generate-q4 generate-poc-cuda generate-q4-cuda build-tokenizer eval-ar eval-diagnostic eval-cross-path eval-code eval-code-cuda eval e2e e2e-poc e2e-cuda test-ssi clean
 
 help:
 	@echo "Available commands:"
@@ -32,7 +32,6 @@ help:
 	@echo "  make generate-poc     Generate text from Tier 1 POC native weights"
 	@echo "  make generate-q4      Generate text from Tier 1 POC quantized weights"
 	@echo "  make build-tokenizer  Build cross-platform Rust gorgon-tokenize binary"
-	@echo "  make build-swift      Build Apple-only Swift/MLX inference engine tools (swift/engine)"
 	@echo "  make eval-ar          Run AR harness ablation across 4 cells (Issue #201)"
 	@echo "  make eval-diagnostic  Run diagnostic supervision evaluation (Issue #227)"
 	@echo "  make eval-cross-path  Run cross-path efficiency comparison (Issue #204)"
@@ -80,9 +79,6 @@ generate-q4-cuda:
 
 build-tokenizer:
 	cd harness && cargo build --release -p gorgon-tok --bin gorgon-tokenize
-
-build-swift:
-	cd swift/engine && swift build -c release
 
 eval-ar:
 	PATH="$(TSC_PATH):$$PATH" $(PYTHON) scripts/eval_ar_ablation.py --model $(MODEL) --limit $(LIMIT)

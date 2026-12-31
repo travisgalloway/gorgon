@@ -6,14 +6,15 @@
 # Build:
 #   docker build -f deploy/docker/Dockerfile.gorgon-cuda -t ghcr.io/travisgalloway/gorgon-cuda:0.1.0 .
 
-# Stage 1: Build native Rust `gorgon-tok` binary
+# Stage 1: Build native Rust `gorgon-tokenize` binary
 FROM rust:1.83-slim-bookworm AS rust-builder
 
 WORKDIR /build/harness
 COPY harness/Cargo.toml harness/Cargo.lock ./
 COPY harness/crates ./crates
+COPY extensions/gorgon-io-core /build/extensions/gorgon-io-core
 
-RUN cargo build --release -p gorgon-tok --bin gorgon-tok
+RUN cargo build --release -p gorgon-tok --bin gorgon-tokenize
 
 # Stage 2: Pre-baked CUDA training runtime
 FROM runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
@@ -40,8 +41,8 @@ RUN curl -fsSL "https://github.com/runpod/runpodctl/releases/download/v${RUNPODC
     && runpodctl version
 
 # Copy native Rust tokenizer binary
-COPY --from=rust-builder /build/harness/target/release/gorgon-tok /usr/local/bin/gorgon-tok
-RUN ln -sf /usr/local/bin/gorgon-tok /usr/local/bin/gorgon-tokenize
+COPY --from=rust-builder /build/harness/target/release/gorgon-tokenize /usr/local/bin/gorgon-tokenize
+RUN ln -sf /usr/local/bin/gorgon-tokenize /usr/local/bin/gorgon-tok
 
 WORKDIR /workspace/gorgon
 COPY pyproject.toml ./

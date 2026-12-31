@@ -39,7 +39,7 @@ from src.model.blocks import MambaConfig, load_config
 from src.train.loop import TrainConfig, train
 from src.train.moe_balance import MoEBalancer
 
-DEFAULT_CONFIG = "config/ablation-v2-attnres-baseline.yaml"
+DEFAULT_CONFIG = "config/ablations/ablation-v2-attnres-baseline.yaml"
 
 _TS_TRAIN_MODULES: List[dict] = [
     {

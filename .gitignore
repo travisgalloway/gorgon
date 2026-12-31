@@ -1,14 +1,23 @@
-# Mamba POC generated artifacts (datasets, packed tokens, run logs/checkpoints).
+# Gorgon generated artifacts (datasets, packed tokens, run logs/checkpoints).
 # Anchored to the repo root so they don't also match the tracked `src/data/` package.
 /data/
 /runs/
+/logs/
+.worktrees/
+.github/modernize/
 
-# Claude Code local/runtime artifacts (transient; not project config). Intentional
-# shared config (e.g. .claude/settings.json, .claude/commands/) can still be added.
+# Claude Code / Antigravity local runtime artifacts (transient; not project config).
+# Intentional shared config (e.g. .claude/settings.json, .agents/skills/) can still be added.
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
 .claude/plans/
 .claude/audit/
+.claude/automerge-active
+.claude/work-active
+.agents/audit/
+.agents/plans/
+.agents/ci-verified
+.agents/active-worktree.json
 
 # Wrangler (Cloudflare CLI) local state.
 .wrangler/
@@ -238,8 +247,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-.claude/automerge-active
-.claude/work-active
 
 # LSP harness: keep JSON summaries (doc provenance), drop bulky per-record transcripts
 results/*.jsonl

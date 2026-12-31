@@ -464,9 +464,9 @@ def test_block_attn_res_checkpoint_resume_and_fsdp_module_call_hooks(tmp_path):
 
 def test_attnres_ablation_gate_configs():
     for name in (
-        "config/ablation-v2-attnres-baseline.yaml",
-        "config/ablation-v2-attnres-layer.yaml",
-        "config/ablation-v2-attnres-sublayer.yaml",
+        "config/ablations/ablation-v2-attnres-baseline.yaml",
+        "config/ablations/ablation-v2-attnres-layer.yaml",
+        "config/ablations/ablation-v2-attnres-sublayer.yaml",
     ):
         cfg = load_config(name)
         cfg.validate()

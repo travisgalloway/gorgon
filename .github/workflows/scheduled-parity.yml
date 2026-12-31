@@ -10,21 +10,15 @@ name: Scheduled parity
 # Here it is structural instead: the `on:` block below has no pull_request and no push
 # key, so there is no event to be skipped under. Do not add one.
 #
-# The converse also motivated the split: ci.yml's workflow-level `schedule:` fired the
-# WHOLE workflow every Monday, so the 9 PR/push jobs (four of them macOS) ran weekly
-# too — the four `if:`s only filtered the guarded jobs. That weekly full run did have
-# real value (it caught environmental drift PR CI attributes to "flake"), and #312 gave
-# that half back: ci.yml now carries its OWN monthly cron ("43 9 3 * *"), firing only its
-# 9 gates. The two crons are independent — different files, different concurrency groups,
-# different minutes — and a cron in ci.yml still cannot reach the jobs below, because the
-# split, not the absence of a trigger, is what keeps them off PRs. See
-# docs/design/14-inference-engine.md's #302 and #312 entries.
+# The converse also motivated the split: ci.yml is now workflow_dispatch-only (5 gates),
+# while this file holds the 3 heavy weekly/manual parity gates. Keeping them in separate
+# files with independent concurrency groups ensures heavy macOS parity jobs never run on
+# PRs. See docs/design/06-verification-and-parity.md.
 #
 # Manual runs are two commands, by design:
-#   gh workflow run ci.yml                 # the 9 PR/push gates
-#   gh workflow run scheduled-parity.yml   # the 5 jobs below
-# The trigger x job matrix is asserted by tests/test_workflow_triggers.py, which runs in
-# ci.yml's `portable` job on every PR.
+#   gh workflow run ci.yml                 # the 5 dispatch-only CI gates
+#   gh workflow run scheduled-parity.yml   # the 3 heavy parity jobs below
+# The trigger x job matrix is asserted by tests/test_workflow_triggers.py.
 
 on:
   workflow_dispatch:
@@ -47,13 +41,12 @@ jobs:
 
 
   # ── Job 11: the #298 buffer-reuse probe, on a hosted macOS runner ─────────
-  # WHY. Every number in docs/design/14-inference-engine.md §"MLX 0.32.0 buffer reuse
-  # (#298)" §§D1-D5 came from ONE host (an M1 Pro dev Mac). #298's escalation asked for a
-  # second host, and this is it: the hosted macos-latest runner family — a different chip
-  # generation, a different macOS image and a different MLX wheel from the dev Mac, and
-  # the family that actually runs `full-macos`/`parity-macos`, where the defect shows up
-  # as flake. A defect measured on one machine is a property of that machine until a
-  # second one says otherwise.
+  # WHY. Every number in the #298 MLX 0.32.0 buffer-reuse investigation came from ONE host
+  # (an M1 Pro dev Mac). #298's escalation asked for a second host, and this is it: the
+  # hosted macos-latest runner family — a different chip generation, a different macOS
+  # image and a different MLX wheel from the dev Mac, and the family that actually runs
+  # `full-macos`/`parity-macos`, where the defect shows up as flake. A defect measured on
+  # one machine is a property of that machine until a second one says otherwise.
   #
   # WHY --report-only, AND WHY THAT IS NOT `|| true`. Reproduction is shape-dependent
   # (§D1: toy-moe/toy-hybrid at seq=129 reproduce on the dev host; toy.yaml and seq=512 do
@@ -211,9 +204,8 @@ jobs:
   # glob and runs there with zero skips in a 149s job), so it is ignored below — 27 of
   # this job's 35 minutes were a duplicate. The rest of the suite runs at ~1.4x local,
   # so the "hosted runner is ~6x slower" note this comment used to carry was an
-  # artefact of that one file, not an environment gap. See
-  # docs/design/03-conformance.md#322. Still NOT fixed: the ~1-in-4 flake recorded in
-  # docs/design/14-inference-engine.md:1056. Parked.
+  # artefact of that one file, not an environment gap. Still NOT fixed: the ~1-in-4 MLX
+  # buffer-reuse flake (#298). Parked.
   # The `cuda` extra STAYS here: test_upcycle.py, test_parallel.py,
   # test_bench_config_export.py and test_bfcl_adapter.py are torch-gated and outside
   # `cuda-cpu`'s `tests/test_cuda_*.py tests/test_backend_parity.py` glob, so dropping it

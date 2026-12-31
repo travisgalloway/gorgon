@@ -166,9 +166,9 @@ Measured on **developer Apple Silicon** (MLX backend, `fp32`) via `.venv/bin/pyt
 
 | Arm | Config | Total / Active Params | Val BPB (held-out TS) | `code_recall` Top-1 / MRR / Tok Acc | `code_needle` Tok Acc / CE (nats) | Prefill (tok/s) | Decode (tok/s) | State+KV (MB) | Provenance |
 |---|---|---|---|---|---|---|---|---|---|
-| `paired_mamba2` (6:1 Gated GQA, `d_state=128`) | `config/ablation-v2-paired-mamba2.yaml` | 9.12M / 4.48M | 5.0579 (+0.2892) | 0.0000 / 0.3889 / 0.0667 | 0.0069 / **7.1707** | 9,164.16 | 174.38 (0.90x) | 1.401 | **developer Apple Silicon** (MLX) |
-| `paired_gdn2` (3:1 Gated GQA, Phase-GDN-2) | `config/ablation-v2-paired-gdn2.yaml` | 9.45M / 4.14M | **4.1594** (**-0.6093**) | **0.3333 / 0.5278 / 0.3556** | **0.0208** / 7.9248 | 19,671.76 | 97.42 (0.50x) | **0.685** | **developer Apple Silicon** (MLX) |
-| `seq_upcycle` (7:1 MHA, `d_state=16`, Drop-Upcycle `r=0.5`) | `config/ablation-v2-seq-upcycle.yaml` | 9.15M / 4.73M | 4.7687 (baseline) | 0.0000 / 0.2778 / 0.0667 | **0.0208** / 7.3151 | **28,433.89** | **193.08** (1.00x) | 1.945 | **developer Apple Silicon** (MLX) |
+| `paired_mamba2` (6:1 Gated GQA, `d_state=128`) | `config/ablations/ablation-v2-paired-mamba2.yaml` | 9.12M / 4.48M | 5.0579 (+0.2892) | 0.0000 / 0.3889 / 0.0667 | 0.0069 / **7.1707** | 9,164.16 | 174.38 (0.90x) | 1.401 | **developer Apple Silicon** (MLX) |
+| `paired_gdn2` (3:1 Gated GQA, Phase-GDN-2) | `config/ablations/ablation-v2-paired-gdn2.yaml` | 9.45M / 4.14M | **4.1594** (**-0.6093**) | **0.3333 / 0.5278 / 0.3556** | **0.0208** / 7.9248 | 19,671.76 | 97.42 (0.50x) | **0.685** | **developer Apple Silicon** (MLX) |
+| `seq_upcycle` (7:1 MHA, `d_state=16`, Drop-Upcycle `r=0.5`) | `config/ablations/ablation-v2-seq-upcycle.yaml` | 9.15M / 4.73M | 4.7687 (baseline) | 0.0000 / 0.2778 / 0.0667 | **0.0208** / 7.3151 | **28,433.89** | **193.08** (1.00x) | 1.945 | **developer Apple Silicon** (MLX) |
 
 **Decision (#489): FREEZE STAGE 3 MVP BACKBONE ON `config/code-large-v2.yaml` (Paired `[Mamba-2 (d_state=128) + MoE]` with 6:1 Gated GQA `16Q/4KV`, QK-Norm, SDPA Output Gating, `32 top-4 + 1 shared` MoE, Engram `[2, 14]`; 4.84B total / 1.14B active backbone excl. Engram).**
 - **Local decode throughput & state gate:** `paired_mamba2` sustains **174.38 tok/s** (90.3% of the sequential baseline, clearing the `>= 85%` Apple Silicon decode floor and running **1.79x faster** than unfused `paired_gdn2`'s 97.42 tok/s) while reducing session state+KV footprint by **28.0%** (`1.401 MB` vs `1.945 MB`), and pairs directly with production `mamba-ssm`/`causal-conv1d` CUDA kernels for Stage 3 cloud pretraining.
@@ -184,9 +184,9 @@ Reproduce via `.venv/bin/python scripts/eval_attnres_ablation.py --backend mlx -
 
 | Arm | Config | Total / Active Params | Val BPB (held-out TS) | `code_recall` Top-1 / MRR | Train Step (ms / overhead) | Decode `M=1` (tok/s / overhead) | Gate Verdict |
 |---|---|---|---|---|---|---|---|
-| `baseline` (PreNorm) | `config/ablation-v2-attnres-baseline.yaml` | 9.96M / 4.65M | 4.9677 | 0.5000 / 0.6250 | 66.659 (baseline) | 263.67 (baseline) | baseline |
-| `layer` (`block_size=4`) | `config/ablation-v2-attnres-layer.yaml` | 9.96M / 4.65M | 4.9927 (+0.0250) | 0.5000 / **0.6667** | 71.014 (+6.53%) | 231.73 (+13.84%) | `reject` (toy rung) |
-| `sublayer` (`block_size=4`) | `config/ablation-v2-attnres-sublayer.yaml` | 9.96M / 4.66M | **4.3468** (**-0.6209**) | 0.0000 / 0.5000 | 74.554 (+11.84%) | 193.27 (+36.54%) | `reject` (toy rung) |
+| `baseline` (PreNorm) | `config/ablations/ablation-v2-attnres-baseline.yaml` | 9.96M / 4.65M | 4.9677 | 0.5000 / 0.6250 | 66.659 (baseline) | 263.67 (baseline) | baseline |
+| `layer` (`block_size=4`) | `config/ablations/ablation-v2-attnres-layer.yaml` | 9.96M / 4.65M | 4.9927 (+0.0250) | 0.5000 / **0.6667** | 71.014 (+6.53%) | 231.73 (+13.84%) | `reject` (toy rung) |
+| `sublayer` (`block_size=4`) | `config/ablations/ablation-v2-attnres-sublayer.yaml` | 9.96M / 4.66M | **4.3468** (**-0.6209**) | 0.0000 / 0.5000 | 74.554 (+11.84%) | 193.27 (+36.54%) | `reject` (toy rung) |
 
 *Note:* On the 15-step `d_model=192` toy rung, `sublayer` Block AttnRes improves val BPB by `-0.6209`, while per-read Python/Metal dispatch latency dominates wall-clock overhead (`< 4%` train / `< 2%` decode gates). Full Stage 2 A/B gate evaluation on GPU/M1 Pro full small-rung (`d_model >= 1024`) is required before deciding whether to flip `config/code-large-v2.yaml`.
 
@@ -196,8 +196,8 @@ Reproduce via `.venv/bin/python scripts/eval_latent_moe_ablation.py --backend ml
 
 | Arm | Config | Experts / Active (`l`) | Total / Active Params | Val BPB (held-out TS) | `code_recall` Top-1 / MRR | Decode `M=1` (Metal MLX tok/s) | Gate Decision |
 |---|---|---|---|---|---|---|---|
-| `baseline_32top4` | `config/ablation-v2-latent-moe-baseline.yaml` | 32 top-4 (`d=192`) | 10.77M / 2.52M | **3.1346** | **0.5000 / 0.7500** | **460.26** | baseline |
-| `latent_64top8` | `config/ablation-v2-latent-moe-64top8.yaml` | 64 top-8 (`l=96`) | 10.95M / 2.69M | 4.2559 (+1.1213) | 0.0000 / 0.3750 | 303.65 (0.66x) | `no_go` (toy rung) |
+| `baseline_32top4` | `config/ablations/ablation-v2-latent-moe-baseline.yaml` | 32 top-4 (`d=192`) | 10.77M / 2.52M | **3.1346** | **0.5000 / 0.7500** | **460.26** | baseline |
+| `latent_64top8` | `config/ablations/ablation-v2-latent-moe-64top8.yaml` | 64 top-8 (`l=96`) | 10.95M / 2.69M | 4.2559 (+1.1213) | 0.0000 / 0.3750 | 303.65 (0.66x) | `no_go` (toy rung) |
 
 *Note:* `config/code-large-v2.yaml` remains unchanged (`32 top-4`, `moe_latent_dim: null`) until Stage 2 A/B gate sign-off on GPU/M1 Pro full small-rung (including EP All-to-All on CUDA) clears the go/no-go gate.
 
@@ -209,13 +209,13 @@ Measured on **developer Apple Silicon** (MLX backend, `fp32`) on the offline Typ
 
 Reproduce via `.venv/bin/python scripts/eval_selective_loss_gate.py --backend mlx --steps 30 --seq-len 128 --batch-size 2 --keep-ratio 0.6 --warmup-steps 3 --ema-decay 0.9 --seed 0` (add `--out <path.json>` to persist the promote/reject report):
 
-- **10-step MLX smoke run (`--steps 10`, paired `[Mamba-2 + MoE]` with ID Balancing, `config/ablation-v2-attnres-baseline.yaml`):** Both `eslm` (online reference-free EMA excess loss) and `rho1` (reference-scored excess loss) passed stability checks (`all_finite=true`, `grad_norm_ratio=1.0`), returning `reject:keep_off` on 10-step smoke BPB. Full-budget Stage 2 runs on GPU (with Muon + ID Balancing) / M1 Pro small-rung are required before enabling selective token loss in Stage 3.
+- **10-step MLX smoke run (`--steps 10`, paired `[Mamba-2 + MoE]` with ID Balancing, `config/ablations/ablation-v2-attnres-baseline.yaml`):** Both `eslm` (online reference-free EMA excess loss) and `rho1` (reference-scored excess loss) passed stability checks (`all_finite=true`, `grad_norm_ratio=1.0`), returning `reject:keep_off` on 10-step smoke BPB. Full-budget Stage 2 runs on GPU (with Muon + ID Balancing) / M1 Pro small-rung are required before enabling selective token loss in Stage 3.
 
 #### Scaled Engram (`6% -> ~20%`) & INT8 Table Serving (`scripts/eval_engram_scale_ablation.py`, `#550`)
 
 Reproduce via `.venv/bin/python scripts/eval_engram_scale_ablation.py --backend mlx --steps 30 --trials 5 --decode-tokens 32 --seed 0` (add `--out <path.json>` to persist the promote/reject report). The `engram_20pct_int8` arm exports per-row symmetric INT8 Engram tables via `scripts/quantize_checkpoint.py --engram-int8-only` (or `--engram-int8` alongside affine weight quantization) and serves them directly via `load_weights(..., keep_engram_int8=True)`.
 
-- **15-step MLX smoke run (`--steps 15 --trials 3`, `config/ablation-v2-engram-{6pct,20pct}.yaml`):**
+- **15-step MLX smoke run (`--steps 15 --trials 3`, `config/ablations/ablation-v2-engram-{6pct,20pct}.yaml`):**
   - **`v2` scale accounting (`engram_table_size=1,048,573`):** `1,073,738,752` Engram table params (`1.14 GB` INT8 + `float16` scales; `1,024 B/token` INT8 weights + `64 B/token` scales across `2 × 16 × 32`), unchanged active params, and `config/code-large-v2.yaml` verified unchanged at `262,139`.
   - **INT8 compression & fidelity (`engram_20pct_int8` vs. `engram_20pct`):** `3.765×` compression vs. FP32 (`1.882×` vs. BF16), `rel_rms = 0.0052` (`< 1%`), held-out val BPB relative delta `7.5e-5` (`0.0075% << 2%` gate).
   - **15-step smoke verdict:** `reject:keep_6pct_baseline` (`engram_20pct` improved `code_recall` MRR `0.3889 -> 0.5833` at `+1.55%` FP32 decode delta, while 15-step val BPB delta was `+0.0473` and Python-loop MLX INT8 gather added `+13.5%` decode overhead). Full-budget Stage 2 GPU/M1 Pro small-rung A/B runs (and Stage 6 fused Rust/Candle INT8 row gather) are required before updating `config/code-large-v2.yaml`.
@@ -315,8 +315,8 @@ Measured batch-1 decode (`16` warmup steps + `64` timed `model.step` + `mx.eval`
 | Config | Params | Fast Kernels OFF (tok/s · ms/tok · peak MiB) | Fast Kernels ON (tok/s · ms/tok · peak MiB) | Speedup | Machine & Provenance |
 |---|---|---|---|---|---|
 | `config/code-small-moe.yaml` (`fp32`) | 685.15M | 37.54 tok/s · 26.64 ms · 2629.4 MiB | **54.29 tok/s** · 18.42 ms · 2722.0 MiB | **1.45x (+44.6%)** | **developer Apple Silicon** (`MacBookPro18,3`, Apple M1 Pro, 32 GB, macOS 27.2.1, Python 3.12.13, MLX 0.32.5) |
-| `config/ablation-v2-paired-gdn2.yaml` (`fp32`) | 9.45M | 112.19 tok/s · 8.91 ms · 37.0 MiB | **130.44 tok/s** · 7.67 ms · 39.4 MiB | **1.16x (+16.3%)** | **developer Apple Silicon** (same host; 0.67x of `paired-mamba2` ON vs. 0.50x prior to #535) |
-| `config/ablation-v2-paired-mamba2.yaml` (`fp32`) | 9.12M | 154.80 tok/s · 6.46 ms · 37.7 MiB | **193.86 tok/s** · 5.16 ms · 38.3 MiB | **1.25x (+25.2%)** | **developer Apple Silicon** (same host) |
+| `config/ablations/ablation-v2-paired-gdn2.yaml` (`fp32`) | 9.45M | 112.19 tok/s · 8.91 ms · 37.0 MiB | **130.44 tok/s** · 7.67 ms · 39.4 MiB | **1.16x (+16.3%)** | **developer Apple Silicon** (same host; 0.67x of `paired-mamba2` ON vs. 0.50x prior to #535) |
+| `config/ablations/ablation-v2-paired-mamba2.yaml` (`fp32`) | 9.12M | 154.80 tok/s · 6.46 ms · 37.7 MiB | **193.86 tok/s** · 5.16 ms · 38.3 MiB | **1.25x (+25.2%)** | **developer Apple Silicon** (same host) |
 
 *Memory profile & quantized fallback*: When expert weights match compute dtype (`fp32`), `SwitchGLU` stacks each layer's experts once on first inference, rebinds `e.{gate,up,down}.weight` to zero-copy slices `W[i]`, and passes transposed views `W.swapaxes(-1, -2)` to `mx.gather_mm` — adding only ~93 MiB transient packing peak (and ~0.4 MiB steady-state active memory) on `code-small-moe` instead of duplicating the ~1.72 GiB expert weights (**-1.63 GiB** peak vs. naive copy). Under mixed precision (`bf16`/`fp16`), `fp32` master weights remain untouched and only the cast `SwitchGLU` cache is allocated for inference. Quantized MoE experts (`nn.QuantizedLinear`) automatically fall back to the standard quantized gather path.
 
@@ -480,7 +480,7 @@ Evaluated on `0.1.0-base` (`commit-00005722-1`, `rope_base=1,000,000.0`, `batch_
 
 #### 3. MTP Acceptance (`scripts/eval_mtp_code_bench.py`, `#446`)
 
-- **Result: `N/A` on `0.1.0-base` (`mtp_depth: 0`).** As locked in `config/gorgon-0.1.0.yaml` and documented in `#573` Task 4, `0.1.0-base` is trained with `mtp_depth: 0` (`weights.safetensors.config.json` confirmed `mtp_depth: 0`). Running `scripts/eval_mtp_code_bench.py` against `0.1.0-base` exited cleanly with `MTP code benchmark requires mtp_depth >= 1, got mtp_depth=0 ... Refusing to fall back to prompt-lookup drafting.` (`results/0.1.0-base-validation/mtp_check.log`). The `>= 40%` MTP acceptance gate applies after Stage 6 on-policy Soft-MTP draft-head distillation (`#595`).
+- **Result: `N/A` on `0.1.0-base` (`mtp_depth: 0`).** As locked in `config/gorgon-0.1.0.yaml` and documented in `#573` Task 4, `0.1.0-base` is trained with `mtp_depth: 0` (`weights.safetensors.config.json` confirmed `mtp_depth: 0`). Running `scripts/eval_mtp_code_bench.py` against `0.1.0-base` exited cleanly with `MTP code benchmark requires mtp_depth >= 1, got mtp_depth=0 ... Refusing to fall back to prompt-lookup drafting.` The `>= 40%` MTP acceptance gate applies after Stage 6 on-policy Soft-MTP draft-head distillation (`#595`).
 
 #### Gate Decision (`#573`)
 

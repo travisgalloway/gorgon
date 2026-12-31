@@ -21,7 +21,7 @@ from src.model.engram import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_YAMLS = sorted((REPO_ROOT / "config").glob("*.yaml"))
+CONFIG_YAMLS = sorted((REPO_ROOT / "config").rglob("*.yaml"))
 
 
 @st.composite
@@ -304,7 +304,11 @@ def test_invalid_mutations_always_fail_validate(cfg: MambaConfig, mutation: str)
         cfg.validate()
 
 
-@pytest.mark.parametrize("yaml_path", CONFIG_YAMLS, ids=[p.name for p in CONFIG_YAMLS])
+@pytest.mark.parametrize(
+    "yaml_path",
+    CONFIG_YAMLS,
+    ids=[str(p.relative_to(REPO_ROOT / "config")) for p in CONFIG_YAMLS],
+)
 def test_all_checked_in_config_yamls_validate(yaml_path: Path):
     cfg = load_config(yaml_path)
     assert cfg.num_parameters() > 0

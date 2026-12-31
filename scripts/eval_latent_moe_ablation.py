@@ -2,8 +2,8 @@
 """Stage 2 small-rung Stable LatentMoE A/B gate (#548).
 
 Compares two matched-budget small-rung arms locally:
-  1. `baseline_32top4`: 32 routed experts, top-4, full width d_model (`config/ablation-v2-latent-moe-baseline.yaml`)
-  2. `latent_64top8`: 64 routed experts, top-8, `moe_latent_dim = d_model // 2` (`config/ablation-v2-latent-moe-64top8.yaml`)
+  1. `baseline_32top4`: 32 routed experts, top-4, full width d_model (`config/ablations/ablation-v2-latent-moe-baseline.yaml`)
+  2. `latent_64top8`: 64 routed experts, top-8, `moe_latent_dim = d_model // 2` (`config/ablations/ablation-v2-latent-moe-64top8.yaml`)
 
 Evaluates held-out TypeScript validation BPB, `src/eval/code_recall.py`, and Apple Silicon
 Metal `M=1` decode tok/s (with CPU fallback when MLX is absent), emitting a structured
@@ -219,8 +219,8 @@ def run_ablation(
     cfg_dir = Path(config_dir)
 
     arm_specs = [
-        ("baseline_32top4", cfg_dir / "ablation-v2-latent-moe-baseline.yaml"),
-        ("latent_64top8", cfg_dir / "ablation-v2-latent-moe-64top8.yaml"),
+        ("baseline_32top4", cfg_dir / "ablations" / "ablation-v2-latent-moe-baseline.yaml"),
+        ("latent_64top8", cfg_dir / "ablations" / "ablation-v2-latent-moe-64top8.yaml"),
     ]
 
     train_batches, val_batches = _build_code_batches(tok, seq_len=seq_len, batch_size=batch_size)

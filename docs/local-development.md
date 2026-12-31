@@ -1,16 +1,16 @@
 # Local development on Apple Silicon (MLX)
 
-MLX is the **dev/validation backend**: it exists so you can prove a change correct and train
-test-scale models *locally* before paying for a CUDA cloud run. Scale training itself runs on
-CUDA/RunPod (see [`docs/infrastructure.md`](infrastructure.md)) — so this page is about
-**developer velocity**, not throughput. (The MLX *train-step throughput* optimizations were
-deliberately retired; see issue #30's decision record before reopening that.)
+MLX is the **dev/validation backend**. MLX lets developers verify changes and train
+test-scale models locally before paying for a CUDA cloud run. Scale training runs on
+CUDA/RunPod (see [`docs/infrastructure.md`](infrastructure.md)), so this page covers
+**developer velocity** rather than throughput. (MLX train-step throughput optimizations were
+retired; see issue #30's decision record before reopening that topic.)
 
-Three things live here:
+Three sections live here.
 
 1. [Validate every stage locally in one command](#1-validate-every-stage-locally)
 2. [Train test models locally (`small.yaml`, `poc-small.yaml`)](#2-train-test-models-locally)
-3. [Generate teacher signal locally (Qwen3 via MLX, or LM Studio) — reserve, M10 distillation](#3-generate-teacher-signal-locally)
+3. [Generate teacher signal locally (reserve, M10 distillation removed with #189)](#3-generate-teacher-signal-locally)
 
 All commands assume the Apple-Silicon install (`pip install -e ".[dev,data,mlx]"`) and the venv
 at `.venv`.
@@ -23,30 +23,30 @@ at `.venv`.
 scripts/local_validate.sh
 ```
 
-One offline command (no network / HF / weights) that fails fast through every pipeline stage:
+This offline command (no network, HF, or weights) fails fast through every pipeline stage.
 
 | Stage | What it runs | What it proves |
 |---|---|---|
 | 1 data | `download --dummy` → `tokenize --byte-fallback` → `pack` → `split` | the data pipeline end-to-end |
-| 2 smoke | `scripts/smoke_test.py` on a **fresh** byte split | resume is bit-exact + val eval runs (fp32) |
+| 2 smoke | `scripts/smoke_test.py` on a **fresh** byte split | resume is bit-exact and val eval runs (fp32) |
 | 3 train | `scripts/train.py --config config/small.yaml` | the real fp16 + loss-scaling training path |
 
-(The former stages 4–5 exercised the M10 distillation/teacher machinery, removed with #189.)
+(The former stages 4–5 exercised the M10 distillation and teacher machinery, removed with #189.)
 
-Knobs (env vars): `PYTHON` (default `.venv/bin/python`), `WORK` (default `runs/local-validate`),
-`STEPS` (default 20), `KEEP=1` to keep the work dir. Use this as the pre-push gate for any change
+Environment variables control knobs such as `PYTHON` (default `.venv/bin/python`), `WORK` (default `runs/local-validate`),
+`STEPS` (default 20), and `KEEP=1` to keep the work dir. Use `local_validate.sh` as the pre-push gate for any change
 to the loop, the SSD scan, mixed precision, checkpointing, or eval.
 
-> The smoke gate must run on a **freshly built byte split**, not the real `data/split` (which is
-> the OLMo-vocab corpus) — `local_validate.sh` builds one for you.
+> The smoke gate must run on a **freshly built byte split** rather than `data/split` (which is
+> the OLMo-vocab corpus). `local_validate.sh` builds a fresh split automatically.
 
 ### Debug a forward pass on MPS (no pod)
 
-The torch/CUDA backend's SSD scan is pure PyTorch by default; the fused `mamba-ssm` scan and
+The torch/CUDA backend's SSD scan is pure PyTorch by default. The fused `mamba-ssm` scan and
 `causal-conv1d` only engage when `x.device.type == "cuda"`, and `torch.compile`'s AUTO mode stays
-eager off CUDA. So `CUDAMambaModel(cfg, device="mps")` runs the same math on Apple Silicon GPU as
-the CPU/no-`mamba-ssm` path — use it to catch a forward-pass typo or shape/logic bug locally
-instead of spinning up a pod (#218).
+eager off CUDA. `CUDAMambaModel(cfg, device="mps")` therefore runs the same math on Apple Silicon GPU as
+the CPU/no-`mamba-ssm` path. Use MPS to catch forward-pass typos or shape/logic bugs locally
+before spinning up a pod (#218).
 
 ```bash
 # forward/step parity on Apple Silicon GPU — the pure-PyTorch path, no CUDA:
@@ -65,34 +65,33 @@ model.eval()
 check_forward_step_parity(model, tokens, to_numpy=lambda a: a.detach().cpu().numpy())
 ```
 
-Measured (fp32, `rtol=1e-4, atol=1e-5`): `config/toy.yaml` → `max_abs_diff ≈ 2.3e-5`, `ok=True`;
-`config/toy-hybrid.yaml` (adds the attention block) → `≈ 3.1e-5`, `ok=True`.
+Measured (fp32, `rtol=1e-4, atol=1e-5`), `config/toy.yaml` gives `max_abs_diff ≈ 2.3e-5`, `ok=True`.
+`config/toy-hybrid.yaml` (which adds the attention block) gives `≈ 3.1e-5`, `ok=True`.
 
-**Caveat:** this validates the *pure-PyTorch* path only. It does **not** validate the fused CUDA
-kernel — that's `tests/test_cuda_parity.py::test_fused_scan_matches_vanilla`, which needs a real
-GPU with `mamba-ssm` installed and skips everywhere else. MPS is for catching typos and
-shape/logic bugs, not for signing off kernel numerics or performance — for that, see
+**Caveat.** MPS validates the pure-PyTorch path only. It does **not** validate the fused CUDA
+kernel. `tests/test_cuda_parity.py::test_fused_scan_matches_vanilla` tests the fused kernel and
+needs a real GPU with `mamba-ssm` installed (skipping everywhere else). MPS catches typos and
+shape/logic bugs rather than signing off kernel numerics or performance. See
 [`docs/infrastructure.md`](infrastructure.md) for the pod path.
 
-**CI mirrors this recipe** (`.github/workflows/ci.yml`, #249): a Linux `portable` job runs
-`pytest -q -rs` with no mlx/torch installed (the unambiguous seam-guard environment); a Linux
-`smoke-linux` job installs CPU-only torch and runs the same fresh-toy-split →
-`smoke_test.py --backend cuda` steps as above, under `$RUNNER_TEMP` instead of `data/`; and a
-macOS `full-macos` job runs the full `pytest -q -rs` (budgeted — see #315) while a second macOS
+**CI mirrors this recipe** (`.github/workflows/ci.yml`, #249). A Linux `portable` job runs
+`pytest -q -rs` with no mlx/torch installed (the unambiguous seam-guard environment). A Linux
+`smoke-linux` job installs CPU-only torch and runs the same fresh-toy-split to
+`smoke_test.py --backend cuda` steps under `$RUNNER_TEMP` instead of `data/`. A
+macOS `full-macos` job runs the full `pytest -q -rs` (budgeted, see #315), while a second macOS
 job, `parity-macos`, runs the cross-backend parity step plus `smoke_test.py --backend mlx`. The
-smoke-gate data build itself is fully offline (dummy corpus + byte fallback — no network, no HF
-token, no corpus or model weights ever fetched); CI as a whole does need network for dependency
-installs, and a few tests opportunistically fetch an HF tokenizer. Those degrade gracefully —
+smoke-gate data build itself is offline (dummy corpus and byte fallback, with no network, no HF
+token, and no corpus or model weights fetched). CI as a whole needs network for dependency
+installs, and a few tests opportunistically fetch an HF tokenizer. Those tests degrade gracefully.
 `tests/test_chat_template.py` wraps the load in `except Exception: pytest.skip("OLMo tokenizer
-unavailable")`, so an HF outage produces a skip, not a red build.
+unavailable")`, so an HF outage produces a skip rather than a red build.
 
-Three more jobs (#246) gate the `swift/` native tokenizer (outside this Python seam entirely —
-see [`01-architecture-seam.md`](design/01-architecture-seam.md)): `swift-macos` and `swift-linux`
-(the official `swift:latest` container) each build the package, run `gorgon-selfcheck`
-(`swift test` is still a no-op — there's no `.testTarget`), then train the fixed fixture corpus
-`swift/Fixtures/parity-corpus.jsonl` into a `tokenizer.json` artifact; `swift-parity` downloads
-both artifacts and `cmp`s them, so #191/#245's bit-identical-output claim is CI-enforced, not
-just asserted. Reproduce locally:
+Three more jobs (#246) gate the `swift/` native tokenizer (outside this Python seam;
+see [`01-architecture-seam.md`](design/01-architecture-seam.md)). `swift-macos` and `swift-linux`
+(the official `swift:latest` container) each build the package and run `gorgon-selfcheck`
+(`swift test` is a no-op because there is no `.testTarget`). Both jobs then train the fixed fixture corpus
+`swift/Fixtures/parity-corpus.jsonl` into a `tokenizer.json` artifact. `swift-parity` downloads
+both artifacts and `cmp`s them to CI-enforce #191/#245's bit-identical-output claim. Reproduce locally with:
 
 ```bash
 cd swift && swift build && swift run gorgon-selfcheck
@@ -104,19 +103,19 @@ docker run --rm -v "$PWD/swift:/s" -w /s swift:latest \
 
 ## 2. Train test models locally
 
-There are now four rungs, so you can pick the one that matches your iteration speed:
+Four rungs match different iteration speeds.
 
 | Config | Params | Use | Cost (measured, M-series) |
 |---|---|---|---|
 | `config/toy.yaml` | ~64K | correctness / exact-resume gate | instant |
 | `config/small.yaml` | ~2.6M | **fast code-path iteration** (byte vocab, fp16) | **~0.08 s/step** @ 2,048 tok, ~0.8 GB |
-| `config/poc-small.yaml` | ~97M | **largest "real" model trainable locally** (OLMo vocab) | **~18.8 s/step** @ 32,768 tok, ~12.9 GB |
+| `config/poc-small.yaml` | ~97M | **largest trainable local model** (OLMo vocab) | **~18.8 s/step** @ 32,768 tok, ~12.9 GB |
 | `config/poc.yaml` | ~127M | cloud / reserve scale run | ~99 s/step @ 131,072 tok |
 
-`small.yaml` is for *validating that training/distill code works*, in seconds. `poc-small.yaml` is
-the ≤100M "trainable locally" target — real Mamba-2/SSD architecture and a real tokenizer, but a
-Chinchilla-ish run is still **days** of local compute (it's for short POC runs; use CUDA cloud for
-scale). Both carry their measured step-time in the YAML header.
+`small.yaml` validates training and distillation code in seconds. `poc-small.yaml` is
+the ≤100M locally trainable target with the Mamba-2/SSD architecture and a real tokenizer. A
+Chinchilla-scale run still takes **days** of local compute, so use `poc-small.yaml` for short POC runs and CUDA cloud for
+scale. Both YAML headers carry their measured step-time.
 
 ```bash
 # fast loop (byte corpus from stage 1 above):
@@ -133,18 +132,18 @@ scale). Both carry their measured step-time in the YAML header.
 
 ---
 
-## 3. Generate teacher signal locally (reserve — removed with #189)
+## 3. Generate teacher signal locally (reserve, removed with #189)
 
 > **Reserve, code removed.** The M10 distillation program (issue #65, **dropped 2026-07-19**) had a
-> local teacher-signal precompute (`scripts/precompute_teacher.py` — a real Qwen3 MLX teacher, or an
-> LM-Studio/OpenAI-compatible endpoint). That code was **removed from the tree** with #189; the
+> local teacher-signal precompute (`scripts/precompute_teacher.py`, using a Qwen3 MLX teacher or an
+> LM-Studio/OpenAI-compatible endpoint). That code was **removed from the tree** with #189. The
 > design record is preserved at [`reserve/10-distillation.md`](reserve/10-distillation.md) and the
 > code is recoverable from git history. See [`design/13-code-model-moe.md`](design/13-code-model-moe.md)
 > for the live M12 program.
 
 ---
 
-See also: [`docs/usage.md`](usage.md) (full flow),
+See also [`docs/usage.md`](usage.md) (full flow),
 [`docs/design/13-code-model-moe.md`](design/13-code-model-moe.md) (the live M12 plan),
-[`docs/reserve/10-distillation.md`](reserve/10-distillation.md) (reserve distillation design),
+[`docs/reserve/10-distillation.md`](reserve/10-distillation.md) (reserve distillation design), and
 [`docs/infrastructure.md`](infrastructure.md) (cloud R2 + RunPod).
