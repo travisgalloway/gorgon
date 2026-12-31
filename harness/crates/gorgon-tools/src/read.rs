@@ -1,11 +1,139 @@
-//! Native cross-platform line-windowed UTF-8 file reader.
+//! Native cross-platform line-windowed UTF-8 file reader with Hashline content anchors.
 
 use std::fs;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::ToolError;
 use crate::path::WorkspaceRoot;
+
+/// Default context radius (lines before and after) for compact anchored windows.
+pub const DEFAULT_WINDOW_RADIUS: usize = 5;
+
+/// Normalizes a single line prior to Hashline hashing:
+/// - Strips a leading UTF-8 BOM (`\u{FEFF}`) on line 1 (`is_first_line == true`)
+/// - Strips trailing `\r` (`CRLF -> LF`) and trailing horizontal whitespace (`' '`, `'\t'`)
+pub fn normalize_line_for_hash(line: &str, is_first_line: bool) -> &str {
+    let without_bom = if is_first_line {
+        line.strip_prefix('\u{FEFF}').unwrap_or(line)
+    } else {
+        line
+    };
+    without_bom.trim_end_matches([' ', '\t', '\r'])
+}
+
+/// Computes the deterministic 4-lowercase-hex-character SHA-256 content anchor for a line.
+///
+/// Blank lines normalize to `""` and hash the empty byte slice (`e3b0`) so vertical
+/// whitespace remains explicitly addressable.
+pub fn line_hash(line: &str, is_first_line: bool) -> String {
+    let normalized = normalize_line_for_hash(line, is_first_line);
+    let digest = Sha256::digest(normalized.as_bytes());
+    format!("{:02x}{:02x}", digest[0], digest[1])
+}
+
+/// Strips a leading UTF-8 BOM on line 1 and any trailing `\r` for display consistency.
+pub(crate) fn display_line_text(line: &str, is_first_line: bool) -> &str {
+    let without_bom = if is_first_line {
+        line.strip_prefix('\u{FEFF}').unwrap_or(line)
+    } else {
+        line
+    };
+    without_bom.strip_suffix('\r').unwrap_or(without_bom)
+}
+
+/// Formats a single 1-based line whose leading file BOM (if any) has already been stripped.
+fn format_anchored_line_prestripped(line_number: usize, line: &str) -> (String, String) {
+    let display = display_line_text(line, false);
+    let hash = line_hash(line, false);
+    let formatted = format!("{line_number}:{hash}| {display}");
+    (hash, formatted)
+}
+
+/// Formats a single 1-based line as `{line_number}:{hash}| {text}`, returning `(hash, formatted)`.
+pub fn format_anchored_line(line_number: usize, line: &str) -> (String, String) {
+    let is_first = line_number == 1;
+    let display = display_line_text(line, is_first);
+    let hash = line_hash(line, is_first);
+    let formatted = format!("{line_number}:{hash}| {display}");
+    (hash, formatted)
+}
+
+/// A compact Hashline-anchored slice of a file returned by edit results and error envelopes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchoredWindow {
+    /// 1-based first line included in `content` (`0` when empty).
+    pub start_line: usize,
+    /// 1-based last line included in `content` (`0` when empty).
+    pub end_line: usize,
+    /// Total number of lines in the file.
+    pub total_lines: usize,
+    /// Formatted anchored lines (`"{line_number}:{hash}| {text}"` joined by `\n`).
+    pub content: String,
+}
+
+/// Formats a compact Hashline-anchored window around 1-based `[center_start, center_end]`
+/// with `radius` lines of surrounding context, clamped to `1..=lines.len()`.
+pub fn format_anchored_window(
+    lines: &[&str],
+    center_start: usize,
+    center_end: usize,
+    radius: usize,
+) -> AnchoredWindow {
+    format_anchored_window_inner(lines, center_start, center_end, radius, true)
+}
+
+/// Like [`format_anchored_window`], for callers that have already stripped a single leading
+/// UTF-8 BOM from the file prior to splitting lines.
+pub(crate) fn format_anchored_window_prestripped(
+    lines: &[&str],
+    center_start: usize,
+    center_end: usize,
+    radius: usize,
+) -> AnchoredWindow {
+    format_anchored_window_inner(lines, center_start, center_end, radius, false)
+}
+
+fn format_anchored_window_inner(
+    lines: &[&str],
+    center_start: usize,
+    center_end: usize,
+    radius: usize,
+    strip_first_line_bom: bool,
+) -> AnchoredWindow {
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return AnchoredWindow {
+            start_line: 0,
+            end_line: 0,
+            total_lines: 0,
+            content: String::new(),
+        };
+    }
+
+    let clamped_start = center_start.clamp(1, total_lines);
+    let clamped_end = center_end.clamp(clamped_start, total_lines);
+    let start_line = clamped_start.saturating_sub(radius).max(1);
+    let end_line = clamped_end.saturating_add(radius).min(total_lines);
+
+    let mut formatted = Vec::with_capacity(end_line - start_line + 1);
+    for line_number in start_line..=end_line {
+        let (_, rendered) = if strip_first_line_bom {
+            format_anchored_line(line_number, lines[line_number - 1])
+        } else {
+            format_anchored_line_prestripped(line_number, lines[line_number - 1])
+        };
+        formatted.push(rendered);
+    }
+
+    AnchoredWindow {
+        start_line,
+        end_line,
+        total_lines,
+        content: formatted.join("\n"),
+    }
+}
 
 /// Input parameters for [`read_file`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,12 +146,14 @@ pub struct ReadRequest {
     pub limit: Option<usize>,
 }
 
-/// A single numbered line returned by [`read_file`].
+/// A single numbered, content-anchored line returned by [`read_file`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadLine {
     /// 1-based line number in the file.
     pub line_number: usize,
-    /// Line text without trailing `\r` or `\n`.
+    /// 4-lowercase-hex-character SHA-256 content anchor of the normalized line.
+    pub hash: String,
+    /// Line text without trailing `\r` or `\n` (and without leading UTF-8 BOM on line 1).
     pub text: String,
 }
 
@@ -32,7 +162,7 @@ pub struct ReadLine {
 pub struct ReadResult {
     /// Normalized workspace-relative POSIX path (`/` separators).
     pub path: String,
-    /// Line-numbered text representation (`"{line_number}: {text}"` joined by `\n`).
+    /// Line-anchored text representation (`"{line_number}:{hash}| {text}"` joined by `\n`).
     pub content: String,
     /// Structured lines in the requested window.
     pub lines: Vec<ReadLine>,
@@ -72,7 +202,8 @@ pub fn read_file(workspace: &WorkspaceRoot, req: &ReadRequest) -> Result<ReadRes
         path: req.path.clone(),
     })?;
 
-    let all_lines: Vec<&str> = text.lines().collect();
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let all_lines: Vec<&str> = body.lines().collect();
     let total_lines = all_lines.len();
     let offset = req.offset.unwrap_or(1);
 
@@ -86,10 +217,13 @@ pub fn read_file(workspace: &WorkspaceRoot, req: &ReadRequest) -> Result<ReadRes
     let mut formatted = Vec::with_capacity(end_idx.saturating_sub(start_idx));
     for (idx, line) in all_lines[start_idx..end_idx].iter().enumerate() {
         let line_number = start_idx + idx + 1;
-        formatted.push(format!("{line_number}: {line}"));
+        let display = display_line_text(line, false);
+        let (hash, rendered) = format_anchored_line_prestripped(line_number, line);
+        formatted.push(rendered);
         lines.push(ReadLine {
             line_number,
-            text: (*line).to_string(),
+            hash,
+            text: display.to_string(),
         });
     }
 
@@ -138,7 +272,106 @@ mod tests {
         assert_eq!(res.end_line, 3);
         assert_eq!(res.total_lines, 4);
         assert!(res.truncated);
-        assert_eq!(res.content, "2: two\n3: three");
+        let h2 = line_hash("two", false);
+        let h3 = line_hash("three", false);
+        assert_eq!(h2.len(), 4);
+        assert_eq!(h3.len(), 4);
+        assert_eq!(res.lines[0].hash, h2);
+        assert_eq!(res.lines[1].hash, h3);
+        assert_eq!(res.content, format!("2:{h2}| two\n3:{h3}| three"));
+    }
+
+    #[test]
+    fn hashes_are_invariant_to_bom_crlf_and_trailing_whitespace() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("lf.txt"),
+            "fn main() {\n    let x = 1;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("bom_crlf.txt"),
+            "\u{FEFF}fn main() {   \t\r\n    let x = 1;  \r\n}\t\r\n",
+        )
+        .unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let r_lf = read_file(
+            &ws,
+            &ReadRequest {
+                path: "lf.txt".to_string(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        let r_bom = read_file(
+            &ws,
+            &ReadRequest {
+                path: "bom_crlf.txt".to_string(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(r_lf.lines.len(), r_bom.lines.len());
+        for (a, b) in r_lf.lines.iter().zip(r_bom.lines.iter()) {
+            assert_eq!(a.line_number, b.line_number);
+            assert_eq!(a.hash, b.hash);
+            assert_eq!(a.hash.len(), 4);
+            assert!(a
+                .hash
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+        // Leading BOM is stripped from displayed line 1 text as well.
+        assert_eq!(r_bom.lines[0].text, "fn main() {   \t");
+        assert!(!r_bom.lines[0].text.starts_with('\u{FEFF}'));
+    }
+
+    #[test]
+    fn blank_lines_receive_first_class_content_anchors() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("blanks.txt"), "top\n\n   \t\nbottom\n").unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let res = read_file(
+            &ws,
+            &ReadRequest {
+                path: "blanks.txt".to_string(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.total_lines, 4);
+        // SHA-256("") starts with e3b0c442... -> "e3b0"
+        assert_eq!(res.lines[1].hash, "e3b0");
+        assert_eq!(res.lines[2].hash, "e3b0");
+        let rendered_lines: Vec<&str> = res.content.lines().collect();
+        assert_eq!(rendered_lines[1], "2:e3b0| ");
+        assert_eq!(rendered_lines[2], "3:e3b0|    \t");
+    }
+
+    #[test]
+    fn format_anchored_window_clamps_bounds_and_handles_empty() {
+        let empty = format_anchored_window(&[], 1, 1, 5);
+        assert_eq!(empty.start_line, 0);
+        assert_eq!(empty.end_line, 0);
+        assert_eq!(empty.total_lines, 0);
+        assert!(empty.content.is_empty());
+
+        let lines = vec!["l1", "l2", "l3", "l4", "l5", "l6", "l7"];
+        let win = format_anchored_window(&lines, 4, 4, 1);
+        assert_eq!(win.start_line, 3);
+        assert_eq!(win.end_line, 5);
+        assert_eq!(win.total_lines, 7);
+        assert_eq!(win.content.lines().count(), 3);
+        assert!(win
+            .content
+            .contains(&format!("4:{}| l4", line_hash("l4", false))));
     }
 
     #[test]

@@ -20,7 +20,9 @@ pub mod write;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub use edit::{edit_file, EditRequest, EditResult, LineEnding};
+pub use edit::{
+    edit_file, EditMatchTier, EditRequest, EditResult, LineAnchor, LineEdit, LineEnding,
+};
 pub use error::ToolError;
 pub use firecrawl::{
     execute_extract_structured, execute_map_site, execute_scrape_url,
@@ -33,7 +35,10 @@ pub use firecrawl::{
 pub use glob::{glob_files, GlobRequest, GlobResult};
 pub use grep::{grep_files, GrepMatch, GrepRequest, GrepResult};
 pub use path::{check_lexical_relative_containment, normalize_verbatim_prefix, WorkspaceRoot};
-pub use read::{read_file, ReadLine, ReadRequest, ReadResult};
+pub use read::{
+    format_anchored_line, format_anchored_window, line_hash, normalize_line_for_hash, read_file,
+    AnchoredWindow, ReadLine, ReadRequest, ReadResult, DEFAULT_WINDOW_RADIUS,
+};
 pub use sandbox::docker::{demux_docker_stream, DockerEndpoint, DockerSandboxClient};
 pub use sandbox::wasi::{WasiExecResult, WasiExecSpec, WasiSandboxRunner};
 pub use sandbox::{
@@ -71,7 +76,7 @@ pub fn native_tool_descriptors() -> Vec<ToolDescriptor> {
     vec![
         ToolDescriptor {
             name: "read".to_string(),
-            description: "Read a UTF-8 file inside the workspace with optional 1-based offset and limit.".to_string(),
+            description: "Read a UTF-8 file inside the workspace with optional 1-based offset and limit, returning Hashline content-anchored lines formatted as `{line_number}:{hash}| {text}`.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -97,16 +102,58 @@ pub fn native_tool_descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "edit".to_string(),
-            description: "Atomically replace exact text in a UTF-8 workspace file while preserving line endings.".to_string(),
+            description: "Atomically edit a UTF-8 workspace file using either Hashline anchored batch operations (`edits` with `replace_range`, `insert_after`, or `delete_range` keyed by `(line_number, hash)`) or `old_text`/`new_text` with 4-tier unique fallback, preserving line endings and returning a fresh anchored window.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Workspace-relative file path" },
-                    "old_text": { "type": "string", "description": "Exact text to replace" },
-                    "new_text": { "type": "string", "description": "Replacement text" },
-                    "replace_all": { "type": "boolean", "description": "Replace every occurrence when true" }
+                    "edits": {
+                        "type": "array",
+                        "description": "Hashline anchored batch line edits (mutually exclusive with old_text/new_text)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": ["replace_range", "insert_after", "delete_range"]
+                                },
+                                "start": {
+                                    "type": "object",
+                                    "properties": {
+                                        "line_number": { "type": "integer", "minimum": 1 },
+                                        "hash": { "type": "string" }
+                                    },
+                                    "required": ["line_number", "hash"]
+                                },
+                                "end": {
+                                    "type": "object",
+                                    "properties": {
+                                        "line_number": { "type": "integer", "minimum": 1 },
+                                        "hash": { "type": "string" }
+                                    },
+                                    "required": ["line_number", "hash"]
+                                },
+                                "anchor": {
+                                    "type": "object",
+                                    "properties": {
+                                        "line_number": { "type": "integer", "minimum": 1 },
+                                        "hash": { "type": "string" }
+                                    },
+                                    "required": ["line_number", "hash"]
+                                },
+                                "new_lines": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                }
+                            },
+                            "required": ["op"]
+                        }
+                    },
+                    "old_text": { "type": "string", "description": "Target text to replace (exact, CRLF-normalized, or unique indentation-aware fallback; mutually exclusive with edits)" },
+                    "new_text": { "type": "string", "description": "Replacement text paired with old_text" },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence on exact/CRLF-normalized tiers when true" }
                 },
-                "required": ["path", "old_text", "new_text"]
+                "required": ["path"]
             }),
         },
         ToolDescriptor {

@@ -23,7 +23,24 @@ pub enum ToolError {
 
     /// `old_text` was not found in the target file.
     #[error("edit target text not found in {path}")]
-    EditNotFound { path: String },
+    EditNotFound {
+        path: String,
+        /// Closest Hashline-anchored window from the file when non-empty.
+        window: Option<String>,
+    },
+
+    /// A Hashline anchor failed validation (hash mismatch or out-of-bounds line number).
+    #[error(
+        "hashline anchor mismatch in {path} at line {line_number}: expected `{expected_hash}`, actual `{actual_hash}`"
+    )]
+    EditHashMismatch {
+        path: String,
+        line_number: usize,
+        expected_hash: String,
+        actual_hash: String,
+        /// Fresh compact anchored window around the mismatched target region.
+        window: String,
+    },
 
     /// `old_text` matched multiple times when `replace_all` was `false`.
     #[error("edit target text matched {count} times in {path}; set replace_all=true or provide more context")]

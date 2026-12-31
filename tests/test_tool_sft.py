@@ -637,8 +637,57 @@ def test_no_live_lsp_tools_in_coding_agent_tools():
     forbidden_substrings = ("tsserver", "tsc", "lsp", "diagnostic", "language_server")
     for tool in CODING_AGENT_TOOLS:
         name = tool["name"].lower()
+        desc = tool.get("description", "").lower()
         for bad in forbidden_substrings:
-            assert bad not in name, f"Live-LSP tool {name!r} violates AGENTS.md boundary"
+            assert bad not in name and bad not in desc, (
+                f"Live-LSP reference {bad!r} in tool {name!r} violates AGENTS.md boundary"
+            )
+
+
+def test_hashline_schema_parity_in_coding_agent_tools_and_records():
+    from src.data.tool_sources import CODING_AGENT_TOOLS, coding_agent_tool_records
+
+    by_name = {t["name"]: t for t in CODING_AGENT_TOOLS}
+    assert "{line_number}:{hash}| {text}" in by_name["view_file"]["description"]
+
+    edit_schema = by_name["edit_file"]["parameters"]
+    assert edit_schema["required"] == ["path"]
+    assert "edits" in edit_schema["properties"]
+    assert "old_str" in edit_schema["properties"]
+    assert "new_str" in edit_schema["properties"]
+    op_enum = edit_schema["properties"]["edits"]["items"]["properties"]["op"]["enum"]
+    assert op_enum == ["replace_range", "insert_after", "delete_range"]
+
+    # Both Hashline batch edits and legacy old_str/new_str calls validate cleanly.
+    assert validate_call_against_tools(
+        {
+            "name": "edit_file",
+            "arguments": {
+                "path": "src/app.py",
+                "edits": [
+                    {
+                        "op": "replace_range",
+                        "start": {"line_number": 10, "hash": "ddc6"},
+                        "new_lines": ["from typing import Iterable"],
+                    }
+                ],
+            },
+        },
+        CODING_AGENT_TOOLS,
+    )
+    assert validate_call_against_tools(
+        {
+            "name": "edit_file",
+            "arguments": {"path": "src/app.py", "old_str": "a", "new_str": "b"},
+        },
+        CODING_AGENT_TOOLS,
+    )
+
+    recs = list(coding_agent_tool_records())
+    assert any(
+        m["role"] == "user" and "10:ddc6| from typing import Iterator" in m["content"]
+        for m in recs[2]["messages"]
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -525,7 +525,10 @@ CODING_AGENT_TOOLS: List[dict] = [
     },
     {
         "name": "view_file",
-        "description": "View lines of a file in the workspace",
+        "description": (
+            "View lines of a file in the workspace with Hashline content anchors "
+            "formatted as '{line_number}:{hash}| {text}'"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -538,15 +541,61 @@ CODING_AGENT_TOOLS: List[dict] = [
     },
     {
         "name": "edit_file",
-        "description": "Replace a unique target chunk with replacement content in a file",
+        "description": (
+            "Atomically edit a file using either Hashline anchored batch operations "
+            "('edits' with replace_range, insert_after, or delete_range keyed by line_number and hash) "
+            "or unique 'old_str'/'new_str' fallback"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "description": "Hashline anchored batch line edits (mutually exclusive with old_str/new_str)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {
+                                "type": "string",
+                                "enum": ["replace_range", "insert_after", "delete_range"],
+                            },
+                            "start": {
+                                "type": "object",
+                                "properties": {
+                                    "line_number": {"type": "integer"},
+                                    "hash": {"type": "string"},
+                                },
+                                "required": ["line_number", "hash"],
+                            },
+                            "end": {
+                                "type": "object",
+                                "properties": {
+                                    "line_number": {"type": "integer"},
+                                    "hash": {"type": "string"},
+                                },
+                                "required": ["line_number", "hash"],
+                            },
+                            "anchor": {
+                                "type": "object",
+                                "properties": {
+                                    "line_number": {"type": "integer"},
+                                    "hash": {"type": "string"},
+                                },
+                                "required": ["line_number", "hash"],
+                            },
+                            "new_lines": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["op"],
+                    },
+                },
                 "old_str": {"type": "string"},
                 "new_str": {"type": "string"},
             },
-            "required": ["path", "old_str", "new_str"],
+            "required": ["path"],
         },
     },
     {
@@ -1467,12 +1516,12 @@ def coding_agent_tool_records(max_examples: Optional[int] = None) -> Iterator[di
             final="The file src/bpe.ts was not found. Let me search for BPE files across the repository.",
             source="coding_agent"
         ),
-        # (3) Targeted file slice viewing
+        # (3) Targeted file slice viewing with Hashline content anchors
         build_tool_messages(
             CODING_AGENT_TOOLS + sample_distractors({t["name"] for t in CODING_AGENT_TOOLS}, 1, rng=rng),
             "Check lines 10 to 25 of src/data/loader.py",
             [{"name": "view_file", "arguments": {"path": "src/data/loader.py", "start_line": 10, "end_line": 25}}],
-            results=[{"lines": "10: from typing import Iterator\n11: import numpy as np\n..."}],
+            results=[{"lines": "10:ddc6| from typing import Iterator\n11:6f11| import numpy as np\n..."}],
             final="Lines 10-25 show the PackedLoader imports and initialization logic.",
             source="coding_agent"
         ),

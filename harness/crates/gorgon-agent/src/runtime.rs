@@ -16,7 +16,7 @@ use gorgon_client::{
 use gorgon_tools::{
     edit_file, glob_files, grep_files, native_tool_descriptors, read_file,
     run_command_tool_descriptor, write_file, CommandExecutor, CommandRequest, EditRequest,
-    GlobRequest, GrepRequest, ReadRequest, ToolDescriptor, ToolError, WebToolRegistry,
+    GlobRequest, GrepRequest, LineEdit, ReadRequest, ToolDescriptor, ToolError, WebToolRegistry,
     WorkspaceRoot, WriteRequest, DEFAULT_COMMAND_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
@@ -956,30 +956,81 @@ impl WorkspaceToolDispatcher {
                 Some(FailureMode::ToolSchemaDivergence),
             );
         };
-        let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()) else {
+
+        let has_edits = args.get("edits").is_some_and(|v| !v.is_null());
+        let has_text = args.get("old_text").is_some_and(|v| !v.is_null())
+            || args.get("new_text").is_some_and(|v| !v.is_null());
+        if has_edits && has_text {
             return (
                 json!({
                     "is_error": true,
                     "error_code": "invalid_arguments",
-                    "error": "argument `old_text` must be a string",
-                    "hint": "Pass exact text to replace in `old_text`."
+                    "error": "cannot specify both `edits` and `old_text`/`new_text`",
+                    "hint": "Provide either Hashline `edits` or `old_text`/`new_text`, not both."
                 }),
                 true,
                 Some(FailureMode::ToolSchemaDivergence),
             );
+        }
+
+        let (edits, old_text, new_text) = if has_edits {
+            let edits_val = args.get("edits").expect("checked above");
+            match serde_json::from_value::<Vec<LineEdit>>(edits_val.clone()) {
+                Ok(parsed) if !parsed.is_empty() => (Some(parsed), None, None),
+                Ok(_) => {
+                    return (
+                        json!({
+                            "is_error": true,
+                            "error_code": "invalid_arguments",
+                            "error": "argument `edits` must be a non-empty array of hashline edit operations",
+                            "hint": "Provide at least one `replace_range`, `insert_after`, or `delete_range` entry."
+                        }),
+                        true,
+                        Some(FailureMode::ToolSchemaDivergence),
+                    );
+                }
+                Err(err) => {
+                    return (
+                        json!({
+                            "is_error": true,
+                            "error_code": "invalid_arguments",
+                            "error": format!("invalid `edits` payload: {err}"),
+                            "hint": "Each entry in `edits` must match `replace_range`, `insert_after`, or `delete_range` with `{line_number, hash}` anchors."
+                        }),
+                        true,
+                        Some(FailureMode::ToolSchemaDivergence),
+                    );
+                }
+            }
+        } else {
+            let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()) else {
+                return (
+                    json!({
+                        "is_error": true,
+                        "error_code": "invalid_arguments",
+                        "error": "argument `old_text` must be a string (or provide `edits`)",
+                        "hint": "Pass exact text to replace in `old_text`, or provide Hashline `edits`."
+                    }),
+                    true,
+                    Some(FailureMode::ToolSchemaDivergence),
+                );
+            };
+            let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
+                return (
+                    json!({
+                        "is_error": true,
+                        "error_code": "missing_required_parameters",
+                        "missing_parameters": ["new_text"],
+                        "error": "argument `new_text` must be a string when `old_text` is provided",
+                        "hint": "Pass replacement text in `new_text`."
+                    }),
+                    true,
+                    Some(FailureMode::ToolSchemaDivergence),
+                );
+            };
+            (None, Some(old_text.to_string()), Some(new_text.to_string()))
         };
-        let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
-            return (
-                json!({
-                    "is_error": true,
-                    "error_code": "invalid_arguments",
-                    "error": "argument `new_text` must be a string",
-                    "hint": "Pass replacement text in `new_text`."
-                }),
-                true,
-                Some(FailureMode::ToolSchemaDivergence),
-            );
-        };
+
         let replace_all = args
             .get("replace_all")
             .and_then(|v| v.as_bool())
@@ -1038,9 +1089,10 @@ impl WorkspaceToolDispatcher {
 
         let req = EditRequest {
             path: rel.clone(),
-            old_text: old_text.to_string(),
-            new_text: new_text.to_string(),
+            old_text,
+            new_text,
             replace_all,
+            edits,
         };
         match edit_file(&self.workspace, &req) {
             Ok(res) => {
@@ -1057,12 +1109,40 @@ impl WorkspaceToolDispatcher {
                 }
                 (val, false, None)
             }
-            Err(ToolError::EditNotFound { path: err_path }) => (
+            Err(ToolError::EditHashMismatch {
+                path: err_path,
+                line_number,
+                expected_hash,
+                actual_hash,
+                window,
+            }) => (
+                json!({
+                    "is_error": true,
+                    "error_code": "edit_hash_mismatch",
+                    "line_number": line_number,
+                    "expected_hash": expected_hash,
+                    "actual_hash": actual_hash,
+                    "window": window,
+                    "error": format!(
+                        "hashline anchor mismatch in {err_path} at line {line_number}: expected `{expected_hash}`, actual `{actual_hash}`"
+                    ),
+                    "hint": format!(
+                        "Use the fresh anchored `window` returned above to retry `edit` on `{err_path}` with updated line numbers and hashes."
+                    )
+                }),
+                true,
+                Some(FailureMode::EditMatchFailure),
+            ),
+            Err(ToolError::EditNotFound {
+                path: err_path,
+                window,
+            }) => (
                 json!({
                     "is_error": true,
                     "error_code": "edit_zero_matches",
+                    "window": window,
                     "error": format!("edit target text not found in {err_path}"),
-                    "hint": format!("Re-read `{err_path}` to verify exact lines, indentation, and whitespace before retrying `edit`.")
+                    "hint": format!("Use the closest anchored `window` or Re-read `{err_path}` before retrying `edit`.")
                 }),
                 true,
                 Some(FailureMode::EditMatchFailure),
@@ -1281,9 +1361,9 @@ impl WorkspaceToolDispatcher {
 fn classify_tool_error(err: &ToolError) -> Option<FailureMode> {
     match err {
         ToolError::PathContainment { .. } => Some(FailureMode::PathContainmentViolation),
-        ToolError::EditNotFound { .. } | ToolError::EditAmbiguous { .. } => {
-            Some(FailureMode::EditMatchFailure)
-        }
+        ToolError::EditNotFound { .. }
+        | ToolError::EditAmbiguous { .. }
+        | ToolError::EditHashMismatch { .. } => Some(FailureMode::EditMatchFailure),
         ToolError::SandboxTimeout(_) => Some(FailureMode::ToolTimeout),
         _ => None,
     }
@@ -3086,5 +3166,79 @@ mod tests {
         assert_eq!(summary["status"], "completed");
         assert!(summary["failure_reason"].is_null());
         assert_eq!(summary["telemetry"]["total_turns"], 1);
+    }
+
+    #[tokio::test]
+    async fn hashline_read_stale_hash_recovery_and_batch_edit_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("lib.rs");
+        fs::write(&file, "fn alpha() {}\nfn beta() {}\n").unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let h2 = gorgon_tools::line_hash("fn beta() {}", false);
+        let stale_edit = json!({
+            "name": "edit",
+            "arguments": {
+                "path": "lib.rs",
+                "edits": [{
+                    "op": "replace_range",
+                    "start": { "line_number": 2, "hash": "0000" },
+                    "new_lines": ["fn beta() -> i32 { 7 }"]
+                }]
+            }
+        });
+        let valid_edit = json!({
+            "name": "edit",
+            "arguments": {
+                "path": "lib.rs",
+                "edits": [{
+                    "op": "replace_range",
+                    "start": { "line_number": 2, "hash": h2 },
+                    "new_lines": ["fn beta() -> i32 { 7 }"]
+                }]
+            }
+        });
+
+        let mut backend = ScriptedBackend::new(vec![
+            r#"<tool_call>{"name":"read","arguments":{"path":"lib.rs"}}</tool_call>"#.to_string(),
+            format!("<tool_call>{stale_edit}</tool_call>"),
+            format!("<tool_call>{valid_edit}</tool_call>"),
+            "Updated fn beta using Hashline anchors.".to_string(),
+        ]);
+
+        let runtime = AgentRuntime::new(AgentConfig {
+            planning_policy: PlanningPolicy::None,
+            rewind_on_failure: false,
+            ..Default::default()
+        });
+        let res = runtime
+            .run("update fn beta", ws, &mut backend)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            res.telemetry
+                .failure_counts
+                .count(FailureMode::EditMatchFailure),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn alpha() {}\nfn beta() -> i32 { 7 }\n"
+        );
+        // Verify the stale-hash tool observation surfaced edit_hash_mismatch + fresh window.
+        let mismatch_obs = res
+            .turns
+            .iter()
+            .flat_map(|t| t.tool_observations.iter())
+            .find(|obs| obs.output["error_code"] == "edit_hash_mismatch")
+            .expect("expected edit_hash_mismatch tool observation");
+        assert_eq!(mismatch_obs.output["line_number"], 2);
+        assert_eq!(mismatch_obs.output["expected_hash"], "0000");
+        assert_eq!(mismatch_obs.output["actual_hash"], h2);
+        assert!(mismatch_obs.output["window"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("2:{h2}| fn beta() {{}}")));
     }
 }
