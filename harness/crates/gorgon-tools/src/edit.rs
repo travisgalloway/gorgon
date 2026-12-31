@@ -298,9 +298,7 @@ fn closest_anchored_window(file_lines: &[&str], old_text: &str) -> Option<String
                 if !ft.is_empty() {
                     let inter = ft.intersection(&old_tokens[k]).count();
                     let union = ft.union(&old_tokens[k]).count();
-                    if union > 0 {
-                        score += (inter * 80) / union;
-                    }
+                    score += (inter * 80).checked_div(union).unwrap_or(0);
                 }
             }
             if !fl.is_empty() && old_trimmed_set.contains(fl) {
