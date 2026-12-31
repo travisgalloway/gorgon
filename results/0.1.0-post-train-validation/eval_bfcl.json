@@ -1,0 +1,27 @@
+{
+  "n_examples": 3,
+  "accuracy": 0.3333333333333333,
+  "per_category_accuracy": {
+    "simple": 0.0,
+    "parallel": 0.0,
+    "abstention": 1.0
+  },
+  "schema_valid_rate": 1.0,
+  "results": [
+    {
+      "correct": false,
+      "category": "simple",
+      "schema_valid": true
+    },
+    {
+      "correct": false,
+      "category": "parallel",
+      "schema_valid": true
+    },
+    {
+      "correct": true,
+      "category": "abstention",
+      "schema_valid": true
+    }
+  ]
+}

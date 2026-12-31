@@ -25,6 +25,7 @@ cross-platform **Rust agent harness & BPE tokenizer** (`harness/` — Linux, Win
 - **CI workflow split:** `.github/workflows/ci.yml` (on-demand `workflow_dispatch` only) and `.github/workflows/scheduled-parity.yml` (weekly/manual heavy jobs) are contract-tested by `tests/test_workflow_triggers.py` — do not add automatic triggers (`pull_request`, `push`, `merge_group`, `schedule`) to `ci.yml`, `pull_request` triggers to `scheduled-parity.yml`, or `if:` guards to `ci.yml` jobs.
 - **Semantic Versioning & lockstep (`CHANGELOG.md`):** Follow [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html) with Python (`pyproject.toml`, `src/__init__.py`) and Rust (`harness/Cargo.toml`) versions strictly in lockstep. **`0.1.0`** marks the first hardware-verified, end-to-end trained and post-trained (SFT + RLVR + DPO) Gorgon release served through the Rust/Candle harness (`gorgon-serve` + `gorgon`); subsequent pre-1.0 releases bump `MINOR` (`0.2.0`, ...) for milestone/architecture/API changes and `PATCH` (`0.1.1`, ...) for bug fixes and doc/tooling updates. Do not use the legacy `"Gorgon v2"` moniker or target the superseded `swift/engine/` track.
 - **Complete E2E slices & minimal diffs:** Do not leave stubs, TODOs, dead paths, or speculative abstractions. Reserve M10 distillation was dropped (`#189`; design record in `docs/reserve/10-distillation.md`) — do not treat it as active.
+- **Document every training run (`docs/training-runs/`):** Every pretraining, SFT, DPO, RLVR, or distillation run that publishes a checkpoint MUST add a dated run record (`docs/training-runs/<YYYY-MM-DD>-<version>-<stage>.md`) following `docs/training-runs/README.md` (hardware/cost, R2 lineage, commands, per-metric trajectories with `GOOD`/`NEUTRAL`/`BAD` ratings, eval gates, incidents/fixes, and `$0/hr` teardown proof), update `docs/benchmarks.md`, and check in raw eval JSONs under `results/` before closing its tracking issue.
 
 ## Testing Summary
 
@@ -39,6 +40,7 @@ cross-platform **Rust agent harness & BPE tokenizer** (`harness/` — Linux, Win
 - **Versioning & changelog:** `CHANGELOG.md`
 - **Feature matrix & test plan:** `docs/feature-matrix.md`, `docs/test-plan.md`
 - **Benchmarks, usage & cloud runbook:** `docs/benchmarks.md`, `docs/usage.md`, `docs/infrastructure.md`
+- **Training run logs & documentation standard:** `docs/training-runs/README.md`
 - **OpenSpec workflow & active changes:** `openspec/config.yaml`, `openspec/changes/`
 - **Detailed testing rules:** `~/.gemini/config/plugins/workflow-suite/rules/testing.md`
 - **Canonical test examples to mirror:** `tests/test_import_guard.py`, `tests/test_r2_sync.py`, `tests/test_cloud_pod.py`
