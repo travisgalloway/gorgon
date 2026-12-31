@@ -33,6 +33,7 @@ clap.workspace = true
 cubecl = { workspace = true, optional = true }
 futures-util.workspace = true
 gorgon-client = { path = "../gorgon-client" }
+gorgon-config = { path = "../gorgon-config" }
 gorgon-kernels = { path = "../gorgon-kernels" }
 gorgon-tok = { path = "../gorgon-tok" }
 half.workspace = true

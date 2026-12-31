@@ -1,0 +1,43 @@
+[package]
+name = "gorgon-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local-first Rust training harness for Gorgon built on Burn + CubeCL"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["cpu"]
+cpu = ["burn/ndarray"]
+metal = ["burn/wgpu", "burn/fusion", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+cuda = ["burn/cuda", "burn/fusion", "burn-backend/distributed", "burn-cubecl/distributed", "burn-fusion/distributed", "burn-ir/distributed", "dep:burn-backend", "dep:burn-cubecl", "dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+# Optional CubeCL matmul autotuning for long-running production pods with persistent cache.
+autotune = ["burn/autotune"]
+
+[dependencies]
+burn = { workspace = true }
+burn-autodiff = { version = "0.21.0", default-features = false }
+burn-backend = { version = "0.21.0", optional = true, default-features = false }
+burn-cubecl = { version = "0.21.0", optional = true, default-features = false }
+burn-fusion = { version = "0.21.0", optional = true, default-features = false }
+burn-ir = { version = "0.21.0", optional = true, default-features = false }
+cubecl = { version = "0.10.0", optional = true, default-features = false }
+clap = { workspace = true }
+gorgon-config = { path = "../gorgon-config" }
+gorgon-io-core = { path = "../../../extensions/gorgon-io-core" }
+half = { workspace = true }
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+candle-core = { workspace = true }
+gorgon-serve = { path = "../gorgon-serve" }
+tempfile = { workspace = true }

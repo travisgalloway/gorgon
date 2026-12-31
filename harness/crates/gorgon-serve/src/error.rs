@@ -39,4 +39,15 @@ pub enum ServeError {
     SchedulerClosed,
 }
 
+impl From<gorgon_config::ConfigError> for ServeError {
+    fn from(err: gorgon_config::ConfigError) -> Self {
+        match err {
+            gorgon_config::ConfigError::Io(e) => Self::Io(e),
+            gorgon_config::ConfigError::Json(e) => Self::Json(e),
+            gorgon_config::ConfigError::Yaml(e) => Self::Config(e.to_string()),
+            gorgon_config::ConfigError::Invalid(msg) => Self::Config(msg),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ServeError>;

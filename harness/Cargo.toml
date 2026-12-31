@@ -6,8 +6,10 @@ members = [
     "crates/gorgon-agent",
     "crates/gorgon-cli",
     "crates/gorgon-tok",
+    "crates/gorgon-config",
     "crates/gorgon-kernels",
     "crates/gorgon-serve",
+    "crates/gorgon-train",
 ]
 
 [workspace.package]
@@ -25,7 +27,7 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 axum = "0.8"
-burn = { version = "0.21", default-features = false, features = ["std"] }
+burn = { version = "0.21", default-features = false, features = ["std", "autodiff"] }
 burn-cubecl = { version = "0.21.0", default-features = false }
 burn-fusion = { version = "0.21.0", default-features = false }
 bytes = "1"
@@ -50,7 +52,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
 tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
@@ -60,3 +62,4 @@ uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 wasmtime = { version = "44", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
 wasmtime-wasi = "44"
+yaml_serde = "0.10"
