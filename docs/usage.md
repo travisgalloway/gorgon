@@ -1704,11 +1704,16 @@ checkpoints in `f64` (copying `<inputs[0]>.config.json` automatically for `gorgo
 CLI flags (`harness/crates/gorgon-serve/src/main.rs`): `--engine` (`burn`, default `burn`;
 retained for script compatibility), `--bundle <dir>` (auto-resolves `weights.q4.safetensors` or
 `weights.safetensors` and `tokenizer.json`), `--weights`, `--config` (optional sidecar override),
-`--tokenizer`, `--host` (`127.0.0.1`), `--port` (`8080`), `--device` (`cpu|metal|cuda`),
-`--dtype` (`f32|f16|bf16`, defaults to `f16` on Metal/CUDA and `f32` on CPU), `--model-id`
-(`gorgon-0.1.0`), `--cache-entries` (`64`), `--quantum-tokens` (`6`), `--spec-max-k` (`3`; `0`
-disables speculative decoding for pure greedy decode), `--moe-spec-budget` (`8`; applied when
-`K >= 3`), and `--parity-fixture <dir>`.
+`--tokenizer`, `--host` (`127.0.0.1`), `--port` (`8080`), `--unix-socket <path>` (preferred for
+local RLVR offload on Linux/macOS), `--rlvr-only` (serves only `/v1/rlvr/rollout_group`,
+`/v1/admin/{reload_weights,sleep,wake}`, and `/healthz` without `--tokenizer`),
+`--rlvr-weights-root <dir>` (allowlist root confining `/v1/admin/reload_weights` and
+`/v1/admin/wake` `weights_path`/`config_path`; defaults to the canonical parent directory of
+`--weights` or `--bundle`), `--device` (`cpu|metal|cuda`), `--dtype` (`f32|f16|bf16`, defaults to
+`f16` on Metal/CUDA and `f32` on CPU), `--model-id` (`gorgon-0.1.0`; also reported by
+`GET /healthz` alongside `"status": "ok"|"sleeping"`), `--cache-entries` (`64`),
+`--quantum-tokens` (`6`), `--spec-max-k` (`3`; `0` disables speculative decoding for pure greedy
+decode), `--moe-spec-budget` (`8`; applied when `K >= 3`), and `--parity-fixture <dir>`.
 
 **Measured Apple M1 Pro Metal performance (`BurnGorgonEngine`):** `78.13 tok/s` sustained decode
 and `~3.2 GiB` GPU packed W4A16/W8A16 footprint (no weight materialization) with zero Python

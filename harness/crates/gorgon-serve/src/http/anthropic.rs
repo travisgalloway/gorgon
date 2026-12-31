@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, ToolSpec};
+use crate::error::ServeError;
 use crate::http::AppState;
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
@@ -53,7 +54,7 @@ struct AnthropicRequest {
 }
 
 fn default_model() -> String {
-    "gorgon-v2".to_string()
+    "gorgon-0.1.0".to_string()
 }
 
 fn default_max_tokens() -> usize {
@@ -304,12 +305,22 @@ pub async fn messages(State(state): State<AppState>, body: Bytes) -> Response {
         sampling,
     }) {
         Ok(rx) => rx,
+        Err(ServeError::SchedulerClosed) => {
+            return anthropic_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "inference scheduler is unavailable",
+            );
+        }
+        Err(ServeError::BadRequest(msg)) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
         Err(e) => {
             return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
                 e.to_string(),
-            )
+            );
         }
     };
 
@@ -655,7 +666,7 @@ mod tests {
     #[test]
     fn mixed_tool_result_and_text_preserves_both_turns() {
         let req: AnthropicRequest = serde_json::from_value(json!({
-            "model": "gorgon-v2",
+            "model": "gorgon-0.1.0",
             "max_tokens": 64,
             "messages": [{
                 "role": "user",

@@ -4445,6 +4445,13 @@ impl BurnGorgonEngine {
                 req.top_p
             )));
         }
+        if req.max_new_tokens > crate::scheduler::MAX_GENERATION_TOKENS {
+            return Err(ServeError::BadRequest(format!(
+                "max_new_tokens must be <= {}, got {}",
+                crate::scheduler::MAX_GENERATION_TOKENS,
+                req.max_new_tokens
+            )));
+        }
 
         let g = req.group_size;
         let prompt = &req.prompt_ids;

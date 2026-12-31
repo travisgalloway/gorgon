@@ -876,3 +876,182 @@ async fn protocol_shims_validate_and_honor_reasoning_effort_and_thinking_budget(
         "expected unbounded thought when thinkingBudget=-1, got {thought_text:?}"
     );
 }
+
+#[tokio::test]
+async fn sampling_bounds_alt_query_healthz_and_default_model_id_hardening() {
+    let tok = ServeTokenizer::byte_fallback(256);
+    let handle = SchedulerHandle::spawn(
+        Box::new(ScriptedEngine::new("OK")),
+        tok,
+        SchedulerConfig {
+            cache_entries: 0,
+            speculative: SpeculativeConfig {
+                max_k: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let app = build_router(handle);
+
+    // 1. Default /healthz reports canonical `status: "ok"` and `model: "gorgon-0.1.0"`.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let health: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["model"], "gorgon-0.1.0");
+
+    // 2. Anthropic request omitting `model` defaults to `"gorgon-0.1.0"`.
+    let (st, raw) = send_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let anth: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(anth["model"], "gorgon-0.1.0");
+
+    // 3. Sampling parameter bounds rejected with 400 across OpenAI, Anthropic, and GenAI.
+    for payload in [
+        json!({ "temperature": -0.5, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "top_p": 0.0, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "top_p": 1.5, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "max_tokens": 0, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "max_tokens": 32769, "messages": [{ "role": "user", "content": "hi" }] }),
+    ] {
+        let (st, raw) = send_json(&app, "/v1/chat/completions", payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "openai payload={payload}");
+        let err: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+    }
+
+    for payload in [
+        json!({ "temperature": -0.1, "max_tokens": 16, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "top_p": 0.0, "max_tokens": 16, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "top_p": 1.1, "max_tokens": 16, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "max_tokens": 0, "messages": [{ "role": "user", "content": "hi" }] }),
+        json!({ "max_tokens": 40000, "messages": [{ "role": "user", "content": "hi" }] }),
+    ] {
+        let (st, raw) = send_json(&app, "/v1/messages", payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "anthropic payload={payload}");
+        let err: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+    }
+
+    for gen_cfg in [
+        json!({ "temperature": -1.0 }),
+        json!({ "topP": 0.0 }),
+        json!({ "topP": 1.2 }),
+        json!({ "maxOutputTokens": 0 }),
+        json!({ "maxOutputTokens": 32769 }),
+    ] {
+        let (st, raw) = send_json(
+            &app,
+            "/v1beta/models/gorgon-0.1.0:generateContent",
+            json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                "generationConfig": gen_cfg
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "genai gen_cfg={gen_cfg}");
+        let err: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(err["error"]["status"], "INVALID_ARGUMENT");
+    }
+
+    // 4. Unsupported `?alt=` on :streamGenerateContent returns 400 INVALID_ARGUMENT.
+    for uri in [
+        "/v1beta/models/gorgon-0.1.0:streamGenerateContent?alt=json",
+        "/v1beta/models/gorgon-0.1.0:streamGenerateContent?alt=xml",
+    ] {
+        let (st, raw) = send_json(
+            &app,
+            uri,
+            json!({ "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri}");
+        let err: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(err["error"]["status"], "INVALID_ARGUMENT");
+    }
+
+    // Omitted `?alt` on :streamGenerateContent still streams SSE 200 OK.
+    let (st, sse_body) = send_json(
+        &app,
+        "/v1beta/models/gorgon-0.1.0:streamGenerateContent",
+        json!({ "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sse_body.contains("\"finishReason\":\"STOP\""));
+}
+
+#[tokio::test]
+async fn closed_scheduler_returns_503_across_all_protocols() {
+    let closed_handle =
+        SchedulerHandle::closed_for_test(ServeTokenizer::byte_fallback(256), "gorgon-0.1.0");
+    let app = build_router(closed_handle);
+
+    // OpenAI
+    let (st, raw) = send_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gorgon-0.1.0",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let err: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(err["error"]["type"], "server_error");
+    assert_eq!(err["error"]["code"], "service_unavailable");
+
+    // Anthropic
+    let (st, raw) = send_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let err: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["type"], "overloaded_error");
+
+    // GenAI :generateContent and :streamGenerateContent
+    for uri in [
+        "/v1beta/models/gorgon-0.1.0:generateContent",
+        "/v1beta/models/gorgon-0.1.0:streamGenerateContent?alt=sse",
+    ] {
+        let (st, raw) = send_json(
+            &app,
+            uri,
+            json!({ "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "uri={uri}");
+        let err: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(err["error"]["code"], 503);
+        assert_eq!(err["error"]["status"], "UNAVAILABLE");
+    }
+}

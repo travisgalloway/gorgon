@@ -116,6 +116,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     rlvr_only: bool,
 
+    /// Allowlisted root directory for RLVR `/v1/admin/reload_weights` and `/v1/admin/wake`
+    /// weight/config paths. Defaults to the canonical parent directory of `--weights` (or `--bundle`).
+    #[arg(long)]
+    rlvr_weights_root: Option<PathBuf>,
+
     /// Inference engine backend (`burn`).
     #[arg(long, value_enum, ignore_case = true, default_value_t = EngineArg::Burn)]
     engine: EngineArg,
@@ -200,6 +205,28 @@ fn resolve_bundle_paths(
     });
     let resolved_tok = tokenizer.or_else(|| Some(dir.join("tokenizer.json")));
     (resolved_weights, resolved_tok)
+}
+
+fn resolve_rlvr_weights_root(
+    explicit: Option<PathBuf>,
+    weights: Option<&Path>,
+    bundle: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(root) = explicit {
+        return Some(std::fs::canonicalize(&root).unwrap_or(root));
+    }
+    if let Some(wp) = weights {
+        let resolved_wp = std::fs::canonicalize(wp).unwrap_or_else(|_| wp.to_path_buf());
+        let parent = resolved_wp
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+    }
+    if let Some(b) = bundle {
+        return Some(std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf()));
+    }
+    None
 }
 
 enum BoundListener {
@@ -311,6 +338,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(WeightPrecision::from)
         .unwrap_or_else(|| WeightPrecision::default_for_device(burn_dev));
 
+    let rlvr_weights_root = resolve_rlvr_weights_root(
+        cli.rlvr_weights_root.clone(),
+        weights_opt.as_deref(),
+        cli.bundle.as_deref(),
+    );
+
     let app = if cli.rlvr_only {
         let engine = match weights_opt.as_ref() {
             Some(wp) => {
@@ -334,16 +367,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => None,
         };
-        let rlvr_state = Arc::new(
-            RlvrState::new(
-                engine,
-                cli.cache_entries,
-                burn_dev,
-                weights_opt,
-                cli.config.clone(),
-            )
-            .with_precision(precision),
-        );
+        let mut rlvr_state_val = RlvrState::new(
+            engine,
+            cli.cache_entries,
+            burn_dev,
+            weights_opt,
+            cli.config.clone(),
+        )
+        .with_precision(precision)
+        .with_model_id(cli.model_id.clone());
+        if let Some(root) = rlvr_weights_root {
+            rlvr_state_val = rlvr_state_val.with_weights_root(root);
+        }
+        let rlvr_state = Arc::new(rlvr_state_val);
         build_rlvr_router(rlvr_state)
             .layer(CorsLayer::permissive())
             .layer(TraceLayer::new_for_http())
@@ -372,17 +408,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "loaded and warmed Burn weights + tokenizer in {:.2}s",
             t_load.elapsed().as_secs_f64()
         );
-        let rlvr_state = Arc::new(
-            RlvrState::new(
-                Some(Arc::clone(&engine)),
-                cli.cache_entries,
-                burn_dev,
-                Some(weights_path),
-                cli.config.clone(),
-            )
-            .with_precision(precision)
-            .with_admin_lifecycle(false),
-        );
+        let mut rlvr_state_val = RlvrState::new(
+            Some(Arc::clone(&engine)),
+            cli.cache_entries,
+            burn_dev,
+            Some(weights_path),
+            cli.config.clone(),
+        )
+        .with_precision(precision)
+        .with_model_id(cli.model_id.clone())
+        .with_admin_lifecycle(false);
+        if let Some(root) = rlvr_weights_root {
+            rlvr_state_val = rlvr_state_val.with_weights_root(root);
+        }
+        let rlvr_state = Arc::new(rlvr_state_val);
         let sched_cfg = SchedulerConfig {
             model_id: cli.model_id.clone(),
             cache_entries: cli.cache_entries,
@@ -454,6 +493,56 @@ mod tests {
         let custom_w = PathBuf::from("/tmp/custom.safetensors");
         let (w3, _) = resolve_bundle_paths(Some(dir.path()), Some(custom_w.clone()), None);
         assert_eq!(w3, Some(custom_w));
+    }
+
+    #[test]
+    fn rlvr_weights_root_defaults_to_weights_parent_or_explicit_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let explicit_dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("model.safetensors");
+        std::fs::write(&weights, b"").unwrap();
+
+        let from_weights = resolve_rlvr_weights_root(None, Some(&weights), None).unwrap();
+        assert_eq!(from_weights, std::fs::canonicalize(dir.path()).unwrap());
+
+        #[cfg(unix)]
+        {
+            let link_dir = tempfile::tempdir().unwrap();
+            let symlink_weights = link_dir.path().join("linked.safetensors");
+            std::os::unix::fs::symlink(&weights, &symlink_weights).unwrap();
+            let from_symlink =
+                resolve_rlvr_weights_root(None, Some(&symlink_weights), None).unwrap();
+            assert_eq!(from_symlink, std::fs::canonicalize(dir.path()).unwrap());
+        }
+
+        let from_explicit = resolve_rlvr_weights_root(
+            Some(explicit_dir.path().to_path_buf()),
+            Some(&weights),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            from_explicit,
+            std::fs::canonicalize(explicit_dir.path()).unwrap()
+        );
+
+        let from_bare_filename =
+            resolve_rlvr_weights_root(None, Some(Path::new("model.safetensors")), None).unwrap();
+        assert_eq!(from_bare_filename, std::fs::canonicalize(".").unwrap());
+
+        assert!(resolve_rlvr_weights_root(None, None, None).is_none());
+
+        let parsed = Cli::try_parse_from([
+            "gorgon-serve",
+            "--rlvr-only",
+            "--rlvr-weights-root",
+            explicit_dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.rlvr_weights_root.as_deref(),
+            Some(explicit_dir.path())
+        );
     }
 
     #[test]
