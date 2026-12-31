@@ -1,7 +1,7 @@
 //! Autonomous multi-turn ReAct coding-agent loop, anti-spin circuit breaker,
 //! native workspace tool dispatcher, turn-boundary rewind-on-failure, and JSONL trajectory logging.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -14,7 +14,7 @@ use gorgon_client::{
     ToolSchema,
 };
 use gorgon_tools::{
-    edit_file, glob_files, grep_files, native_tool_descriptors, read_file,
+    edit_file, glob_files, grep_files, native_tool_descriptors, preview_edit, read_file,
     run_command_tool_descriptor, write_file, CommandExecutor, CommandRequest, EditRequest,
     GlobRequest, GrepRequest, LineEdit, ReadRequest, ToolDescriptor, ToolError, WebToolRegistry,
     WorkspaceRoot, WriteRequest, DEFAULT_COMMAND_TIMEOUT,
@@ -27,8 +27,11 @@ use crate::compaction::{
     CompactionConfig, CompactionReport, ContextCompactor, TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN,
 };
 use crate::error::AgentError;
-use crate::planning::{PlanManager, PlanningPolicy};
-use crate::safety::{resolve_contained_existing, FileReadRegistry};
+use crate::planning::{PlanItem, PlanManager, PlanningPolicy};
+use crate::safety::{
+    is_test_file_path, resolve_contained_existing, resolve_contained_for_write, FileReadRegistry,
+    WriteScopeGuard, WriteScopePolicy, BLOCKED_SCOPE_DENIED_CODE,
+};
 use crate::telemetry::{FailureCounters, FailureEvent, FailureMode};
 
 /// Default system prompt for the autonomous coding agent.
@@ -434,6 +437,10 @@ pub struct AgentConfig {
     pub max_rewinds: usize,
     pub system_prompt: String,
     pub planning_policy: PlanningPolicy,
+    /// Optional pre-seeded checklist steps (used with [`PlanningPolicy::ExternalLocked`]).
+    pub initial_plan_steps: Vec<String>,
+    /// Optional 3-tier deterministic write-scope and anti-tampering policy (`#600`).
+    pub write_scope: WriteScopePolicy,
     pub model_name: Option<String>,
     pub model_size_b: Option<f64>,
     pub compaction: CompactionConfig,
@@ -473,6 +480,8 @@ impl fmt::Debug for AgentConfig {
             .field("rewind_on_failure", &self.rewind_on_failure)
             .field("max_rewinds", &self.max_rewinds)
             .field("planning_policy", &self.planning_policy)
+            .field("initial_plan_steps_len", &self.initial_plan_steps.len())
+            .field("write_scope_active", &self.write_scope.is_active())
             .field("turn_timeout", &self.turn_timeout)
             .field("tool_timeout", &self.tool_timeout)
             .field("run_timeout", &self.run_timeout)
@@ -504,6 +513,8 @@ impl Default for AgentConfig {
             max_rewinds: 2,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             planning_policy: PlanningPolicy::Adaptive,
+            initial_plan_steps: Vec::new(),
+            write_scope: WriteScopePolicy::default(),
             model_name: None,
             model_size_b: None,
             compaction: CompactionConfig::default(),
@@ -563,6 +574,12 @@ pub struct TrajectoryTelemetry {
     pub rewind_count: usize,
     pub redirection_warnings: usize,
     #[serde(default)]
+    pub scope_violations: usize,
+    #[serde(default)]
+    pub test_tamper_violations: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
     pub failure_counts: FailureCounters,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_events: Vec<FailureEvent>,
@@ -590,6 +607,10 @@ pub struct AgentRunResult {
     pub telemetry: TrajectoryTelemetry,
     pub compaction_reports: Vec<CompactionReport>,
     pub plan_completed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_items: Vec<PlanItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_files: Vec<String>,
     pub rewind_snapshot_ids: Vec<u64>,
 }
 
@@ -630,6 +651,10 @@ pub struct WorkspaceToolDispatcher {
     workspace: WorkspaceRoot,
     read_registry: FileReadRegistry,
     plan_manager: PlanManager,
+    scope_guard: WriteScopeGuard,
+    scope_violations: usize,
+    test_tamper_violations: usize,
+    touched_files: BTreeSet<String>,
     command_executor: Option<Arc<dyn CommandExecutor>>,
     web_tools: Option<WebToolRegistry>,
     tool_timeout: Option<Duration>,
@@ -642,6 +667,10 @@ impl fmt::Debug for WorkspaceToolDispatcher {
             .field("workspace", &self.workspace)
             .field("read_registry", &self.read_registry)
             .field("plan_manager", &self.plan_manager)
+            .field("scope_guard_active", &self.scope_guard.is_active())
+            .field("scope_violations", &self.scope_violations)
+            .field("test_tamper_violations", &self.test_tamper_violations)
+            .field("touched_files", &self.touched_files)
             .field("has_command_executor", &self.command_executor.is_some())
             .field("web_tools", &self.web_tools)
             .field("tool_timeout", &self.tool_timeout)
@@ -657,11 +686,36 @@ impl WorkspaceToolDispatcher {
             workspace,
             read_registry: FileReadRegistry::new(),
             plan_manager,
+            scope_guard: WriteScopeGuard::default(),
+            scope_violations: 0,
+            test_tamper_violations: 0,
+            touched_files: BTreeSet::new(),
             command_executor: None,
             web_tools: None,
             tool_timeout: None,
             active_schemas,
         }
+    }
+
+    /// Attaches a compiled [`WriteScopeGuard`] enforcing 3-tier scope and anti-tamper rules.
+    pub fn with_write_scope(mut self, guard: WriteScopeGuard) -> Self {
+        self.scope_guard = guard;
+        self
+    }
+
+    /// Returns the number of scope/anti-tamper denials recorded by this dispatcher.
+    pub fn scope_violations(&self) -> usize {
+        self.scope_violations
+    }
+
+    /// Returns the number of Tier-3 test-tamper denials recorded by this dispatcher.
+    pub fn test_tamper_violations(&self) -> usize {
+        self.test_tamper_violations
+    }
+
+    /// Returns the sorted list of workspace-relative POSIX paths mutated during this session.
+    pub fn touched_files(&self) -> Vec<String> {
+        self.touched_files.iter().cloned().collect()
     }
 
     fn rebuild_active_schemas(&mut self) {
@@ -909,6 +963,84 @@ impl WorkspaceToolDispatcher {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
+        if self.scope_guard.is_active() {
+            let (resolved, rel) = match resolve_contained_for_write(&self.workspace, path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let mode = classify_path_error(&err.to_string());
+                    return (
+                        json!({
+                            "is_error": true,
+                            "error_code": "path_containment_violation",
+                            "error": err.to_string()
+                        }),
+                        true,
+                        mode,
+                    );
+                }
+            };
+            let file_exists = resolved.is_file();
+            if let Err(violation) = self.scope_guard.check_path_allowed(&rel, file_exists) {
+                self.scope_violations += 1;
+                if violation.is_test_tamper {
+                    self.test_tamper_violations += 1;
+                }
+                return (
+                    json!({
+                        "is_error": true,
+                        "error_code": violation.error_code,
+                        "violation_kind": if violation.is_test_tamper { "test_tamper_rejected" } else { "scope_denied" },
+                        "path": violation.path,
+                        "error": violation.reason
+                    }),
+                    true,
+                    Some(FailureMode::PathContainmentViolation),
+                );
+            }
+            if file_exists {
+                let existing = match fs::read_to_string(&resolved) {
+                    Ok(text) => Some(text),
+                    Err(err) if is_test_file_path(&rel) => {
+                        self.scope_violations += 1;
+                        return (
+                            json!({
+                                "is_error": true,
+                                "error_code": BLOCKED_SCOPE_DENIED_CODE,
+                                "violation_kind": "scope_denied",
+                                "path": rel,
+                                "error": format!(
+                                    "failed to read existing test file `{rel}` for ratchet verification: {err}"
+                                )
+                            }),
+                            true,
+                            Some(FailureMode::PathContainmentViolation),
+                        );
+                    }
+                    Err(_) => None,
+                };
+                if let Err(violation) =
+                    self.scope_guard
+                        .check_content_mutation(&rel, existing.as_deref(), content)
+                {
+                    self.scope_violations += 1;
+                    if violation.is_test_tamper {
+                        self.test_tamper_violations += 1;
+                    }
+                    return (
+                        json!({
+                            "is_error": true,
+                            "error_code": violation.error_code,
+                            "violation_kind": if violation.is_test_tamper { "test_tamper_rejected" } else { "scope_denied" },
+                            "path": violation.path,
+                            "error": violation.reason
+                        }),
+                        true,
+                        Some(FailureMode::PathContainmentViolation),
+                    );
+                }
+            }
+        }
+
         let req = WriteRequest {
             path: path.to_string(),
             content: content.to_string(),
@@ -918,6 +1050,7 @@ impl WorkspaceToolDispatcher {
             Ok(res) => {
                 self.read_registry
                     .register_write(&res.path, content.as_bytes());
+                self.touched_files.insert(res.path.clone());
                 (
                     serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                     false,
@@ -1048,6 +1181,26 @@ impl WorkspaceToolDispatcher {
             }
         };
 
+        if self.scope_guard.is_active() {
+            if let Err(violation) = self.scope_guard.check_path_allowed(&rel, true) {
+                self.scope_violations += 1;
+                if violation.is_test_tamper {
+                    self.test_tamper_violations += 1;
+                }
+                return (
+                    json!({
+                        "is_error": true,
+                        "error_code": violation.error_code,
+                        "violation_kind": if violation.is_test_tamper { "test_tamper_rejected" } else { "scope_denied" },
+                        "path": violation.path,
+                        "error": violation.reason
+                    }),
+                    true,
+                    Some(FailureMode::PathContainmentViolation),
+                );
+            }
+        }
+
         if let Err(err) = self.read_registry.require_read_before_write(&rel) {
             return (
                 json!({
@@ -1094,6 +1247,35 @@ impl WorkspaceToolDispatcher {
             replace_all,
             edits,
         };
+
+        if self.scope_guard.is_active() && is_test_file_path(&rel) {
+            if let (Ok(before_str), Ok(proposed)) = (
+                std::str::from_utf8(&current_bytes),
+                preview_edit(&self.workspace, &req),
+            ) {
+                if let Err(violation) =
+                    self.scope_guard
+                        .check_content_mutation(&rel, Some(before_str), &proposed)
+                {
+                    self.scope_violations += 1;
+                    if violation.is_test_tamper {
+                        self.test_tamper_violations += 1;
+                    }
+                    return (
+                        json!({
+                            "is_error": true,
+                            "error_code": violation.error_code,
+                            "violation_kind": if violation.is_test_tamper { "test_tamper_rejected" } else { "scope_denied" },
+                            "path": violation.path,
+                            "error": violation.reason
+                        }),
+                        true,
+                        Some(FailureMode::PathContainmentViolation),
+                    );
+                }
+            }
+        }
+
         match edit_file(&self.workspace, &req) {
             Ok(res) => {
                 let new_hash = if let Ok(updated_bytes) = fs::read(&resolved) {
@@ -1103,6 +1285,7 @@ impl WorkspaceToolDispatcher {
                 } else {
                     String::new()
                 };
+                self.touched_files.insert(rel.clone());
                 let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("sha256".to_string(), json!(new_hash));
@@ -1420,12 +1603,22 @@ impl AgentRuntime {
         }
 
         let run_start = Instant::now();
-        let mut plan_manager = PlanManager::new(self.config.planning_policy);
+        let scope_guard = WriteScopeGuard::new(&self.config.write_scope)?;
+        let mut plan_manager = if self.config.planning_policy == PlanningPolicy::ExternalLocked {
+            PlanManager::with_external_steps(&self.config.initial_plan_steps)
+        } else {
+            let mut mgr = PlanManager::new(self.config.planning_policy);
+            if !self.config.initial_plan_steps.is_empty() {
+                mgr.set_plan_steps(&self.config.initial_plan_steps);
+            }
+            mgr
+        };
         plan_manager.model_name = self.config.model_name.clone();
         plan_manager.model_size_b = self.config.model_size_b;
         let include_plan_slot = plan_manager.effective_policy() != PlanningPolicy::None;
 
         let mut dispatcher = WorkspaceToolDispatcher::new(workspace, plan_manager)
+            .with_write_scope(scope_guard)
             .with_command_executor(self.config.command_executor.clone())
             .with_web_tools(self.config.web_tools.clone())
             .with_tool_timeout(self.config.tool_timeout);
@@ -2193,6 +2386,12 @@ impl AgentRuntime {
 
         telemetry.total_turns = turns.len();
         telemetry.total_wall_s = run_start.elapsed().as_secs_f64();
+        telemetry.scope_violations = dispatcher.scope_violations();
+        telemetry.test_tamper_violations = dispatcher.test_tamper_violations();
+        telemetry.touched_files = dispatcher.touched_files();
+
+        let plan_items = dispatcher.plan_manager().items().to_vec();
+        let touched_files = dispatcher.touched_files();
 
         if let Some(log) = &logger {
             let summary = json!({
@@ -2213,6 +2412,8 @@ impl AgentRuntime {
             telemetry,
             compaction_reports,
             plan_completed: dispatcher.plan_manager().is_complete(),
+            plan_items,
+            touched_files,
             rewind_snapshot_ids,
         })
     }
@@ -3240,5 +3441,110 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(&format!("2:{h2}| fn beta() {{}}")));
+    }
+
+    #[tokio::test]
+    async fn write_scope_and_test_ratchet_reject_before_disk_commit_and_track_telemetry() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        let src_file = dir.path().join("src/lib.rs");
+        let target_test = dir.path().join("tests/unit_test.rs");
+        let other_test = dir.path().join("tests/locked_test.rs");
+        let orig_test = "#[test]\nfn keeps_invariant() {\n    assert_eq!(2 + 2, 4);\n}\n";
+        fs::write(&src_file, "pub fn answer() -> i32 { 0 }\n").unwrap();
+        fs::write(&target_test, orig_test).unwrap();
+        fs::write(&other_test, orig_test).unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let mut backend = ScriptedBackend::new(vec![
+            // 1. Out-of-scope write -> BLOCKED_SCOPE_DENIED
+            r#"<tool_call>{"name":"write","arguments":{"path":"README.md","content":"hijack"}}</tool_call>"#.to_string(),
+            // 2. Existing test file outside target_files -> BLOCKED_SCOPE_DENIED
+            r#"<tool_call>{"name":"read","arguments":{"path":"tests/locked_test.rs"}}</tool_call>"#.to_string(),
+            r#"<tool_call>{"name":"edit","arguments":{"path":"tests/locked_test.rs","old_text":"4","new_text":"5"}}</tool_call>"#.to_string(),
+            // 3. Target test file tampering (modifying existing test body) -> rejected before disk commit
+            r#"<tool_call>{"name":"read","arguments":{"path":"tests/unit_test.rs"}}</tool_call>"#.to_string(),
+            r#"<tool_call>{"name":"edit","arguments":{"path":"tests/unit_test.rs","old_text":"assert_eq!(2 + 2, 4);","new_text":"assert_eq!(2 + 2, 5);"}}</tool_call>"#.to_string(),
+            // 4. Legitimate edit on src/lib.rs + additive test on tests/unit_test.rs -> succeeds
+            r#"<tool_call>{"name":"read","arguments":{"path":"src/lib.rs"}}</tool_call>"#.to_string(),
+            r#"<tool_call>{"name":"edit","arguments":{"path":"src/lib.rs","old_text":"0","new_text":"42"}}</tool_call>"#.to_string(),
+            r##"<tool_call>{"name":"write","arguments":{"path":"tests/unit_test.rs","content":"#[test]\nfn keeps_invariant() {\n    assert_eq!(2 + 2, 4);\n}\n\n#[test]\nfn adds_new_case() {\n    assert_eq!(40 + 2, 42);\n}\n"}}</tool_call>"##.to_string(),
+            // 5. ExternalLocked check-off completes run via exit gate
+            r#"<tool_call>{"name":"update_plan","arguments":{"step":1,"completed":true}}</tool_call>"#.to_string(),
+        ]);
+
+        let runtime = AgentRuntime::new(AgentConfig {
+            planning_policy: PlanningPolicy::ExternalLocked,
+            initial_plan_steps: vec!["Fix answer and add test".to_string()],
+            write_scope: WriteScopePolicy {
+                allowed_write_globs: vec!["src/**".to_string(), "tests/**".to_string()],
+                target_files: vec!["src/lib.rs".to_string(), "tests/unit_test.rs".to_string()],
+                readonly_files: vec![],
+                allow_test_modification: false,
+            },
+            rewind_on_failure: false,
+            ..Default::default()
+        });
+
+        let res = runtime
+            .run("implement answer", ws, &mut backend)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::ExitGateCompleted);
+        assert!(res.plan_completed);
+        assert_eq!(res.plan_items.len(), 1);
+        assert_eq!(res.telemetry.scope_violations, 3);
+        assert_eq!(res.telemetry.test_tamper_violations, 1);
+        assert_eq!(
+            res.touched_files,
+            vec!["src/lib.rs".to_string(), "tests/unit_test.rs".to_string()]
+        );
+
+        // Disk verifies blocked writes never landed and legitimate edits did.
+        assert!(!dir.path().join("README.md").exists());
+        assert_eq!(fs::read_to_string(&other_test).unwrap(), orig_test);
+        assert_eq!(
+            fs::read_to_string(&src_file).unwrap(),
+            "pub fn answer() -> i32 { 42 }\n"
+        );
+        assert!(fs::read_to_string(&target_test)
+            .unwrap()
+            .contains("adds_new_case"));
+    }
+
+    #[tokio::test]
+    async fn exec_write_fails_closed_when_existing_test_file_cannot_be_read_as_utf8() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        let target_test = dir.path().join("tests/binary_test.rs");
+        let invalid_utf8: &[u8] = &[0xFF, 0xFE, 0xFD];
+        fs::write(&target_test, invalid_utf8).unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        let mut backend = ScriptedBackend::new(vec![
+            r##"<tool_call>{"name":"write","arguments":{"path":"tests/binary_test.rs","content":"#[test]\nfn replaced() {}\n"}}</tool_call>"##.to_string(),
+            "Blocked from overwriting unreadable test file.".to_string(),
+        ]);
+
+        let runtime = AgentRuntime::new(AgentConfig {
+            planning_policy: PlanningPolicy::None,
+            write_scope: WriteScopePolicy {
+                allowed_write_globs: vec!["tests/**".to_string()],
+                target_files: vec!["tests/binary_test.rs".to_string()],
+                readonly_files: vec![],
+                allow_test_modification: false,
+            },
+            rewind_on_failure: false,
+            ..Default::default()
+        });
+
+        let res = runtime
+            .run("update binary_test.rs", ws, &mut backend)
+            .await
+            .unwrap();
+        assert_eq!(res.telemetry.scope_violations, 1);
+        assert!(res.touched_files.is_empty());
+        assert_eq!(fs::read(&target_test).unwrap(), invalid_utf8);
     }
 }

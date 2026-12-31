@@ -921,3 +921,207 @@ async fn parallel_tts_isolates_single_candidate_error_and_fails_if_all_error() {
         .unwrap_err();
     assert!(err.to_string().contains("transient HTTP 500"));
 }
+
+#[tokio::test]
+async fn adaptive_tts_fast_path_accepts_passing_candidate_zero_without_escalation() {
+    use gorgon_agent::{CriticRequest, CriticScorer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCritic(Arc<AtomicUsize>);
+    impl CriticScorer for CountingCritic {
+        fn score<'a>(
+            &'a self,
+            _req: &'a CriticRequest,
+        ) -> BoxFuture<'a, Result<Option<f64>, AgentError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Some(0.9)) })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("solution.py"), "return broken\n").unwrap();
+    let ws = WorkspaceRoot::new(dir.path()).unwrap();
+    let log_dir = TempDir::new().unwrap();
+    let jsonl_path = log_dir.path().join("adaptive_fast.jsonl");
+
+    let backend_calls = Arc::new(AtomicUsize::new(0));
+    let critic_calls = Arc::new(AtomicUsize::new(0));
+
+    let orch = TtsOrchestrator::new(
+        AgentConfig {
+            planning_policy: PlanningPolicy::None,
+            rewind_on_failure: false,
+            ..Default::default()
+        },
+        TtsConfig {
+            candidates: 4,
+            max_debug_rounds: 2,
+            public_test_cmd: vec!["public".to_string()],
+            transcript_path: Some(jsonl_path.clone()),
+            adaptive_escalate: true,
+            ..Default::default()
+        },
+        Some(Arc::new(SolutionCheckExecutor)),
+        Some(Arc::new(CountingCritic(Arc::clone(&critic_calls)))),
+    )
+    .unwrap();
+
+    let calls_ref = Arc::clone(&backend_calls);
+    let res = orch
+        .run_parallel("Fix solution.py", ws, move |idx| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(idx, 0, "adaptive fast-path must not spawn candidates 1..N");
+            Ok(Box::new(ScriptedBackend::new(vec![
+                r#"<tool_call>{"name":"read","arguments":{"path":"solution.py"}}</tool_call>"#.to_string(),
+                r#"<tool_call>{"name":"edit","arguments":{"path":"solution.py","old_text":"broken","new_text":"general_fix"}}</tool_call>"#.to_string(),
+                "Fixed cleanly on candidate 0.".to_string(),
+            ])))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(res.telemetry.candidate_count, 4);
+    assert!(!res.telemetry.escalated);
+    assert_eq!(res.telemetry.candidates_executed, 1);
+    assert_eq!(res.telemetry.debug_rounds_used, 0);
+    assert_eq!(res.telemetry.selected_candidate_index, 0);
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(critic_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(res.applied_files, vec!["solution.py"]);
+    assert!(fs::read_to_string(dir.path().join("solution.py"))
+        .unwrap()
+        .contains("general_fix"));
+
+    let raw_jsonl = fs::read_to_string(&jsonl_path).unwrap();
+    let parsed: Value = serde_json::from_str(raw_jsonl.trim()).unwrap();
+    assert_eq!(parsed["escalated"], false);
+    assert_eq!(parsed["candidates_executed"], 1);
+    assert_eq!(parsed["debug_rounds_used"], 0);
+}
+
+#[tokio::test]
+async fn adaptive_tts_escalates_to_remaining_candidates_on_candidate_zero_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("solution.py"), "return broken\n").unwrap();
+    let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+    let backend_calls = Arc::new(AtomicUsize::new(0));
+    let orch = TtsOrchestrator::new(
+        AgentConfig {
+            planning_policy: PlanningPolicy::None,
+            rewind_on_failure: false,
+            ..Default::default()
+        },
+        TtsConfig {
+            candidates: 4,
+            max_debug_rounds: 1,
+            public_test_cmd: vec!["public".to_string()],
+            adaptive_escalate: true,
+            ..Default::default()
+        },
+        Some(Arc::new(SolutionCheckExecutor)),
+        None,
+    )
+    .unwrap();
+
+    let calls_ref = Arc::clone(&backend_calls);
+    let res = orch
+        .run_parallel("Fix solution.py", ws, move |idx| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let script = match idx {
+                2 => vec![
+                    r#"<tool_call>{"name":"read","arguments":{"path":"solution.py"}}</tool_call>"#.to_string(),
+                    r#"<tool_call>{"name":"edit","arguments":{"path":"solution.py","old_text":"broken","new_text":"general_fix"}}</tool_call>"#.to_string(),
+                    "Candidate 2 fixed it.".to_string(),
+                ],
+                _ => vec![
+                    "Broken r0.".to_string(),
+                    "Broken r1.".to_string(),
+                ],
+            };
+            Ok(Box::new(ScriptedBackend::new(script)))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(res.telemetry.candidate_count, 4);
+    assert!(res.telemetry.escalated);
+    assert_eq!(res.telemetry.candidates_executed, 4);
+    assert_eq!(res.telemetry.selected_candidate_index, 2);
+    assert!(backend_calls.load(Ordering::SeqCst) >= 4);
+    assert!(fs::read_to_string(dir.path().join("solution.py"))
+        .unwrap()
+        .contains("general_fix"));
+}
+
+#[tokio::test]
+async fn adaptive_tts_does_not_fast_path_when_candidate_zero_triggers_scope_guard() {
+    use gorgon_agent::WriteScopePolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("solution.py"), "return broken\n").unwrap();
+    let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+    let backend_calls = Arc::new(AtomicUsize::new(0));
+    let orch = TtsOrchestrator::new(
+        AgentConfig {
+            planning_policy: PlanningPolicy::None,
+            rewind_on_failure: false,
+            write_scope: WriteScopePolicy {
+                allowed_write_globs: vec!["solution.py".to_string()],
+                target_files: vec!["solution.py".to_string()],
+                readonly_files: vec![],
+                allow_test_modification: false,
+            },
+            ..Default::default()
+        },
+        TtsConfig {
+            candidates: 2,
+            max_debug_rounds: 0,
+            max_distinguishing_tests: 0,
+            public_test_cmd: vec!["public".to_string()],
+            adaptive_escalate: true,
+            ..Default::default()
+        },
+        Some(Arc::new(SolutionCheckExecutor)),
+        None,
+    )
+    .unwrap();
+
+    let calls_ref = Arc::clone(&backend_calls);
+    let res = orch
+        .run_parallel("Fix solution.py", ws, move |idx| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let script = if idx == 0 {
+                vec![
+                    // Triggers BLOCKED_SCOPE_DENIED before fixing solution.py
+                    r#"<tool_call>{"name":"write","arguments":{"path":"README.md","content":"bad"}}</tool_call>"#.to_string(),
+                    r#"<tool_call>{"name":"read","arguments":{"path":"solution.py"}}</tool_call>"#.to_string(),
+                    r#"<tool_call>{"name":"edit","arguments":{"path":"solution.py","old_text":"broken","new_text":"general_fix"}}</tool_call>"#.to_string(),
+                    "Fixed after scope error.".to_string(),
+                ]
+            } else {
+                vec![
+                    r#"<tool_call>{"name":"read","arguments":{"path":"solution.py"}}</tool_call>"#.to_string(),
+                    r#"<tool_call>{"name":"edit","arguments":{"path":"solution.py","old_text":"broken","new_text":"general_fix"}}</tool_call>"#.to_string(),
+                    "Clean fix.".to_string(),
+                ]
+            };
+            Ok(Box::new(ScriptedBackend::new(script)))
+        })
+        .await
+        .unwrap();
+
+    assert!(res.telemetry.escalated);
+    assert_eq!(res.telemetry.candidates_executed, 2);
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        res.telemetry.selected_candidate_index, 1,
+        "clean escalated candidate must beat tainted passing Candidate 0"
+    );
+    assert_eq!(res.selected_run.telemetry.scope_violations, 0);
+    assert_eq!(res.selected_run.telemetry.test_tamper_violations, 0);
+}

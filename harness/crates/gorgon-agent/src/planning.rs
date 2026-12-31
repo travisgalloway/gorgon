@@ -5,6 +5,9 @@
 //!   for sub-100B models.
 //! - [`PlanningPolicy::Frontier`]: completion exit-gate that terminates cleanly once all
 //!   checklist items are marked completed (`[x]`).
+//! - [`PlanningPolicy::ExternalLocked`]: pre-seeded external checklist whose structure is locked
+//!   (rejecting `plan`/`steps` replacements while allowing check-offs on existing indices) with
+//!   completion exit-gating enabled.
 //! - [`PlanningPolicy::Adaptive`]: resolves to `SubFrontier` or `Frontier` based on model size
 //!   (`< 100.0B` vs `>= 100.0B`) or model name heuristics.
 //! - [`PlanningPolicy::None`]: disables planning scaffolding.
@@ -24,20 +27,22 @@ use crate::error::AgentError;
 pub enum PlanningPolicy {
     SubFrontier,
     Frontier,
+    ExternalLocked,
     Adaptive,
     None,
 }
 
 impl PlanningPolicy {
-    /// Parses a case-insensitive policy name (`sub_frontier`, `frontier`, `adaptive`, `none`).
+    /// Parses a case-insensitive policy name (`sub_frontier`, `frontier`, `external_locked`, `adaptive`, `none`).
     pub fn parse(raw: &str) -> Result<Self, AgentError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "sub_frontier" | "sub-frontier" | "subfrontier" => Ok(Self::SubFrontier),
             "frontier" => Ok(Self::Frontier),
+            "external_locked" | "external-locked" | "externallocked" => Ok(Self::ExternalLocked),
             "adaptive" => Ok(Self::Adaptive),
             "none" | "off" | "disabled" => Ok(Self::None),
             other => Err(AgentError::InvalidConfig(format!(
-                "unknown planning policy `{other}` (expected adaptive|sub_frontier|frontier|none)"
+                "unknown planning policy `{other}` (expected adaptive|sub_frontier|frontier|external_locked|none)"
             ))),
         }
     }
@@ -47,6 +52,7 @@ impl PlanningPolicy {
         match self {
             Self::SubFrontier => "sub_frontier",
             Self::Frontier => "frontier",
+            Self::ExternalLocked => "external_locked",
             Self::Adaptive => "adaptive",
             Self::None => "none",
         }
@@ -207,11 +213,27 @@ impl PlanManager {
             model_size_b: None,
             exit_gate_enabled: true,
             prevent_premature_abort: true,
-            enforce_turn1_plan: true,
+            enforce_turn1_plan: policy != PlanningPolicy::ExternalLocked,
             max_abort_retries: 3,
             items: Vec::new(),
             abort_retry_count: 0,
         }
+    }
+
+    /// Creates a [`PlanManager`] under [`PlanningPolicy::ExternalLocked`] pre-seeded from
+    /// an external list of step descriptions.
+    pub fn with_external_steps(steps: &[String]) -> Self {
+        let mut mgr = Self::new(PlanningPolicy::ExternalLocked);
+        mgr.set_plan_steps(steps);
+        mgr
+    }
+
+    /// Creates a [`PlanManager`] under [`PlanningPolicy::ExternalLocked`] pre-seeded from
+    /// an external markdown checklist.
+    pub fn with_external_markdown(markdown: &str) -> Self {
+        let mut mgr = Self::new(PlanningPolicy::ExternalLocked);
+        mgr.set_plan_markdown(markdown);
+        mgr
     }
 
     /// Resolves the active concrete policy.
@@ -299,6 +321,17 @@ impl PlanManager {
                 "error": "update_plan arguments must be a JSON object"
             });
         };
+
+        if self.effective_policy() == PlanningPolicy::ExternalLocked
+            && (obj.contains_key("plan") || obj.contains_key("steps"))
+        {
+            return json!({
+                "status": "error",
+                "is_error": true,
+                "error_code": "plan_locked",
+                "error": "external plan is locked; only step check-offs on existing indices are permitted"
+            });
+        }
 
         if let Some(plan_val) = obj.get("plan") {
             if let Some(md) = plan_val.as_str() {
@@ -401,6 +434,9 @@ impl PlanManager {
                     "[EXIT GATE ACTIVE: Establish verification checklist; terminate immediately upon completion.]"
                         .to_string(),
                 ),
+                PlanningPolicy::ExternalLocked => lines.push(
+                    "[EXTERNAL PLAN LOCKED: No checklist items pre-seeded.]".to_string(),
+                ),
                 _ => {}
             }
         } else {
@@ -417,6 +453,19 @@ impl PlanManager {
                     } else {
                         lines.push(
                             "\n[EXIT GATE ACTIVE: Terminate immediately once all verification items are checked off.]"
+                                .to_string(),
+                        );
+                    }
+                }
+                PlanningPolicy::ExternalLocked => {
+                    if self.is_complete() {
+                        lines.push(
+                            "\n[EXIT GATE: All external plan items checked off. Terminate immediately with your final answer.]"
+                                .to_string(),
+                        );
+                    } else {
+                        lines.push(
+                            "\n[EXTERNAL PLAN LOCKED / EXIT GATE ACTIVE: Plan structure is immutable; check off existing step indices via update_plan and terminate once all items are completed.]"
                                 .to_string(),
                         );
                     }
@@ -474,10 +523,12 @@ impl PlanManager {
         conditioned
     }
 
-    /// Returns `true` when `Frontier` exit-gate policy triggers clean termination.
+    /// Returns `true` when `Frontier` or `ExternalLocked` exit-gate policy triggers clean termination.
     pub fn should_exit_gate_terminate(&self) -> bool {
-        self.effective_policy() == PlanningPolicy::Frontier
-            && self.exit_gate_enabled
+        matches!(
+            self.effective_policy(),
+            PlanningPolicy::Frontier | PlanningPolicy::ExternalLocked
+        ) && self.exit_gate_enabled
             && self.is_complete()
     }
 
@@ -523,7 +574,7 @@ impl PlanManager {
                 }
                 None
             }
-            PlanningPolicy::Frontier if self.exit_gate_enabled => {
+            PlanningPolicy::Frontier | PlanningPolicy::ExternalLocked if self.exit_gate_enabled => {
                 if self.has_plan() && !self.is_complete() {
                     self.abort_retry_count += 1;
                     let remaining = self
@@ -679,5 +730,80 @@ mod tests {
         assert!(mgr.check_premature_abort(2).is_some());
         // Retry cap reached
         assert!(mgr.check_premature_abort(3).is_none());
+    }
+
+    #[test]
+    fn external_locked_policy_locks_structure_and_enforces_exit_gate() {
+        assert_eq!(
+            PlanningPolicy::parse("external_locked").unwrap(),
+            PlanningPolicy::ExternalLocked
+        );
+        assert_eq!(
+            PlanningPolicy::parse("external-locked").unwrap(),
+            PlanningPolicy::ExternalLocked
+        );
+        assert_eq!(PlanningPolicy::ExternalLocked.as_str(), "external_locked");
+        assert_eq!(
+            resolve_planning_policy(PlanningPolicy::ExternalLocked, Some("gorgon-7b"), Some(7.0)),
+            PlanningPolicy::ExternalLocked
+        );
+
+        let mut mgr = PlanManager::with_external_steps(&[
+            "Implement helper".to_string(),
+            "Run unit tests".to_string(),
+        ]);
+        assert!(!mgr.enforce_turn1_plan);
+        assert!(mgr.exit_gate_enabled);
+        assert_eq!(mgr.total_count(), 2);
+        assert_eq!(mgr.completed_count(), 0);
+        assert!(!mgr.should_exit_gate_terminate());
+
+        // Attempting to replace plan or steps must be rejected with plan_locked.
+        let rej_plan = mgr.execute_update_plan(&json!({
+            "plan": "- [ ] 1. Hijacked step"
+        }));
+        assert_eq!(rej_plan["is_error"], true);
+        assert_eq!(rej_plan["error_code"], "plan_locked");
+        assert_eq!(mgr.total_count(), 2);
+        assert_eq!(mgr.items()[0].description, "Implement helper");
+
+        let rej_steps = mgr.execute_update_plan(&json!({
+            "steps": ["Replace everything"]
+        }));
+        assert_eq!(rej_steps["is_error"], true);
+        assert_eq!(rej_steps["error_code"], "plan_locked");
+        assert_eq!(mgr.total_count(), 2);
+
+        // Premature abort is blocked while steps remain incomplete.
+        let abort_msg = mgr.check_premature_abort(1);
+        assert!(abort_msg.is_some());
+        assert!(abort_msg.unwrap().contains("EXIT GATE"));
+
+        // Checking off existing step indices succeeds.
+        let ok1 = mgr.execute_update_plan(&json!({"step": 1, "completed": true}));
+        assert_eq!(ok1["status"], "ok");
+        assert_eq!(mgr.completed_count(), 1);
+        assert!(!mgr.should_exit_gate_terminate());
+
+        // Out-of-bounds step index still errors.
+        let oob = mgr.execute_update_plan(&json!({"step": 99, "completed": true}));
+        assert_eq!(oob["is_error"], true);
+
+        // Checking off final step triggers exit gate.
+        let ok2 = mgr.execute_update_plan(&json!({
+            "updates": [{"step": 2, "completed": true}]
+        }));
+        assert_eq!(ok2["status"], "ok");
+        assert_eq!(ok2["all_completed"], true);
+        assert_eq!(ok2["exit_gate_ready"], true);
+        assert!(mgr.should_exit_gate_terminate());
+        assert!(mgr.check_premature_abort(2).is_none());
+
+        // Markdown constructor also works identically.
+        let md_mgr =
+            PlanManager::with_external_markdown("- [x] 1. Already done\n- [ ] 2. Pending step\n");
+        assert_eq!(md_mgr.effective_policy(), PlanningPolicy::ExternalLocked);
+        assert_eq!(md_mgr.total_count(), 2);
+        assert_eq!(md_mgr.completed_count(), 1);
     }
 }

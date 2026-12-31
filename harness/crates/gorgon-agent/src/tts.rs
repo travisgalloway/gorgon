@@ -64,6 +64,11 @@ pub struct TtsConfig {
     pub critic_weight: f64,
     /// Optional JSONL path where structured [`TtsTelemetry`] records are appended.
     pub transcript_path: Option<PathBuf>,
+    /// Opt-in adaptive `N=1 -> N=N` escalation mode (`#601`). When enabled with `candidates > 1`,
+    /// Candidate 0 runs alone first and is accepted immediately if `public_test_cmd` passes cleanly
+    /// with zero scope/anti-tamper violations; otherwise the remaining `N - 1` candidates are spawned.
+    #[serde(default)]
+    pub adaptive_escalate: bool,
 }
 
 impl Default for TtsConfig {
@@ -80,6 +85,7 @@ impl Default for TtsConfig {
             critic_timeout: Duration::from_secs(10),
             critic_weight: 0.35,
             transcript_path: None,
+            adaptive_escalate: false,
         }
     }
 }
@@ -279,6 +285,12 @@ pub struct TtsCandidateSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsTelemetry {
     pub candidate_count: usize,
+    #[serde(default)]
+    pub escalated: bool,
+    #[serde(default)]
+    pub candidates_executed: usize,
+    #[serde(default)]
+    pub debug_rounds_used: usize,
     pub max_candidates_cap: usize,
     pub max_debug_rounds_cap: usize,
     pub per_task_timeout_secs: u64,
@@ -574,6 +586,112 @@ impl TtsOrchestrator {
         let base_root = workspace.root().to_path_buf();
         let n = self.tts_config.candidates;
 
+        // Adaptive N=1 -> N=N escalation mode (#601): run Candidate 0 alone first.
+        if self.tts_config.adaptive_escalate {
+            let mut evaluated = Vec::with_capacity(n);
+            let mut first_infra_err: Option<AgentError> = None;
+            let mut infra_err_count = 0usize;
+
+            let cand0_res = match backend_factory(0) {
+                Ok(backend0) => {
+                    Self::evaluate_single_candidate(
+                        0,
+                        &base_root,
+                        task_prompt,
+                        backend0,
+                        self.candidate_agent_config(deadline),
+                        self.tts_config.clone(),
+                        Arc::clone(&self.executor),
+                        deadline,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+
+            match cand0_res {
+                Ok(cand0) => {
+                    if self.can_fast_path_accept(&cand0) {
+                        return self
+                            .build_adaptive_fast_path_result(&workspace, cand0, false, started);
+                    }
+                    evaluated.push(cand0);
+                }
+                Err(err) => {
+                    infra_err_count += 1;
+                    let failed = Self::failed_candidate(0, &err)?;
+                    first_infra_err = Some(err);
+                    evaluated.push(failed);
+                }
+            }
+
+            // Escalate to remaining N - 1 isolated candidates within the shared deadline.
+            if Instant::now() < deadline && n > 1 {
+                let mut rest_futs = Vec::with_capacity(n - 1);
+                for idx in 1..n {
+                    let backend_res = backend_factory(idx);
+                    let base_ref = base_root.clone();
+                    let prompt_owned = task_prompt.to_string();
+                    let exec = Arc::clone(&self.executor);
+                    let agent_cfg = self.candidate_agent_config(deadline);
+                    let tts_cfg = self.tts_config.clone();
+
+                    rest_futs.push(async move {
+                        let backend = match backend_res {
+                            Ok(b) => b,
+                            Err(err) => return (idx, Err(err)),
+                        };
+                        let res = Self::evaluate_single_candidate(
+                            idx,
+                            &base_ref,
+                            &prompt_owned,
+                            backend,
+                            agent_cfg,
+                            tts_cfg,
+                            exec,
+                            deadline,
+                        )
+                        .await;
+                        (idx, res)
+                    });
+                }
+
+                for (idx, res) in join_all(rest_futs).await {
+                    match res {
+                        Ok(cand) => evaluated.push(cand),
+                        Err(err) => {
+                            infra_err_count += 1;
+                            let failed = Self::failed_candidate(idx, &err)?;
+                            if first_infra_err.is_none() {
+                                first_infra_err = Some(err);
+                            }
+                            evaluated.push(failed);
+                        }
+                    }
+                }
+            }
+
+            if infra_err_count == evaluated.len() {
+                return Err(
+                    first_infra_err.expect("all candidates failed with infrastructure errors")
+                );
+            }
+
+            let escalated = evaluated.len() > 1;
+            return self
+                .finalize_selection(
+                    task_prompt,
+                    &workspace,
+                    evaluated,
+                    &backend_factory,
+                    true,
+                    escalated,
+                    started,
+                    deadline,
+                )
+                .await;
+        }
+
         // Spawn N isolated parallel candidate tasks sharing identical rendered prompt prefixes.
         let mut candidate_futs = Vec::with_capacity(n);
         for idx in 0..n {
@@ -631,6 +749,7 @@ impl TtsOrchestrator {
             evaluated,
             &backend_factory,
             true,
+            false,
             started,
             deadline,
         )
@@ -666,6 +785,9 @@ impl TtsOrchestrator {
 
         let mut evaluated = Vec::with_capacity(n);
         for idx in 0..n {
+            if idx > 0 && Instant::now() >= deadline {
+                break;
+            }
             if let Some(snap_id) = base_snap {
                 backend.rewind(snap_id).await?;
             }
@@ -689,7 +811,7 @@ impl TtsOrchestrator {
             .await?;
 
             let patch = collect_workspace_patch(&base_root, temp_dir.path())?;
-            evaluated.push(EvaluatedCandidate {
+            let cand = EvaluatedCandidate {
                 index: idx,
                 run,
                 debug_rounds,
@@ -697,7 +819,16 @@ impl TtsOrchestrator {
                 patch,
                 temp_dir,
                 wall_s: cand_start.elapsed().as_secs_f64(),
-            });
+            };
+            if idx == 0 && self.tts_config.adaptive_escalate && self.can_fast_path_accept(&cand) {
+                return self.build_adaptive_fast_path_result(
+                    &workspace,
+                    cand,
+                    base_snap.is_some(),
+                    started,
+                );
+            }
+            evaluated.push(cand);
         }
 
         // For stateful single-session mode, use the rewound backend for distinguishing synthesis if needed.
@@ -748,16 +879,81 @@ impl TtsOrchestrator {
             synth_tests.truncate(self.tts_config.max_distinguishing_tests);
         }
 
+        let escalated = self.tts_config.adaptive_escalate && evaluated.len() > 1;
         self.score_and_select(
             task_prompt,
             &workspace,
             evaluated,
             synth_tests,
             base_snap.is_some(),
+            escalated,
             started,
             deadline,
         )
         .await
+    }
+
+    fn can_fast_path_accept(&self, cand: &EvaluatedCandidate) -> bool {
+        !self.tts_config.public_test_cmd.is_empty()
+            && cand.public_passed
+            && cand.run.telemetry.scope_violations == 0
+            && cand.run.telemetry.test_tamper_violations == 0
+    }
+
+    fn build_adaptive_fast_path_result(
+        &self,
+        workspace: &WorkspaceRoot,
+        cand: EvaluatedCandidate,
+        prefix_reused: bool,
+        started: Instant,
+    ) -> Result<TtsRunResult, AgentError> {
+        let applied_files = apply_patch_atomically(workspace, &cand.patch)?;
+        let summary = TtsCandidateSummary {
+            candidate_index: 0,
+            status: cand.run.status,
+            debug_rounds: cand.debug_rounds,
+            public_passed: cand.public_passed,
+            distinguishing_passed: 0,
+            distinguishing_total: 0,
+            critic_score: None,
+            diff_bytes: cand.patch.diff_bytes,
+            patch_fingerprint: cand.patch.fingerprint.clone(),
+            prompt_tokens: cand.run.telemetry.total_prompt_tokens,
+            completion_tokens: cand.run.telemetry.total_completion_tokens,
+            total_tokens: cand.run.telemetry.total_tokens,
+            wall_s: cand.wall_s,
+        };
+        let telemetry = TtsTelemetry {
+            candidate_count: self.tts_config.candidates,
+            escalated: false,
+            candidates_executed: 1,
+            debug_rounds_used: cand.debug_rounds,
+            max_candidates_cap: self.tts_config.max_candidates,
+            max_debug_rounds_cap: self.tts_config.max_debug_rounds,
+            per_task_timeout_secs: self.tts_config.per_task_timeout.as_secs(),
+            prefix_reused,
+            survivor_indices: vec![0],
+            distinguishing_test_names: Vec::new(),
+            distinguishing_pass_matrix: Vec::new(),
+            critic_scores: vec![None],
+            critic_fallback_used: true,
+            selected_candidate_index: 0,
+            total_prompt_tokens: cand.run.telemetry.total_prompt_tokens,
+            total_completion_tokens: cand.run.telemetry.total_completion_tokens,
+            total_tokens: cand.run.telemetry.total_tokens,
+            total_wall_s: started.elapsed().as_secs_f64(),
+            timed_out: false,
+            candidates: vec![summary],
+        };
+        if let Some(path) = &self.tts_config.transcript_path {
+            let logger = JsonlTrajectoryLogger::new(path)?;
+            logger.log_record(&telemetry)?;
+        }
+        Ok(TtsRunResult {
+            selected_run: cand.run,
+            telemetry,
+            applied_files,
+        })
     }
 
     fn failed_candidate(index: usize, err: &AgentError) -> Result<EvaluatedCandidate, AgentError> {
@@ -775,6 +971,8 @@ impl TtsOrchestrator {
             telemetry: crate::runtime::TrajectoryTelemetry::default(),
             compaction_reports: Vec::new(),
             plan_completed: false,
+            plan_items: Vec::new(),
+            touched_files: Vec::new(),
             rewind_snapshot_ids: Vec::new(),
         };
         Ok(EvaluatedCandidate {
@@ -931,6 +1129,14 @@ impl TtsOrchestrator {
             run.telemetry.total_prompt_tokens += repair_run.telemetry.total_prompt_tokens;
             run.telemetry.total_completion_tokens += repair_run.telemetry.total_completion_tokens;
             run.telemetry.total_tokens += repair_run.telemetry.total_tokens;
+            run.telemetry.scope_violations += repair_run.telemetry.scope_violations;
+            run.telemetry.test_tamper_violations += repair_run.telemetry.test_tamper_violations;
+            for f in &repair_run.touched_files {
+                if !run.touched_files.contains(f) {
+                    run.touched_files.push(f.clone());
+                }
+            }
+            run.telemetry.touched_files = run.touched_files.clone();
             run.telemetry
                 .failure_counts
                 .merge(&repair_run.telemetry.failure_counts);
@@ -986,6 +1192,7 @@ impl TtsOrchestrator {
         evaluated: Vec<EvaluatedCandidate>,
         backend_factory: &F,
         prefix_reused: bool,
+        escalated: bool,
         started: Instant,
         deadline: Instant,
     ) -> Result<TtsRunResult, AgentError>
@@ -1053,6 +1260,7 @@ impl TtsOrchestrator {
             evaluated,
             synth_tests,
             prefix_reused,
+            escalated,
             started,
             deadline,
         )
@@ -1067,6 +1275,7 @@ impl TtsOrchestrator {
         mut evaluated: Vec<EvaluatedCandidate>,
         synth_tests: Vec<DistinguishingTest>,
         prefix_reused: bool,
+        escalated: bool,
         started: Instant,
         deadline: Instant,
     ) -> Result<TtsRunResult, AgentError> {
@@ -1139,15 +1348,21 @@ impl TtsOrchestrator {
         ranked_indices.sort_by(|&a, &b| {
             let ca = &evaluated[a];
             let cb = &evaluated[b];
+            let ca_clean = ca.run.telemetry.scope_violations == 0
+                && ca.run.telemetry.test_tamper_violations == 0;
+            let cb_clean = cb.run.telemetry.scope_violations == 0
+                && cb.run.telemetry.test_tamper_violations == 0;
             let da = dist_pass_counts.get(&a).copied().unwrap_or(0);
             let db = dist_pass_counts.get(&b).copied().unwrap_or(0);
 
             // 1. Public test pass DESC
             cb.public_passed
                 .cmp(&ca.public_passed)
-                // 2. Distinguishing test pass count DESC
+                // 2. Zero scope/test-tamper violations DESC (clean candidates beat tainted)
+                .then_with(|| cb_clean.cmp(&ca_clean))
+                // 3. Distinguishing test pass count DESC
                 .then_with(|| db.cmp(&da))
-                // 3. MODEL-11 critic score DESC (when critic succeeded without fallback)
+                // 4. MODEL-11 critic score DESC (when critic succeeded without fallback)
                 .then_with(|| {
                     if !critic_fallback_used {
                         let sa = critic_scores[a].unwrap_or(0.0);
@@ -1157,16 +1372,16 @@ impl TtsOrchestrator {
                         std::cmp::Ordering::Equal
                     }
                 })
-                // 4. Clean diff size ASC (smaller focused patch wins ties)
+                // 5. Clean diff size ASC (smaller focused patch wins ties)
                 .then_with(|| ca.patch.diff_bytes.cmp(&cb.patch.diff_bytes))
-                // 5. Total tokens ASC
+                // 6. Total tokens ASC
                 .then_with(|| {
                     ca.run
                         .telemetry
                         .total_tokens
                         .cmp(&cb.run.telemetry.total_tokens)
                 })
-                // 6. Candidate index ASC for full determinism
+                // 7. Candidate index ASC for full determinism
                 .then_with(|| ca.index.cmp(&cb.index))
         });
 
@@ -1210,8 +1425,12 @@ impl TtsOrchestrator {
             })
             .collect();
 
+        let debug_rounds_used: usize = evaluated.iter().map(|c| c.debug_rounds).sum();
         let telemetry = TtsTelemetry {
-            candidate_count: evaluated.len(),
+            candidate_count: self.tts_config.candidates,
+            escalated,
+            candidates_executed: evaluated.len(),
+            debug_rounds_used,
             max_candidates_cap: self.tts_config.max_candidates,
             max_debug_rounds_cap: self.tts_config.max_debug_rounds,
             per_task_timeout_secs: self.tts_config.per_task_timeout.as_secs(),
@@ -1269,6 +1488,9 @@ impl TtsOrchestrator {
         };
         let telemetry = TtsTelemetry {
             candidate_count: 1,
+            escalated: false,
+            candidates_executed: 1,
+            debug_rounds_used: 0,
             max_candidates_cap: self.tts_config.max_candidates,
             max_debug_rounds_cap: self.tts_config.max_debug_rounds,
             per_task_timeout_secs: self.tts_config.per_task_timeout.as_secs(),
