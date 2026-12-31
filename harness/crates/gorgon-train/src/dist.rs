@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use burn::module::{Module, ModuleVisitor, Param, ParamId};
 use burn::optim::{GradientsParams, Optimizer};
@@ -17,12 +18,489 @@ use burn::tensor::{DType, TensorData};
 use crate::data::TokenBatch;
 use crate::hybrid::ActiveModel;
 use crate::kernels::GorgonKernelBackend;
-use crate::mtp::mtp_combined_loss;
 use crate::muon::{MoEBalancer, MuonGroup};
-use crate::optim::{
-    chunked_linear_cross_entropy, clip_global_grad_norm_device, cross_entropy_loss, MtpStepOptions,
-};
+use crate::optim::MtpStepOptions;
 use crate::{Result, TrainError};
+
+/// Collective reduction operation across data-parallel ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommReduceOp {
+    Sum,
+    Mean,
+}
+
+/// Zero-`unsafe` collective transport abstraction across CPU, Metal, and multi-GPU CUDA.
+pub trait CollectiveBackend<B: Backend>: Send + Sync {
+    fn rank(&self) -> usize;
+    fn world_size(&self) -> usize;
+    fn name(&self) -> &'static str;
+
+    /// In-place on-device all-reduce on a contiguous owned 1D bucket.
+    /// Callers pass an unshared contiguous tensor so `burn-cubecl` hits the zero-copy
+    /// in-place NCCL path (`handle.can_mut() && is_contiguous()`).
+    fn all_reduce_bucket_inplace(
+        &self,
+        bucket: Tensor<B, 1>,
+        op: CommReduceOp,
+    ) -> Result<Tensor<B, 1>>;
+
+    /// Pipelined multi-bucket all-reduce: submits all buckets before resolving so
+    /// CUDA `comm_stream` overlaps NCCL transfers across buckets.
+    fn all_reduce_buckets_inplace(
+        &self,
+        buckets: Vec<Tensor<B, 1>>,
+        op: CommReduceOp,
+    ) -> Result<Vec<Tensor<B, 1>>> {
+        let mut out = Vec::with_capacity(buckets.len());
+        for b in buckets {
+            out.push(self.all_reduce_bucket_inplace(b, op)?);
+        }
+        Ok(out)
+    }
+
+    /// Non-blocking GPU-side event wait (`comm_stream -> compute_stream`).
+    fn sync_collective(&self, _device: &B::Device) {}
+
+    /// Fused small host-side scalar reduction (loss + MoE loads + flags).
+    fn all_reduce_host_f32(&self, local: &[f32], op: CommReduceOp) -> Result<Vec<f32>>;
+    fn all_reduce_any_bool(&self, flag: bool) -> Result<bool>;
+    fn barrier(&self) -> Result<()>;
+}
+
+/// Host-memory collective backend backed by [`RankHandle`] / [`LocalProcessGroup`].
+/// Works on CPU, Apple Silicon Metal, and as a `--comm-backend host` fallback on CUDA.
+#[derive(Clone)]
+pub struct LocalHostBackend {
+    handle: RankHandle,
+}
+
+impl LocalHostBackend {
+    pub fn new(handle: RankHandle) -> Self {
+        Self { handle }
+    }
+
+    pub fn handle(&self) -> &RankHandle {
+        &self.handle
+    }
+}
+
+impl<B: Backend> CollectiveBackend<B> for LocalHostBackend {
+    fn rank(&self) -> usize {
+        self.handle.rank()
+    }
+
+    fn world_size(&self) -> usize {
+        self.handle.world_size()
+    }
+
+    fn name(&self) -> &'static str {
+        "local-host"
+    }
+
+    fn all_reduce_bucket_inplace(
+        &self,
+        bucket: Tensor<B, 1>,
+        op: CommReduceOp,
+    ) -> Result<Tensor<B, 1>> {
+        if self.handle.world_size() <= 1 {
+            return Ok(bucket);
+        }
+        let device = bucket.device();
+        let dtype = bucket.dtype();
+        let [len] = bucket.dims();
+        let local = bucket
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("bucket f32");
+        let reduced = match op {
+            CommReduceOp::Sum => self.handle.all_reduce_sum_f32(&local)?,
+            CommReduceOp::Mean => self.handle.all_reduce_mean_f32(&local)?,
+        };
+        Ok(Tensor::<B, 1>::from_data(
+            TensorData::new(reduced, [len]),
+            (&device, dtype),
+        ))
+    }
+
+    fn all_reduce_host_f32(&self, local: &[f32], op: CommReduceOp) -> Result<Vec<f32>> {
+        match op {
+            CommReduceOp::Sum => self.handle.all_reduce_sum_f32(local),
+            CommReduceOp::Mean => self.handle.all_reduce_mean_f32(local),
+        }
+    }
+
+    fn all_reduce_any_bool(&self, flag: bool) -> Result<bool> {
+        self.handle.all_reduce_any_bool(flag)
+    }
+
+    fn barrier(&self) -> Result<()> {
+        self.handle.barrier()
+    }
+}
+
+/// Safe single-node CUDA NCCL collective backend backed by Burn `0.21`'s
+/// `DistributedBackend::all_reduce` (`cudarc::nccl` on `comm_stream`) with zero `unsafe` code.
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+pub struct CubeNcclBackend {
+    device_ids: Vec<burn_backend::DeviceId>,
+    host: RankHandle,
+}
+
+#[cfg(feature = "cuda")]
+impl CubeNcclBackend {
+    /// Construct a `CubeNcclBackend` for `world_size` CUDA devices starting at `base_device`.
+    pub fn new(host: RankHandle, base_device: usize) -> Self {
+        let device_ids = (0..host.world_size())
+            .map(|r| burn_backend::DeviceId::new(0, (base_device + r) as u16))
+            .collect();
+        Self { device_ids, host }
+    }
+
+    pub fn device_ids(&self) -> &[burn_backend::DeviceId] {
+        &self.device_ids
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<B: burn_backend::distributed::DistributedBackend> CollectiveBackend<B> for CubeNcclBackend {
+    fn rank(&self) -> usize {
+        self.host.rank()
+    }
+
+    fn world_size(&self) -> usize {
+        self.host.world_size()
+    }
+
+    fn name(&self) -> &'static str {
+        "cube-nccl"
+    }
+
+    fn all_reduce_bucket_inplace(
+        &self,
+        bucket: Tensor<B, 1>,
+        op: CommReduceOp,
+    ) -> Result<Tensor<B, 1>> {
+        if self.host.world_size() <= 1 {
+            return Ok(bucket);
+        }
+        let reduce_op = match op {
+            CommReduceOp::Sum => burn_backend::distributed::ReduceOperation::Sum,
+            CommReduceOp::Mean => burn_backend::distributed::ReduceOperation::Mean,
+        };
+        let prim = bucket.into_primitive().tensor();
+        let resolved = B::all_reduce(prim, reduce_op, self.device_ids.clone()).resolve();
+        Ok(Tensor::from_primitive(
+            burn::tensor::TensorPrimitive::Float(resolved),
+        ))
+    }
+
+    fn all_reduce_buckets_inplace(
+        &self,
+        buckets: Vec<Tensor<B, 1>>,
+        op: CommReduceOp,
+    ) -> Result<Vec<Tensor<B, 1>>> {
+        if self.host.world_size() <= 1 {
+            return Ok(buckets);
+        }
+        let reduce_op = match op {
+            CommReduceOp::Sum => burn_backend::distributed::ReduceOperation::Sum,
+            CommReduceOp::Mean => burn_backend::distributed::ReduceOperation::Mean,
+        };
+        // Enqueue every bucket onto `comm_stream` before resolving so NCCL transfers pipeline.
+        let pending: Vec<burn_backend::distributed::CollectiveTensor<B>> = buckets
+            .into_iter()
+            .map(|b| {
+                B::all_reduce(
+                    b.into_primitive().tensor(),
+                    reduce_op,
+                    self.device_ids.clone(),
+                )
+            })
+            .collect();
+        Ok(pending
+            .into_iter()
+            .map(|ct| Tensor::from_primitive(burn::tensor::TensorPrimitive::Float(ct.resolve())))
+            .collect())
+    }
+
+    fn sync_collective(&self, device: &B::Device) {
+        if self.host.world_size() > 1 {
+            B::sync_collective(device);
+        }
+    }
+
+    fn all_reduce_host_f32(&self, local: &[f32], op: CommReduceOp) -> Result<Vec<f32>> {
+        match op {
+            CommReduceOp::Sum => self.host.all_reduce_sum_f32(local),
+            CommReduceOp::Mean => self.host.all_reduce_mean_f32(local),
+        }
+    }
+
+    fn all_reduce_any_bool(&self, flag: bool) -> Result<bool> {
+        self.host.all_reduce_any_bool(flag)
+    }
+
+    fn barrier(&self) -> Result<()> {
+        self.host.barrier()
+    }
+}
+
+/// One parameter's slice inside a contiguous [`GradBucket`].
+#[derive(Debug, Clone)]
+pub struct BucketEntry {
+    pub id: ParamId,
+    pub shape: Vec<usize>,
+    pub ndim: usize,
+    pub offset: usize,
+    pub numel: usize,
+}
+
+/// One contiguous same-`DType` gradient slab packed for zero-copy all-reduce.
+#[derive(Debug, Clone)]
+pub struct GradBucket {
+    pub dtype: DType,
+    pub total_numel: usize,
+    pub entries: Vec<BucketEntry>,
+}
+
+/// Static gradient bucketing plan computed once at startup (`BucketPlan::from_model`),
+/// eliminating per-step `ParamShapeCollector` traversals and `present_flags` collectives.
+#[derive(Debug, Clone)]
+pub struct BucketPlan {
+    pub buckets: Vec<GradBucket>,
+    pub total_grad_bytes: u64,
+}
+
+fn dtype_elem_bytes(dtype: DType) -> usize {
+    match dtype {
+        DType::F64 | DType::I64 | DType::U64 => 8,
+        DType::F32 | DType::Flex32 | DType::I32 | DType::U32 => 4,
+        DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
+        _ => 1,
+    }
+}
+
+impl BucketPlan {
+    /// Build a deterministic static bucket plan grouped by `DType` with target slab size `bucket_mb`.
+    pub fn from_model<B: Backend>(model: &ActiveModel<B>, bucket_mb: usize) -> Self {
+        Self::from_model_filtered(model, bucket_mb, |_, _| true)
+    }
+
+    /// Build a pretraining bucket plan that excludes unused `critic_heads.*` parameters and,
+    /// when `detach_trunk` is true (Stage 6 MTP self-distillation), excludes frozen trunk
+    /// parameters so AdamW/Muon weight decay never mutates frozen weights.
+    pub fn for_pretrain<B: Backend>(
+        model: &ActiveModel<B>,
+        bucket_mb: usize,
+        detach_trunk: bool,
+    ) -> Self {
+        Self::from_model_filtered(model, bucket_mb, |name, _ndim| {
+            if name.starts_with("critic_heads.") {
+                return false;
+            }
+            if detach_trunk {
+                return name.starts_with("mtp_blocks.");
+            }
+            true
+        })
+    }
+
+    /// Build a deterministic static bucket plan including only parameters matching `include`.
+    pub fn from_model_filtered<B: Backend, F>(
+        model: &ActiveModel<B>,
+        bucket_mb: usize,
+        mut include: F,
+    ) -> Self
+    where
+        F: FnMut(&str, usize) -> bool,
+    {
+        let specs = model.param_specs();
+        let mut collector = ParamShapeCollector {
+            shapes: HashMap::with_capacity(specs.len()),
+        };
+        model.visit(&mut collector);
+
+        let max_bytes = bucket_mb.max(1).saturating_mul(1024 * 1024);
+        type BucketParamList = Vec<(ParamId, Vec<usize>, usize, usize)>;
+        let mut by_dtype: Vec<(DType, BucketParamList)> = Vec::new();
+        let mut total_grad_bytes = 0u64;
+
+        for (id, name, ndim) in specs {
+            if !include(&name, ndim) {
+                continue;
+            }
+            let Some((shape, dtype)) = collector.shapes.get(&id) else {
+                continue;
+            };
+            if shape.len() != ndim || !(1..=3).contains(&ndim) {
+                continue;
+            }
+            let numel: usize = shape.iter().product();
+            total_grad_bytes += (numel * dtype_elem_bytes(*dtype)) as u64;
+            if let Some((_, list)) = by_dtype.iter_mut().find(|(dt, _)| dt == dtype) {
+                list.push((id, shape.clone(), ndim, numel));
+            } else {
+                by_dtype.push((*dtype, vec![(id, shape.clone(), ndim, numel)]));
+            }
+        }
+
+        let mut buckets = Vec::new();
+        for (dtype, params) in by_dtype {
+            let elem_bytes = dtype_elem_bytes(dtype).max(1);
+            let max_numel = (max_bytes / elem_bytes).max(1);
+            let mut cur_entries = Vec::new();
+            let mut cur_offset = 0usize;
+
+            for (id, shape, ndim, numel) in params {
+                if !cur_entries.is_empty() && cur_offset + numel > max_numel {
+                    buckets.push(GradBucket {
+                        dtype,
+                        total_numel: cur_offset,
+                        entries: std::mem::take(&mut cur_entries),
+                    });
+                    cur_offset = 0;
+                }
+                cur_entries.push(BucketEntry {
+                    id,
+                    shape,
+                    ndim,
+                    offset: cur_offset,
+                    numel,
+                });
+                cur_offset += numel;
+            }
+            if !cur_entries.is_empty() {
+                buckets.push(GradBucket {
+                    dtype,
+                    total_numel: cur_offset,
+                    entries: cur_entries,
+                });
+            }
+        }
+
+        Self {
+            buckets,
+            total_grad_bytes,
+        }
+    }
+}
+
+/// Synchronized timing breakdown of [`all_reduce_grads_bucketed`] (populated only in bench mode).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BucketTiming {
+    pub pack_ms: f64,
+    pub comm_ms: f64,
+    pub unpack_ms: f64,
+}
+
+/// On-device bucketed gradient all-reduce (`MEAN`) using a static [`BucketPlan`].
+///
+/// Missing gradients (e.g. an unrouted MoE expert on one rank) are packed as zeros on-device,
+/// eliminating the extra `present_flags` collective and keeping every bucket contiguous/unshared.
+pub fn all_reduce_grads_bucketed<B: AutodiffBackend>(
+    comm: &dyn CollectiveBackend<B::InnerBackend>,
+    plan: &BucketPlan,
+    grads: &mut GradientsParams,
+    device: &B::Device,
+    sync_stages: bool,
+) -> Result<BucketTiming> {
+    if comm.world_size() <= 1 || plan.buckets.is_empty() {
+        return Ok(BucketTiming::default());
+    }
+
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let t_pack = Instant::now();
+    let mut packed_buckets: Vec<Tensor<B::InnerBackend, 1>> =
+        Vec::with_capacity(plan.buckets.len());
+
+    for bucket in &plan.buckets {
+        let mut slices: Vec<Tensor<B::InnerBackend, 1>> = Vec::with_capacity(bucket.entries.len());
+        for entry in &bucket.entries {
+            let flat = match entry.ndim {
+                1 => grads
+                    .remove::<B::InnerBackend, 1>(entry.id)
+                    .map(|g| g.reshape([entry.numel])),
+                2 => grads
+                    .remove::<B::InnerBackend, 2>(entry.id)
+                    .map(|g| g.reshape([entry.numel])),
+                3 => grads
+                    .remove::<B::InnerBackend, 3>(entry.id)
+                    .map(|g| g.reshape([entry.numel])),
+                _ => None,
+            };
+            let slice = flat.unwrap_or_else(|| {
+                Tensor::<B::InnerBackend, 1>::zeros([entry.numel], (device, bucket.dtype))
+            });
+            slices.push(slice);
+        }
+        let slab = if slices.len() == 1 {
+            slices.pop().expect("non-empty bucket")
+        } else {
+            Tensor::cat(slices, 0)
+        };
+        packed_buckets.push(slab);
+    }
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let pack_ms = if sync_stages {
+        t_pack.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+
+    let t_comm = Instant::now();
+    let reduced_buckets = comm.all_reduce_buckets_inplace(packed_buckets, CommReduceOp::Mean)?;
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let comm_ms = if sync_stages {
+        t_comm.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+
+    let t_unpack = Instant::now();
+    for (bucket, reduced) in plan.buckets.iter().zip(reduced_buckets.into_iter()) {
+        for entry in &bucket.entries {
+            let slice = reduced
+                .clone()
+                .slice(entry.offset..(entry.offset + entry.numel));
+            match entry.ndim {
+                1 => {
+                    grads.register::<B::InnerBackend, 1>(entry.id, slice.reshape([entry.shape[0]]))
+                }
+                2 => grads.register::<B::InnerBackend, 2>(
+                    entry.id,
+                    slice.reshape([entry.shape[0], entry.shape[1]]),
+                ),
+                3 => grads.register::<B::InnerBackend, 3>(
+                    entry.id,
+                    slice.reshape([entry.shape[0], entry.shape[1], entry.shape[2]]),
+                ),
+                _ => {}
+            }
+        }
+    }
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let unpack_ms = if sync_stages {
+        t_unpack.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+
+    Ok(BucketTiming {
+        pack_ms,
+        comm_ms,
+        unpack_ms,
+    })
+}
 
 struct BarrierState {
     generation: u64,
@@ -371,16 +849,16 @@ impl RankHandle {
     }
 }
 
-/// Execute one synchronized DDP training step on a single rank:
-/// forward/backward on local microbatches → `all_reduce_grads` (mean) → global L2 grad-norm
-/// clip → optimizer step → `all_reduce_sum_f32` MoE load balancing → `all_reduce_mean_f32` loss.
+/// Execute one synchronized DDP training step on a single rank via the unified
+/// [`crate::optim::train_step_active_unified`] pipeline using [`LocalHostBackend`] and a
+/// static [`BucketPlan`].
 #[allow(clippy::too_many_arguments)]
 pub fn ddp_train_step<B, O>(
     handle: &RankHandle,
     model: ActiveModel<B>,
     adamw: &mut O,
-    mut muon: Option<&mut MuonGroup<B::InnerBackend>>,
-    mut balancers: Option<&mut [MoEBalancer]>,
+    muon: Option<&mut MuonGroup<B::InnerBackend>>,
+    balancers: Option<&mut [MoEBalancer]>,
     progress: f32,
     micro_batches: &[TokenBatch],
     lr: f64,
@@ -393,191 +871,24 @@ where
     B: AutodiffBackend + GorgonKernelBackend,
     O: Optimizer<ActiveModel<B>, B>,
 {
-    if micro_batches.is_empty() {
-        return Err(TrainError::Invalid(
-            "ddp_train_step requires non-empty micro_batches".into(),
-        ));
-    }
-    let n_micro = micro_batches.len() as f32;
-    let specs = model.param_specs();
-    let ids: Vec<(ParamId, usize)> = specs.iter().map(|(id, _, r)| (*id, *r)).collect();
-    let mut shape_collector = ParamShapeCollector {
-        shapes: HashMap::with_capacity(ids.len()),
-    };
-    model.visit(&mut shape_collector);
-
-    let route_biases: Vec<Vec<f32>> = balancers
-        .as_deref()
-        .map(|bs| bs.iter().map(|b| b.biases().to_vec()).collect())
-        .unwrap_or_default();
-
-    let use_mtp = model.has_mtp();
-    let mtp_weight = mtp_opts
-        .mtp_loss_weight
-        .unwrap_or_else(|| model.mtp_loss_weight());
-
-    let mut accum_grads = GradientsParams::new();
-    let mut local_loss_sum = 0.0f32;
-    let mut load_acc: Vec<Vec<f32>> = Vec::new();
-
-    for batch in micro_batches {
-        let (loss, layer_loads) = if use_mtp {
-            let (logits, aux_logits, loads) = model.forward_with_mtp_device(
-                &batch.inputs,
-                batch.batch_size,
-                batch.seq_len,
-                batch.seg_ids.as_deref(),
-                &route_biases,
-                mtp_opts.mtp_soft_kl_weight,
-                mtp_opts.mtp_loss_weight,
-                mtp_opts.detach_trunk,
-                device,
-            );
-            let l = mtp_combined_loss(
-                logits,
-                aux_logits,
-                &batch.targets,
-                batch.batch_size,
-                batch.seq_len,
-                mtp_weight,
-                device,
-            );
-            (l, loads)
-        } else if let Some(chunk_tokens) = chunk_ce_tokens {
-            let (hidden, loads) = model.forward_hidden_device(
-                &batch.inputs,
-                batch.batch_size,
-                batch.seq_len,
-                batch.seg_ids.as_deref(),
-                &route_biases,
-                device,
-            );
-            let lm_w = model.lm_head_weight();
-            let l =
-                chunked_linear_cross_entropy(hidden, lm_w, &batch.targets, chunk_tokens, device);
-            (l, loads)
-        } else {
-            let (logits, loads) = model.forward_logits_device(
-                &batch.inputs,
-                batch.batch_size,
-                batch.seq_len,
-                batch.seg_ids.as_deref(),
-                &route_biases,
-                device,
-            );
-            let l = cross_entropy_loss(logits, &batch.targets, device);
-            (l, loads)
-        };
-
-        let loss_scaled = if micro_batches.len() > 1 {
-            loss / n_micro
-        } else {
-            loss
-        };
-        let loss_v = loss_scaled
-            .clone()
-            .into_data()
-            .convert::<f32>()
-            .to_vec::<f32>()
-            .expect("scalar loss")[0];
-        local_loss_sum += loss_v;
-
-        if balancers.is_some() && !layer_loads.is_empty() {
-            let vals: Vec<Vec<f32>> = layer_loads
-                .into_iter()
-                .map(|t| {
-                    t.inner()
-                        .into_data()
-                        .convert::<f32>()
-                        .to_vec::<f32>()
-                        .expect("moe load f32")
-                })
-                .collect();
-            if load_acc.is_empty() {
-                load_acc = vals;
-            } else {
-                for (acc, v) in load_acc.iter_mut().zip(vals) {
-                    for (a, x) in acc.iter_mut().zip(v) {
-                        *a += x;
-                    }
-                }
-            }
-        }
-
-        let grads = loss_scaled.backward();
-        let mut step_grads = GradientsParams::from_grads(grads, &model);
-        if micro_batches.len() == 1 {
-            accum_grads = step_grads;
-        } else {
-            for &(id, rank) in &ids {
-                match rank {
-                    1 => {
-                        if let Some(g) = step_grads.remove::<B::InnerBackend, 1>(id) {
-                            let merged = match accum_grads.remove::<B::InnerBackend, 1>(id) {
-                                Some(prev) => prev + g,
-                                None => g,
-                            };
-                            accum_grads.register::<B::InnerBackend, 1>(id, merged);
-                        }
-                    }
-                    2 => {
-                        if let Some(g) = step_grads.remove::<B::InnerBackend, 2>(id) {
-                            let merged = match accum_grads.remove::<B::InnerBackend, 2>(id) {
-                                Some(prev) => prev + g,
-                                None => g,
-                            };
-                            accum_grads.register::<B::InnerBackend, 2>(id, merged);
-                        }
-                    }
-                    3 => {
-                        if let Some(g) = step_grads.remove::<B::InnerBackend, 3>(id) {
-                            let merged = match accum_grads.remove::<B::InnerBackend, 3>(id) {
-                                Some(prev) => prev + g,
-                                None => g,
-                            };
-                            accum_grads.register::<B::InnerBackend, 3>(id, merged);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // All-reduce gradients across DP ranks BEFORE clipping so every rank computes the
-    // exact same global norm and applies the exact same optimizer update.
-    handle.all_reduce_grads::<B>(&ids, &shape_collector.shapes, &mut accum_grads, device)?;
-
-    if grad_clip > 0.0 {
-        clip_global_grad_norm_device::<B>(&ids, &mut accum_grads, grad_clip);
-    }
-
-    let mut muon_grads: HashMap<ParamId, Tensor<B::InnerBackend, 2>> = HashMap::new();
-    if muon.is_some() {
-        for (id, name, rank) in &specs {
-            if *rank == 2 && crate::muon::is_muon_param(name, *rank) {
-                if let Some(g) = accum_grads.remove::<B::InnerBackend, 2>(*id) {
-                    muon_grads.insert(*id, g);
-                }
-            }
-        }
-    }
-
-    let mut next_model = adamw.step(lr, model, accum_grads);
-    if let Some(ref mut m) = muon {
-        if !muon_grads.is_empty() {
-            next_model = crate::optim::apply_muon_updates(next_model, m, muon_grads, lr);
-        }
-    }
-
-    if let Some(ref mut bals) = balancers {
-        for (bal, local_loads) in bals.iter_mut().zip(load_acc) {
-            let global_loads = handle.all_reduce_sum_f32(&local_loads)?;
-            bal.update(&global_loads, progress);
-        }
-    }
-
-    let mean_loss = handle.all_reduce_mean_f32(&[local_loss_sum])?[0];
+    let comm = LocalHostBackend::new(handle.clone());
+    let plan = BucketPlan::for_pretrain(&model, 64, mtp_opts.detach_trunk);
+    let (next_model, mean_loss, _timing) = crate::optim::train_step_active_unified(
+        model,
+        adamw,
+        muon,
+        balancers,
+        progress,
+        micro_batches,
+        lr,
+        grad_clip,
+        chunk_ce_tokens,
+        mtp_opts,
+        Some(&comm),
+        Some(&plan),
+        false,
+        device,
+    )?;
     Ok((next_model, mean_loss))
 }
 
@@ -916,5 +1227,385 @@ mod tests {
             r0.is_err(),
             "rank 0 should fail fast with Err after peer abort instead of deadlocking"
         );
+    }
+
+    #[test]
+    fn ddp_2rank_hybrid_3d_moe_matches_1rank_grad_accum_fp32() {
+        use crate::muon::{BalanceMode, MuonConfig};
+
+        let mut cfg = toy_test_config();
+        cfg.d_model = 32;
+        cfg.n_layers = 2;
+        cfg.head_dim = 16;
+        cfg.d_state = 8;
+        cfg.vocab_size = 64;
+        cfg.seq_len = 16;
+        cfg.chunk_size = Some(8);
+        cfg.attn_layers = Some(vec![1]);
+        cfg.n_attn_heads = Some(2);
+        cfg.n_kv_heads = Some(1);
+        cfg.n_experts = 4;
+        cfg.top_k = 2;
+        cfg.n_shared_experts = 1;
+        cfg.moe_d_ff = Some(32);
+        cfg.validate().unwrap();
+
+        let dir = tempdir().unwrap();
+        let shard = dir.path().join("hybrid_ddp.bin");
+        write_synthetic_u16_shard(&shard, 4096, cfg.vocab_size, 31).unwrap();
+
+        let steps = 4usize;
+        let sched = CosineSchedule::new(3e-4, 1, steps);
+
+        // 1. Reference: 1-rank with batch_size=2, grad_accum=2
+        let dev0 = Default::default();
+        let mut ref_model = ActiveModel::<CpuAd>::init(&cfg, 99, &dev0);
+        let mut ref_optim = build_fp32_master_adamw(0.01, 0.999).init();
+        let mut ref_muon = MuonGroup::new(MuonConfig::default());
+        let mut ref_balancers: Vec<MoEBalancer> = (0..cfg.n_layers)
+            .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+            .collect();
+        let mut ref_loader = PackedLoader::open(&shard, cfg.vocab_size, cfg.seq_len, 2).unwrap();
+        let mut ref_losses = Vec::with_capacity(steps);
+        for s in 0..steps {
+            let b0 = ref_loader.next_batch().unwrap();
+            let b1 = ref_loader.next_batch().unwrap();
+            let (m_next, loss) = train_step_active_accum(
+                ref_model,
+                &mut ref_optim,
+                Some(&mut ref_muon),
+                Some(&mut ref_balancers),
+                s as f32 / steps as f32,
+                &[b0, b1],
+                sched.lr_at(s),
+                1.0,
+                None,
+                &dev0,
+            );
+            ref_model = m_next;
+            ref_losses.push(loss);
+        }
+
+        // 2. 2-rank DDP: world_size=2, batch_size=2, grad_accum=1 per rank with BucketPlan
+        let handles = LocalProcessGroup::spawn(2).unwrap();
+        let mut joins = Vec::new();
+        for h in handles {
+            let cfg_c = cfg.clone();
+            let shard_c = shard.clone();
+            joins.push(thread::spawn(move || {
+                let dev = Default::default();
+                let mut model = ActiveModel::<CpuAd>::init(&cfg_c, 99, &dev);
+                let plan = BucketPlan::from_model(&model, 1);
+                let comm = LocalHostBackend::new(h.clone());
+                let mut optim = build_fp32_master_adamw(0.01, 0.999).init();
+                let mut muon = MuonGroup::new(MuonConfig::default());
+                let mut balancers: Vec<MoEBalancer> = (0..cfg_c.n_layers)
+                    .map(|_| MoEBalancer::new(cfg_c.n_experts, 1e-3, 0.1, BalanceMode::Id))
+                    .collect();
+                let mut loader = PackedLoader::open(&shard_c, cfg_c.vocab_size, cfg_c.seq_len, 2)
+                    .unwrap()
+                    .with_dp_sharding(h.rank(), h.world_size())
+                    .unwrap();
+                let mut losses = Vec::with_capacity(steps);
+                for s in 0..steps {
+                    let b = loader.next_batch().unwrap();
+                    let (m_next, loss, _) = crate::optim::train_step_active_unified(
+                        model,
+                        &mut optim,
+                        Some(&mut muon),
+                        Some(&mut balancers),
+                        s as f32 / steps as f32,
+                        std::slice::from_ref(&b),
+                        sched.lr_at(s),
+                        1.0,
+                        None,
+                        MtpStepOptions::default(),
+                        Some(&comm),
+                        Some(&plan),
+                        false,
+                        &dev,
+                    )
+                    .unwrap();
+                    model = m_next;
+                    losses.push(loss);
+                }
+                let biases: Vec<Vec<f32>> = balancers.iter().map(|b| b.biases().to_vec()).collect();
+                (losses, biases)
+            }));
+        }
+        let (l0, b0) = joins.remove(0).join().unwrap();
+        let (l1, b1) = joins.remove(0).join().unwrap();
+        assert_eq!(b0, b1, "both ranks must have identical MoE router biases");
+        let ref_biases: Vec<Vec<f32>> = ref_balancers.iter().map(|b| b.biases().to_vec()).collect();
+        for (layer, (rb, db)) in ref_biases.iter().zip(b0.iter()).enumerate() {
+            for (e, (a, b)) in rb.iter().zip(db.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-5,
+                    "layer {layer} expert {e} bias mismatch: ref={a} ddp={b}"
+                );
+            }
+        }
+        for s in 0..steps {
+            assert!((l0[s] - l1[s]).abs() <= 1e-6);
+            assert!(
+                (l0[s] - ref_losses[s]).abs() <= 1e-4,
+                "hybrid 3D MoE DDP step {s}: ddp={} vs ref={}",
+                l0[s],
+                ref_losses[s]
+            );
+        }
+    }
+
+    #[test]
+    fn all_reduce_grads_bucketed_partial_none_produces_exact_mean() {
+        let mut cfg = toy_test_config();
+        cfg.d_model = 16;
+        cfg.n_layers = 1;
+        cfg.head_dim = 8;
+        cfg.d_state = 4;
+        cfg.vocab_size = 32;
+        cfg.seq_len = 8;
+        cfg.chunk_size = Some(4);
+        cfg.validate().unwrap();
+
+        let dev = Default::default();
+        let model = ActiveModel::<CpuAd>::init(&cfg, 11, &dev);
+        let plan = BucketPlan::from_model(&model, 1);
+        let target_entry = plan
+            .buckets
+            .iter()
+            .flat_map(|b| b.entries.iter())
+            .find(|e| e.ndim == 1)
+            .expect("at least one 1D param")
+            .clone();
+
+        let handles = LocalProcessGroup::spawn(2).unwrap();
+        let mut joins = Vec::new();
+        for h in handles {
+            let plan_c = plan.clone();
+            let entry_c = target_entry.clone();
+            joins.push(thread::spawn(move || {
+                let d = Default::default();
+                let comm = LocalHostBackend::new(h.clone());
+                let mut grads = GradientsParams::new();
+                if h.rank() == 1 {
+                    let vals: Vec<f32> =
+                        (0..entry_c.numel).map(|i| (i as f32 + 1.0) * 2.0).collect();
+                    let t = Tensor::<NdArray<f32>, 1>::from_data(
+                        TensorData::new(vals, [entry_c.shape[0]]),
+                        &d,
+                    );
+                    grads.register::<NdArray<f32>, 1>(entry_c.id, t);
+                }
+                all_reduce_grads_bucketed::<CpuAd>(&comm, &plan_c, &mut grads, &d, false)
+                    .expect("bucketed all-reduce");
+                grads
+                    .get::<NdArray<f32>, 1>(entry_c.id)
+                    .expect("reduced grad registered on both ranks")
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap()
+            }));
+        }
+        let g0 = joins.remove(0).join().unwrap();
+        let g1 = joins.remove(0).join().unwrap();
+        assert_eq!(g0, g1, "both ranks must receive identical reduced grad");
+        for (i, &v) in g0.iter().enumerate() {
+            let expected = i as f32 + 1.0;
+            assert!(
+                (v - expected).abs() < 1e-6,
+                "idx {i}: expected {expected}, got {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn ddp_detach_trunk_preserves_frozen_trunk_weights_under_weight_decay() {
+        let mut cfg = toy_test_config();
+        cfg.d_model = 32;
+        cfg.n_layers = 2;
+        cfg.head_dim = 16;
+        cfg.d_state = 8;
+        cfg.vocab_size = 64;
+        cfg.seq_len = 16;
+        cfg.chunk_size = Some(8);
+        cfg.mtp_depth = 1;
+        cfg.mtp_loss_weight = 0.5;
+        cfg.validate().unwrap();
+
+        let dir = tempdir().unwrap();
+        let shard = dir.path().join("mtp_detach.bin");
+        write_synthetic_u16_shard(&shard, 4096, cfg.vocab_size, 53).unwrap();
+
+        let dev0 = Default::default();
+        let init_model = ActiveModel::<CpuAd>::init(&cfg, 77, &dev0);
+        let init_bytes = init_model.to_safetensors_bytes(&[]).unwrap();
+        let init_st = safetensors::SafeTensors::deserialize(&init_bytes).unwrap();
+
+        let mtp_opts = MtpStepOptions {
+            mtp_loss_weight: Some(0.5),
+            mtp_soft_kl_weight: None,
+            detach_trunk: true,
+        };
+
+        let handles = LocalProcessGroup::spawn(2).unwrap();
+        let mut joins = Vec::new();
+        for h in handles {
+            let cfg_c = cfg.clone();
+            let shard_c = shard.clone();
+            joins.push(thread::spawn(move || {
+                let d = Default::default();
+                let mut model = ActiveModel::<CpuAd>::init(&cfg_c, 77, &d);
+                // Intentionally pass a full (unfiltered) BucketPlan to verify
+                // train_step_active_unified still protects frozen trunk params.
+                let full_plan = BucketPlan::from_model(&model, 1);
+                let comm = LocalHostBackend::new(h.clone());
+                let mut optim = build_fp32_master_adamw(0.5, 0.999).init();
+                let mut loader = PackedLoader::open(&shard_c, cfg_c.vocab_size, cfg_c.seq_len, 2)
+                    .unwrap()
+                    .with_dp_sharding(h.rank(), h.world_size())
+                    .unwrap();
+                for s in 0..3 {
+                    let b = loader.next_batch().unwrap();
+                    let (m_next, loss, _) = crate::optim::train_step_active_unified(
+                        model,
+                        &mut optim,
+                        None,
+                        None,
+                        s as f32 / 3.0,
+                        std::slice::from_ref(&b),
+                        1e-2,
+                        1.0,
+                        None,
+                        mtp_opts,
+                        Some(&comm),
+                        Some(&full_plan),
+                        false,
+                        &d,
+                    )
+                    .unwrap();
+                    assert!(loss.is_finite());
+                    model = m_next;
+                }
+                model.to_safetensors_bytes(&[]).unwrap()
+            }));
+        }
+        let r0_bytes = joins.remove(0).join().unwrap();
+        let r1_bytes = joins.remove(0).join().unwrap();
+        assert_eq!(
+            r0_bytes, r1_bytes,
+            "both ranks must stay bit-for-bit identical"
+        );
+
+        let final_st = safetensors::SafeTensors::deserialize(&r0_bytes).unwrap();
+        let mut saw_mtp_change = false;
+        for name in init_st.names() {
+            let before = init_st.tensor(name).unwrap().data();
+            let after = final_st.tensor(name).unwrap().data();
+            if name.starts_with("mtp_blocks.") {
+                if before != after {
+                    saw_mtp_change = true;
+                }
+            } else {
+                assert_eq!(
+                    before, after,
+                    "frozen trunk param `{name}` mutated under DDP --detach-trunk"
+                );
+            }
+        }
+        assert!(
+            saw_mtp_change,
+            "expected at least one mtp_blocks.* weight to update"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_ddp_tests {
+    use std::sync::Arc;
+
+    use burn::backend::cuda::CudaDevice;
+    use burn::backend::{Autodiff, Cuda};
+    use burn::tensor::bf16;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::bench::{run_ddp_benchmark, DdpBenchConfig};
+    use crate::conformance::toy_test_config;
+    use crate::data::write_synthetic_u16_shard;
+
+    fn cuda_gpu_count() -> usize {
+        std::process::Command::new("nvidia-smi")
+            .arg("-L")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn cuda_ddp_2rank_matches_1rank_grad_accum() {
+        if cuda_gpu_count() < 2 {
+            eprintln!("skipping cuda_ddp_2rank_matches_1rank_grad_accum (< 2 CUDA GPUs)");
+            return;
+        }
+        let mut cfg = toy_test_config();
+        cfg.d_model = 64;
+        cfg.n_layers = 2;
+        cfg.head_dim = 16;
+        cfg.d_state = 8;
+        cfg.vocab_size = 128;
+        cfg.seq_len = 32;
+        cfg.chunk_size = Some(16);
+        cfg.validate().unwrap();
+
+        let dir = tempdir().unwrap();
+        let shard = dir.path().join("cuda_ddp.bin");
+        write_synthetic_u16_shard(&shard, 8192, cfg.vocab_size, 41).unwrap();
+
+        let bcfg_fp32 = DdpBenchConfig {
+            backend: "rust-burn-cuda-fp32".into(),
+            precision: "fp32".into(),
+            comm_backend: "cube-nccl".into(),
+            world_size: 2,
+            grad_accum: 1,
+            bucket_mb: 16,
+            warmup_steps: 1,
+            bench_steps: 3,
+            batch_size: 2,
+            seed: 42,
+            verify_parity: true,
+        };
+        let rep_fp32 = run_ddp_benchmark::<Autodiff<Cuda<f32, i32>>, _, _>(
+            &cfg,
+            &shard,
+            &bcfg_fp32,
+            CudaDevice::new,
+            |h| Arc::new(CubeNcclBackend::new(h, 0)),
+        )
+        .expect("CUDA fp32 2-GPU NCCL DDP bench");
+        assert_eq!(rep_fp32.parity_passed, Some(true));
+
+        let bcfg_bf16 = DdpBenchConfig {
+            backend: "rust-burn-cuda-bf16".into(),
+            precision: "bf16".into(),
+            ..bcfg_fp32
+        };
+        let rep_bf16 = run_ddp_benchmark::<Autodiff<Cuda<bf16, i32>>, _, _>(
+            &cfg,
+            &shard,
+            &bcfg_bf16,
+            CudaDevice::new,
+            |h| Arc::new(CubeNcclBackend::new(h, 0)),
+        )
+        .expect("CUDA bf16 2-GPU NCCL DDP bench");
+        assert!(rep_bf16.last_loss.is_finite());
+        assert_eq!(rep_bf16.parity_passed, Some(true));
     }
 }

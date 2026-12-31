@@ -538,19 +538,22 @@ fn accumulate_grads<B: AutodiffBackend>(
 
 struct MuonMapper<'a, B: AutodiffBackend> {
     muon: &'a mut MuonGroup<B::InnerBackend>,
-    muon_grads: HashMap<ParamId, Tensor<B::InnerBackend, 2>>,
+    muon_grads_2d: HashMap<ParamId, Tensor<B::InnerBackend, 2>>,
+    muon_grads_3d: HashMap<ParamId, Tensor<B::InnerBackend, 3>>,
     base_lr: f64,
 }
 
 pub(crate) fn apply_muon_updates<B: AutodiffBackend>(
     model: ActiveModel<B>,
     muon: &mut MuonGroup<B::InnerBackend>,
-    muon_grads: HashMap<ParamId, Tensor<B::InnerBackend, 2>>,
+    muon_grads_2d: HashMap<ParamId, Tensor<B::InnerBackend, 2>>,
+    muon_grads_3d: HashMap<ParamId, Tensor<B::InnerBackend, 3>>,
     base_lr: f64,
 ) -> ActiveModel<B> {
     let mut mapper = MuonMapper::<B> {
         muon,
-        muon_grads,
+        muon_grads_2d,
+        muon_grads_3d,
         base_lr,
     };
     model.map(&mut mapper)
@@ -558,23 +561,40 @@ pub(crate) fn apply_muon_updates<B: AutodiffBackend>(
 
 impl<B: AutodiffBackend> ModuleMapper<B> for MuonMapper<'_, B> {
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        if D != 2 {
-            return param;
-        }
         let id = param.id;
-        let Some(grad) = self.muon_grads.remove(&id) else {
-            return param;
-        };
-        let (param_id, tensor, mapper) = param.consume();
-        let inner_w: Tensor<B::InnerBackend, 2> = Tensor::from_primitive(
-            burn::tensor::TensorPrimitive::Float(tensor.inner().into_primitive().tensor()),
-        );
-        let updated_inner = self.muon.step_2d(param_id, inner_w, grad, self.base_lr);
-        let updated: Tensor<B, D> = Tensor::from_primitive(burn::tensor::TensorPrimitive::Float(
-            B::from_inner(updated_inner.into_primitive().tensor()),
-        ))
-        .require_grad();
-        Param::from_mapped_value(param_id, updated, mapper)
+        if D == 2 {
+            let Some(grad) = self.muon_grads_2d.remove(&id) else {
+                return param;
+            };
+            let (param_id, tensor, mapper) = param.consume();
+            let inner_w: Tensor<B::InnerBackend, 2> = Tensor::from_primitive(
+                burn::tensor::TensorPrimitive::Float(tensor.inner().into_primitive().tensor()),
+            );
+            let updated_inner = self.muon.step_2d(param_id, inner_w, grad, self.base_lr);
+            let updated: Tensor<B, D> =
+                Tensor::from_primitive(burn::tensor::TensorPrimitive::Float(B::from_inner(
+                    updated_inner.into_primitive().tensor(),
+                )))
+                .require_grad();
+            Param::from_mapped_value(param_id, updated, mapper)
+        } else if D == 3 {
+            let Some(grad) = self.muon_grads_3d.remove(&id) else {
+                return param;
+            };
+            let (param_id, tensor, mapper) = param.consume();
+            let inner_w: Tensor<B::InnerBackend, 3> = Tensor::from_primitive(
+                burn::tensor::TensorPrimitive::Float(tensor.inner().into_primitive().tensor()),
+            );
+            let updated_inner = self.muon.step_3d(param_id, inner_w, grad, self.base_lr);
+            let updated: Tensor<B, D> =
+                Tensor::from_primitive(burn::tensor::TensorPrimitive::Float(B::from_inner(
+                    updated_inner.into_primitive().tensor(),
+                )))
+                .require_grad();
+            Param::from_mapped_value(param_id, updated, mapper)
+        } else {
+            param
+        }
     }
 }
 
@@ -584,6 +604,17 @@ pub struct MtpStepOptions {
     pub mtp_loss_weight: Option<f64>,
     pub mtp_soft_kl_weight: Option<f64>,
     pub detach_trunk: bool,
+}
+
+/// Synchronized per-stage timing breakdown emitted by [`train_step_active_unified`] when
+/// `sync_stages = true` (benchmark mode only).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepTiming {
+    pub fwd_bwd_ms: f64,
+    pub pack_ms: f64,
+    pub comm_ms: f64,
+    pub unpack_ms: f64,
+    pub opt_ms: f64,
 }
 
 /// Unified training step over `ActiveModel<B>` (both pure-Mamba and paired Hybrid) with:
@@ -630,8 +661,8 @@ where
 pub fn train_step_active_accum_with_mtp<B, O>(
     model: ActiveModel<B>,
     adamw: &mut O,
-    mut muon: Option<&mut MuonGroup<B::InnerBackend>>,
-    mut balancers: Option<&mut [MoEBalancer]>,
+    muon: Option<&mut MuonGroup<B::InnerBackend>>,
+    balancers: Option<&mut [MoEBalancer]>,
     progress: f32,
     micro_batches: &[TokenBatch],
     lr: f64,
@@ -644,7 +675,58 @@ where
     B: AutodiffBackend + GorgonKernelBackend,
     O: Optimizer<ActiveModel<B>, B>,
 {
-    assert!(!micro_batches.is_empty(), "micro_batches must be non-empty");
+    let (next_model, loss, _) = train_step_active_unified(
+        model,
+        adamw,
+        muon,
+        balancers,
+        progress,
+        micro_batches,
+        lr,
+        grad_clip,
+        chunk_ce_tokens,
+        mtp_opts,
+        None,
+        None,
+        false,
+        device,
+    )
+    .expect("single-device train_step_active_unified cannot fail on collectives");
+    (next_model, loss)
+}
+
+/// Unified single-device and multi-rank DDP training step over `ActiveModel<B>` with:
+/// - gradient accumulation + optional `seg_ids` + optional MTP
+/// - optional static [`crate::dist::BucketPlan`] + [`crate::dist::CollectiveBackend`] gradient all-reduce
+/// - on-device global L2 grad-norm clipping + hybrid AdamW/Muon (2D + 3D packed MoE) update
+/// - single deferred host control-plane scalar sync (`[loss_sum, layer_0..L-1 loads]`) after optimizer enqueue
+/// - optional synchronized per-stage timing breakdown (`sync_stages = true` in `bench` only)
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_active_unified<B, O>(
+    model: ActiveModel<B>,
+    adamw: &mut O,
+    mut muon: Option<&mut MuonGroup<B::InnerBackend>>,
+    mut balancers: Option<&mut [MoEBalancer]>,
+    progress: f32,
+    micro_batches: &[TokenBatch],
+    lr: f64,
+    grad_clip: f32,
+    chunk_ce_tokens: Option<usize>,
+    mtp_opts: MtpStepOptions,
+    comm: Option<&dyn crate::dist::CollectiveBackend<B::InnerBackend>>,
+    bucket_plan: Option<&crate::dist::BucketPlan>,
+    sync_stages: bool,
+    device: &B::Device,
+) -> crate::Result<(ActiveModel<B>, f32, StepTiming)>
+where
+    B: AutodiffBackend + GorgonKernelBackend,
+    O: Optimizer<ActiveModel<B>, B>,
+{
+    if micro_batches.is_empty() {
+        return Err(crate::TrainError::Invalid(
+            "train_step_active_unified requires non-empty micro_batches".into(),
+        ));
+    }
     let n_micro = micro_batches.len() as f32;
     let specs = model.param_specs();
     let ids: Vec<(ParamId, usize)> = specs.iter().map(|(id, _, r)| (*id, *r)).collect();
@@ -660,6 +742,11 @@ where
     let mtp_weight = mtp_opts
         .mtp_loss_weight
         .unwrap_or_else(|| model.mtp_loss_weight());
+
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let t_fwd_bwd = std::time::Instant::now();
 
     for batch in micro_batches {
         let (loss, layer_loads) = if use_mtp {
@@ -739,17 +826,68 @@ where
         }
     }
 
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let fwd_bwd_ms = if sync_stages {
+        t_fwd_bwd.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+
+    // Bucketed on-device gradient all-reduce across DP ranks BEFORE clipping so every rank
+    // computes the exact same global norm and applies the exact same optimizer update.
+    let bucket_timing = if let Some(c) = comm {
+        if c.world_size() > 1 {
+            let owned_plan;
+            let plan = if mtp_opts.detach_trunk {
+                // Never pack/reduce frozen trunk parameters during `--detach-trunk` MTP;
+                // registering zero grads for frozen params would trigger AdamW/Muon weight decay.
+                owned_plan = crate::dist::BucketPlan::for_pretrain(&model, 64, true);
+                &owned_plan
+            } else {
+                match bucket_plan {
+                    Some(p) => p,
+                    None => {
+                        owned_plan = crate::dist::BucketPlan::for_pretrain(&model, 64, false);
+                        &owned_plan
+                    }
+                }
+            };
+            crate::dist::all_reduce_grads_bucketed::<B>(
+                c,
+                plan,
+                &mut accum_grads,
+                device,
+                sync_stages,
+            )?
+        } else {
+            crate::dist::BucketTiming::default()
+        }
+    } else {
+        crate::dist::BucketTiming::default()
+    };
+
+    let t_opt = std::time::Instant::now();
     if grad_clip > 0.0 {
         clip_global_grad_norm_device::<B>(&ids, &mut accum_grads, grad_clip);
     }
 
-    // Partition 2D Muon parameters out of AdamW grads when Muon is active.
-    let mut muon_grads: HashMap<ParamId, Tensor<B::InnerBackend, 2>> = HashMap::new();
+    // Partition 2D & 3D (packed MoE) Muon parameters out of AdamW grads when Muon is active.
+    let mut muon_grads_2d: HashMap<ParamId, Tensor<B::InnerBackend, 2>> = HashMap::new();
+    let mut muon_grads_3d: HashMap<ParamId, Tensor<B::InnerBackend, 3>> = HashMap::new();
     if muon.is_some() {
         for (id, name, rank) in &specs {
-            if *rank == 2 && is_muon_param(name, *rank) {
+            if !is_muon_param(name, *rank) {
+                continue;
+            }
+            if *rank == 2 {
                 if let Some(g) = accum_grads.remove::<B::InnerBackend, 2>(*id) {
-                    muon_grads.insert(*id, g);
+                    muon_grads_2d.insert(*id, g);
+                }
+            } else if *rank == 3 {
+                if let Some(g) = accum_grads.remove::<B::InnerBackend, 3>(*id) {
+                    muon_grads_3d.insert(*id, g);
                 }
             }
         }
@@ -757,31 +895,76 @@ where
 
     let mut next_model = adamw.step(lr, model, accum_grads);
     if let Some(ref mut m) = muon {
-        if !muon_grads.is_empty() {
-            next_model = apply_muon_updates(next_model, m, muon_grads, lr);
+        if !muon_grads_2d.is_empty() || !muon_grads_3d.is_empty() {
+            next_model = apply_muon_updates(next_model, m, muon_grads_2d, muon_grads_3d, lr);
         }
     }
+    if sync_stages {
+        let _ = B::InnerBackend::sync(device);
+    }
+    let opt_ms = if sync_stages {
+        t_opt.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
 
-    // Deferred GPU->CPU readbacks strictly after optimizer.step() has been enqueued.
-    let loss_val = loss_acc
+    // Single deferred control-plane host readback + reduction strictly after optimizer enqueue.
+    let local_loss = loss_acc
         .expect("non-empty micro_batches")
         .into_data()
         .convert::<f32>()
         .to_vec::<f32>()
         .expect("scalar f32 loss")[0];
 
-    if let Some(ref mut bals) = balancers {
-        for (bal, load_t) in bals.iter_mut().zip(load_acc.into_iter()) {
-            let host = load_t
-                .into_data()
-                .convert::<f32>()
-                .to_vec::<f32>()
-                .expect("expert loads f32");
-            bal.update(&host, progress);
+    let mut local_loads: Vec<Vec<f32>> = Vec::with_capacity(load_acc.len());
+    if balancers.is_some() {
+        for load_t in load_acc {
+            local_loads.push(
+                load_t
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec::<f32>()
+                    .expect("expert loads f32"),
+            );
         }
     }
 
-    (next_model, loss_val)
+    let loss_val = if let Some(c) = comm.filter(|c| c.world_size() > 1) {
+        let mut ctrl = Vec::with_capacity(1 + local_loads.iter().map(Vec::len).sum::<usize>());
+        ctrl.push(local_loss);
+        for v in &local_loads {
+            ctrl.extend_from_slice(v);
+        }
+        let reduced = c.all_reduce_host_f32(&ctrl, crate::dist::CommReduceOp::Sum)?;
+        if let Some(ref mut bals) = balancers {
+            let mut cursor = 1usize;
+            for (bal, local_v) in bals.iter_mut().zip(local_loads.iter()) {
+                let end = cursor + local_v.len();
+                bal.update(&reduced[cursor..end], progress);
+                cursor = end;
+            }
+        }
+        reduced[0] / (c.world_size() as f32)
+    } else {
+        if let Some(ref mut bals) = balancers {
+            for (bal, host) in bals.iter_mut().zip(local_loads.iter()) {
+                bal.update(host, progress);
+            }
+        }
+        local_loss
+    };
+
+    Ok((
+        next_model,
+        loss_val,
+        StepTiming {
+            fwd_bwd_ms,
+            pack_ms: bucket_timing.pack_ms,
+            comm_ms: bucket_timing.comm_ms,
+            unpack_ms: bucket_timing.unpack_ms,
+            opt_ms,
+        },
+    ))
 }
 
 /// Execute one AdamW training step with global L2 grad-norm clipping over 1 or more
@@ -992,6 +1175,38 @@ mod tests {
         );
         assert!(loss1.is_finite() && loss1 > 0.0, "bad loss1={loss1}");
         model = m1;
+
+        // Verify 3D-packed MoE expert weights were stepped by MuonGroup and roundtrip state bytes.
+        let specs = model.param_specs();
+        let moe_3d_ids: Vec<ParamId> = specs
+            .iter()
+            .filter(|(_, name, rank)| {
+                *rank == 3
+                    && (name.ends_with(".experts.w_gate_up") || name.ends_with(".experts.w_down"))
+            })
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert!(
+            !moe_3d_ids.is_empty(),
+            "expected 3D packed MoE expert params in hybrid model"
+        );
+        for id in &moe_3d_ids {
+            assert!(
+                muon.tracks_param(*id),
+                "3D packed MoE expert param {id:?} must be tracked by MuonGroup"
+            );
+        }
+        let muon_bytes = muon.export_safetensors_bytes(&specs).unwrap();
+        let mut muon_reloaded = MuonGroup::<CpuB>::new(muon.config);
+        muon_reloaded
+            .load_safetensors_bytes(&muon_bytes, &specs, &dev)
+            .unwrap();
+        for id in &moe_3d_ids {
+            assert!(
+                muon_reloaded.tracks_param(*id),
+                "reloaded MuonGroup must retain 3D MoE state for {id:?}"
+            );
+        }
 
         // Verify CheckpointStore roundtrip with moe_biases persisted in ResumeMeta.
         let tmp = std::env::temp_dir().join(format!("gorgon-hybrid-ckpt-{}", std::process::id()));

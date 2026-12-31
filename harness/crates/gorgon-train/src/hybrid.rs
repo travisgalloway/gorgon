@@ -18,8 +18,9 @@ use crate::critics::CriticHeadSet;
 use crate::engram::{compute_engram_indices_batched_segmented, EngramBlock};
 use crate::kernels::GorgonKernelBackend;
 use crate::model::{
-    f32_slice_to_le_bytes, init_embedding_param, insert_tensor, load_st_1d, load_st_2d,
-    make_named_param, GorgonMambaLm, LinearParam, Mamba2Block, RawTensorView, RmsNorm,
+    f32_slice_to_le_bytes, init_embedding_param, insert_tensor, load_st_1d, load_st_1d_checked,
+    load_st_2d, load_st_2d_checked, load_st_3d_checked, make_named_param, GorgonMambaLm,
+    LinearParam, Mamba2Block, RawTensorView, RmsNorm,
 };
 use crate::mtp::MtpHead;
 use crate::{Result, TrainError};
@@ -413,11 +414,6 @@ impl<B: Backend> SwiGluExpert<B> {
         self.down.forward_3d(h)
     }
 
-    fn forward_2d(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let h = silu(self.gate.forward_2d(x.clone())) * self.up.forward_2d(x);
-        self.down.forward_2d(h)
-    }
-
     fn write_safetensors(
         &self,
         prefix: &str,
@@ -463,15 +459,20 @@ impl<B: Backend> SwiGluExpert<B> {
     }
 }
 
-/// Sparse Mixture-of-Experts FFN with shared experts and Loss-Free / ID router bias.
+/// Sparse Mixture-of-Experts FFN with 3D-packed routed experts, shared experts, and Loss-Free / ID router bias.
 #[derive(Module, Debug)]
 pub struct MoEBlock<B: Backend> {
     pub norm: RmsNorm<B>,
     pub router: LinearParam<B>,
-    pub experts: Vec<SwiGluExpert<B>>,
+    /// 3D-packed `[E, D, 2 * d_ff]` gate+up weights for batched 3D GEMM (None when `n_experts == 0`).
+    pub w_gate_up: Option<Param<Tensor<B, 3>>>,
+    /// 3D-packed `[E, d_ff, D]` down weights for batched 3D GEMM (None when `n_experts == 0`).
+    pub w_down: Option<Param<Tensor<B, 3>>>,
     pub shared_experts: Vec<SwiGluExpert<B>>,
     n_experts: usize,
     top_k: usize,
+    d_model: usize,
+    d_ff: usize,
 }
 
 impl<B: Backend> MoEBlock<B> {
@@ -489,17 +490,35 @@ impl<B: Backend> MoEBlock<B> {
             seed.wrapping_add(10),
             device,
         );
-        let experts = (0..n_experts)
-            .map(|e| {
-                SwiGluExpert::init(
+        let (w_gate_up, w_down) = if n_experts > 0 {
+            let mut gu_slices = Vec::with_capacity(n_experts);
+            let mut dn_slices = Vec::with_capacity(n_experts);
+            for e in 0..n_experts {
+                let exp = SwiGluExpert::<B>::init(
                     &format!("{prefix}.experts.{e}"),
                     d_model,
                     d_ff,
                     seed.wrapping_add((e as u64 + 1) * 100),
                     device,
-                )
-            })
-            .collect();
+                );
+                let gate_t = exp.gate.weight.val().transpose(); // [D, d_ff]
+                let up_t = exp.up.weight.val().transpose(); // [D, d_ff]
+                let down_t = exp.down.weight.val().transpose(); // [d_ff, D]
+                gu_slices.push(Tensor::cat(vec![gate_t, up_t], 1));
+                dn_slices.push(down_t);
+            }
+            let gu = make_named_param(
+                &format!("{prefix}.experts.w_gate_up"),
+                Tensor::stack(gu_slices, 0).detach(),
+            );
+            let dn = make_named_param(
+                &format!("{prefix}.experts.w_down"),
+                Tensor::stack(dn_slices, 0).detach(),
+            );
+            (Some(gu), Some(dn))
+        } else {
+            (None, None)
+        };
         let shared_experts = (0..cfg.n_shared_experts)
             .map(|s| {
                 SwiGluExpert::init(
@@ -514,15 +533,19 @@ impl<B: Backend> MoEBlock<B> {
         Self {
             norm,
             router,
-            experts,
+            w_gate_up,
+            w_down,
             shared_experts,
             n_experts,
             top_k: cfg.top_k,
+            d_model,
+            d_ff,
         }
     }
 
     /// Compute MoE residual delta `(routed_out + shared_out, on_device_expert_loads)`
-    /// using sparse token-permuted top-k dispatch and `f32`-accumulated RMSNorm/router softmax.
+    /// using deterministic atomic-free GPU index building, fused permute/unpermute kernels,
+    /// batched 3D GEMM over packed experts, and `f32`-accumulated RMSNorm/router softmax.
     pub fn forward_delta_device(
         &self,
         x: Tensor<B, 3>,
@@ -534,7 +557,7 @@ impl<B: Backend> MoEBlock<B> {
         let [b, l, d_model] = x.dims();
         let device = x.device();
         let orig_dtype = x.dtype();
-        if self.n_experts == 0 {
+        if self.n_experts == 0 || self.top_k == 0 {
             let mut out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
             if !self.shared_experts.is_empty() {
                 let xn = self.norm.forward_fused(x);
@@ -542,86 +565,74 @@ impl<B: Backend> MoEBlock<B> {
                     out = out + shared.forward(xn.clone());
                 }
             }
-            return (out, Tensor::<B, 1>::zeros([1], &device));
+            return (out, Tensor::<B, 1>::zeros([self.n_experts.max(1)], &device));
         }
         let xn = self.norm.forward_fused(x);
 
         let logits = self.router.forward_3d(xn.clone()).cast(FloatDType::F32); // (B, L, E) in f32
-        let probs = softmax(logits.clone(), 2).cast(orig_dtype);
+        let probs = softmax(logits.clone(), 2);
 
         let biased = if route_bias.len() == self.n_experts {
             let bias_t = Tensor::<B, 3>::from_data(
                 TensorData::new(route_bias.to_vec(), [1, 1, self.n_experts]),
-                &device,
+                (&device, burn::tensor::DType::F32),
             );
             logits + bias_t
         } else {
             logits
         };
-        // On-device top-k selection & scatter.
+        // Compact on-device top-k selection: [N, K] weights (8x smaller than dense [B, L, E]).
         let (_vals, topk_idx) = biased.topk_with_indices(self.top_k, 2); // (B, L, top_k)
-        let ones = Tensor::<B, 3>::ones([b, l, self.top_k], &device);
-        let topk_mask = Tensor::<B, 3>::zeros([b, l, self.n_experts], &device).scatter(
-            2,
-            topk_idx.clone(),
-            ones,
-            burn::tensor::IndexingUpdateOp::Add,
-        );
-        let loads = topk_mask
-            .clone()
-            .sum_dim(0)
-            .sum_dim(1)
-            .reshape([self.n_experts]);
-
-        let masked_probs = probs * topk_mask;
-        let denom = masked_probs.clone().sum_dim(2) + 1e-9;
-        let weights = masked_probs / denom;
-
-        // Sparse token-permuted top-k dispatch: gather only active tokens per expert,
-        // run 2D SwiGLU on [m_e, d_model], weight by router prob, and scatter-add back.
         let n_tok = b * l;
+        let topk_probs = probs.gather(2, topk_idx.clone()); // (B, L, top_k) in f32
+        let denom = topk_probs.clone().sum_dim(2) + 1e-9;
+        let topk_weights = (topk_probs / denom)
+            .cast(orig_dtype)
+            .reshape([n_tok, self.top_k]);
+        let topk_idx_2d = topk_idx.reshape([n_tok, self.top_k]);
+
+        // Deterministic zero-D2H capacity: lossless for small batches (N <= 256),
+        // 32-aligned 2.0x capacity factor for large batches.
+        let capacity = if n_tok <= 256 {
+            n_tok.max(1)
+        } else {
+            let target = (n_tok * self.top_k * 2).div_ceil(self.n_experts).max(32);
+            (target.div_ceil(32) * 32).min(n_tok)
+        };
+
+        let maps = crate::kernels::moe_build_routing_maps(topk_idx_2d, self.n_experts, capacity);
         let x_flat = xn.clone().reshape([n_tok, d_model]);
-        let weights_flat = weights.reshape([n_tok, self.n_experts]);
-        let topk_flat: Vec<i64> = topk_idx
-            .into_data()
-            .convert::<i64>()
-            .to_vec::<i64>()
-            .expect("topk indices i64");
+        let x_perm =
+            crate::kernels::moe_permute(x_flat, maps.gather_idx.clone(), maps.scatter_idx.clone())
+                .reshape([self.n_experts, capacity, d_model]);
 
-        let mut active_tokens: Vec<Vec<i64>> = vec![Vec::new(); self.n_experts];
-        for tok in 0..n_tok {
-            let base = tok * self.top_k;
-            for k_i in 0..self.top_k {
-                let e = topk_flat[base + k_i] as usize;
-                if e < self.n_experts {
-                    active_tokens[e].push(tok as i64);
-                }
-            }
-        }
+        let w_gu = self
+            .w_gate_up
+            .as_ref()
+            .expect("w_gate_up present when n_experts > 0")
+            .val();
+        let w_dn = self
+            .w_down
+            .as_ref()
+            .expect("w_down present when n_experts > 0")
+            .val();
 
-        let mut routed_flat = Tensor::<B, 2>::zeros([n_tok, d_model], &device);
-        for (e, expert) in self.experts.iter().enumerate() {
-            let toks = &active_tokens[e];
-            if toks.is_empty() {
-                continue;
-            }
-            let m_e = toks.len();
-            let idx_t =
-                Tensor::<B, 1, Int>::from_data(TensorData::new(toks.clone(), [m_e]), &device);
-            let x_e = x_flat.clone().select(0, idx_t.clone());
-            let y_e = expert.forward_2d(x_e);
-            let w_e = weights_flat
-                .clone()
-                .slice([0..n_tok, e..(e + 1)])
-                .select(0, idx_t.clone());
-            let weighted_e = y_e * w_e;
-            routed_flat = routed_flat.select_assign(
-                0,
-                idx_t,
-                weighted_e,
-                burn::tensor::IndexingUpdateOp::Add,
-            );
-        }
+        // Batched 3D GEMM: [E, C, D] @ [E, D, 2*d_ff] -> SwiGLU -> [E, C, d_ff] @ [E, d_ff, D]
+        let gate_up = x_perm.matmul(w_gu);
+        let gate = gate_up
+            .clone()
+            .slice([0..self.n_experts, 0..capacity, 0..self.d_ff]);
+        let up = gate_up.slice([0..self.n_experts, 0..capacity, self.d_ff..(2 * self.d_ff)]);
+        let h = silu(gate) * up;
+        let y_perm = h.matmul(w_dn).reshape([self.n_experts * capacity, d_model]);
+
+        let routed_flat = crate::kernels::moe_unpermute_combine(
+            y_perm,
+            maps.scatter_idx,
+            maps.gather_idx,
+            maps.gather_k,
+            topk_weights,
+        );
         let routed_out = routed_flat.reshape([b, l, d_model]);
 
         let mut shared_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
@@ -629,10 +640,10 @@ impl<B: Backend> MoEBlock<B> {
             shared_out = shared_out + shared.forward(xn.clone());
         }
 
-        (routed_out + shared_out, loads)
+        (routed_out + shared_out, maps.loads)
     }
 
-    /// Dense all-expert reference path used to verify sparse dispatch forward & backward parity.
+    /// Dense all-expert reference path used to verify fused 3D dispatch forward & backward parity.
     #[cfg(test)]
     pub(crate) fn forward_delta_dense(
         &self,
@@ -647,7 +658,7 @@ impl<B: Backend> MoEBlock<B> {
         let biased = if route_bias.len() == self.n_experts {
             let bias_t = Tensor::<B, 3>::from_data(
                 TensorData::new(route_bias.to_vec(), [1, 1, self.n_experts]),
-                &device,
+                (&device, burn::tensor::DType::F32),
             );
             logits + bias_t
         } else {
@@ -671,9 +682,28 @@ impl<B: Backend> MoEBlock<B> {
         let weights = masked_probs / denom;
 
         let mut routed_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
-        for (e, expert) in self.experts.iter().enumerate() {
-            let w_e = weights.clone().slice([0..b, 0..l, e..(e + 1)]);
-            routed_out = routed_out + expert.forward(xn.clone()) * w_e;
+        if let (Some(w_gu), Some(w_dn)) = (&self.w_gate_up, &self.w_down) {
+            let w_gu_v = w_gu.val();
+            let w_dn_v = w_dn.val();
+            let x_2d = xn.clone().reshape([b * l, d_model]);
+            for e in 0..self.n_experts {
+                let gate_e = w_gu_v
+                    .clone()
+                    .slice([e..(e + 1), 0..d_model, 0..self.d_ff])
+                    .reshape([d_model, self.d_ff]);
+                let up_e = w_gu_v
+                    .clone()
+                    .slice([e..(e + 1), 0..d_model, self.d_ff..(2 * self.d_ff)])
+                    .reshape([d_model, self.d_ff]);
+                let down_e = w_dn_v
+                    .clone()
+                    .slice([e..(e + 1), 0..self.d_ff, 0..d_model])
+                    .reshape([self.d_ff, d_model]);
+                let h_e = silu(x_2d.clone().matmul(gate_e)) * x_2d.clone().matmul(up_e);
+                let y_e = h_e.matmul(down_e).reshape([b, l, d_model]);
+                let w_e = weights.clone().slice([0..b, 0..l, e..(e + 1)]);
+                routed_out = routed_out + y_e * w_e;
+            }
         }
         let mut shared_out = Tensor::<B, 3>::zeros([b, l, d_model], &device);
         for shared in &self.shared_experts {
@@ -711,22 +741,11 @@ impl<B: Backend> MoEBlock<B> {
     ) {
         out.push((self.norm.weight.id, format!("{prefix}.norm.weight"), 1));
         out.push((self.router.weight.id, format!("{prefix}.router.weight"), 2));
-        for (e, exp) in self.experts.iter().enumerate() {
-            out.push((
-                exp.gate.weight.id,
-                format!("{prefix}.experts.{e}.gate.weight"),
-                2,
-            ));
-            out.push((
-                exp.up.weight.id,
-                format!("{prefix}.experts.{e}.up.weight"),
-                2,
-            ));
-            out.push((
-                exp.down.weight.id,
-                format!("{prefix}.experts.{e}.down.weight"),
-                2,
-            ));
+        if let Some(w_gu) = &self.w_gate_up {
+            out.push((w_gu.id, format!("{prefix}.experts.w_gate_up"), 3));
+        }
+        if let Some(w_dn) = &self.w_down {
+            out.push((w_dn.id, format!("{prefix}.experts.w_down"), 3));
         }
         for (s, exp) in self.shared_experts.iter().enumerate() {
             out.push((
@@ -762,8 +781,39 @@ impl<B: Backend> MoEBlock<B> {
             &format!("{prefix}.router.weight"),
             self.router.weight.val(),
         )?;
-        for (e, exp) in self.experts.iter().enumerate() {
-            exp.write_safetensors(&format!("{prefix}.experts.{e}"), tensors)?;
+        // Unpack 3D experts to legacy `{prefix}.experts.{e}.{gate,up,down}.weight` keys
+        // so `gorgon-serve` and existing checkpoints remain 100% compatible.
+        if let (Some(w_gu), Some(w_dn)) = (&self.w_gate_up, &self.w_down) {
+            let w_gu_v = w_gu.val();
+            let w_dn_v = w_dn.val();
+            for e in 0..self.n_experts {
+                let gate_w = w_gu_v
+                    .clone()
+                    .slice([e..(e + 1), 0..self.d_model, 0..self.d_ff])
+                    .reshape([self.d_model, self.d_ff])
+                    .transpose();
+                let up_w = w_gu_v
+                    .clone()
+                    .slice([e..(e + 1), 0..self.d_model, self.d_ff..(2 * self.d_ff)])
+                    .reshape([self.d_model, self.d_ff])
+                    .transpose();
+                let down_w = w_dn_v
+                    .clone()
+                    .slice([e..(e + 1), 0..self.d_ff, 0..self.d_model])
+                    .reshape([self.d_ff, self.d_model])
+                    .transpose();
+                insert_tensor(
+                    tensors,
+                    &format!("{prefix}.experts.{e}.gate.weight"),
+                    gate_w,
+                )?;
+                insert_tensor(tensors, &format!("{prefix}.experts.{e}.up.weight"), up_w)?;
+                insert_tensor(
+                    tensors,
+                    &format!("{prefix}.experts.{e}.down.weight"),
+                    down_w,
+                )?;
+            }
         }
         for (s, exp) in self.shared_experts.iter().enumerate() {
             exp.write_safetensors(&format!("{prefix}.shared_experts.{s}"), tensors)?;
@@ -779,14 +829,79 @@ impl<B: Backend> MoEBlock<B> {
     ) -> Result<()> {
         self.norm.weight = make_named_param(
             &format!("{prefix}.norm.weight"),
-            load_st_1d(st, &format!("{prefix}.norm.weight"), device)?,
+            load_st_1d_checked(st, &format!("{prefix}.norm.weight"), [self.d_model], device)?,
         );
         self.router.weight = make_named_param(
             &format!("{prefix}.router.weight"),
-            load_st_2d(st, &format!("{prefix}.router.weight"), device)?,
+            load_st_2d_checked(
+                st,
+                &format!("{prefix}.router.weight"),
+                [self.n_experts, self.d_model],
+                device,
+            )?,
         );
-        for (e, exp) in self.experts.iter_mut().enumerate() {
-            exp.load_safetensors(&format!("{prefix}.experts.{e}"), st, device)?;
+        if self.n_experts > 0 {
+            let gu_key = format!("{prefix}.experts.w_gate_up");
+            let dn_key = format!("{prefix}.experts.w_down");
+            let has_gu = st.tensor(&gu_key).is_ok();
+            let has_dn = st.tensor(&dn_key).is_ok();
+            if has_gu || has_dn {
+                if !has_gu || !has_dn {
+                    return Err(TrainError::Invalid(format!(
+                        "incomplete 3D-packed MoE checkpoint at '{prefix}': expected both '{gu_key}' and '{dn_key}'"
+                    )));
+                }
+                let gu = load_st_3d_checked(
+                    st,
+                    &gu_key,
+                    [self.n_experts, self.d_model, 2 * self.d_ff],
+                    device,
+                )?;
+                let dn = load_st_3d_checked(
+                    st,
+                    &dn_key,
+                    [self.n_experts, self.d_ff, self.d_model],
+                    device,
+                )?;
+                self.w_gate_up = Some(make_named_param(&gu_key, gu));
+                self.w_down = Some(make_named_param(&dn_key, dn));
+            } else {
+                let mut gu_slices = Vec::with_capacity(self.n_experts);
+                let mut dn_slices = Vec::with_capacity(self.n_experts);
+                for e in 0..self.n_experts {
+                    let gate_t = load_st_2d_checked(
+                        st,
+                        &format!("{prefix}.experts.{e}.gate.weight"),
+                        [self.d_ff, self.d_model],
+                        device,
+                    )?
+                    .transpose();
+                    let up_t = load_st_2d_checked(
+                        st,
+                        &format!("{prefix}.experts.{e}.up.weight"),
+                        [self.d_ff, self.d_model],
+                        device,
+                    )?
+                    .transpose();
+                    let down_t = load_st_2d_checked(
+                        st,
+                        &format!("{prefix}.experts.{e}.down.weight"),
+                        [self.d_model, self.d_ff],
+                        device,
+                    )?
+                    .transpose();
+                    gu_slices.push(Tensor::cat(vec![gate_t, up_t], 1));
+                    dn_slices.push(down_t);
+                }
+                self.w_gate_up = Some(make_named_param(
+                    &gu_key,
+                    Tensor::stack(gu_slices, 0).detach(),
+                ));
+                self.w_down = Some(make_named_param(
+                    &dn_key,
+                    Tensor::stack(dn_slices, 0).detach(),
+                ));
+            }
         }
         for (s, exp) in self.shared_experts.iter_mut().enumerate() {
             exp.load_safetensors(&format!("{prefix}.shared_experts.{s}"), st, device)?;
@@ -1849,17 +1964,677 @@ mod tests {
             FP32_ATOL,
             "sparse_vs_dense_moe_drouter",
         );
-        for (e, exp) in moe.experts.iter().enumerate() {
-            if let Some(sp_g) = exp.down.weight.grad(&g_sp) {
-                let dn_g = exp.down.weight.grad(&g_dn).unwrap();
-                assert_allclose(
-                    &sp_g.into_data().to_vec::<f32>().unwrap(),
-                    &dn_g.into_data().to_vec::<f32>().unwrap(),
-                    FP32_RTOL,
-                    FP32_ATOL,
-                    &format!("sparse_vs_dense_moe_expert_{e}_down_grad"),
-                );
+        let w_gu_sp = moe
+            .w_gate_up
+            .as_ref()
+            .unwrap()
+            .grad(&g_sp)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let w_gu_dn = moe
+            .w_gate_up
+            .as_ref()
+            .unwrap()
+            .grad(&g_dn)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_allclose(
+            &w_gu_sp,
+            &w_gu_dn,
+            FP32_RTOL,
+            FP32_ATOL,
+            "sparse_vs_dense_moe_w_gate_up_grad",
+        );
+
+        let w_dn_sp = moe
+            .w_down
+            .as_ref()
+            .unwrap()
+            .grad(&g_sp)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let w_dn_dn = moe
+            .w_down
+            .as_ref()
+            .unwrap()
+            .grad(&g_dn)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_allclose(
+            &w_dn_sp,
+            &w_dn_dn,
+            FP32_RTOL,
+            FP32_ATOL,
+            "sparse_vs_dense_moe_w_down_grad",
+        );
+    }
+
+    #[test]
+    fn moe_3d_packed_safetensors_legacy_and_packed_roundtrip() {
+        let dev = Default::default();
+        let cfg = mini_010_config();
+        let moe = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg, 777, &dev);
+
+        // Verify Muon 3D parameter spec routing
+        let mut specs = Vec::new();
+        moe.param_specs("layers.0.moe", &mut specs);
+        assert!(specs
+            .iter()
+            .any(|(_, name, ndim)| name == "layers.0.moe.experts.w_gate_up" && *ndim == 3));
+        assert!(specs
+            .iter()
+            .any(|(_, name, ndim)| name == "layers.0.moe.experts.w_down" && *ndim == 3));
+        for (_, name, ndim) in &specs {
+            if name.ends_with(".experts.w_gate_up") || name.ends_with(".experts.w_down") {
+                assert!(crate::muon::is_muon_param(name, *ndim));
             }
         }
+
+        // Export legacy keys (`experts.{e}.{gate,up,down}.weight`) for gorgon-serve compatibility.
+        let mut legacy_map = BTreeMap::new();
+        moe.write_safetensors("layers.0.moe", &mut legacy_map)
+            .expect("write legacy safetensors");
+        for e in 0..cfg.n_experts {
+            assert!(legacy_map.contains_key(&format!("layers.0.moe.experts.{e}.gate.weight")));
+            assert!(legacy_map.contains_key(&format!("layers.0.moe.experts.{e}.up.weight")));
+            assert!(legacy_map.contains_key(&format!("layers.0.moe.experts.{e}.down.weight")));
+        }
+
+        let legacy_views: BTreeMap<&str, RawTensorView<'_>> = legacy_map
+            .iter()
+            .map(|(k, (shape, bytes))| (k.as_str(), RawTensorView { shape, data: bytes }))
+            .collect();
+        let legacy_bytes =
+            safetensors::serialize(legacy_views, &None).expect("serialize legacy safetensors");
+        let legacy_st = SafeTensors::deserialize(&legacy_bytes).expect("deserialize legacy");
+
+        let mut loaded_legacy = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg, 1, &dev);
+        loaded_legacy
+            .load_safetensors("layers.0.moe", &legacy_st, &dev)
+            .expect("load legacy into 3D packed");
+
+        // Also test direct 3D-packed load
+        let mut packed_map = BTreeMap::new();
+        insert_tensor(
+            &mut packed_map,
+            "layers.0.moe.norm.weight",
+            moe.norm.weight.val(),
+        )
+        .unwrap();
+        insert_tensor(
+            &mut packed_map,
+            "layers.0.moe.router.weight",
+            moe.router.weight.val(),
+        )
+        .unwrap();
+        insert_tensor(
+            &mut packed_map,
+            "layers.0.moe.experts.w_gate_up",
+            moe.w_gate_up.as_ref().unwrap().val(),
+        )
+        .unwrap();
+        insert_tensor(
+            &mut packed_map,
+            "layers.0.moe.experts.w_down",
+            moe.w_down.as_ref().unwrap().val(),
+        )
+        .unwrap();
+        for (s, exp) in moe.shared_experts.iter().enumerate() {
+            exp.write_safetensors(&format!("layers.0.moe.shared_experts.{s}"), &mut packed_map)
+                .unwrap();
+        }
+        let packed_views: BTreeMap<&str, RawTensorView<'_>> = packed_map
+            .iter()
+            .map(|(k, (shape, bytes))| (k.as_str(), RawTensorView { shape, data: bytes }))
+            .collect();
+        let packed_bytes =
+            safetensors::serialize(packed_views, &None).expect("serialize packed safetensors");
+        let packed_st = SafeTensors::deserialize(&packed_bytes).expect("deserialize packed");
+
+        let mut loaded_packed = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg, 2, &dev);
+        loaded_packed
+            .load_safetensors("layers.0.moe", &packed_st, &dev)
+            .expect("load 3D packed directly");
+
+        let x = Tensor::<CpuAd, 3>::from_data(
+            TensorData::new(
+                (0..2 * 8 * cfg.d_model)
+                    .map(|i| ((i * 11 % 31) as f32 - 15.0) * 0.04)
+                    .collect::<Vec<_>>(),
+                [2, 8, cfg.d_model],
+            ),
+            &dev,
+        );
+        let bias = vec![0.0f32; cfg.n_experts];
+        let (y_orig, _) = moe.forward_delta_device(x.clone(), &bias);
+        let (y_leg, _) = loaded_legacy.forward_delta_device(x.clone(), &bias);
+        let (y_pck, _) = loaded_packed.forward_delta_device(x, &bias);
+        let orig_v = y_orig.into_data().to_vec::<f32>().unwrap();
+        assert_allclose(
+            &y_leg.into_data().to_vec::<f32>().unwrap(),
+            &orig_v,
+            1e-6,
+            1e-6,
+            "moe legacy safetensors roundtrip",
+        );
+        assert_allclose(
+            &y_pck.into_data().to_vec::<f32>().unwrap(),
+            &orig_v,
+            1e-6,
+            1e-6,
+            "moe 3d packed safetensors roundtrip",
+        );
+    }
+
+    #[test]
+    fn moe_adversarial_extreme_skew_zero_token_experts_and_zero_experts() {
+        let dev = Default::default();
+
+        // 1. Extreme routing skew: all tokens routed to expert 0; experts 1..4 get 0 tokens.
+        let mut cfg = mini_010_config();
+        cfg.n_experts = 4;
+        cfg.top_k = 1;
+        cfg.n_shared_experts = 1;
+        cfg.validate().unwrap();
+        let moe = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg, 901, &dev);
+        let bias = vec![100.0f32, -100.0, -100.0, -100.0];
+
+        let b = 2usize;
+        let l = 10usize;
+        let d = cfg.d_model;
+        let x_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 19 % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let w_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 23 % 31) as f32 - 15.0) * 0.03)
+            .collect();
+
+        let x_sp = Tensor::<CpuAd, 3>::from_data(TensorData::new(x_vals.clone(), [b, l, d]), &dev)
+            .require_grad();
+        let w_sp = Tensor::<CpuAd, 3>::from_data(TensorData::new(w_vals.clone(), [b, l, d]), &dev);
+        let (y_sp, loads_sp) = moe.forward_delta_device(x_sp.clone(), &bias);
+        let g_sp = (y_sp.clone() * w_sp).sum().backward();
+
+        let x_dn =
+            Tensor::<CpuAd, 3>::from_data(TensorData::new(x_vals, [b, l, d]), &dev).require_grad();
+        let w_dn = Tensor::<CpuAd, 3>::from_data(TensorData::new(w_vals, [b, l, d]), &dev);
+        let (y_dn, loads_dn) = moe.forward_delta_dense(x_dn.clone(), &bias);
+        let g_dn = (y_dn.clone() * w_dn).sum().backward();
+
+        let loads_v = loads_sp.into_data().to_vec::<f32>().unwrap();
+        assert_eq!(loads_v, vec![(b * l) as f32, 0.0, 0.0, 0.0]);
+        assert_allclose(
+            &loads_v,
+            &loads_dn.into_data().to_vec::<f32>().unwrap(),
+            1e-5,
+            1e-5,
+            "extreme_skew_loads",
+        );
+        assert_allclose(
+            &y_sp.into_data().to_vec::<f32>().unwrap(),
+            &y_dn.into_data().to_vec::<f32>().unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "extreme_skew_fwd",
+        );
+        assert_allclose(
+            &x_sp
+                .grad(&g_sp)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &x_dn
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "extreme_skew_dx",
+        );
+        assert_allclose(
+            &moe.router
+                .weight
+                .grad(&g_sp)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &moe.router
+                .weight
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "extreme_skew_drouter",
+        );
+        let dw_gu_sp = moe
+            .w_gate_up
+            .as_ref()
+            .unwrap()
+            .grad(&g_sp)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dw_gu_dn = moe
+            .w_gate_up
+            .as_ref()
+            .unwrap()
+            .grad(&g_dn)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_allclose(
+            &dw_gu_sp,
+            &dw_gu_dn,
+            FP32_RTOL,
+            FP32_ATOL,
+            "extreme_skew_dw_gate_up",
+        );
+        let per_e_gu = dw_gu_sp.len() / cfg.n_experts;
+        assert!(
+            dw_gu_sp[per_e_gu..].iter().all(|&v| v == 0.0),
+            "0-token experts must have exact 0.0 w_gate_up grad"
+        );
+        let dw_dn_sp = moe
+            .w_down
+            .as_ref()
+            .unwrap()
+            .grad(&g_sp)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dw_dn_dn = moe
+            .w_down
+            .as_ref()
+            .unwrap()
+            .grad(&g_dn)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_allclose(
+            &dw_dn_sp,
+            &dw_dn_dn,
+            FP32_RTOL,
+            FP32_ATOL,
+            "extreme_skew_dw_down",
+        );
+        let per_e_dn = dw_dn_sp.len() / cfg.n_experts;
+        assert!(
+            dw_dn_sp[per_e_dn..].iter().all(|&v| v == 0.0),
+            "0-token experts must have exact 0.0 w_down grad"
+        );
+
+        // 2. n_experts == 0 with 1 shared expert: forward, backward, and safetensors roundtrip.
+        let mut cfg0 = mini_010_config();
+        cfg0.n_experts = 0;
+        cfg0.top_k = 0;
+        cfg0.n_shared_experts = 1;
+        let moe0 = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg0, 902, &dev);
+        assert!(moe0.w_gate_up.is_none() && moe0.w_down.is_none());
+        let x0 = Tensor::<CpuAd, 3>::from_data(
+            TensorData::new(vec![0.1f32; 2 * 4 * d], [2, 4, d]),
+            &dev,
+        )
+        .require_grad();
+        let (y0, loads0) = moe0.forward_delta_device(x0.clone(), &[]);
+        assert_eq!(loads0.dims(), [1]);
+        let g0 = y0.clone().sum().backward();
+        let dx0 = x0.grad(&g0).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert!(dx0.iter().all(|v| v.is_finite()));
+
+        let mut st_map = BTreeMap::new();
+        moe0.write_safetensors("layers.0.moe", &mut st_map).unwrap();
+        let views: BTreeMap<&str, RawTensorView<'_>> = st_map
+            .iter()
+            .map(|(k, (shape, bytes))| (k.as_str(), RawTensorView { shape, data: bytes }))
+            .collect();
+        let bytes = safetensors::serialize(views, &None).unwrap();
+        let st = SafeTensors::deserialize(&bytes).unwrap();
+        let mut moe0_loaded = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg0, 1, &dev);
+        moe0_loaded
+            .load_safetensors("layers.0.moe", &st, &dev)
+            .expect("n_experts == 0 safetensors roundtrip");
+    }
+
+    #[test]
+    fn moe_load_safetensors_rejects_shape_mismatch_and_incomplete_packed_keys() {
+        let dev = Default::default();
+        let cfg = mini_010_config();
+        let moe = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg, 778, &dev);
+
+        let serialize = |map: &BTreeMap<String, (Vec<usize>, Vec<u8>)>| -> Vec<u8> {
+            let views: BTreeMap<&str, RawTensorView<'_>> = map
+                .iter()
+                .map(|(k, (shape, bytes))| (k.as_str(), RawTensorView { shape, data: bytes }))
+                .collect();
+            safetensors::serialize(views, &None).unwrap()
+        };
+
+        // Helper to build a valid packed checkpoint map.
+        let base_packed = || {
+            let mut m = BTreeMap::new();
+            insert_tensor(&mut m, "layers.0.moe.norm.weight", moe.norm.weight.val()).unwrap();
+            insert_tensor(
+                &mut m,
+                "layers.0.moe.router.weight",
+                moe.router.weight.val(),
+            )
+            .unwrap();
+            insert_tensor(
+                &mut m,
+                "layers.0.moe.experts.w_gate_up",
+                moe.w_gate_up.as_ref().unwrap().val(),
+            )
+            .unwrap();
+            insert_tensor(
+                &mut m,
+                "layers.0.moe.experts.w_down",
+                moe.w_down.as_ref().unwrap().val(),
+            )
+            .unwrap();
+            for (s, exp) in moe.shared_experts.iter().enumerate() {
+                exp.write_safetensors(&format!("layers.0.moe.shared_experts.{s}"), &mut m)
+                    .unwrap();
+            }
+            m
+        };
+
+        // 1. Half-packed checkpoint (missing w_down) must error cleanly.
+        let mut half = base_packed();
+        half.remove("layers.0.moe.experts.w_down");
+        let bytes = serialize(&half);
+        let st = SafeTensors::deserialize(&bytes).unwrap();
+        let mut dst = MoEBlock::<CpuAd>::init("layers.0.moe", &cfg, 1, &dev);
+        let err = dst
+            .load_safetensors("layers.0.moe", &st, &dev)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("incomplete 3D-packed"),
+            "unexpected error for half-packed: {err}"
+        );
+
+        // 2. 3D-packed shape mismatch must error cleanly instead of panicking later.
+        let mut bad_packed = base_packed();
+        let bad_shape = vec![cfg.n_experts, cfg.d_model, 1];
+        bad_packed.insert(
+            "layers.0.moe.experts.w_gate_up".to_string(),
+            (
+                bad_shape,
+                f32_slice_to_le_bytes(&vec![0.0f32; cfg.n_experts * cfg.d_model]),
+            ),
+        );
+        let bytes = serialize(&bad_packed);
+        let st = SafeTensors::deserialize(&bytes).unwrap();
+        let err = dst
+            .load_safetensors("layers.0.moe", &st, &dev)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("shape mismatch"),
+            "unexpected error for bad packed shape: {err}"
+        );
+
+        // 3. Legacy per-expert shape mismatch must error cleanly instead of panicking in cat/stack.
+        let mut bad_legacy = BTreeMap::new();
+        moe.write_safetensors("layers.0.moe", &mut bad_legacy)
+            .unwrap();
+        bad_legacy.insert(
+            "layers.0.moe.experts.0.gate.weight".to_string(),
+            (
+                vec![1, cfg.d_model],
+                f32_slice_to_le_bytes(&vec![0.0f32; cfg.d_model]),
+            ),
+        );
+        let bytes = serialize(&bad_legacy);
+        let st = SafeTensors::deserialize(&bytes).unwrap();
+        let err = dst
+            .load_safetensors("layers.0.moe", &st, &dev)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("shape mismatch"),
+            "unexpected error for bad legacy shape: {err}"
+        );
+
+        // 4. Missing legacy expert key must error cleanly.
+        let mut missing_legacy = BTreeMap::new();
+        moe.write_safetensors("layers.0.moe", &mut missing_legacy)
+            .unwrap();
+        missing_legacy.remove("layers.0.moe.experts.0.down.weight");
+        let bytes = serialize(&missing_legacy);
+        let st = SafeTensors::deserialize(&bytes).unwrap();
+        assert!(dst.load_safetensors("layers.0.moe", &st, &dev).is_err());
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn moe_3d_packed_metal_parity_and_determinism() {
+        use burn::backend::wgpu::WgpuDevice;
+        use burn::backend::Wgpu;
+        type MetalAd = Autodiff<Wgpu<f32, i32>>;
+
+        let dev = WgpuDevice::default();
+        let cfg = mini_010_config();
+        let moe = MoEBlock::<MetalAd>::init("layers.0.moe", &cfg, 555, &dev);
+        let bias = vec![0.1, -0.05, 0.0, 0.08][..cfg.n_experts].to_vec();
+
+        let b = 2usize;
+        let l = 12usize;
+        let d = cfg.d_model;
+        let x_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 17 % 43) as f32 - 21.0) * 0.05)
+            .collect();
+        let w_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 29 % 37) as f32 - 18.0) * 0.03)
+            .collect();
+
+        // Run 1 (fused 3D)
+        let x1 = Tensor::<MetalAd, 3>::from_data(TensorData::new(x_vals.clone(), [b, l, d]), &dev)
+            .require_grad();
+        let w1 = Tensor::<MetalAd, 3>::from_data(TensorData::new(w_vals.clone(), [b, l, d]), &dev);
+        let (y1, loads1) = moe.forward_delta_device(x1.clone(), &bias);
+        let g1 = (y1.clone() * w1).sum().backward();
+
+        // Run 2 (fused 3D, identical inputs -> bit-exact 0.0 diff)
+        let x2 = Tensor::<MetalAd, 3>::from_data(TensorData::new(x_vals.clone(), [b, l, d]), &dev)
+            .require_grad();
+        let w2 = Tensor::<MetalAd, 3>::from_data(TensorData::new(w_vals.clone(), [b, l, d]), &dev);
+        let (y2, _) = moe.forward_delta_device(x2.clone(), &bias);
+        let g2 = (y2.clone() * w2).sum().backward();
+
+        // Dense reference on Metal
+        let x_dn = Tensor::<MetalAd, 3>::from_data(TensorData::new(x_vals, [b, l, d]), &dev)
+            .require_grad();
+        let w_dn = Tensor::<MetalAd, 3>::from_data(TensorData::new(w_vals, [b, l, d]), &dev);
+        let (y_dn, loads_dn) = moe.forward_delta_dense(x_dn.clone(), &bias);
+        let g_dn = (y_dn.clone() * w_dn).sum().backward();
+
+        let y1_v = y1.into_data().to_vec::<f32>().unwrap();
+        let y2_v = y2.into_data().to_vec::<f32>().unwrap();
+        assert_eq!(
+            y1_v, y2_v,
+            "Metal fused MoE forward must be bit-exact deterministic"
+        );
+
+        let dx1 = x1.grad(&g1).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dx2 = x2.grad(&g2).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert_eq!(
+            dx1, dx2,
+            "Metal fused MoE dx must be bit-exact deterministic"
+        );
+
+        assert_allclose(
+            &y1_v,
+            &y_dn.into_data().to_vec::<f32>().unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "metal_fused_vs_dense_moe_fwd",
+        );
+        assert_allclose(
+            &loads1.into_data().to_vec::<f32>().unwrap(),
+            &loads_dn.into_data().to_vec::<f32>().unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "metal_fused_vs_dense_moe_loads",
+        );
+        assert_allclose(
+            &dx1,
+            &x_dn
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "metal_fused_vs_dense_moe_dx",
+        );
+        assert_allclose(
+            &moe.router
+                .weight
+                .grad(&g1)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &moe.router
+                .weight
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "metal_fused_vs_dense_moe_drouter",
+        );
+        assert_allclose(
+            &moe.w_gate_up
+                .as_ref()
+                .unwrap()
+                .grad(&g1)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &moe.w_gate_up
+                .as_ref()
+                .unwrap()
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "metal_fused_vs_dense_moe_w_gate_up_grad",
+        );
+        assert_allclose(
+            &moe.w_down
+                .as_ref()
+                .unwrap()
+                .grad(&g1)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            &moe.w_down
+                .as_ref()
+                .unwrap()
+                .grad(&g_dn)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            FP32_RTOL,
+            FP32_ATOL,
+            "metal_fused_vs_dense_moe_w_down_grad",
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn moe_3d_packed_cuda_bf16_finite_and_grads() {
+        use burn::backend::cuda::CudaDevice;
+        use burn::backend::Cuda;
+        use burn::tensor::bf16;
+        type CudaBf16Ad = Autodiff<Cuda<bf16, i32>>;
+
+        let dev = CudaDevice::new(0);
+        let cfg = mini_010_config();
+        let moe = MoEBlock::<CudaBf16Ad>::init("layers.0.moe", &cfg, 555, &dev);
+        let bias = vec![0.0f32; cfg.n_experts];
+        let b = 2usize;
+        let l = 16usize;
+        let d = cfg.d_model;
+        let x_vals: Vec<f32> = (0..b * l * d)
+            .map(|i| ((i * 17 % 43) as f32 - 21.0) * 0.05)
+            .collect();
+        let x = Tensor::<CudaBf16Ad, 3>::from_data(TensorData::new(x_vals, [b, l, d]), &dev)
+            .require_grad();
+        let (y, _loads) = moe.forward_delta_device(x.clone(), &bias);
+        let y_v = y
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(
+            y_v.iter().all(|v| v.is_finite()),
+            "CUDA bf16 MoE fwd non-finite"
+        );
+        let g = y.sum().backward();
+        let dx = x
+            .grad(&g)
+            .unwrap()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(
+            dx.iter().all(|v| v.is_finite()),
+            "CUDA bf16 MoE dx non-finite"
+        );
+        let dw_gu = moe
+            .w_gate_up
+            .as_ref()
+            .unwrap()
+            .grad(&g)
+            .unwrap()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(dw_gu.iter().all(|v| v.is_finite()) && dw_gu.iter().any(|v| *v != 0.0));
+        let dw_dn = moe
+            .w_down
+            .as_ref()
+            .unwrap()
+            .grad(&g)
+            .unwrap()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(dw_dn.iter().all(|v| v.is_finite()) && dw_dn.iter().any(|v| *v != 0.0));
     }
 }

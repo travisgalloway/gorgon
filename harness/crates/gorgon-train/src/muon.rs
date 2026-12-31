@@ -135,6 +135,8 @@ pub struct MuonGroup<B: Backend> {
     pub config: MuonConfig,
     momentum: HashMap<ParamId, Tensor<B, 2>>,
     master_weights: HashMap<ParamId, Tensor<B, 2>>,
+    momentum_3d: HashMap<ParamId, Tensor<B, 3>>,
+    master_weights_3d: HashMap<ParamId, Tensor<B, 3>>,
 }
 
 impl<B: Backend> MuonGroup<B> {
@@ -143,7 +145,14 @@ impl<B: Backend> MuonGroup<B> {
             config,
             momentum: HashMap::new(),
             master_weights: HashMap::new(),
+            momentum_3d: HashMap::new(),
+            master_weights_3d: HashMap::new(),
         }
+    }
+
+    /// Returns true if this `MuonGroup` tracks momentum state for `id` (2D or 3D).
+    pub fn tracks_param(&self, id: ParamId) -> bool {
+        self.momentum.contains_key(&id) || self.momentum_3d.contains_key(&id)
     }
 
     /// Apply one Muon update to a 2D weight tensor `weight` given its gradient `grad`.
@@ -183,19 +192,71 @@ impl<B: Backend> MuonGroup<B> {
         }
     }
 
+    /// Apply one Muon update to a 3D packed expert tensor `[E, rows, cols]` by running
+    /// Polar Express / Newton-Schulz orthogonalization independently on each expert slice.
+    pub fn step_3d(
+        &mut self,
+        id: ParamId,
+        weight: Tensor<B, 3>,
+        grad: Tensor<B, 3>,
+        base_lr: f64,
+    ) -> Tensor<B, 3> {
+        let compute_dtype: FloatDType = weight.dtype().into();
+        let is_reduced_precision = compute_dtype != FloatDType::F32;
+
+        let grad_f32 = grad.cast(FloatDType::F32);
+        let buf = match self.momentum_3d.remove(&id) {
+            Some(prev) => prev.cast(FloatDType::F32) * self.config.momentum + grad_f32,
+            None => grad_f32,
+        };
+        self.momentum_3d.insert(id, buf.clone());
+
+        let [n_experts, rows, cols] = weight.dims();
+        let mut ortho_slices = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let slice_2d = buf
+                .clone()
+                .slice([e..(e + 1), 0..rows, 0..cols])
+                .reshape([rows, cols]);
+            ortho_slices.push(polar_express_ns5(slice_2d, self.config.ns_steps));
+        }
+        let ortho = Tensor::stack(ortho_slices, 0);
+        let scale = muon_rms_scale(rows, cols, self.config.moonlight_rms);
+        let lr = (base_lr * self.config.lr_scale) as f32;
+        let wd_factor = 1.0 - lr * self.config.weight_decay;
+
+        if is_reduced_precision {
+            let master = match self.master_weights_3d.remove(&id) {
+                Some(prev) => prev.cast(FloatDType::F32),
+                None => weight.cast(FloatDType::F32),
+            };
+            let updated_f32 = master * wd_factor - ortho * (lr * scale);
+            self.master_weights_3d.insert(id, updated_f32.clone());
+            updated_f32.cast(compute_dtype)
+        } else {
+            weight * wd_factor - ortho * (lr * scale)
+        }
+    }
+
     /// Serialize Muon `f32` momentum buffers and reduced-precision master weights to portable
     /// `safetensors` bytes keyed by canonical parameter name (`m.<name>`, `w.<name>`).
     pub fn export_safetensors_bytes(&self, specs: &[(ParamId, String, usize)]) -> Result<Vec<u8>> {
         let mut tensors: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
         for (id, name, rank) in specs {
-            if *rank != 2 {
-                continue;
-            }
-            if let Some(m) = self.momentum.get(id) {
-                insert_tensor(&mut tensors, &format!("m.{name}"), m.clone())?;
-            }
-            if let Some(w) = self.master_weights.get(id) {
-                insert_tensor(&mut tensors, &format!("w.{name}"), w.clone())?;
+            if *rank == 2 {
+                if let Some(m) = self.momentum.get(id) {
+                    insert_tensor(&mut tensors, &format!("m.{name}"), m.clone())?;
+                }
+                if let Some(w) = self.master_weights.get(id) {
+                    insert_tensor(&mut tensors, &format!("w.{name}"), w.clone())?;
+                }
+            } else if *rank == 3 {
+                if let Some(m) = self.momentum_3d.get(id) {
+                    insert_tensor(&mut tensors, &format!("m.{name}"), m.clone())?;
+                }
+                if let Some(w) = self.master_weights_3d.get(id) {
+                    insert_tensor(&mut tensors, &format!("w.{name}"), w.clone())?;
+                }
             }
         }
         let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
@@ -228,37 +289,67 @@ impl<B: Backend> MuonGroup<B> {
             .map_err(|e| TrainError::Invalid(format!("muon state safetensors deserialize: {e}")))?;
         self.momentum.clear();
         self.master_weights.clear();
+        self.momentum_3d.clear();
+        self.master_weights_3d.clear();
         for (id, name, rank) in specs {
-            if *rank != 2 {
-                continue;
-            }
-            let m_key = format!("m.{name}");
-            if st.tensor(&m_key).is_ok() {
-                let (shape, vals) = read_st_f32(&st, &m_key)?;
-                if shape.len() != 2 {
-                    return Err(TrainError::Invalid(format!(
-                        "muon momentum '{m_key}' expected 2D, got {shape:?}"
-                    )));
+            if *rank == 2 {
+                let m_key = format!("m.{name}");
+                if st.tensor(&m_key).is_ok() {
+                    let (shape, vals) = read_st_f32(&st, &m_key)?;
+                    if shape.len() != 2 {
+                        return Err(TrainError::Invalid(format!(
+                            "muon momentum '{m_key}' expected 2D, got {shape:?}"
+                        )));
+                    }
+                    let t = Tensor::<B, 2>::from_data(
+                        TensorData::new(vals, [shape[0], shape[1]]),
+                        (device, burn::tensor::DType::F32),
+                    );
+                    self.momentum.insert(*id, t);
                 }
-                let t = Tensor::<B, 2>::from_data(
-                    TensorData::new(vals, [shape[0], shape[1]]),
-                    (device, burn::tensor::DType::F32),
-                );
-                self.momentum.insert(*id, t);
-            }
-            let w_key = format!("w.{name}");
-            if st.tensor(&w_key).is_ok() {
-                let (shape, vals) = read_st_f32(&st, &w_key)?;
-                if shape.len() != 2 {
-                    return Err(TrainError::Invalid(format!(
-                        "muon master '{w_key}' expected 2D, got {shape:?}"
-                    )));
+                let w_key = format!("w.{name}");
+                if st.tensor(&w_key).is_ok() {
+                    let (shape, vals) = read_st_f32(&st, &w_key)?;
+                    if shape.len() != 2 {
+                        return Err(TrainError::Invalid(format!(
+                            "muon master '{w_key}' expected 2D, got {shape:?}"
+                        )));
+                    }
+                    let t = Tensor::<B, 2>::from_data(
+                        TensorData::new(vals, [shape[0], shape[1]]),
+                        (device, burn::tensor::DType::F32),
+                    );
+                    self.master_weights.insert(*id, t);
                 }
-                let t = Tensor::<B, 2>::from_data(
-                    TensorData::new(vals, [shape[0], shape[1]]),
-                    (device, burn::tensor::DType::F32),
-                );
-                self.master_weights.insert(*id, t);
+            } else if *rank == 3 {
+                let m_key = format!("m.{name}");
+                if st.tensor(&m_key).is_ok() {
+                    let (shape, vals) = read_st_f32(&st, &m_key)?;
+                    if shape.len() != 3 {
+                        return Err(TrainError::Invalid(format!(
+                            "muon momentum '{m_key}' expected 3D, got {shape:?}"
+                        )));
+                    }
+                    let t = Tensor::<B, 3>::from_data(
+                        TensorData::new(vals, [shape[0], shape[1], shape[2]]),
+                        (device, burn::tensor::DType::F32),
+                    );
+                    self.momentum_3d.insert(*id, t);
+                }
+                let w_key = format!("w.{name}");
+                if st.tensor(&w_key).is_ok() {
+                    let (shape, vals) = read_st_f32(&st, &w_key)?;
+                    if shape.len() != 3 {
+                        return Err(TrainError::Invalid(format!(
+                            "muon master '{w_key}' expected 3D, got {shape:?}"
+                        )));
+                    }
+                    let t = Tensor::<B, 3>::from_data(
+                        TensorData::new(vals, [shape[0], shape[1], shape[2]]),
+                        (device, burn::tensor::DType::F32),
+                    );
+                    self.master_weights_3d.insert(*id, t);
+                }
             }
         }
         Ok(())

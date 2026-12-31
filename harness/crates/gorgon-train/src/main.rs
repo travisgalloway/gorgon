@@ -1,16 +1,17 @@
 //! CLI entry point for `gorgon-train`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use burn::tensor::backend::AutodiffBackend;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gorgon_train::bench::run_benchmark;
+use gorgon_train::bench::{run_ddp_benchmark, DdpBenchConfig};
 use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
 use gorgon_train::data::{
     DataSource, LengthCurriculum, PackedLoader, R2StreamingLoader, ReplayMixer, StreamState,
 };
-use gorgon_train::dist::{ddp_train_step, LocalProcessGroup, RankHandle};
+use gorgon_train::dist::{ddp_train_step, LocalHostBackend, LocalProcessGroup, RankHandle};
 use gorgon_train::hybrid::ActiveModel;
 use gorgon_train::kernels::GorgonKernelBackend;
 use gorgon_train::metrics::{mean_moe_load_cv, HeartbeatWriter, MetricRecord, MetricsWriter};
@@ -48,6 +49,13 @@ enum BackendChoice {
 enum PrecisionChoice {
     Fp32,
     Bf16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CommBackendChoice {
+    Auto,
+    Nccl,
+    Host,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -284,7 +292,7 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
-    /// Benchmark cold-start latency and steady-state `tokens/sec` on CPU or Apple Silicon Metal.
+    /// Benchmark cold-start latency, steady-state `tokens/sec`, and multi-GPU DDP scaling.
     Bench {
         #[arg(long)]
         config: PathBuf,
@@ -295,17 +303,35 @@ enum Command {
         /// Training precision (`fp32` on all backends; `bf16` supported on `--backend cuda`).
         #[arg(long, value_enum, default_value_t = PrecisionChoice::Fp32)]
         precision: PrecisionChoice,
-        /// CUDA GPU index when `--backend cuda` is selected.
+        /// Base CUDA GPU ordinal when `--backend cuda` is selected (ranks use `cuda_device + r`).
         #[arg(long, default_value_t = 0)]
         cuda_device: usize,
+        /// Number of DDP ranks (`1` = single device, `>1` = multi-rank / multi-GPU DDP).
+        #[arg(long, default_value_t = 1)]
+        world_size: usize,
+        /// Gradient accumulation microbatches per rank.
+        #[arg(long, default_value_t = 1)]
+        grad_accum: usize,
+        /// Collective transport backend (`auto` -> `nccl` on CUDA, `host` on CPU/Metal).
+        #[arg(long, value_enum, default_value_t = CommBackendChoice::Auto)]
+        comm_backend: CommBackendChoice,
+        /// Target contiguous gradient bucket size in MB for DDP all-reduce.
+        #[arg(long, default_value_t = 64)]
+        bucket_mb: usize,
         #[arg(long, default_value_t = 2)]
         warmup_steps: usize,
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         bench_steps: usize,
         #[arg(long, default_value_t = 4)]
         batch_size: usize,
         #[arg(long, default_value_t = 0)]
         seed: u64,
+        /// Run a 1-GPU `grad_accum * world_size` reference and verify loss parity.
+        #[arg(long, default_value_t = false)]
+        verify_parity: bool,
+        /// Optional path to write the `DdpBenchReport` JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Run post-training (SFT, Contrastive SFT, DPO, GRPO/GSPO from Python RLVR JSONL, or SDPO).
     Posttrain(Box<PosttrainArgs>),
@@ -1337,34 +1363,65 @@ fn main() -> Result<()> {
             backend,
             precision,
             cuda_device,
+            world_size,
+            grad_accum,
+            comm_backend,
+            bucket_mb,
             warmup_steps,
             bench_steps,
             batch_size,
             seed,
+            verify_parity,
+            json_out,
         } => {
             reject_non_cuda_bf16(backend, precision)?;
+            if comm_backend == CommBackendChoice::Nccl && !matches!(backend, BackendChoice::Cuda) {
+                return Err(TrainError::Invalid(
+                    "--comm-backend nccl is only supported with --backend cuda".to_string(),
+                ));
+            }
             let cfg = ModelConfig::from_file(&config)?;
+            let precision_str = match precision {
+                PrecisionChoice::Fp32 => "fp32",
+                PrecisionChoice::Bf16 => "bf16",
+            };
+            let resolved_comm = match (backend, comm_backend) {
+                (BackendChoice::Cuda, CommBackendChoice::Auto | CommBackendChoice::Nccl) => {
+                    "cube-nccl"
+                }
+                _ => "local-host",
+            };
+            let make_bcfg = |backend_label: &str| DdpBenchConfig {
+                backend: backend_label.to_string(),
+                precision: precision_str.to_string(),
+                comm_backend: resolved_comm.to_string(),
+                world_size,
+                grad_accum,
+                bucket_mb,
+                warmup_steps,
+                bench_steps,
+                batch_size,
+                seed,
+                verify_parity,
+            };
             let report = match backend {
                 BackendChoice::Cpu => {
                     #[cfg(feature = "cpu")]
                     {
-                        let _ = (precision, cuda_device);
+                        let _ = cuda_device;
                         use burn::backend::{Autodiff, NdArray};
-                        let device = Default::default();
-                        run_benchmark::<Autodiff<NdArray<f32>>>(
-                            "rust-burn-cpu",
+                        let bcfg = make_bcfg("rust-burn-cpu");
+                        run_ddp_benchmark::<Autodiff<NdArray<f32>>, _, _>(
                             &cfg,
                             &shard,
-                            warmup_steps,
-                            bench_steps,
-                            batch_size,
-                            seed,
-                            &device,
+                            &bcfg,
+                            |_rank| Default::default(),
+                            |h| Arc::new(LocalHostBackend::new(h)),
                         )?
                     }
                     #[cfg(not(feature = "cpu"))]
                     {
-                        let _ = (precision, cuda_device);
+                        let _ = cuda_device;
                         return Err(TrainError::Invalid(
                             "binary built without `cpu` feature".to_string(),
                         ));
@@ -1373,39 +1430,34 @@ fn main() -> Result<()> {
                 BackendChoice::Metal => {
                     #[cfg(feature = "metal")]
                     {
-                        let _ = (precision, cuda_device);
+                        let _ = cuda_device;
                         use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
                         use burn::backend::wgpu::WgpuDevice;
                         use burn::backend::{Autodiff, Wgpu};
                         type MetalFused = Wgpu<f32, i32>;
-                        let device = WgpuDevice::DefaultDevice;
                         if cfg.grad_checkpoint {
-                            run_benchmark::<Autodiff<MetalFused, BalancedCheckpointing>>(
-                                "rust-burn-metal-fused-ckpt",
+                            let bcfg = make_bcfg("rust-burn-metal-fused-ckpt");
+                            run_ddp_benchmark::<Autodiff<MetalFused, BalancedCheckpointing>, _, _>(
                                 &cfg,
                                 &shard,
-                                warmup_steps,
-                                bench_steps,
-                                batch_size,
-                                seed,
-                                &device,
+                                &bcfg,
+                                |_rank| WgpuDevice::DefaultDevice,
+                                |h| Arc::new(LocalHostBackend::new(h)),
                             )?
                         } else {
-                            run_benchmark::<Autodiff<MetalFused>>(
-                                "rust-burn-metal-fused",
+                            let bcfg = make_bcfg("rust-burn-metal-fused");
+                            run_ddp_benchmark::<Autodiff<MetalFused>, _, _>(
                                 &cfg,
                                 &shard,
-                                warmup_steps,
-                                bench_steps,
-                                batch_size,
-                                seed,
-                                &device,
+                                &bcfg,
+                                |_rank| WgpuDevice::DefaultDevice,
+                                |h| Arc::new(LocalHostBackend::new(h)),
                             )?
                         }
                     }
                     #[cfg(not(feature = "metal"))]
                     {
-                        let _ = (precision, cuda_device);
+                        let _ = cuda_device;
                         return Err(TrainError::Invalid(
                             "rebuild with `--features metal` to use Apple Silicon Metal"
                                 .to_string(),
@@ -1419,62 +1471,95 @@ fn main() -> Result<()> {
                         use burn::backend::cuda::CudaDevice;
                         use burn::backend::{Autodiff, Cuda};
                         use burn::tensor::bf16;
+                        use gorgon_train::dist::{CollectiveBackend, CubeNcclBackend};
 
-                        let device = CudaDevice::new(cuda_device);
+                        let use_nccl = resolved_comm == "cube-nccl";
                         match (precision, cfg.grad_checkpoint) {
                             (PrecisionChoice::Fp32, true) => {
-                                run_benchmark::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>>(
-                                    "rust-burn-cuda-fp32-ckpt",
+                                let bcfg = make_bcfg("rust-burn-cuda-fp32-ckpt");
+                                run_ddp_benchmark::<
+                                    Autodiff<Cuda<f32, i32>, BalancedCheckpointing>,
+                                    _,
+                                    _,
+                                >(
                                     &cfg,
                                     &shard,
-                                    warmup_steps,
-                                    bench_steps,
-                                    batch_size,
-                                    seed,
-                                    &device,
+                                    &bcfg,
+                                    |rank| CudaDevice::new(cuda_device + rank),
+                                    |h| {
+                                        if use_nccl {
+                                            Arc::new(CubeNcclBackend::new(h, cuda_device))
+                                                as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                        } else {
+                                            Arc::new(LocalHostBackend::new(h))
+                                                as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                        }
+                                    },
                                 )?
                             }
                             (PrecisionChoice::Fp32, false) => {
-                                run_benchmark::<Autodiff<Cuda<f32, i32>>>(
-                                    "rust-burn-cuda-fp32",
+                                let bcfg = make_bcfg("rust-burn-cuda-fp32");
+                                run_ddp_benchmark::<Autodiff<Cuda<f32, i32>>, _, _>(
                                     &cfg,
                                     &shard,
-                                    warmup_steps,
-                                    bench_steps,
-                                    batch_size,
-                                    seed,
-                                    &device,
+                                    &bcfg,
+                                    |rank| CudaDevice::new(cuda_device + rank),
+                                    |h| {
+                                        if use_nccl {
+                                            Arc::new(CubeNcclBackend::new(h, cuda_device))
+                                                as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                        } else {
+                                            Arc::new(LocalHostBackend::new(h))
+                                                as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                        }
+                                    },
                                 )?
                             }
                             (PrecisionChoice::Bf16, true) => {
-                                run_benchmark::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>>(
-                                    "rust-burn-cuda-bf16-ckpt",
+                                let bcfg = make_bcfg("rust-burn-cuda-bf16-ckpt");
+                                run_ddp_benchmark::<
+                                    Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>,
+                                    _,
+                                    _,
+                                >(
                                     &cfg,
                                     &shard,
-                                    warmup_steps,
-                                    bench_steps,
-                                    batch_size,
-                                    seed,
-                                    &device,
+                                    &bcfg,
+                                    |rank| CudaDevice::new(cuda_device + rank),
+                                    |h| {
+                                        if use_nccl {
+                                            Arc::new(CubeNcclBackend::new(h, cuda_device))
+                                                as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                        } else {
+                                            Arc::new(LocalHostBackend::new(h))
+                                                as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                        }
+                                    },
                                 )?
                             }
                             (PrecisionChoice::Bf16, false) => {
-                                run_benchmark::<Autodiff<Cuda<bf16, i32>>>(
-                                    "rust-burn-cuda-bf16",
+                                let bcfg = make_bcfg("rust-burn-cuda-bf16");
+                                run_ddp_benchmark::<Autodiff<Cuda<bf16, i32>>, _, _>(
                                     &cfg,
                                     &shard,
-                                    warmup_steps,
-                                    bench_steps,
-                                    batch_size,
-                                    seed,
-                                    &device,
+                                    &bcfg,
+                                    |rank| CudaDevice::new(cuda_device + rank),
+                                    |h| {
+                                        if use_nccl {
+                                            Arc::new(CubeNcclBackend::new(h, cuda_device))
+                                                as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                        } else {
+                                            Arc::new(LocalHostBackend::new(h))
+                                                as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                        }
+                                    },
                                 )?
                             }
                         }
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
-                        let _ = (precision, cuda_device);
+                        let _ = cuda_device;
                         return Err(TrainError::Invalid(
                             "rebuild with `--features cuda` on a CUDA host to use NVIDIA CUDA"
                                 .to_string(),
@@ -1482,16 +1567,40 @@ fn main() -> Result<()> {
                     }
                 }
             };
+            if let Some(ref out_path) = json_out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let payload = serde_json::to_string_pretty(&report)
+                    .map_err(|e| TrainError::Invalid(format!("serialize DdpBenchReport: {e}")))?;
+                std::fs::write(out_path, payload)?;
+            }
             println!(
-                "bench [{}]: B={} L={} first_step={:.1}ms mean_step={:.1}ms tok/s={:.1} loss={:.4}->{:.4}",
+                "bench [{} comm={} ws={} accum={}]: B={} L={} first={:.1}ms mean={:.1}ms p50={:.1}ms p95={:.1}ms | fwd_bwd={:.1}ms pack={:.1}ms comm={:.1}ms unpack={:.1}ms opt={:.1}ms (overhead={:.1}%) | global_tok/s={:.1} per_gpu_tok/s={:.1} busbw={:.2}GB/s loss={:.4}->{:.4} parity={:?}",
                 report.backend,
+                report.comm_backend,
+                report.world_size,
+                report.grad_accum,
                 report.batch_size,
                 report.seq_len,
                 report.first_step_ms,
                 report.mean_step_ms,
-                report.tokens_per_sec,
+                report.p50_step_ms,
+                report.p95_step_ms,
+                report.fwd_bwd_ms,
+                report.pack_ms,
+                report.comm_ms,
+                report.unpack_ms,
+                report.opt_ms,
+                report.comm_overhead_pct,
+                report.global_tokens_per_sec,
+                report.per_gpu_tokens_per_sec,
+                report.busbw_gbps,
                 report.first_loss,
-                report.last_loss
+                report.last_loss,
+                report.parity_passed
             );
             Ok(())
         }

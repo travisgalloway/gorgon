@@ -2,17 +2,23 @@
 //! and Apple Silicon Metal (`Wgpu`) parity tests.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use burn::tensor::backend::AutodiffBackend;
 use gorgon_config::ModelConfig;
+use serde::{Deserialize, Serialize};
 
 use crate::data::PackedLoader;
+use crate::dist::{BucketPlan, CollectiveBackend, LocalProcessGroup, RankHandle};
 use crate::hybrid::ActiveModel;
 use crate::kernels::GorgonKernelBackend;
 use crate::muon::{BalanceMode, MoEBalancer, MuonConfig, MuonGroup};
-use crate::optim::{build_fp32_master_adamw, train_step_active_accum, CosineSchedule};
-use crate::Result;
+use crate::optim::{
+    build_fp32_master_adamw, train_step_active_accum, train_step_active_unified, CosineSchedule,
+    MtpStepOptions, StepTiming,
+};
+use crate::{Result, TrainError};
 
 /// Summary metrics emitted by [`run_benchmark`].
 #[derive(Debug, Clone)]
@@ -144,6 +150,565 @@ pub fn run_benchmark<B: AutodiffBackend + GorgonKernelBackend>(
         first_loss,
         last_loss,
     })
+}
+
+/// Configuration for [`run_ddp_benchmark`] (`gorgon-train bench`).
+#[derive(Debug, Clone)]
+pub struct DdpBenchConfig {
+    pub backend: String,
+    pub precision: String,
+    pub comm_backend: String,
+    pub world_size: usize,
+    pub grad_accum: usize,
+    pub bucket_mb: usize,
+    pub warmup_steps: usize,
+    pub bench_steps: usize,
+    pub batch_size: usize,
+    pub seed: u64,
+    pub verify_parity: bool,
+}
+
+/// Synchronized multi-GPU / multi-rank DDP benchmark report emitted by [`run_ddp_benchmark`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DdpBenchReport {
+    pub backend: String,
+    pub comm_backend: String,
+    pub precision: String,
+    pub world_size: usize,
+    pub grad_accum: usize,
+    pub batch_size: usize,
+    pub seq_len: usize,
+    pub bucket_mb: usize,
+    pub warmup_steps: usize,
+    pub bench_steps: usize,
+    // Latency (ms)
+    pub first_step_ms: f64,
+    pub mean_step_ms: f64,
+    pub p50_step_ms: f64,
+    pub p95_step_ms: f64,
+    // Per-stage breakdown (mean ms)
+    pub fwd_bwd_ms: f64,
+    pub pack_ms: f64,
+    pub comm_ms: f64,
+    pub unpack_ms: f64,
+    pub opt_ms: f64,
+    pub comm_overhead_pct: f64,
+    // Throughput & Bus Bandwidth
+    pub global_tokens_per_sec: f64,
+    pub per_gpu_tokens_per_sec: f64,
+    pub grad_bytes: u64,
+    pub algbw_gbps: f64,
+    pub busbw_gbps: f64,
+    // Convergence & Parity
+    pub first_loss: f32,
+    pub last_loss: f32,
+    pub parity_max_loss_diff: Option<f32>,
+    pub parity_passed: Option<bool>,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+struct RankBenchResult {
+    first_step_ms: f64,
+    step_times_ms: Vec<f64>,
+    timings: Vec<StepTiming>,
+    losses: Vec<f32>,
+    bench_elapsed_s: f64,
+    grad_bytes: u64,
+}
+
+/// Run a synchronized single-device or multi-rank DDP benchmark with per-stage timing
+/// breakdown (`fwd_bwd`, `pack`, `comm`, `unpack`, `opt`), `algbw`/`busbw` GB/s, and
+/// optional 1-rank `grad_accum * world_size` parity verification.
+pub fn run_ddp_benchmark<B, FDev, FComm>(
+    cfg: &ModelConfig,
+    shard: &Path,
+    bench_cfg: &DdpBenchConfig,
+    make_device: FDev,
+    make_comm: FComm,
+) -> Result<DdpBenchReport>
+where
+    B: AutodiffBackend + GorgonKernelBackend,
+    FDev: Fn(usize) -> B::Device + Send + Sync,
+    FComm: Fn(RankHandle) -> Arc<dyn CollectiveBackend<B::InnerBackend>> + Send + Sync,
+{
+    if bench_cfg.world_size == 0 {
+        return Err(TrainError::Invalid("world_size must be >= 1".into()));
+    }
+    if bench_cfg.grad_accum == 0 {
+        return Err(TrainError::Invalid("grad_accum must be >= 1".into()));
+    }
+    if bench_cfg.batch_size == 0 {
+        return Err(TrainError::Invalid("batch_size must be >= 1".into()));
+    }
+
+    let world_size = bench_cfg.world_size;
+    let grad_accum = bench_cfg.grad_accum;
+    let warmup_steps = bench_cfg.warmup_steps;
+    let bench_steps = bench_cfg.bench_steps.max(1);
+    let total_steps = warmup_steps + bench_steps;
+    let chunk_ce = (cfg.vocab_size >= 8192).then_some(1024);
+
+    let run_rank = |rank: usize,
+                    comm: Option<Arc<dyn CollectiveBackend<B::InnerBackend>>>|
+     -> Result<RankBenchResult> {
+        let device = make_device(rank);
+        let mut model = ActiveModel::<B>::init(cfg, bench_cfg.seed, &device);
+        let plan = BucketPlan::for_pretrain(&model, bench_cfg.bucket_mb, false);
+        let grad_bytes = plan.total_grad_bytes;
+        let mut optim = build_fp32_master_adamw(0.01, 0.999).init();
+        let mut muon = if model.is_hybrid() {
+            Some(MuonGroup::<B::InnerBackend>::new(MuonConfig::default()))
+        } else {
+            None
+        };
+        let mut balancers: Option<Vec<MoEBalancer>> = if model.is_hybrid() && cfg.n_experts > 1 {
+            Some(
+                (0..cfg.n_layers)
+                    .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mut loader =
+            PackedLoader::open(shard, cfg.vocab_size, cfg.seq_len, bench_cfg.batch_size)?;
+        if world_size > 1 {
+            loader = loader.with_dp_sharding(rank, world_size)?;
+        }
+        let sched = CosineSchedule::new(3e-4, (total_steps / 6).max(1), total_steps);
+
+        // Synchronize all ranks after init so any init failure (e.g., bad shard/OOM)
+        // aborts peers via LocalProcessGroup before any rank enters NCCL comm_init_rank.
+        if let Some(ref c) = comm {
+            c.barrier()?;
+        }
+
+        let mut first_step_ms = 0.0f64;
+        let mut losses = Vec::with_capacity(total_steps);
+
+        for s in 0..warmup_steps {
+            let mut batches = Vec::with_capacity(grad_accum);
+            for _ in 0..grad_accum {
+                batches.push(loader.next_batch()?);
+            }
+            let t0 = Instant::now();
+            let progress = s as f32 / total_steps.max(1) as f32;
+            let (m_next, loss, _) = train_step_active_unified(
+                model,
+                &mut optim,
+                muon.as_mut(),
+                balancers.as_deref_mut(),
+                progress,
+                &batches,
+                sched.lr_at(s),
+                1.0,
+                chunk_ce,
+                MtpStepOptions::default(),
+                comm.as_deref(),
+                Some(&plan),
+                true,
+                &device,
+            )?;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            model = m_next;
+            if !loss.is_finite() {
+                return Err(TrainError::Invalid(format!(
+                    "non-finite warmup loss at step {s} (rank {rank}): {loss}"
+                )));
+            }
+            if s == 0 {
+                first_step_ms = dt_ms;
+            }
+            losses.push(loss);
+        }
+
+        if let Some(ref c) = comm {
+            c.barrier()?;
+        }
+        let t_bench = Instant::now();
+        let mut step_times_ms = Vec::with_capacity(bench_steps);
+        let mut timings = Vec::with_capacity(bench_steps);
+
+        for s in warmup_steps..total_steps {
+            let mut batches = Vec::with_capacity(grad_accum);
+            for _ in 0..grad_accum {
+                batches.push(loader.next_batch()?);
+            }
+            let t0 = Instant::now();
+            let progress = s as f32 / total_steps.max(1) as f32;
+            let (m_next, loss, timing) = train_step_active_unified(
+                model,
+                &mut optim,
+                muon.as_mut(),
+                balancers.as_deref_mut(),
+                progress,
+                &batches,
+                sched.lr_at(s),
+                1.0,
+                chunk_ce,
+                MtpStepOptions::default(),
+                comm.as_deref(),
+                Some(&plan),
+                true,
+                &device,
+            )?;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            model = m_next;
+            if !loss.is_finite() {
+                return Err(TrainError::Invalid(format!(
+                    "non-finite bench loss at step {s} (rank {rank}): {loss}"
+                )));
+            }
+            if warmup_steps == 0 && s == 0 {
+                first_step_ms = dt_ms;
+            }
+            step_times_ms.push(dt_ms);
+            timings.push(timing);
+            losses.push(loss);
+        }
+        if let Some(ref c) = comm {
+            c.barrier()?;
+        }
+        let bench_elapsed_s = t_bench.elapsed().as_secs_f64();
+
+        Ok(RankBenchResult {
+            first_step_ms,
+            step_times_ms,
+            timings,
+            losses,
+            bench_elapsed_s,
+            grad_bytes,
+        })
+    };
+
+    let rank0 = if world_size == 1 {
+        run_rank(0, None)?
+    } else {
+        let handles = LocalProcessGroup::spawn(world_size)?;
+        let mut results: Vec<Result<RankBenchResult>> = std::thread::scope(|scope| {
+            let mut joins = Vec::with_capacity(world_size);
+            for h in handles {
+                let r = h.rank();
+                let abort_handle = h.clone();
+                let comm = make_comm(h);
+                let run_fn = &run_rank;
+                joins.push(scope.spawn(move || {
+                    let res = run_fn(r, Some(comm));
+                    if res.is_err() {
+                        abort_handle.abort();
+                    }
+                    res
+                }));
+            }
+            joins
+                .into_iter()
+                .map(|j| {
+                    j.join()
+                        .map_err(|_| TrainError::Invalid("DDP bench worker thread panicked".into()))
+                        .and_then(|res| res)
+                })
+                .collect()
+        });
+        // Propagate any rank error before taking rank 0 metrics.
+        let mut r0 = None;
+        for (idx, res) in results.drain(..).enumerate() {
+            let ok = res?;
+            if idx == 0 {
+                r0 = Some(ok);
+            }
+        }
+        r0.expect("rank 0 result present")
+    };
+
+    let mut sorted = rank0.step_times_ms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n_bench_f = bench_steps as f64;
+    let mean_step_ms = (rank0.bench_elapsed_s * 1e3) / n_bench_f;
+    let p50_step_ms = percentile_sorted(&sorted, 0.50);
+    let p95_step_ms = percentile_sorted(&sorted, 0.95);
+
+    let fwd_bwd_ms = rank0.timings.iter().map(|t| t.fwd_bwd_ms).sum::<f64>() / n_bench_f;
+    let pack_ms = rank0.timings.iter().map(|t| t.pack_ms).sum::<f64>() / n_bench_f;
+    let comm_ms = rank0.timings.iter().map(|t| t.comm_ms).sum::<f64>() / n_bench_f;
+    let unpack_ms = rank0.timings.iter().map(|t| t.unpack_ms).sum::<f64>() / n_bench_f;
+    let opt_ms = rank0.timings.iter().map(|t| t.opt_ms).sum::<f64>() / n_bench_f;
+    let comm_overhead_pct = if mean_step_ms > 0.0 {
+        ((pack_ms + comm_ms + unpack_ms) / mean_step_ms) * 100.0
+    } else {
+        0.0
+    };
+
+    let global_tokens =
+        (bench_steps * world_size * grad_accum * bench_cfg.batch_size * cfg.seq_len) as f64;
+    let global_tokens_per_sec = global_tokens / rank0.bench_elapsed_s.max(1e-9);
+    let per_gpu_tokens_per_sec = global_tokens_per_sec / world_size as f64;
+
+    let (algbw_gbps, busbw_gbps) = if world_size > 1 && comm_ms > 0.0 && rank0.grad_bytes > 0 {
+        let algbw = (rank0.grad_bytes as f64) / (comm_ms * 1e-3) / 1e9;
+        let busbw = algbw * (2.0 * (world_size - 1) as f64) / (world_size as f64);
+        (algbw, busbw)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let first_loss = rank0.losses.first().copied().unwrap_or(0.0);
+    let last_loss = rank0.losses.last().copied().unwrap_or(0.0);
+
+    // Optional 1-rank reference parity verification (grad_accum_ref = grad_accum * world_size).
+    let (parity_max_loss_diff, parity_passed) = if bench_cfg.verify_parity && world_size > 1 {
+        let dev0 = make_device(0);
+        let mut ref_model = ActiveModel::<B>::init(cfg, bench_cfg.seed, &dev0);
+        let mut ref_optim = build_fp32_master_adamw(0.01, 0.999).init();
+        let mut ref_muon = if ref_model.is_hybrid() {
+            Some(MuonGroup::<B::InnerBackend>::new(MuonConfig::default()))
+        } else {
+            None
+        };
+        let mut ref_balancers: Option<Vec<MoEBalancer>> =
+            if ref_model.is_hybrid() && cfg.n_experts > 1 {
+                Some(
+                    (0..cfg.n_layers)
+                        .map(|_| MoEBalancer::new(cfg.n_experts, 1e-3, 0.1, BalanceMode::Id))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let mut ref_loader =
+            PackedLoader::open(shard, cfg.vocab_size, cfg.seq_len, bench_cfg.batch_size)?;
+        let sched = CosineSchedule::new(3e-4, (total_steps / 6).max(1), total_steps);
+        let ref_accum = grad_accum * world_size;
+        let mut max_diff = 0.0f32;
+        for (s, &ddp_loss) in rank0.losses.iter().enumerate() {
+            let mut batches = Vec::with_capacity(ref_accum);
+            for _ in 0..ref_accum {
+                batches.push(ref_loader.next_batch()?);
+            }
+            let progress = s as f32 / total_steps.max(1) as f32;
+            let (m_next, ref_loss, _) = train_step_active_unified(
+                ref_model,
+                &mut ref_optim,
+                ref_muon.as_mut(),
+                ref_balancers.as_deref_mut(),
+                progress,
+                &batches,
+                sched.lr_at(s),
+                1.0,
+                chunk_ce,
+                MtpStepOptions::default(),
+                None,
+                None,
+                false,
+                &dev0,
+            )?;
+            ref_model = m_next;
+            if !ref_loss.is_finite() {
+                return Err(TrainError::Invalid(format!(
+                    "non-finite parity reference loss at step {s}: {ref_loss}"
+                )));
+            }
+            let diff = (ddp_loss - ref_loss).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+        let tol = if bench_cfg.precision.eq_ignore_ascii_case("bf16") {
+            5e-2
+        } else {
+            1e-3
+        };
+        (
+            Some(max_diff),
+            Some(max_diff.is_finite() && max_diff <= tol),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(DdpBenchReport {
+        backend: bench_cfg.backend.clone(),
+        comm_backend: bench_cfg.comm_backend.clone(),
+        precision: bench_cfg.precision.clone(),
+        world_size,
+        grad_accum,
+        batch_size: bench_cfg.batch_size,
+        seq_len: cfg.seq_len,
+        bucket_mb: bench_cfg.bucket_mb,
+        warmup_steps,
+        bench_steps,
+        first_step_ms: rank0.first_step_ms,
+        mean_step_ms,
+        p50_step_ms,
+        p95_step_ms,
+        fwd_bwd_ms,
+        pack_ms,
+        comm_ms,
+        unpack_ms,
+        opt_ms,
+        comm_overhead_pct,
+        global_tokens_per_sec,
+        per_gpu_tokens_per_sec,
+        grad_bytes: rank0.grad_bytes,
+        algbw_gbps,
+        busbw_gbps,
+        first_loss,
+        last_loss,
+        parity_max_loss_diff,
+        parity_passed,
+    })
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod ddp_bench_tests {
+    use burn::backend::{Autodiff, NdArray};
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::conformance::toy_test_config;
+    use crate::data::write_synthetic_u16_shard;
+    use crate::dist::LocalHostBackend;
+
+    type CpuAd = Autodiff<NdArray<f32>>;
+
+    #[test]
+    fn ddp_bench_2rank_cpu_parity_and_json_report() {
+        let mut cfg = toy_test_config();
+        cfg.d_model = 32;
+        cfg.n_layers = 2;
+        cfg.head_dim = 16;
+        cfg.d_state = 8;
+        cfg.vocab_size = 64;
+        cfg.seq_len = 16;
+        cfg.chunk_size = Some(8);
+        cfg.validate().unwrap();
+
+        let dir = tempdir().unwrap();
+        let shard = dir.path().join("bench.bin");
+        write_synthetic_u16_shard(&shard, 4096, cfg.vocab_size, 23).unwrap();
+
+        let bcfg = DdpBenchConfig {
+            backend: "rust-burn-cpu".into(),
+            precision: "fp32".into(),
+            comm_backend: "host".into(),
+            world_size: 2,
+            grad_accum: 1,
+            bucket_mb: 1,
+            warmup_steps: 1,
+            bench_steps: 3,
+            batch_size: 2,
+            seed: 42,
+            verify_parity: true,
+        };
+        let report = run_ddp_benchmark::<CpuAd, _, _>(
+            &cfg,
+            &shard,
+            &bcfg,
+            |_rank| Default::default(),
+            |handle| Arc::new(LocalHostBackend::new(handle)),
+        )
+        .expect("run_ddp_benchmark 2-rank");
+
+        assert_eq!(report.world_size, 2);
+        assert!(report.mean_step_ms > 0.0);
+        assert!(report.p50_step_ms > 0.0);
+        assert!(report.p95_step_ms >= report.p50_step_ms);
+        assert!(report.global_tokens_per_sec > 0.0);
+        assert!(report.grad_bytes > 0);
+        assert_eq!(
+            report.parity_passed,
+            Some(true),
+            "parity failed: max_diff={:?}",
+            report.parity_max_loss_diff
+        );
+
+        let json = serde_json::to_string_pretty(&report).expect("serialize DdpBenchReport");
+        let parsed: DdpBenchReport = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.world_size, 2);
+        assert_eq!(parsed.grad_bytes, report.grad_bytes);
+        assert_eq!(parsed.parity_passed, Some(true));
+    }
+
+    #[test]
+    fn ddp_bench_rejects_zero_args_and_aborts_on_rank_error() {
+        let mut cfg = toy_test_config();
+        cfg.d_model = 16;
+        cfg.n_layers = 1;
+        cfg.head_dim = 8;
+        cfg.d_state = 4;
+        cfg.vocab_size = 32;
+        cfg.seq_len = 8;
+        cfg.chunk_size = Some(4);
+        cfg.validate().unwrap();
+
+        let dir = tempdir().unwrap();
+        let shard = dir.path().join("tiny.bin");
+        write_synthetic_u16_shard(&shard, 1024, cfg.vocab_size, 3).unwrap();
+
+        let base = DdpBenchConfig {
+            backend: "rust-burn-cpu".into(),
+            precision: "fp32".into(),
+            comm_backend: "host".into(),
+            world_size: 2,
+            grad_accum: 1,
+            bucket_mb: 1,
+            warmup_steps: 0,
+            bench_steps: 1,
+            batch_size: 2,
+            seed: 0,
+            verify_parity: false,
+        };
+        for (mut bad, label) in [
+            (
+                DdpBenchConfig {
+                    world_size: 0,
+                    ..base.clone()
+                },
+                "world_size=0",
+            ),
+            (
+                DdpBenchConfig {
+                    grad_accum: 0,
+                    ..base.clone()
+                },
+                "grad_accum=0",
+            ),
+            (
+                DdpBenchConfig {
+                    batch_size: 0,
+                    ..base.clone()
+                },
+                "batch_size=0",
+            ),
+        ] {
+            let err = run_ddp_benchmark::<CpuAd, _, _>(
+                &cfg,
+                &shard,
+                &bad,
+                |_r| Default::default(),
+                |h| Arc::new(LocalHostBackend::new(h)),
+            );
+            assert!(err.is_err(), "expected Err for {label}");
+            bad.world_size = 2;
+        }
+
+        // Non-existent shard on 2 ranks must fail cleanly and abort peer ranks without hanging.
+        let missing = dir.path().join("does_not_exist.bin");
+        let res = run_ddp_benchmark::<CpuAd, _, _>(
+            &cfg,
+            &missing,
+            &base,
+            |_r| Default::default(),
+            |h| Arc::new(LocalHostBackend::new(h)),
+        );
+        assert!(res.is_err(), "expected Err for missing shard");
+    }
 }
 
 #[cfg(all(test, feature = "metal"))]

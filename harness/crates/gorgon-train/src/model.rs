@@ -1442,3 +1442,19 @@ pub(crate) fn load_st_2d_checked<B: Backend>(
     }
     Ok(t)
 }
+
+pub(crate) fn load_st_3d_checked<B: Backend>(
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected: [usize; 3],
+    device: &B::Device,
+) -> Result<Tensor<B, 3>> {
+    let t = load_st_3d::<B>(st, name, device)?;
+    if t.dims() != expected {
+        return Err(TrainError::Invalid(format!(
+            "tensor '{name}' shape mismatch: expected {expected:?}, got {:?}",
+            t.dims()
+        )));
+    }
+    Ok(t)
+}

@@ -7,8 +7,8 @@
 
 use burn::prelude::*;
 use burn::tensor::activation::silu;
-use burn::tensor::ops::FloatTensor;
-use burn::tensor::TensorPrimitive;
+use burn::tensor::ops::{FloatTensor, IntTensor};
+use burn::tensor::{TensorData, TensorPrimitive};
 use burn_autodiff::checkpoint::base::Checkpointer;
 use burn_autodiff::checkpoint::strategy::CheckpointStrategy;
 use burn_autodiff::grads::Gradients;
@@ -97,6 +97,158 @@ pub trait GorgonKernelBackend: Backend {
         grad_out: FloatTensor<Self>,
         eps: f32,
     ) -> FloatTensor<Self>;
+
+    /// Pass 1 of deterministic atomic-free MoE index builder:
+    /// given `topk_idx: (N, K)`, computes per-tile expert histograms `(T, E)` where `T = ceil(N*K / 256)`.
+    fn moe_tile_hist(topk_idx: IntTensor<Self>, n_experts: usize) -> IntTensor<Self>;
+
+    /// Pass 2 of deterministic atomic-free MoE index builder:
+    /// exclusive prefix-sum along dim 0 of `tile_hist: (T, E)` -> `(T + 1, E)` (row `T` is total per-expert loads).
+    fn moe_tile_scan(tile_hist: IntTensor<Self>) -> IntTensor<Self>;
+
+    /// Pass 3a: build `gather_idx: (E * C,)` mapping flat expert slot -> token id (`-1` for padding).
+    fn moe_build_gather_idx(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self>;
+
+    /// Pass 3b: build `gather_k: (E * C,)` mapping flat expert slot -> top-k slot `0..K` (`-1` for padding).
+    fn moe_build_gather_k(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self>;
+
+    /// Pass 3c: build `scatter_idx: (N, K)` mapping `(token, k)` -> flat expert slot `0..E*C` (`-1` if dropped).
+    fn moe_build_scatter_idx(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self>;
+
+    /// Fused MoE permute forward: `x: (N, D)` -> `x_perm: (S, D)` using `gather_idx: (S,)`.
+    /// `scatter_idx: (N, K)` is forwarded for `Autodiff` backward capture.
+    fn moe_permute_fwd(
+        x: FloatTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    /// Atomic-free token-centric MoE permute backward: `dy_perm: (S, D)`, `scatter_idx: (N, K)` -> `dx: (N, D)`.
+    fn moe_permute_bwd_dx(
+        dy_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    /// Atomic-free token-centric MoE unpermute + weighted combine forward:
+    /// `y_perm: (S, D)`, `scatter_idx: (N, K)`, `weights: (N, K)` -> `out: (N, D)`.
+    /// `gather_idx` and `gather_k` are forwarded for `Autodiff` backward capture.
+    fn moe_unpermute_combine_fwd(
+        y_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        gather_k: IntTensor<Self>,
+        weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    /// Fused MoE unpermute+combine backward for `dy_perm: (S, D)`.
+    fn moe_unpermute_combine_bwd_dy(
+        d_out: FloatTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        gather_k: IntTensor<Self>,
+        weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    /// Fused MoE unpermute+combine backward for `dw: (N, K)`.
+    fn moe_unpermute_combine_bwd_dw(
+        d_out: FloatTensor<Self>,
+        y_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self>;
+}
+
+/// Deterministic on-device routing permutation maps for 3D-packed `MoEBlock`.
+pub struct MoeRoutingMaps<B: Backend> {
+    pub gather_idx: Tensor<B, 1, Int>,
+    pub gather_k: Tensor<B, 1, Int>,
+    pub scatter_idx: Tensor<B, 2, Int>,
+    pub loads: Tensor<B, 1>,
+    pub capacity: usize,
+}
+
+/// Build deterministic, atomic-free MoE permutation maps and expert loads on-device (zero D2H sync).
+pub fn moe_build_routing_maps<B: GorgonKernelBackend>(
+    topk_idx: Tensor<B, 2, Int>,
+    n_experts: usize,
+    capacity: usize,
+) -> MoeRoutingMaps<B> {
+    let topk_p = topk_idx.into_primitive();
+    let hist = B::moe_tile_hist(topk_p.clone(), n_experts);
+    let offsets = B::moe_tile_scan(hist);
+    let offsets_t = Tensor::<B, 2, Int>::from_primitive(offsets.clone());
+    let [t_plus_1, e] = offsets_t.dims();
+    let loads = offsets_t
+        .slice([(t_plus_1 - 1)..t_plus_1, 0..e])
+        .reshape([e])
+        .float();
+    let gather_idx = Tensor::<B, 1, Int>::from_primitive(B::moe_build_gather_idx(
+        topk_p.clone(),
+        offsets.clone(),
+        n_experts,
+        capacity,
+    ));
+    let gather_k = Tensor::<B, 1, Int>::from_primitive(B::moe_build_gather_k(
+        topk_p.clone(),
+        offsets.clone(),
+        n_experts,
+        capacity,
+    ));
+    let scatter_idx = Tensor::<B, 2, Int>::from_primitive(B::moe_build_scatter_idx(
+        topk_p, offsets, n_experts, capacity,
+    ));
+    MoeRoutingMaps {
+        gather_idx,
+        gather_k,
+        scatter_idx,
+        loads,
+        capacity,
+    }
+}
+
+/// Differentiable fused MoE permute: `x: (N, D)` -> `(E * C, D)`.
+pub fn moe_permute<B: GorgonKernelBackend>(
+    x: Tensor<B, 2>,
+    gather_idx: Tensor<B, 1, Int>,
+    scatter_idx: Tensor<B, 2, Int>,
+) -> Tensor<B, 2> {
+    let out = B::moe_permute_fwd(
+        x.into_primitive().tensor(),
+        gather_idx.into_primitive(),
+        scatter_idx.into_primitive(),
+    );
+    Tensor::from_primitive(TensorPrimitive::Float(out))
+}
+
+/// Differentiable fused MoE unpermute + weighted combine: `y_perm: (E * C, D)`, `weights: (N, K)` -> `(N, D)`.
+pub fn moe_unpermute_combine<B: GorgonKernelBackend>(
+    y_perm: Tensor<B, 2>,
+    scatter_idx: Tensor<B, 2, Int>,
+    gather_idx: Tensor<B, 1, Int>,
+    gather_k: Tensor<B, 1, Int>,
+    weights: Tensor<B, 2>,
+) -> Tensor<B, 2> {
+    let out = B::moe_unpermute_combine_fwd(
+        y_perm.into_primitive().tensor(),
+        scatter_idx.into_primitive(),
+        gather_idx.into_primitive(),
+        gather_k.into_primitive(),
+        weights.into_primitive().tensor(),
+    );
+    Tensor::from_primitive(TensorPrimitive::Float(out))
 }
 
 /// High-level differentiable `f32`-accumulated fused RMSNorm over `(rows, d)` and `(d,)`.
@@ -452,6 +604,372 @@ impl GorgonKernelBackend for burn::backend::NdArray<f32> {
             .into_primitive()
             .tensor()
     }
+
+    fn moe_tile_hist(topk_idx: IntTensor<Self>, n_experts: usize) -> IntTensor<Self> {
+        let topk_t = Tensor::<Self, 2, Int>::from_primitive(topk_idx);
+        let [n, k] = topk_t.dims();
+        let device = topk_t.device();
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let topk_v: Vec<i64> = topk_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("topk_idx i64");
+        let mut hist = vec![0i64; n_tiles * n_experts];
+        for (slot, &e_raw) in topk_v.iter().enumerate() {
+            let e = e_raw as usize;
+            if e_raw >= 0 && e < n_experts {
+                let tile = slot / 256;
+                hist[tile * n_experts + e] += 1;
+            }
+        }
+        Tensor::<Self, 2, Int>::from_data(TensorData::new(hist, [n_tiles, n_experts]), &device)
+            .into_primitive()
+    }
+
+    fn moe_tile_scan(tile_hist: IntTensor<Self>) -> IntTensor<Self> {
+        let hist_t = Tensor::<Self, 2, Int>::from_primitive(tile_hist);
+        let [n_tiles, n_experts] = hist_t.dims();
+        let device = hist_t.device();
+        let hist_v: Vec<i64> = hist_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("tile_hist i64");
+        let mut offsets = vec![0i64; (n_tiles + 1) * n_experts];
+        for e in 0..n_experts {
+            let mut acc = 0i64;
+            for t in 0..n_tiles {
+                offsets[t * n_experts + e] = acc;
+                acc += hist_v[t * n_experts + e];
+            }
+            offsets[n_tiles * n_experts + e] = acc;
+        }
+        Tensor::<Self, 2, Int>::from_data(
+            TensorData::new(offsets, [n_tiles + 1, n_experts]),
+            &device,
+        )
+        .into_primitive()
+    }
+
+    fn moe_build_gather_idx(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self> {
+        let topk_t = Tensor::<Self, 2, Int>::from_primitive(topk_idx);
+        let off_t = Tensor::<Self, 2, Int>::from_primitive(tile_offsets);
+        let [n, k] = topk_t.dims();
+        let device = topk_t.device();
+        let topk_v: Vec<i64> = topk_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("topk_idx i64");
+        let off_v: Vec<i64> = off_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("tile_offsets i64");
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let mut gather = vec![-1i64; n_experts * capacity];
+        for tile in 0..n_tiles {
+            let start = tile * 256;
+            let end = (start + 256).min(m);
+            let mut pos: Vec<usize> = (0..n_experts)
+                .map(|e| off_v[tile * n_experts + e] as usize)
+                .collect();
+            for (slot, &e_raw) in topk_v.iter().enumerate().take(end).skip(start) {
+                if e_raw >= 0 && (e_raw as usize) < n_experts {
+                    let e = e_raw as usize;
+                    let p = pos[e];
+                    if p < capacity {
+                        gather[e * capacity + p] = (slot / k) as i64;
+                    }
+                    pos[e] = p + 1;
+                }
+            }
+        }
+        Tensor::<Self, 1, Int>::from_data(TensorData::new(gather, [n_experts * capacity]), &device)
+            .into_primitive()
+    }
+
+    fn moe_build_gather_k(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self> {
+        let topk_t = Tensor::<Self, 2, Int>::from_primitive(topk_idx);
+        let off_t = Tensor::<Self, 2, Int>::from_primitive(tile_offsets);
+        let [n, k] = topk_t.dims();
+        let device = topk_t.device();
+        let topk_v: Vec<i64> = topk_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("topk_idx i64");
+        let off_v: Vec<i64> = off_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("tile_offsets i64");
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let mut gather_k = vec![-1i64; n_experts * capacity];
+        for tile in 0..n_tiles {
+            let start = tile * 256;
+            let end = (start + 256).min(m);
+            let mut pos: Vec<usize> = (0..n_experts)
+                .map(|e| off_v[tile * n_experts + e] as usize)
+                .collect();
+            for (slot, &e_raw) in topk_v.iter().enumerate().take(end).skip(start) {
+                if e_raw >= 0 && (e_raw as usize) < n_experts {
+                    let e = e_raw as usize;
+                    let p = pos[e];
+                    if p < capacity {
+                        gather_k[e * capacity + p] = (slot % k) as i64;
+                    }
+                    pos[e] = p + 1;
+                }
+            }
+        }
+        Tensor::<Self, 1, Int>::from_data(
+            TensorData::new(gather_k, [n_experts * capacity]),
+            &device,
+        )
+        .into_primitive()
+    }
+
+    fn moe_build_scatter_idx(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self> {
+        let topk_t = Tensor::<Self, 2, Int>::from_primitive(topk_idx);
+        let off_t = Tensor::<Self, 2, Int>::from_primitive(tile_offsets);
+        let [n, k] = topk_t.dims();
+        let device = topk_t.device();
+        let topk_v: Vec<i64> = topk_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("topk_idx i64");
+        let off_v: Vec<i64> = off_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("tile_offsets i64");
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let mut scatter = vec![-1i64; m];
+        for tile in 0..n_tiles {
+            let start = tile * 256;
+            let end = (start + 256).min(m);
+            let mut pos: Vec<usize> = (0..n_experts)
+                .map(|e| off_v[tile * n_experts + e] as usize)
+                .collect();
+            for (slot, &e_raw) in topk_v.iter().enumerate().take(end).skip(start) {
+                if e_raw >= 0 && (e_raw as usize) < n_experts {
+                    let e = e_raw as usize;
+                    let p = pos[e];
+                    if p < capacity {
+                        scatter[slot] = (e * capacity + p) as i64;
+                    }
+                    pos[e] = p + 1;
+                }
+            }
+        }
+        Tensor::<Self, 2, Int>::from_data(TensorData::new(scatter, [n, k]), &device)
+            .into_primitive()
+    }
+
+    fn moe_permute_fwd(
+        x: FloatTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        _scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let x_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(x));
+        let g_t = Tensor::<Self, 1, Int>::from_primitive(gather_idx);
+        let [_n, d] = x_t.dims();
+        let [s] = g_t.dims();
+        let device = x_t.device();
+        let x_v: Vec<f32> = x_t.into_data().to_vec::<f32>().expect("x f32");
+        let g_v: Vec<i64> = g_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("gather_idx i64");
+        let mut out = vec![0.0f32; s * d];
+        for (slot, &tok) in g_v.iter().enumerate() {
+            if tok >= 0 {
+                let src = (tok as usize) * d;
+                let dst = slot * d;
+                out[dst..dst + d].copy_from_slice(&x_v[src..src + d]);
+            }
+        }
+        Tensor::<Self, 2>::from_data(TensorData::new(out, [s, d]), &device)
+            .into_primitive()
+            .tensor()
+    }
+
+    fn moe_permute_bwd_dx(
+        dy_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let dy_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(dy_perm));
+        let sc_t = Tensor::<Self, 2, Int>::from_primitive(scatter_idx);
+        let [_s, d] = dy_t.dims();
+        let [n, k] = sc_t.dims();
+        let device = dy_t.device();
+        let dy_v: Vec<f32> = dy_t.into_data().to_vec::<f32>().expect("dy_perm f32");
+        let sc_v: Vec<i64> = sc_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("scatter_idx i64");
+        let mut dx = vec![0.0f32; n * d];
+        for t in 0..n {
+            for k_i in 0..k {
+                let slot = sc_v[t * k + k_i];
+                if slot >= 0 {
+                    let src = (slot as usize) * d;
+                    let dst = t * d;
+                    for c in 0..d {
+                        dx[dst + c] += dy_v[src + c];
+                    }
+                }
+            }
+        }
+        Tensor::<Self, 2>::from_data(TensorData::new(dx, [n, d]), &device)
+            .into_primitive()
+            .tensor()
+    }
+
+    fn moe_unpermute_combine_fwd(
+        y_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+        _gather_idx: IntTensor<Self>,
+        _gather_k: IntTensor<Self>,
+        weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let y_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(y_perm));
+        let sc_t = Tensor::<Self, 2, Int>::from_primitive(scatter_idx);
+        let w_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(weights));
+        let [_s, d] = y_t.dims();
+        let [n, k] = sc_t.dims();
+        let device = y_t.device();
+        let y_v: Vec<f32> = y_t.into_data().to_vec::<f32>().expect("y_perm f32");
+        let sc_v: Vec<i64> = sc_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("scatter_idx i64");
+        let w_v: Vec<f32> = w_t.into_data().to_vec::<f32>().expect("weights f32");
+        let mut out = vec![0.0f32; n * d];
+        for t in 0..n {
+            for k_i in 0..k {
+                let slot = sc_v[t * k + k_i];
+                if slot >= 0 {
+                    let w = w_v[t * k + k_i];
+                    let src = (slot as usize) * d;
+                    let dst = t * d;
+                    for c in 0..d {
+                        out[dst + c] += w * y_v[src + c];
+                    }
+                }
+            }
+        }
+        Tensor::<Self, 2>::from_data(TensorData::new(out, [n, d]), &device)
+            .into_primitive()
+            .tensor()
+    }
+
+    fn moe_unpermute_combine_bwd_dy(
+        d_out: FloatTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        gather_k: IntTensor<Self>,
+        weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let go_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(d_out));
+        let gi_t = Tensor::<Self, 1, Int>::from_primitive(gather_idx);
+        let gk_t = Tensor::<Self, 1, Int>::from_primitive(gather_k);
+        let w_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(weights));
+        let [_n, d] = go_t.dims();
+        let [s] = gi_t.dims();
+        let [_nw, k] = w_t.dims();
+        let device = go_t.device();
+        let go_v: Vec<f32> = go_t.into_data().to_vec::<f32>().expect("d_out f32");
+        let gi_v: Vec<i64> = gi_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("gather_idx i64");
+        let gk_v: Vec<i64> = gk_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("gather_k i64");
+        let w_v: Vec<f32> = w_t.into_data().to_vec::<f32>().expect("weights f32");
+        let mut dy = vec![0.0f32; s * d];
+        for slot in 0..s {
+            let tok = gi_v[slot];
+            let k_i = gk_v[slot];
+            if tok >= 0 && k_i >= 0 {
+                let w = w_v[(tok as usize) * k + (k_i as usize)];
+                let src = (tok as usize) * d;
+                let dst = slot * d;
+                for c in 0..d {
+                    dy[dst + c] = go_v[src + c] * w;
+                }
+            }
+        }
+        Tensor::<Self, 2>::from_data(TensorData::new(dy, [s, d]), &device)
+            .into_primitive()
+            .tensor()
+    }
+
+    fn moe_unpermute_combine_bwd_dw(
+        d_out: FloatTensor<Self>,
+        y_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        let go_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(d_out));
+        let y_t = Tensor::<Self, 2>::from_primitive(TensorPrimitive::Float(y_perm));
+        let sc_t = Tensor::<Self, 2, Int>::from_primitive(scatter_idx);
+        let [_n, d] = go_t.dims();
+        let [n, k] = sc_t.dims();
+        let device = go_t.device();
+        let go_v: Vec<f32> = go_t.into_data().to_vec::<f32>().expect("d_out f32");
+        let y_v: Vec<f32> = y_t.into_data().to_vec::<f32>().expect("y_perm f32");
+        let sc_v: Vec<i64> = sc_t
+            .into_data()
+            .convert::<i64>()
+            .to_vec::<i64>()
+            .expect("scatter_idx i64");
+        let mut dw = vec![0.0f32; n * k];
+        for t in 0..n {
+            for k_i in 0..k {
+                let slot = sc_v[t * k + k_i];
+                if slot >= 0 {
+                    let mut acc = 0.0f32;
+                    let g_off = t * d;
+                    let y_off = (slot as usize) * d;
+                    for c in 0..d {
+                        acc += go_v[g_off + c] * y_v[y_off + c];
+                    }
+                    dw[t * k + k_i] = acc;
+                }
+            }
+        }
+        Tensor::<Self, 2>::from_data(TensorData::new(dw, [n, k]), &device)
+            .into_primitive()
+            .tensor()
+    }
 }
 
 impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Autodiff<B, C> {
@@ -748,13 +1266,195 @@ impl<B: GorgonKernelBackend, C: CheckpointStrategy> GorgonKernelBackend for Auto
     ) -> FloatTensor<Self> {
         panic!("second-order differentiation of rms_norm is not supported")
     }
+
+    fn moe_tile_hist(topk_idx: IntTensor<Self>, n_experts: usize) -> IntTensor<Self> {
+        B::moe_tile_hist(topk_idx, n_experts)
+    }
+
+    fn moe_tile_scan(tile_hist: IntTensor<Self>) -> IntTensor<Self> {
+        B::moe_tile_scan(tile_hist)
+    }
+
+    fn moe_build_gather_idx(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self> {
+        B::moe_build_gather_idx(topk_idx, tile_offsets, n_experts, capacity)
+    }
+
+    fn moe_build_gather_k(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self> {
+        B::moe_build_gather_k(topk_idx, tile_offsets, n_experts, capacity)
+    }
+
+    fn moe_build_scatter_idx(
+        topk_idx: IntTensor<Self>,
+        tile_offsets: IntTensor<Self>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> IntTensor<Self> {
+        B::moe_build_scatter_idx(topk_idx, tile_offsets, n_experts, capacity)
+    }
+
+    fn moe_permute_fwd(
+        x: FloatTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct MoePermuteBackward;
+
+        impl<B: GorgonKernelBackend> Backward<B, 1> for MoePermuteBackward {
+            type State = B::IntTensorPrimitive;
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x] = ops.parents;
+                let grad_out = grads.consume::<B>(&ops.node);
+                let scatter_idx = ops.state;
+                if let Some(node) = node_x {
+                    let dx = B::moe_permute_bwd_dx(grad_out, scatter_idx);
+                    grads.register::<B>(node.id, dx);
+                }
+            }
+        }
+
+        match MoePermuteBackward
+            .prepare::<C>([x.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let state = scatter_idx.clone();
+                let out = B::moe_permute_fwd(x.primitive, gather_idx, scatter_idx);
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = B::moe_permute_fwd(x.primitive, gather_idx, scatter_idx);
+                prep.finish(out)
+            }
+        }
+    }
+
+    fn moe_permute_bwd_dx(
+        _dy_perm: FloatTensor<Self>,
+        _scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        panic!("second-order differentiation of moe_permute is not supported")
+    }
+
+    fn moe_unpermute_combine_fwd(
+        y_perm: FloatTensor<Self>,
+        scatter_idx: IntTensor<Self>,
+        gather_idx: IntTensor<Self>,
+        gather_k: IntTensor<Self>,
+        weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct MoeUnpermuteCombineBackward;
+
+        impl<B: GorgonKernelBackend> Backward<B, 2> for MoeUnpermuteCombineBackward {
+            type State = (
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::IntTensorPrimitive,
+                B::IntTensorPrimitive,
+                B::IntTensorPrimitive,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 2>,
+                grads: &mut Gradients,
+                _checkpointer: &mut Checkpointer,
+            ) {
+                let [node_y, node_w] = ops.parents;
+                let grad_out = grads.consume::<B>(&ops.node);
+                let (y_perm_p, weights_p, scatter_idx, gather_idx, gather_k) = ops.state;
+                if let Some(node) = node_y {
+                    let dy = B::moe_unpermute_combine_bwd_dy(
+                        grad_out.clone(),
+                        gather_idx,
+                        gather_k,
+                        weights_p,
+                    );
+                    grads.register::<B>(node.id, dy);
+                }
+                if let Some(node) = node_w {
+                    let dw = B::moe_unpermute_combine_bwd_dw(grad_out, y_perm_p, scatter_idx);
+                    grads.register::<B>(node.id, dw);
+                }
+            }
+        }
+
+        match MoeUnpermuteCombineBackward
+            .prepare::<C>([y_perm.node.clone(), weights.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let state = (
+                    y_perm.primitive.clone(),
+                    weights.primitive.clone(),
+                    scatter_idx.clone(),
+                    gather_idx.clone(),
+                    gather_k.clone(),
+                );
+                let out = B::moe_unpermute_combine_fwd(
+                    y_perm.primitive,
+                    scatter_idx,
+                    gather_idx,
+                    gather_k,
+                    weights.primitive,
+                );
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = B::moe_unpermute_combine_fwd(
+                    y_perm.primitive,
+                    scatter_idx,
+                    gather_idx,
+                    gather_k,
+                    weights.primitive,
+                );
+                prep.finish(out)
+            }
+        }
+    }
+
+    fn moe_unpermute_combine_bwd_dy(
+        _d_out: FloatTensor<Self>,
+        _gather_idx: IntTensor<Self>,
+        _gather_k: IntTensor<Self>,
+        _weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        panic!("second-order differentiation of moe_unpermute_combine is not supported")
+    }
+
+    fn moe_unpermute_combine_bwd_dw(
+        _d_out: FloatTensor<Self>,
+        _y_perm: FloatTensor<Self>,
+        _scatter_idx: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        panic!("second-order differentiation of moe_unpermute_combine is not supported")
+    }
 }
 
 #[cfg(any(feature = "metal", feature = "cuda"))]
 mod cube_impl {
     use std::marker::PhantomData;
 
-    use burn::tensor::ops::FloatTensor;
+    use burn::tensor::ops::{FloatTensor, IntTensor};
     use burn::tensor::{Shape, TensorMetadata};
     use burn_cubecl::kernel::into_contiguous;
     use burn_cubecl::ops::numeric::empty_device_contiguous_dtype;
@@ -1167,7 +1867,7 @@ mod cube_impl {
         let d_pre = into_contiguous(d_pre);
         let [b, l, c] = x.shape().dims::<3>();
         let total_rows = b * l;
-        let n_splits = total_rows.min(64).max(1);
+        let n_splits = total_rows.clamp(1, 64);
         let rows_per_split = total_rows.div_ceil(n_splits);
         let client = x.client.clone();
         let device = x.device.clone();
@@ -1221,7 +1921,7 @@ mod cube_impl {
         let d_pre = into_contiguous(d_pre);
         let [b, l, c] = d_pre.shape().dims::<3>();
         let total_rows = b * l;
-        let n_splits = total_rows.min(64).max(1);
+        let n_splits = total_rows.clamp(1, 64);
         let rows_per_split = total_rows.div_ceil(n_splits);
         let client = d_pre.client.clone();
         let device = d_pre.device.clone();
@@ -1923,7 +2623,7 @@ mod cube_impl {
         let x = into_contiguous(x);
         let grad_out = into_contiguous(grad_out);
         let [rows, d] = x.shape().dims::<2>();
-        let n_splits = rows.min(64).max(1);
+        let n_splits = rows.clamp(1, 64);
         let rows_per_split = rows.div_ceil(n_splits);
         let client = x.client.clone();
         let device = x.device.clone();
@@ -2082,6 +2782,818 @@ mod cube_impl {
         ) -> FloatTensor<Self> {
             cube_rms_norm_bwd_dw(x, grad_out, eps)
         }
+
+        fn moe_tile_hist(topk_idx: IntTensor<Self>, n_experts: usize) -> IntTensor<Self> {
+            cube_moe_tile_hist(topk_idx, n_experts)
+        }
+
+        fn moe_tile_scan(tile_hist: IntTensor<Self>) -> IntTensor<Self> {
+            cube_moe_tile_scan(tile_hist)
+        }
+
+        fn moe_build_gather_idx(
+            topk_idx: IntTensor<Self>,
+            tile_offsets: IntTensor<Self>,
+            n_experts: usize,
+            capacity: usize,
+        ) -> IntTensor<Self> {
+            cube_moe_build_gather_idx(topk_idx, tile_offsets, n_experts, capacity)
+        }
+
+        fn moe_build_gather_k(
+            topk_idx: IntTensor<Self>,
+            tile_offsets: IntTensor<Self>,
+            n_experts: usize,
+            capacity: usize,
+        ) -> IntTensor<Self> {
+            cube_moe_build_gather_k(topk_idx, tile_offsets, n_experts, capacity)
+        }
+
+        fn moe_build_scatter_idx(
+            topk_idx: IntTensor<Self>,
+            tile_offsets: IntTensor<Self>,
+            n_experts: usize,
+            capacity: usize,
+        ) -> IntTensor<Self> {
+            cube_moe_build_scatter_idx(topk_idx, tile_offsets, n_experts, capacity)
+        }
+
+        fn moe_permute_fwd(
+            x: FloatTensor<Self>,
+            gather_idx: IntTensor<Self>,
+            _scatter_idx: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_moe_permute_fwd(x, gather_idx)
+        }
+
+        fn moe_permute_bwd_dx(
+            dy_perm: FloatTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_moe_permute_bwd_dx(dy_perm, scatter_idx)
+        }
+
+        fn moe_unpermute_combine_fwd(
+            y_perm: FloatTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+            _gather_idx: IntTensor<Self>,
+            _gather_k: IntTensor<Self>,
+            weights: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_moe_unpermute_combine_fwd(y_perm, scatter_idx, weights)
+        }
+
+        fn moe_unpermute_combine_bwd_dy(
+            d_out: FloatTensor<Self>,
+            gather_idx: IntTensor<Self>,
+            gather_k: IntTensor<Self>,
+            weights: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_moe_unpermute_combine_bwd_dy(d_out, gather_idx, gather_k, weights)
+        }
+
+        fn moe_unpermute_combine_bwd_dw(
+            d_out: FloatTensor<Self>,
+            y_perm: FloatTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            cube_moe_unpermute_combine_bwd_dw(d_out, y_perm, scatter_idx)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Deterministic atomic-free MoE index builder + 5 fused permute/unpermute kernels
+    // -------------------------------------------------------------------------
+
+    /// Pass 1: per-tile expert histogram `(T, E)` from `topk_idx: (N, K)`, zero atomics.
+    #[cube(launch)]
+    fn moe_tile_hist_kernel<I: Int>(
+        topk_idx: &Tensor<I>,
+        tile_hist: &mut Tensor<I>,
+        #[comptime] m_total: u32,
+        #[comptime] n_tiles: u32,
+        #[comptime] n_experts: u32,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let tile = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let m_u = m_total as usize;
+        let t_u = n_tiles as usize;
+        let e_u = n_experts as usize;
+        if tile >= t_u {
+            terminate!();
+        }
+        let slot = tile * 256usize + tid;
+
+        let mut smem = SharedMemory::<i32>::new(256usize);
+        if slot < m_u {
+            smem[tid] = i32::cast_from(topk_idx[slot]);
+        } else {
+            smem[tid] = -1i32;
+        }
+        sync_cube();
+
+        let mut e: usize = tid;
+        while e < e_u {
+            let target = e as i32;
+            let mut cnt: i32 = 0i32;
+            for j in 0..256usize {
+                if smem[j] == target {
+                    cnt += 1i32;
+                }
+            }
+            tile_hist[tile * e_u + e] = I::cast_from(cnt);
+            e += 256usize;
+        }
+    }
+
+    /// Pass 2: exclusive prefix-sum across tiles -> `tile_offsets: (T + 1, E)` (row `T` = total loads).
+    #[cube(launch)]
+    fn moe_tile_scan_kernel<I: Int>(
+        tile_hist: &Tensor<I>,
+        tile_offsets: &mut Tensor<I>,
+        #[comptime] n_tiles: u32,
+        #[comptime] n_experts: u32,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let cube = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let e = cube * 256usize + (UNIT_POS_X as usize);
+        let e_u = n_experts as usize;
+        let t_u = n_tiles as usize;
+        if e >= e_u {
+            terminate!();
+        }
+        let mut acc: i32 = 0i32;
+        for t in 0..t_u {
+            tile_offsets[t * e_u + e] = I::cast_from(acc);
+            acc += i32::cast_from(tile_hist[t * e_u + e]);
+        }
+        tile_offsets[t_u * e_u + e] = I::cast_from(acc);
+    }
+
+    /// Pass 3a/3b: replay tile deterministically to fill `gather_idx` (`mode == 0`) or `gather_k` (`mode == 1`),
+    /// and tail-pad unused slots with `-1` in the last tile. Zero atomics.
+    #[cube(launch)]
+    fn moe_build_gather_kernel<I: Int>(
+        topk_idx: &Tensor<I>,
+        tile_offsets: &Tensor<I>,
+        out: &mut Tensor<I>,
+        #[comptime] m_total: u32,
+        #[comptime] n_tiles: u32,
+        #[comptime] n_experts: u32,
+        #[comptime] top_k: u32,
+        #[comptime] capacity: u32,
+        #[comptime] mode: u32,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let tile = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let m_u = m_total as usize;
+        let t_u = n_tiles as usize;
+        let e_u = n_experts as usize;
+        let k_u = top_k as usize;
+        let c_u = capacity as usize;
+        if tile >= t_u {
+            terminate!();
+        }
+        let slot = tile * 256usize + tid;
+
+        let mut smem = SharedMemory::<i32>::new(256usize);
+        if slot < m_u {
+            smem[tid] = i32::cast_from(topk_idx[slot]);
+        } else {
+            smem[tid] = -1i32;
+        }
+        sync_cube();
+
+        let mut e: usize = tid;
+        while e < e_u {
+            let target = e as i32;
+            let mut pos: i32 = i32::cast_from(tile_offsets[tile * e_u + e]);
+            for j in 0..256usize {
+                if smem[j] == target {
+                    if pos < capacity as i32 {
+                        let s = tile * 256usize + j;
+                        let val = if mode == 0u32 {
+                            (s / k_u) as i32
+                        } else {
+                            (s % k_u) as i32
+                        };
+                        out[e * c_u + pos as usize] = I::cast_from(val);
+                    }
+                    pos += 1i32;
+                }
+            }
+            if tile + 1usize == t_u {
+                while pos < capacity as i32 {
+                    out[e * c_u + pos as usize] = I::cast_from(-1i32);
+                    pos += 1i32;
+                }
+            }
+            e += 256usize;
+        }
+    }
+
+    /// Pass 3c: replay tile deterministically to fill `scatter_idx: (N, K)` with flat slot `e * C + pos` (or `-1`).
+    #[cube(launch)]
+    fn moe_build_scatter_kernel<I: Int>(
+        topk_idx: &Tensor<I>,
+        tile_offsets: &Tensor<I>,
+        scatter_idx: &mut Tensor<I>,
+        #[comptime] m_total: u32,
+        #[comptime] n_tiles: u32,
+        #[comptime] n_experts: u32,
+        #[comptime] capacity: u32,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let tile = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let m_u = m_total as usize;
+        let t_u = n_tiles as usize;
+        let e_u = n_experts as usize;
+        let c_u = capacity as usize;
+        if tile >= t_u {
+            terminate!();
+        }
+        let slot = tile * 256usize + tid;
+
+        let mut smem = SharedMemory::<i32>::new(256usize);
+        if slot < m_u {
+            let v = i32::cast_from(topk_idx[slot]);
+            smem[tid] = v;
+            if v < 0i32 || v >= e_u as i32 {
+                scatter_idx[slot] = I::cast_from(-1i32);
+            }
+        } else {
+            smem[tid] = -1i32;
+        }
+        sync_cube();
+
+        let mut e: usize = tid;
+        while e < e_u {
+            let target = e as i32;
+            let mut pos: i32 = i32::cast_from(tile_offsets[tile * e_u + e]);
+            for j in 0..256usize {
+                if smem[j] == target {
+                    let s = tile * 256usize + j;
+                    if pos < capacity as i32 {
+                        scatter_idx[s] = I::cast_from((e * c_u + pos as usize) as i32);
+                    } else {
+                        scatter_idx[s] = I::cast_from(-1i32);
+                    }
+                    pos += 1i32;
+                }
+            }
+            e += 256usize;
+        }
+    }
+
+    /// Kernel 1: `moe_permute_fwd`: coalesced gather `x[gather_idx[s], d] -> x_perm[s, d]`.
+    #[cube(launch)]
+    fn moe_permute_fwd_kernel<F: Float, I: Int>(
+        x: &Tensor<F>,
+        gather_idx: &Tensor<I>,
+        x_perm: &mut Tensor<F>,
+        #[comptime] d_size: u32,
+        #[define(F)] _fdtype: StorageType,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let s = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let d_u = d_size as usize;
+        if s >= gather_idx.len() {
+            terminate!();
+        }
+        let tok = i32::cast_from(gather_idx[s]);
+        let dst_base = s * d_u;
+        if tok < 0i32 {
+            let mut c = tid;
+            while c < d_u {
+                x_perm[dst_base + c] = F::cast_from(0.0_f32);
+                c += 256usize;
+            }
+        } else {
+            let src_base = (tok as usize) * d_u;
+            let mut c = tid;
+            while c < d_u {
+                x_perm[dst_base + c] = x[src_base + c];
+                c += 256usize;
+            }
+        }
+    }
+
+    /// Kernel 2: `moe_permute_bwd_dx`: atomic-free token-centric sum over `top_k` in `f32`.
+    #[cube(launch)]
+    fn moe_permute_bwd_dx_kernel<F: Float, I: Int>(
+        dy_perm: &Tensor<F>,
+        scatter_idx: &Tensor<I>,
+        dx: &mut Tensor<F>,
+        #[comptime] n_tokens: u32,
+        #[comptime] top_k: u32,
+        #[comptime] d_size: u32,
+        #[define(F)] _fdtype: StorageType,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let t = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let n_u = n_tokens as usize;
+        let k_u = top_k as usize;
+        let d_u = d_size as usize;
+        if t >= n_u {
+            terminate!();
+        }
+        let sc_base = t * k_u;
+        let out_base = t * d_u;
+        let mut c = tid;
+        while c < d_u {
+            let mut acc = 0.0_f32;
+            for k in 0..k_u {
+                let slot = i32::cast_from(scatter_idx[sc_base + k]);
+                if slot >= 0i32 {
+                    acc += f32::cast_from(dy_perm[(slot as usize) * d_u + c]);
+                }
+            }
+            dx[out_base + c] = F::cast_from(acc);
+            c += 256usize;
+        }
+    }
+
+    /// Kernel 3: `moe_unpermute_combine_fwd`: atomic-free token-centric weighted sum over `top_k` in `f32`.
+    #[cube(launch)]
+    fn moe_unpermute_combine_fwd_kernel<F: Float, I: Int>(
+        y_perm: &Tensor<F>,
+        scatter_idx: &Tensor<I>,
+        weights: &Tensor<F>,
+        out: &mut Tensor<F>,
+        #[comptime] n_tokens: u32,
+        #[comptime] top_k: u32,
+        #[comptime] d_size: u32,
+        #[define(F)] _fdtype: StorageType,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let t = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let n_u = n_tokens as usize;
+        let k_u = top_k as usize;
+        let d_u = d_size as usize;
+        if t >= n_u {
+            terminate!();
+        }
+        let sc_base = t * k_u;
+        let out_base = t * d_u;
+        let mut c = tid;
+        while c < d_u {
+            let mut acc = 0.0_f32;
+            for k in 0..k_u {
+                let slot = i32::cast_from(scatter_idx[sc_base + k]);
+                if slot >= 0i32 {
+                    let w = f32::cast_from(weights[sc_base + k]);
+                    acc += w * f32::cast_from(y_perm[(slot as usize) * d_u + c]);
+                }
+            }
+            out[out_base + c] = F::cast_from(acc);
+            c += 256usize;
+        }
+    }
+
+    /// Kernel 4: `moe_unpermute_combine_bwd_dy`: coalesced `d_out[tok, d] * weights[tok, k] -> dy_perm[s, d]`.
+    #[cube(launch)]
+    fn moe_unpermute_combine_bwd_dy_kernel<F: Float, I: Int>(
+        d_out: &Tensor<F>,
+        gather_idx: &Tensor<I>,
+        gather_k: &Tensor<I>,
+        weights: &Tensor<F>,
+        dy_perm: &mut Tensor<F>,
+        #[comptime] top_k: u32,
+        #[comptime] d_size: u32,
+        #[define(F)] _fdtype: StorageType,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let s = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let k_u = top_k as usize;
+        let d_u = d_size as usize;
+        if s >= gather_idx.len() {
+            terminate!();
+        }
+        let tok = i32::cast_from(gather_idx[s]);
+        let k_i = i32::cast_from(gather_k[s]);
+        let dst_base = s * d_u;
+        if tok < 0i32 || k_i < 0i32 {
+            let mut c = tid;
+            while c < d_u {
+                dy_perm[dst_base + c] = F::cast_from(0.0_f32);
+                c += 256usize;
+            }
+        } else {
+            let w = f32::cast_from(weights[(tok as usize) * k_u + (k_i as usize)]);
+            let src_base = (tok as usize) * d_u;
+            let mut c = tid;
+            while c < d_u {
+                let g = f32::cast_from(d_out[src_base + c]);
+                dy_perm[dst_base + c] = F::cast_from(g * w);
+                c += 256usize;
+            }
+        }
+    }
+
+    /// Kernel 5: `moe_unpermute_combine_bwd_dw`: 1 cube (256 threads) per `(t, k)` with shared-memory reduction.
+    #[cube(launch)]
+    fn moe_unpermute_combine_bwd_dw_kernel<F: Float, I: Int>(
+        d_out: &Tensor<F>,
+        y_perm: &Tensor<F>,
+        scatter_idx: &Tensor<I>,
+        dw: &mut Tensor<F>,
+        #[comptime] top_k: u32,
+        #[comptime] d_size: u32,
+        #[define(F)] _fdtype: StorageType,
+        #[define(I)] _idtype: StorageType,
+    ) {
+        let mk = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let tid = UNIT_POS_X as usize;
+        let k_u = top_k as usize;
+        let d_u = d_size as usize;
+        if mk >= scatter_idx.len() {
+            terminate!();
+        }
+        let slot = i32::cast_from(scatter_idx[mk]);
+        let t = mk / k_u;
+        let mut smem = SharedMemory::<f32>::new(256usize);
+        let mut acc = 0.0_f32;
+        if slot >= 0i32 {
+            let g_base = t * d_u;
+            let y_base = (slot as usize) * d_u;
+            let mut c = tid;
+            while c < d_u {
+                acc += f32::cast_from(d_out[g_base + c]) * f32::cast_from(y_perm[y_base + c]);
+                c += 256usize;
+            }
+        }
+        smem[tid] = acc;
+        sync_cube();
+
+        let mut stride = 128usize;
+        while stride > 0 {
+            if tid < stride {
+                smem[tid] += smem[tid + stride];
+            }
+            sync_cube();
+            stride /= 2usize;
+        }
+        if tid == 0usize {
+            dw[mk] = F::cast_from(smem[0]);
+        }
+    }
+
+    fn cube_moe_tile_hist<R: CubeRuntime>(
+        topk_idx: CubeTensor<R>,
+        n_experts: usize,
+    ) -> CubeTensor<R> {
+        let topk_idx = into_contiguous(topk_idx);
+        let [n, k] = topk_idx.shape().dims::<2>();
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let client = topk_idx.client.clone();
+        let device = topk_idx.device.clone();
+        let idtype = topk_idx.dtype;
+        let tile_hist = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([n_tiles, n_experts]),
+            idtype,
+        );
+        moe_tile_hist_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n_tiles),
+            CubeDim::new_1d(256),
+            topk_idx.into_tensor_arg(),
+            tile_hist.clone().into_tensor_arg(),
+            m as u32,
+            n_tiles as u32,
+            n_experts as u32,
+            idtype.into(),
+        );
+        tile_hist
+    }
+
+    fn cube_moe_tile_scan<R: CubeRuntime>(tile_hist: CubeTensor<R>) -> CubeTensor<R> {
+        let tile_hist = into_contiguous(tile_hist);
+        let [n_tiles, n_experts] = tile_hist.shape().dims::<2>();
+        let client = tile_hist.client.clone();
+        let device = tile_hist.device.clone();
+        let idtype = tile_hist.dtype;
+        let tile_offsets = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([n_tiles + 1, n_experts]),
+            idtype,
+        );
+        moe_tile_scan_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n_experts.div_ceil(256)),
+            CubeDim::new_1d(256),
+            tile_hist.into_tensor_arg(),
+            tile_offsets.clone().into_tensor_arg(),
+            n_tiles as u32,
+            n_experts as u32,
+            idtype.into(),
+        );
+        tile_offsets
+    }
+
+    fn cube_moe_build_gather_idx<R: CubeRuntime>(
+        topk_idx: CubeTensor<R>,
+        tile_offsets: CubeTensor<R>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> CubeTensor<R> {
+        let topk_idx = into_contiguous(topk_idx);
+        let tile_offsets = into_contiguous(tile_offsets);
+        assert_eq!(
+            topk_idx.dtype, tile_offsets.dtype,
+            "moe_build_gather_idx: topk_idx and tile_offsets int dtypes must match"
+        );
+        let [n, k] = topk_idx.shape().dims::<2>();
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let client = topk_idx.client.clone();
+        let device = topk_idx.device.clone();
+        let idtype = topk_idx.dtype;
+        let out = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([n_experts * capacity]),
+            idtype,
+        );
+        moe_build_gather_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n_tiles),
+            CubeDim::new_1d(256),
+            topk_idx.into_tensor_arg(),
+            tile_offsets.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            m as u32,
+            n_tiles as u32,
+            n_experts as u32,
+            k as u32,
+            capacity as u32,
+            0u32,
+            idtype.into(),
+        );
+        out
+    }
+
+    fn cube_moe_build_gather_k<R: CubeRuntime>(
+        topk_idx: CubeTensor<R>,
+        tile_offsets: CubeTensor<R>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> CubeTensor<R> {
+        let topk_idx = into_contiguous(topk_idx);
+        let tile_offsets = into_contiguous(tile_offsets);
+        assert_eq!(
+            topk_idx.dtype, tile_offsets.dtype,
+            "moe_build_gather_idx: topk_idx and tile_offsets int dtypes must match"
+        );
+        let [n, k] = topk_idx.shape().dims::<2>();
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let client = topk_idx.client.clone();
+        let device = topk_idx.device.clone();
+        let idtype = topk_idx.dtype;
+        let out = empty_device_contiguous_dtype::<R>(
+            client.clone(),
+            device,
+            Shape::new([n_experts * capacity]),
+            idtype,
+        );
+        moe_build_gather_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n_tiles),
+            CubeDim::new_1d(256),
+            topk_idx.into_tensor_arg(),
+            tile_offsets.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            m as u32,
+            n_tiles as u32,
+            n_experts as u32,
+            k as u32,
+            capacity as u32,
+            1u32,
+            idtype.into(),
+        );
+        out
+    }
+
+    fn cube_moe_build_scatter_idx<R: CubeRuntime>(
+        topk_idx: CubeTensor<R>,
+        tile_offsets: CubeTensor<R>,
+        n_experts: usize,
+        capacity: usize,
+    ) -> CubeTensor<R> {
+        let topk_idx = into_contiguous(topk_idx);
+        let tile_offsets = into_contiguous(tile_offsets);
+        assert_eq!(
+            topk_idx.dtype, tile_offsets.dtype,
+            "moe_build_gather_idx: topk_idx and tile_offsets int dtypes must match"
+        );
+        let [n, k] = topk_idx.shape().dims::<2>();
+        let m = n * k;
+        let n_tiles = m.div_ceil(256).max(1);
+        let client = topk_idx.client.clone();
+        let device = topk_idx.device.clone();
+        let idtype = topk_idx.dtype;
+        let scatter =
+            empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([n, k]), idtype);
+        moe_build_scatter_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n_tiles),
+            CubeDim::new_1d(256),
+            topk_idx.into_tensor_arg(),
+            tile_offsets.into_tensor_arg(),
+            scatter.clone().into_tensor_arg(),
+            m as u32,
+            n_tiles as u32,
+            n_experts as u32,
+            capacity as u32,
+            idtype.into(),
+        );
+        scatter
+    }
+
+    fn cube_moe_permute_fwd<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        gather_idx: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let x = into_contiguous(x);
+        let gather_idx = into_contiguous(gather_idx);
+        let [_n, d] = x.shape().dims::<2>();
+        let [s] = gather_idx.shape().dims::<1>();
+        let client = x.client.clone();
+        let device = x.device.clone();
+        let fdtype = x.dtype;
+        let idtype = gather_idx.dtype;
+        let x_perm =
+            empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([s, d]), fdtype);
+        moe_permute_fwd_kernel::launch::<R>(
+            &client,
+            cube_count_folded(s),
+            CubeDim::new_1d(256),
+            x.into_tensor_arg(),
+            gather_idx.into_tensor_arg(),
+            x_perm.clone().into_tensor_arg(),
+            d as u32,
+            fdtype.into(),
+            idtype.into(),
+        );
+        x_perm
+    }
+
+    fn cube_moe_permute_bwd_dx<R: CubeRuntime>(
+        dy_perm: CubeTensor<R>,
+        scatter_idx: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let dy_perm = into_contiguous(dy_perm);
+        let scatter_idx = into_contiguous(scatter_idx);
+        let [_s, d] = dy_perm.shape().dims::<2>();
+        let [n, k] = scatter_idx.shape().dims::<2>();
+        let client = dy_perm.client.clone();
+        let device = dy_perm.device.clone();
+        let fdtype = dy_perm.dtype;
+        let idtype = scatter_idx.dtype;
+        let dx =
+            empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([n, d]), fdtype);
+        moe_permute_bwd_dx_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n),
+            CubeDim::new_1d(256),
+            dy_perm.into_tensor_arg(),
+            scatter_idx.into_tensor_arg(),
+            dx.clone().into_tensor_arg(),
+            n as u32,
+            k as u32,
+            d as u32,
+            fdtype.into(),
+            idtype.into(),
+        );
+        dx
+    }
+
+    fn cube_moe_unpermute_combine_fwd<R: CubeRuntime>(
+        y_perm: CubeTensor<R>,
+        scatter_idx: CubeTensor<R>,
+        weights: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let y_perm = into_contiguous(y_perm);
+        let scatter_idx = into_contiguous(scatter_idx);
+        let weights = into_contiguous(weights);
+        assert_eq!(
+            y_perm.dtype, weights.dtype,
+            "moe_unpermute_combine_fwd: y_perm and weights float dtypes must match"
+        );
+        let [_s, d] = y_perm.shape().dims::<2>();
+        let [n, k] = scatter_idx.shape().dims::<2>();
+        let client = y_perm.client.clone();
+        let device = y_perm.device.clone();
+        let fdtype = y_perm.dtype;
+        let idtype = scatter_idx.dtype;
+        let out =
+            empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([n, d]), fdtype);
+        moe_unpermute_combine_fwd_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n),
+            CubeDim::new_1d(256),
+            y_perm.into_tensor_arg(),
+            scatter_idx.into_tensor_arg(),
+            weights.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            n as u32,
+            k as u32,
+            d as u32,
+            fdtype.into(),
+            idtype.into(),
+        );
+        out
+    }
+
+    fn cube_moe_unpermute_combine_bwd_dy<R: CubeRuntime>(
+        d_out: CubeTensor<R>,
+        gather_idx: CubeTensor<R>,
+        gather_k: CubeTensor<R>,
+        weights: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let d_out = into_contiguous(d_out);
+        let gather_idx = into_contiguous(gather_idx);
+        let gather_k = into_contiguous(gather_k);
+        let weights = into_contiguous(weights);
+        assert_eq!(
+            d_out.dtype, weights.dtype,
+            "moe_unpermute_combine_bwd_dy: d_out and weights float dtypes must match"
+        );
+        assert_eq!(
+            gather_idx.dtype, gather_k.dtype,
+            "moe_unpermute_combine_bwd_dy: gather_idx and gather_k int dtypes must match"
+        );
+        let [_n, d] = d_out.shape().dims::<2>();
+        let [s] = gather_idx.shape().dims::<1>();
+        let [_nw, k] = weights.shape().dims::<2>();
+        let client = d_out.client.clone();
+        let device = d_out.device.clone();
+        let fdtype = d_out.dtype;
+        let idtype = gather_idx.dtype;
+        let dy_perm =
+            empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([s, d]), fdtype);
+        moe_unpermute_combine_bwd_dy_kernel::launch::<R>(
+            &client,
+            cube_count_folded(s),
+            CubeDim::new_1d(256),
+            d_out.into_tensor_arg(),
+            gather_idx.into_tensor_arg(),
+            gather_k.into_tensor_arg(),
+            weights.into_tensor_arg(),
+            dy_perm.clone().into_tensor_arg(),
+            k as u32,
+            d as u32,
+            fdtype.into(),
+            idtype.into(),
+        );
+        dy_perm
+    }
+
+    fn cube_moe_unpermute_combine_bwd_dw<R: CubeRuntime>(
+        d_out: CubeTensor<R>,
+        y_perm: CubeTensor<R>,
+        scatter_idx: CubeTensor<R>,
+    ) -> CubeTensor<R> {
+        let d_out = into_contiguous(d_out);
+        let y_perm = into_contiguous(y_perm);
+        let scatter_idx = into_contiguous(scatter_idx);
+        assert_eq!(
+            d_out.dtype, y_perm.dtype,
+            "moe_unpermute_combine_bwd_dw: d_out and y_perm float dtypes must match"
+        );
+        let [_n, d] = d_out.shape().dims::<2>();
+        let [n, k] = scatter_idx.shape().dims::<2>();
+        let client = d_out.client.clone();
+        let device = d_out.device.clone();
+        let fdtype = d_out.dtype;
+        let idtype = scatter_idx.dtype;
+        let dw =
+            empty_device_contiguous_dtype::<R>(client.clone(), device, Shape::new([n, k]), fdtype);
+        moe_unpermute_combine_bwd_dw_kernel::launch::<R>(
+            &client,
+            cube_count_folded(n * k),
+            CubeDim::new_1d(256),
+            d_out.into_tensor_arg(),
+            y_perm.into_tensor_arg(),
+            scatter_idx.into_tensor_arg(),
+            dw.clone().into_tensor_arg(),
+            k as u32,
+            d as u32,
+            fdtype.into(),
+            idtype.into(),
+        );
+        dw
     }
 
     #[derive(Debug)]
@@ -2701,6 +4213,511 @@ mod cube_impl {
                 )
                 .output()
         }
+
+        fn moe_tile_hist(topk_idx: IntTensor<Self>, n_experts: usize) -> IntTensor<Self> {
+            let streams = OperationStreams::with_inputs([&topk_idx]);
+            let client = topk_idx.client.clone();
+            let [n, k] = topk_idx.shape.dims::<2>();
+            let n_tiles = (n * k).div_ceil(256).max(1);
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n_tiles, n_experts]),
+                topk_idx.dtype,
+            );
+            let desc = CustomOpIr::new("gorgon_moe_tile_hist", &[topk_idx.into_ir()], &[out_ir]);
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeTileHistOp::<B> {
+                        desc,
+                        n_experts,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_tile_scan(tile_hist: IntTensor<Self>) -> IntTensor<Self> {
+            let streams = OperationStreams::with_inputs([&tile_hist]);
+            let client = tile_hist.client.clone();
+            let [n_tiles, n_experts] = tile_hist.shape.dims::<2>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n_tiles + 1, n_experts]),
+                tile_hist.dtype,
+            );
+            let desc = CustomOpIr::new("gorgon_moe_tile_scan", &[tile_hist.into_ir()], &[out_ir]);
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeTileScanOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_build_gather_idx(
+            topk_idx: IntTensor<Self>,
+            tile_offsets: IntTensor<Self>,
+            n_experts: usize,
+            capacity: usize,
+        ) -> IntTensor<Self> {
+            let streams = OperationStreams::with_inputs([&topk_idx, &tile_offsets]);
+            let client = topk_idx.client.clone();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n_experts * capacity]),
+                topk_idx.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_build_gather_idx",
+                &[topk_idx.into_ir(), tile_offsets.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeBuildGatherIdxOp::<B> {
+                        desc,
+                        n_experts,
+                        capacity,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_build_gather_k(
+            topk_idx: IntTensor<Self>,
+            tile_offsets: IntTensor<Self>,
+            n_experts: usize,
+            capacity: usize,
+        ) -> IntTensor<Self> {
+            let streams = OperationStreams::with_inputs([&topk_idx, &tile_offsets]);
+            let client = topk_idx.client.clone();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n_experts * capacity]),
+                topk_idx.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_build_gather_k",
+                &[topk_idx.into_ir(), tile_offsets.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeBuildGatherKOp::<B> {
+                        desc,
+                        n_experts,
+                        capacity,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_build_scatter_idx(
+            topk_idx: IntTensor<Self>,
+            tile_offsets: IntTensor<Self>,
+            n_experts: usize,
+            capacity: usize,
+        ) -> IntTensor<Self> {
+            let streams = OperationStreams::with_inputs([&topk_idx, &tile_offsets]);
+            let client = topk_idx.client.clone();
+            let [n, k] = topk_idx.shape.dims::<2>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n, k]),
+                topk_idx.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_build_scatter_idx",
+                &[topk_idx.into_ir(), tile_offsets.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeBuildScatterIdxOp::<B> {
+                        desc,
+                        n_experts,
+                        capacity,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_permute_fwd(
+            x: FloatTensor<Self>,
+            gather_idx: IntTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&x, &gather_idx, &scatter_idx]);
+            let client = x.client.clone();
+            let [_n, d] = x.shape.dims::<2>();
+            let [s] = gather_idx.shape.dims::<1>();
+            let out_ir =
+                TensorIr::uninit(client.create_empty_handle(), Shape::new([s, d]), x.dtype);
+            let desc = CustomOpIr::new(
+                "gorgon_moe_permute_fwd",
+                &[x.into_ir(), gather_idx.into_ir(), scatter_idx.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoePermuteFwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_permute_bwd_dx(
+            dy_perm: FloatTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&dy_perm, &scatter_idx]);
+            let client = dy_perm.client.clone();
+            let [_s, d] = dy_perm.shape.dims::<2>();
+            let [n, _k] = scatter_idx.shape.dims::<2>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n, d]),
+                dy_perm.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_permute_bwd_dx",
+                &[dy_perm.into_ir(), scatter_idx.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoePermuteBwdDxOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_unpermute_combine_fwd(
+            y_perm: FloatTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+            gather_idx: IntTensor<Self>,
+            gather_k: IntTensor<Self>,
+            weights: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([
+                &y_perm,
+                &scatter_idx,
+                &gather_idx,
+                &gather_k,
+                &weights,
+            ]);
+            let client = y_perm.client.clone();
+            let [_s, d] = y_perm.shape.dims::<2>();
+            let [n, _k] = scatter_idx.shape.dims::<2>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n, d]),
+                y_perm.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_unpermute_combine_fwd",
+                &[
+                    y_perm.into_ir(),
+                    scatter_idx.into_ir(),
+                    gather_idx.into_ir(),
+                    gather_k.into_ir(),
+                    weights.into_ir(),
+                ],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeUnpermuteCombineFwdOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_unpermute_combine_bwd_dy(
+            d_out: FloatTensor<Self>,
+            gather_idx: IntTensor<Self>,
+            gather_k: IntTensor<Self>,
+            weights: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&d_out, &gather_idx, &gather_k, &weights]);
+            let client = d_out.client.clone();
+            let [_n, d] = d_out.shape.dims::<2>();
+            let [s] = gather_idx.shape.dims::<1>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([s, d]),
+                d_out.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_unpermute_combine_bwd_dy",
+                &[
+                    d_out.into_ir(),
+                    gather_idx.into_ir(),
+                    gather_k.into_ir(),
+                    weights.into_ir(),
+                ],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeUnpermuteCombineBwdDyOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+
+        fn moe_unpermute_combine_bwd_dw(
+            d_out: FloatTensor<Self>,
+            y_perm: FloatTensor<Self>,
+            scatter_idx: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let streams = OperationStreams::with_inputs([&d_out, &y_perm, &scatter_idx]);
+            let client = d_out.client.clone();
+            let [n, k] = scatter_idx.shape.dims::<2>();
+            let out_ir = TensorIr::uninit(
+                client.create_empty_handle(),
+                Shape::new([n, k]),
+                d_out.dtype,
+            );
+            let desc = CustomOpIr::new(
+                "gorgon_moe_unpermute_combine_bwd_dw",
+                &[d_out.into_ir(), y_perm.into_ir(), scatter_idx.into_ir()],
+                &[out_ir],
+            );
+            client
+                .register(
+                    streams,
+                    OperationIr::Custom(desc.clone()),
+                    FusionMoeUnpermuteCombineBwdDwOp::<B> {
+                        desc,
+                        _b: PhantomData,
+                    },
+                )
+                .output()
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeTileHistOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        n_experts: usize,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeTileHistOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([topk_ir], [out_ir]) = self.desc.as_fixed::<1, 1>();
+            let topk = handles.get_int_tensor::<B>(topk_ir);
+            let out = B::moe_tile_hist(topk, self.n_experts);
+            handles.register_int_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeTileScanOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeTileScanOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([hist_ir], [out_ir]) = self.desc.as_fixed::<1, 1>();
+            let hist = handles.get_int_tensor::<B>(hist_ir);
+            let out = B::moe_tile_scan(hist);
+            handles.register_int_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeBuildGatherIdxOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        n_experts: usize,
+        capacity: usize,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeBuildGatherIdxOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([topk_ir, off_ir], [out_ir]) = self.desc.as_fixed::<2, 1>();
+            let topk = handles.get_int_tensor::<B>(topk_ir);
+            let off = handles.get_int_tensor::<B>(off_ir);
+            let out = B::moe_build_gather_idx(topk, off, self.n_experts, self.capacity);
+            handles.register_int_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeBuildGatherKOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        n_experts: usize,
+        capacity: usize,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeBuildGatherKOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([topk_ir, off_ir], [out_ir]) = self.desc.as_fixed::<2, 1>();
+            let topk = handles.get_int_tensor::<B>(topk_ir);
+            let off = handles.get_int_tensor::<B>(off_ir);
+            let out = B::moe_build_gather_k(topk, off, self.n_experts, self.capacity);
+            handles.register_int_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeBuildScatterIdxOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        n_experts: usize,
+        capacity: usize,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeBuildScatterIdxOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([topk_ir, off_ir], [out_ir]) = self.desc.as_fixed::<2, 1>();
+            let topk = handles.get_int_tensor::<B>(topk_ir);
+            let off = handles.get_int_tensor::<B>(off_ir);
+            let out = B::moe_build_scatter_idx(topk, off, self.n_experts, self.capacity);
+            handles.register_int_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoePermuteFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoePermuteFwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([x_ir, gi_ir, sc_ir], [out_ir]) = self.desc.as_fixed::<3, 1>();
+            let x = handles.get_float_tensor::<B>(x_ir);
+            let gi = handles.get_int_tensor::<B>(gi_ir);
+            let sc = handles.get_int_tensor::<B>(sc_ir);
+            let out = B::moe_permute_fwd(x, gi, sc);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoePermuteBwdDxOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoePermuteBwdDxOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([dy_ir, sc_ir], [out_ir]) = self.desc.as_fixed::<2, 1>();
+            let dy = handles.get_float_tensor::<B>(dy_ir);
+            let sc = handles.get_int_tensor::<B>(sc_ir);
+            let out = B::moe_permute_bwd_dx(dy, sc);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeUnpermuteCombineFwdOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeUnpermuteCombineFwdOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([y_ir, sc_ir, gi_ir, gk_ir, w_ir], [out_ir]) = self.desc.as_fixed::<5, 1>();
+            let y = handles.get_float_tensor::<B>(y_ir);
+            let sc = handles.get_int_tensor::<B>(sc_ir);
+            let gi = handles.get_int_tensor::<B>(gi_ir);
+            let gk = handles.get_int_tensor::<B>(gk_ir);
+            let w = handles.get_float_tensor::<B>(w_ir);
+            let out = B::moe_unpermute_combine_fwd(y, sc, gi, gk, w);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeUnpermuteCombineBwdDyOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeUnpermuteCombineBwdDyOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([go_ir, gi_ir, gk_ir, w_ir], [out_ir]) = self.desc.as_fixed::<4, 1>();
+            let go = handles.get_float_tensor::<B>(go_ir);
+            let gi = handles.get_int_tensor::<B>(gi_ir);
+            let gk = handles.get_int_tensor::<B>(gk_ir);
+            let w = handles.get_float_tensor::<B>(w_ir);
+            let out = B::moe_unpermute_combine_bwd_dy(go, gi, gk, w);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusionMoeUnpermuteCombineBwdDwOp<B: FusionBackend + GorgonKernelBackend> {
+        desc: CustomOpIr,
+        _b: PhantomData<B>,
+    }
+
+    impl<B: FusionBackend + GorgonKernelBackend> Operation<B::FusionRuntime>
+        for FusionMoeUnpermuteCombineBwdDwOp<B>
+    {
+        fn execute(&self, handles: &mut HandleContainer<B::Handle>) {
+            let ([go_ir, y_ir, sc_ir], [out_ir]) = self.desc.as_fixed::<3, 1>();
+            let go = handles.get_float_tensor::<B>(go_ir);
+            let y = handles.get_float_tensor::<B>(y_ir);
+            let sc = handles.get_int_tensor::<B>(sc_ir);
+            let out = B::moe_unpermute_combine_bwd_dw(go, y, sc);
+            handles.register_float_tensor::<B>(&out_ir.id, out);
+        }
     }
 }
 
@@ -3020,6 +5037,449 @@ mod tests {
         assert_allclose(&out_gpu_v, &out_cpu_v, 1e-4, 1e-4, "rms_norm fwd");
         assert_allclose(&dx_gpu, &dx_cpu, 1e-4, 1e-4, "rms_norm bwd dx");
         assert_allclose(&dw_gpu, &dw_cpu, 1e-4, 1e-4, "rms_norm bwd dw");
+    }
+
+    #[test]
+    fn moe_routing_maps_and_permute_unpermute_metal_matches_cpu() {
+        let cpu_dev = Default::default();
+        let gpu_dev = WgpuDevice::default();
+
+        // Multi-tile: N = 140, K = 3 => M = 420 (> 256, exercises 2 tiles + tail padding).
+        // Also tests both lossless capacity (C = 140) and overflow capacity (C = 32).
+        for capacity in [140usize, 32usize] {
+            let n = 140usize;
+            let k = 3usize;
+            let e = 8usize;
+            let d = 64usize;
+
+            let topk_data: Vec<i64> = (0..n)
+                .flat_map(|t| {
+                    let e0 = ((t * 5 + 1) % e) as i64;
+                    let e1 = ((e0 as usize + 1 + (t % 3)) % e) as i64;
+                    let e2 = ((e1 as usize + 1 + (t % 2)) % e) as i64;
+                    [e0, e1, e2]
+                })
+                .collect();
+            let x_data: Vec<f32> = (0..n * d)
+                .map(|i| ((i * 13 % 47) as f32 - 23.0) * 0.04)
+                .collect();
+            let w_data: Vec<f32> = (0..n * k)
+                .map(|i| 0.1 + ((i * 7 % 19) as f32) * 0.04)
+                .collect();
+            let scale_data: Vec<f32> = (0..n * d)
+                .map(|i| ((i * 17 % 41) as f32 - 20.0) * 0.03)
+                .collect();
+
+            // CPU
+            let topk_c = Tensor::<CpuAd, 2, Int>::from_data(
+                TensorData::new(topk_data.clone(), [n, k]),
+                &cpu_dev,
+            );
+            let maps_c = moe_build_routing_maps(topk_c, e, capacity);
+            let x_c =
+                Tensor::<CpuAd, 2>::from_data(TensorData::new(x_data.clone(), [n, d]), &cpu_dev)
+                    .require_grad();
+            let w_c =
+                Tensor::<CpuAd, 2>::from_data(TensorData::new(w_data.clone(), [n, k]), &cpu_dev)
+                    .require_grad();
+            let x_perm_c = moe_permute(
+                x_c.clone(),
+                maps_c.gather_idx.clone(),
+                maps_c.scatter_idx.clone(),
+            );
+            let y_perm_c = x_perm_c.clone() * 1.5 - 0.25;
+            let out_c = moe_unpermute_combine(
+                y_perm_c,
+                maps_c.scatter_idx.clone(),
+                maps_c.gather_idx.clone(),
+                maps_c.gather_k.clone(),
+                w_c.clone(),
+            );
+            let sc_c = Tensor::<CpuAd, 2>::from_data(
+                TensorData::new(scale_data.clone(), [n, d]),
+                &cpu_dev,
+            );
+            let g_c = (out_c.clone() * sc_c).sum().backward();
+
+            // Metal (Wgpu<f32, i32> + Fusion + CubeCL)
+            let topk_g = Tensor::<MetalAd, 2, Int>::from_data(
+                TensorData::new(
+                    topk_data.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+                    [n, k],
+                ),
+                &gpu_dev,
+            );
+            let maps_g = moe_build_routing_maps(topk_g, e, capacity);
+            let x_g = Tensor::<MetalAd, 2>::from_data(TensorData::new(x_data, [n, d]), &gpu_dev)
+                .require_grad();
+            let w_g = Tensor::<MetalAd, 2>::from_data(TensorData::new(w_data, [n, k]), &gpu_dev)
+                .require_grad();
+            let x_perm_g = moe_permute(
+                x_g.clone(),
+                maps_g.gather_idx.clone(),
+                maps_g.scatter_idx.clone(),
+            );
+            let y_perm_g = x_perm_g.clone() * 1.5 - 0.25;
+            let out_g = moe_unpermute_combine(
+                y_perm_g,
+                maps_g.scatter_idx.clone(),
+                maps_g.gather_idx.clone(),
+                maps_g.gather_k.clone(),
+                w_g.clone(),
+            );
+            let sc_g =
+                Tensor::<MetalAd, 2>::from_data(TensorData::new(scale_data, [n, d]), &gpu_dev);
+            let g_g = (out_g.clone() * sc_g).sum().backward();
+
+            // Exact integer map equality
+            assert_eq!(
+                maps_g
+                    .gather_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                maps_c
+                    .gather_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                "gather_idx mismatch (cap={capacity})"
+            );
+            assert_eq!(
+                maps_g
+                    .gather_k
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                maps_c
+                    .gather_k
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                "gather_k mismatch (cap={capacity})"
+            );
+            assert_eq!(
+                maps_g
+                    .scatter_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                maps_c
+                    .scatter_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                "scatter_idx mismatch (cap={capacity})"
+            );
+            assert_allclose(
+                &maps_g.loads.into_data().to_vec::<f32>().unwrap(),
+                &maps_c.loads.into_data().to_vec::<f32>().unwrap(),
+                1e-5,
+                1e-5,
+                &format!("moe loads cap={capacity}"),
+            );
+            assert_allclose(
+                &x_perm_g.into_data().to_vec::<f32>().unwrap(),
+                &x_perm_c.into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("moe permute fwd cap={capacity}"),
+            );
+            assert_allclose(
+                &out_g.into_data().to_vec::<f32>().unwrap(),
+                &out_c.into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("moe unpermute fwd cap={capacity}"),
+            );
+            assert_allclose(
+                &x_g.grad(&g_g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &x_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("moe bwd dx cap={capacity}"),
+            );
+            assert_allclose(
+                &w_g.grad(&g_g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &w_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("moe bwd dw cap={capacity}"),
+            );
+        }
+    }
+
+    #[test]
+    fn moe_adversarial_boundaries_skew_large_experts_and_oob_metal_matches_cpu() {
+        let cpu_dev = Default::default();
+        let gpu_dev = WgpuDevice::default();
+
+        struct Case {
+            label: &'static str,
+            n: usize,
+            k: usize,
+            e: usize,
+            capacity: usize,
+            topk_data: Vec<i64>,
+        }
+        let mut cases: Vec<Case> = Vec::new();
+
+        // 1. Exact tile boundary M = 256 with n_experts = 260 (> 256).
+        let topk_256: Vec<i64> = (0..128)
+            .flat_map(|t| [((t * 3) % 260) as i64, ((t * 7 + 130) % 260) as i64])
+            .collect();
+        cases.push(Case {
+            label: "m256_e260",
+            n: 128,
+            k: 2,
+            e: 260,
+            capacity: 4,
+            topk_data: topk_256,
+        });
+
+        // 2. Multi-tile boundary M = 257 with extreme skew (all tokens to expert 0) & overflow (cap=32).
+        let topk_skew = vec![0i64; 257];
+        cases.push(Case {
+            label: "m257_extreme_skew_overflow",
+            n: 257,
+            k: 1,
+            e: 8,
+            capacity: 32,
+            topk_data: topk_skew,
+        });
+
+        // 3. Out-of-range expert indices (-1 and n_experts) mixed with valid routes across 2 tiles.
+        let topk_oob: Vec<i64> = (0..260)
+            .map(|i| match i % 5 {
+                0 => -1i64,
+                1 => 8i64, // == n_experts (out of range)
+                _ => (i % 8) as i64,
+            })
+            .collect();
+        cases.push(Case {
+            label: "m260_oob_indices",
+            n: 130,
+            k: 2,
+            e: 8,
+            capacity: 32,
+            topk_data: topk_oob,
+        });
+
+        let d = 32usize;
+        for Case {
+            label,
+            n,
+            k,
+            e,
+            capacity,
+            topk_data,
+        } in cases
+        {
+            let x_data: Vec<f32> = (0..n * d)
+                .map(|i| ((i * 13 % 47) as f32 - 23.0) * 0.04)
+                .collect();
+            let w_data: Vec<f32> = (0..n * k)
+                .map(|i| 0.1 + ((i * 7 % 19) as f32) * 0.04)
+                .collect();
+            let scale_data: Vec<f32> = (0..n * d)
+                .map(|i| ((i * 17 % 41) as f32 - 20.0) * 0.03)
+                .collect();
+
+            // CPU
+            let topk_c = Tensor::<CpuAd, 2, Int>::from_data(
+                TensorData::new(topk_data.clone(), [n, k]),
+                &cpu_dev,
+            );
+            let maps_c = moe_build_routing_maps(topk_c, e, capacity);
+            let x_c =
+                Tensor::<CpuAd, 2>::from_data(TensorData::new(x_data.clone(), [n, d]), &cpu_dev)
+                    .require_grad();
+            let w_c =
+                Tensor::<CpuAd, 2>::from_data(TensorData::new(w_data.clone(), [n, k]), &cpu_dev)
+                    .require_grad();
+            let x_perm_c = moe_permute(
+                x_c.clone(),
+                maps_c.gather_idx.clone(),
+                maps_c.scatter_idx.clone(),
+            );
+            let y_perm_c = x_perm_c.clone() * 1.25 + 0.1;
+            let out_c = moe_unpermute_combine(
+                y_perm_c,
+                maps_c.scatter_idx.clone(),
+                maps_c.gather_idx.clone(),
+                maps_c.gather_k.clone(),
+                w_c.clone(),
+            );
+            let sc_c = Tensor::<CpuAd, 2>::from_data(
+                TensorData::new(scale_data.clone(), [n, d]),
+                &cpu_dev,
+            );
+            let g_c = (out_c.clone() * sc_c).sum().backward();
+
+            // Metal
+            let topk_g = Tensor::<MetalAd, 2, Int>::from_data(
+                TensorData::new(
+                    topk_data.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+                    [n, k],
+                ),
+                &gpu_dev,
+            );
+            let maps_g = moe_build_routing_maps(topk_g, e, capacity);
+            let x_g = Tensor::<MetalAd, 2>::from_data(TensorData::new(x_data, [n, d]), &gpu_dev)
+                .require_grad();
+            let w_g = Tensor::<MetalAd, 2>::from_data(TensorData::new(w_data, [n, k]), &gpu_dev)
+                .require_grad();
+            let x_perm_g = moe_permute(
+                x_g.clone(),
+                maps_g.gather_idx.clone(),
+                maps_g.scatter_idx.clone(),
+            );
+            let y_perm_g = x_perm_g.clone() * 1.25 + 0.1;
+            let out_g = moe_unpermute_combine(
+                y_perm_g,
+                maps_g.scatter_idx.clone(),
+                maps_g.gather_idx.clone(),
+                maps_g.gather_k.clone(),
+                w_g.clone(),
+            );
+            let sc_g =
+                Tensor::<MetalAd, 2>::from_data(TensorData::new(scale_data, [n, d]), &gpu_dev);
+            let g_g = (out_g.clone() * sc_g).sum().backward();
+
+            assert_eq!(
+                maps_g
+                    .gather_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                maps_c
+                    .gather_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                "{label}: gather_idx mismatch"
+            );
+            assert_eq!(
+                maps_g
+                    .gather_k
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                maps_c
+                    .gather_k
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                "{label}: gather_k mismatch"
+            );
+            assert_eq!(
+                maps_g
+                    .scatter_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                maps_c
+                    .scatter_idx
+                    .into_data()
+                    .convert::<i64>()
+                    .to_vec::<i64>()
+                    .unwrap(),
+                "{label}: scatter_idx mismatch"
+            );
+            assert_allclose(
+                &maps_g.loads.into_data().to_vec::<f32>().unwrap(),
+                &maps_c.loads.into_data().to_vec::<f32>().unwrap(),
+                1e-5,
+                1e-5,
+                &format!("{label}: loads"),
+            );
+            assert_allclose(
+                &out_g.into_data().to_vec::<f32>().unwrap(),
+                &out_c.into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("{label}: unpermute fwd"),
+            );
+            assert_allclose(
+                &x_g.grad(&g_g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &x_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("{label}: bwd dx"),
+            );
+            assert_allclose(
+                &w_g.grad(&g_g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &w_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap(),
+                1e-4,
+                1e-4,
+                &format!("{label}: bwd dw"),
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod moe_cpu_tests {
+    use burn::backend::{Autodiff, NdArray};
+    use burn::tensor::{Int, TensorData};
+
+    use super::*;
+    use crate::conformance::assert_allclose;
+
+    type CpuAd = Autodiff<NdArray<f32>>;
+
+    #[test]
+    fn moe_permute_unpermute_cpu_roundtrip_and_grad_finite() {
+        let dev = Default::default();
+        let n = 16usize;
+        let k = 2usize;
+        let e = 4usize;
+        let d = 8usize;
+        let topk: Vec<i64> = (0..n)
+            .flat_map(|t| [(t % e) as i64, ((t + 1) % e) as i64])
+            .collect();
+        let topk_t = Tensor::<CpuAd, 2, Int>::from_data(TensorData::new(topk, [n, k]), &dev);
+        let maps = moe_build_routing_maps(topk_t, e, n);
+        let loads = maps.loads.into_data().to_vec::<f32>().unwrap();
+        assert_eq!(loads, vec![8.0, 8.0, 8.0, 8.0]);
+
+        let x_data: Vec<f32> = (0..n * d).map(|i| (i as f32 + 1.0) * 0.05).collect();
+        let w_data: Vec<f32> = vec![0.5; n * k];
+        let x = Tensor::<CpuAd, 2>::from_data(TensorData::new(x_data.clone(), [n, d]), &dev)
+            .require_grad();
+        let w = Tensor::<CpuAd, 2>::from_data(TensorData::new(w_data, [n, k]), &dev).require_grad();
+        let x_perm = moe_permute(x.clone(), maps.gather_idx.clone(), maps.scatter_idx.clone());
+        // With identity expert and weights summing to 1.0 per token, unpermute recovers x.
+        let out = moe_unpermute_combine(
+            x_perm,
+            maps.scatter_idx,
+            maps.gather_idx,
+            maps.gather_k,
+            w.clone(),
+        );
+        assert_allclose(
+            &out.clone().into_data().to_vec::<f32>().unwrap(),
+            &x_data,
+            1e-5,
+            1e-5,
+            "moe identity roundtrip",
+        );
+        let g = out.sum().backward();
+        let dx = x.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert_allclose(&dx, &vec![1.0f32; n * d], 1e-5, 1e-5, "moe identity dx");
+        let dw = w.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert!(dw.iter().all(|v| v.is_finite() && *v > 0.0));
     }
 }
 
