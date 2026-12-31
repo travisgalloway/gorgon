@@ -414,6 +414,7 @@ def test_export_and_sync_weights_records_timing_and_bf16_conversion(tmp_path: Pa
 def test_rlvr_amortized_wave_and_step_timing_breakdown(tmp_path: Path):
     """End-to-end scripts/rlvr.py wave amortization: 4 steps with M=2 performs 2 sleep/wake cycles
     and records all 6 step_timing_breakdown keys in telemetry.json (#645)."""
+    pytest.importorskip("torch")
     import subprocess
     import sys
 
