@@ -405,7 +405,7 @@ impl SpeculativeDecoder {
 mod tests {
     use super::*;
     use crate::engine::config::ModelConfig;
-    use crate::engine::CandleGorgonEngine;
+    use crate::engine::BurnGorgonEngine;
 
     fn test_config() -> ModelConfig {
         serde_json::from_str(
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn replay_ssm_partial_acceptance_matches_exact_sequential_decode() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(test_config(), 55).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(test_config(), 55).unwrap();
         let prompt = [3u32, 11, 29, 7, 15];
 
         let (prefill_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn moe_spec_budget_caps_active_routed_experts() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(test_config(), 66).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(test_config(), 66).unwrap();
         let (_, mut state) = engine.prefill(&[1, 2, 3]).unwrap();
         let vout = engine
             .verify_block(&[4, 5, 6, 7, 8, 9], &mut state, Some(4))
@@ -580,7 +580,7 @@ mod tests {
 
         for (cfg_idx, cfg) in configs.into_iter().enumerate() {
             let mut engine =
-                CandleGorgonEngine::new_random_for_test(cfg, 700 + cfg_idx as u64).unwrap();
+                BurnGorgonEngine::new_random_for_test(cfg, 700 + cfg_idx as u64).unwrap();
             for accepted in [0usize, 1, block.len()] {
                 let (_, mut spec_state) = engine.prefill(&prompt).unwrap();
                 let pre_mtp = engine.draft_mtp(&spec_state, prompt[4], 2).unwrap();
@@ -630,7 +630,7 @@ mod tests {
 
     #[test]
     fn decode_round_recovers_k_from_one_when_acceptance_recovers() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(test_config(), 777).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(test_config(), 777).unwrap();
         let (_, mut state) = engine.prefill(&[10, 20, 30, 10, 20]).unwrap();
         let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
             max_k: 2,
@@ -673,7 +673,7 @@ mod tests {
 
         impl Engine for CountingMtpEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState::empty_candle())
+                Ok(EngineState::empty())
             }
             fn prefill(
                 &mut self,
@@ -824,7 +824,7 @@ mod tests {
 
     #[test]
     fn stage6_cascade_lossless_greedy_and_sampled_with_source_counters() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(mtp_test_config(), 77).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(mtp_test_config(), 77).unwrap();
         // Prompt includes both a repeating suffix and unique continuation so both SuffixDecoding and Soft-MTP fire.
         let prompt = [4u32, 8, 15, 16, 23, 42, 4, 8];
         let target_new = 10usize;
@@ -916,7 +916,7 @@ mod tests {
 
     #[test]
     fn stage6_replay_ssm_mtp_fp32_parity_within_1e4() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(mtp_test_config(), 91).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(mtp_test_config(), 91).unwrap();
         let prompt = [5u32, 13, 21, 34, 55];
 
         let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
@@ -975,7 +975,7 @@ mod tests {
 
         impl Engine for TieNanMockEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState::empty_candle())
+                Ok(EngineState::empty())
             }
             fn prefill(&mut self, _tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
                 unreachable!()
@@ -1007,15 +1007,7 @@ mod tests {
                         tokens.len(),
                         self.cfg.vocab_size,
                     ),
-                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
-                        pre_position: 0,
-                        tokens: tokens.to_vec(),
-                        layer_replays: Vec::new(),
-                        engram_replays: Vec::new(),
-                        pre_engram_history: Vec::new(),
-                        pre_last_trunk_hidden: None,
-                        trunk_hiddens: None,
-                    }),
+                    replay: ReplayBuffer::empty(0, tokens.to_vec()),
                     max_active_experts: 2,
                 })
             }

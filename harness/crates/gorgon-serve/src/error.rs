@@ -14,9 +14,6 @@ pub enum ServeError {
     #[error("safetensors error: {0}")]
     SafeTensors(#[from] safetensors::SafeTensorError),
 
-    #[error("candle tensor error: {0}")]
-    Candle(#[from] candle_core::Error),
-
     #[error("invalid model config: {0}")]
     Config(String),
 

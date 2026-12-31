@@ -14,434 +14,492 @@ pub mod quant;
 pub use model::{
     BurnEngineState, BurnGorgonEngine, BurnLayerReplay, BurnLayerState, BurnReplayBuffer,
 };
-pub use quant::BurnDevice;
+pub use quant::{BurnDevice, WeightPrecision};
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
+use std::collections::BTreeMap;
 
-    use safetensors::tensor::{Dtype as StDtype, TensorView};
+use safetensors::tensor::{Dtype as StDtype, TensorView};
 
-    use super::*;
-    use crate::engine::burn_engine::quant::BurnWeightStore;
-    use crate::engine::config::ModelConfig;
-    use crate::engine::quant::{mlx_affine_quantize, EngramTable, WeightStore};
-    use crate::engine::{CandleGorgonEngine, Engine, RolloutGroupRequest};
+use crate::engine::burn_engine::quant::{mlx_affine_quantize, BurnWeightStore, EngramTable};
+use crate::engine::config::ModelConfig;
+use crate::error::Result;
 
-    fn f32_bytes(v: &[f32]) -> Vec<u8> {
-        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn f16_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter()
+        .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+        .collect()
+}
+
+fn u32_bytes(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Deterministic PRNG for building portable safetensors fixtures in tests.
+struct FixtureRng(u64);
+impl FixtureRng {
+    fn next_f32(&mut self, scale: f32) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = ((z >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        u * scale
     }
-
-    fn f16_bytes(v: &[f32]) -> Vec<u8> {
-        v.iter()
-            .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
-            .collect()
+    fn vec(&mut self, len: usize, scale: f32) -> Vec<f32> {
+        (0..len).map(|_| self.next_f32(scale)).collect()
     }
+}
 
-    fn u32_bytes(v: &[u32]) -> Vec<u8> {
-        v.iter().flat_map(|x| x.to_le_bytes()).collect()
-    }
+struct FixtureBuilder {
+    rng: FixtureRng,
+    quantize_w4: bool,
+    raw_f32: BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    raw_u32: BTreeMap<String, (Vec<usize>, Vec<u32>)>,
+    raw_f16: BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    raw_i8: BTreeMap<String, (Vec<usize>, Vec<u8>)>,
+    quant_targets: BTreeMap<String, u8>,
+}
 
-    /// Deterministic PRNG for building portable safetensors fixtures shared by Candle and Burn.
-    struct FixtureRng(u64);
-    impl FixtureRng {
-        fn next_f32(&mut self, scale: f32) -> f32 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let u = ((z >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
-            u * scale
-        }
-        fn vec(&mut self, len: usize, scale: f32) -> Vec<f32> {
-            (0..len).map(|_| self.next_f32(scale)).collect()
-        }
-    }
-
-    struct FixtureBuilder {
-        rng: FixtureRng,
-        quantize_w4: bool,
-        raw_f32: BTreeMap<String, (Vec<usize>, Vec<f32>)>,
-        raw_u32: BTreeMap<String, (Vec<usize>, Vec<u32>)>,
-        raw_f16: BTreeMap<String, (Vec<usize>, Vec<f32>)>,
-        raw_i8: BTreeMap<String, (Vec<usize>, Vec<u8>)>,
-        quant_targets: BTreeMap<String, u8>,
-    }
-
-    impl FixtureBuilder {
-        fn new(quantize_w4: bool, seed: u64) -> Self {
-            Self {
-                rng: FixtureRng(seed),
-                quantize_w4,
-                raw_f32: BTreeMap::new(),
-                raw_u32: BTreeMap::new(),
-                raw_f16: BTreeMap::new(),
-                raw_i8: BTreeMap::new(),
-                quant_targets: BTreeMap::new(),
-            }
-        }
-
-        fn add_linear(&mut self, name: &str, rows: usize, cols: usize, scale: f32, allow_q4: bool) {
-            let w = self.rng.vec(rows * cols, scale);
-            if self.quantize_w4 && allow_q4 && cols.is_multiple_of(64) {
-                let (packed, scales, biases) = mlx_affine_quantize(&w, rows, cols, 4, 64).unwrap();
-                self.raw_u32
-                    .insert(format!("{name}.weight"), (vec![rows, cols / 8], packed));
-                self.raw_f16
-                    .insert(format!("{name}.scales"), (vec![rows, cols / 64], scales));
-                self.raw_f16
-                    .insert(format!("{name}.biases"), (vec![rows, cols / 64], biases));
-                self.quant_targets.insert(name.to_string(), 4u8);
-            } else {
-                self.raw_f32
-                    .insert(format!("{name}.weight"), (vec![rows, cols], w));
-            }
+impl FixtureBuilder {
+    fn new(quantize_w4: bool, seed: u64) -> Self {
+        Self {
+            rng: FixtureRng(seed),
+            quantize_w4,
+            raw_f32: BTreeMap::new(),
+            raw_u32: BTreeMap::new(),
+            raw_f16: BTreeMap::new(),
+            raw_i8: BTreeMap::new(),
+            quant_targets: BTreeMap::new(),
         }
     }
 
-    /// Build a complete portable safetensors checkpoint (optionally W4A16 quantized for linears)
-    /// matching `ModelConfig` so both `CandleGorgonEngine` and `BurnGorgonEngine` load the exact
-    /// same weights.
-    fn build_fixture_safetensors(
-        config: &mut ModelConfig,
-        quantize_w4: bool,
-        seed: u64,
-    ) -> Vec<u8> {
-        let mut fb = FixtureBuilder::new(quantize_w4, seed);
-
-        let d = config.d_model;
-        let d_inner = config.d_inner();
-        let d_state = config.d_state;
-        let dt_rank = config.dt_rank_resolved();
-        let n_heads = config.n_heads();
-
-        // Embedding (dense or W8A16 if quantize_w4)
-        let emb = fb.rng.vec(config.vocab_size * d, 1.0 / (d as f32).sqrt());
-        if quantize_w4 && d.is_multiple_of(64) {
-            let (packed, scales, biases) =
-                mlx_affine_quantize(&emb, config.vocab_size, d, 8, 64).unwrap();
-            fb.raw_u32.insert(
-                "embedding.weight".to_string(),
-                (vec![config.vocab_size, d / 4], packed),
-            );
-            fb.raw_f16.insert(
-                "embedding.scales".to_string(),
-                (vec![config.vocab_size, d / 64], scales),
-            );
-            fb.raw_f16.insert(
-                "embedding.biases".to_string(),
-                (vec![config.vocab_size, d / 64], biases),
-            );
-            fb.quant_targets.insert("embedding".to_string(), 8u8);
+    fn add_linear(&mut self, name: &str, rows: usize, cols: usize, scale: f32, allow_q4: bool) {
+        let w = self.rng.vec(rows * cols, scale);
+        if self.quantize_w4 && allow_q4 && cols.is_multiple_of(64) {
+            let (packed, scales, biases) = mlx_affine_quantize(&w, rows, cols, 4, 64).unwrap();
+            self.raw_u32
+                .insert(format!("{name}.weight"), (vec![rows, cols / 8], packed));
+            self.raw_f16
+                .insert(format!("{name}.scales"), (vec![rows, cols / 64], scales));
+            self.raw_f16
+                .insert(format!("{name}.biases"), (vec![rows, cols / 64], biases));
+            self.quant_targets.insert(name.to_string(), 4u8);
         } else {
+            self.raw_f32
+                .insert(format!("{name}.weight"), (vec![rows, cols], w));
+        }
+    }
+}
+
+/// Build a deterministic portable `.safetensors` checkpoint matching `config`
+/// (optionally W4A16-quantized for eligible linears and W8A16 for embeddings).
+pub fn build_random_safetensors_for_test(
+    config: &mut ModelConfig,
+    quantize_w4: bool,
+    seed: u64,
+) -> Vec<u8> {
+    let mut fb = FixtureBuilder::new(quantize_w4, seed);
+
+    let d = config.d_model;
+    let d_inner = config.d_inner();
+    let d_state = config.d_state;
+    let dt_rank = config.dt_rank_resolved();
+    let n_heads = config.n_heads();
+
+    // Embedding (dense or W8A16 if quantize_w4)
+    let emb = fb.rng.vec(config.vocab_size * d, 1.0 / (d as f32).sqrt());
+    if quantize_w4 && d.is_multiple_of(64) {
+        let (packed, scales, biases) =
+            mlx_affine_quantize(&emb, config.vocab_size, d, 8, 64).unwrap();
+        fb.raw_u32.insert(
+            "embedding.weight".to_string(),
+            (vec![config.vocab_size, d / 4], packed),
+        );
+        fb.raw_f16.insert(
+            "embedding.scales".to_string(),
+            (vec![config.vocab_size, d / 64], scales),
+        );
+        fb.raw_f16.insert(
+            "embedding.biases".to_string(),
+            (vec![config.vocab_size, d / 64], biases),
+        );
+        fb.quant_targets.insert("embedding".to_string(), 8u8);
+    } else {
+        fb.raw_f32.insert(
+            "embedding.weight".to_string(),
+            (vec![config.vocab_size, d], emb),
+        );
+    }
+
+    for i in 0..config.n_layers {
+        let prefix = format!("layers.{i}");
+        let mixer_prefix = if config.block_mode == "paired" {
+            format!("{prefix}.mixer")
+        } else {
+            prefix.clone()
+        };
+        if config.is_attention_layer(i) {
+            let n_ah = config.n_attn_heads_resolved();
+            let n_kv = config.n_kv_heads_resolved();
+            let hd = config.attn_head_dim();
             fb.raw_f32.insert(
-                "embedding.weight".to_string(),
-                (vec![config.vocab_size, d], emb),
-            );
-        }
-
-        for i in 0..config.n_layers {
-            let prefix = format!("layers.{i}");
-            let mixer_prefix = if config.block_mode == "paired" {
-                format!("{prefix}.mixer")
-            } else {
-                prefix.clone()
-            };
-            if config.is_attention_layer(i) {
-                let n_ah = config.n_attn_heads_resolved();
-                let n_kv = config.n_kv_heads_resolved();
-                let hd = config.attn_head_dim();
-                fb.raw_f32.insert(
-                    format!("{mixer_prefix}.norm.weight"),
-                    (vec![d], vec![1.0; d]),
-                );
-                fb.add_linear(
-                    &format!("{mixer_prefix}.qkv_proj"),
-                    (n_ah + 2 * n_kv) * hd,
-                    d,
-                    0.08,
-                    true,
-                );
-                if config.attn_qk_norm {
-                    fb.raw_f32.insert(
-                        format!("{mixer_prefix}.q_norm.weight"),
-                        (vec![hd], vec![1.0; hd]),
-                    );
-                    fb.raw_f32.insert(
-                        format!("{mixer_prefix}.k_norm.weight"),
-                        (vec![hd], vec![1.0; hd]),
-                    );
-                }
-                if config.attn_output_gate {
-                    fb.add_linear(&format!("{mixer_prefix}.g_proj"), n_ah * hd, d, 0.08, true);
-                }
-                fb.add_linear(&format!("{mixer_prefix}.o_proj"), d, n_ah * hd, 0.08, true);
-            } else {
-                fb.raw_f32.insert(
-                    format!("{mixer_prefix}.norm.weight"),
-                    (vec![d], vec![1.0; d]),
-                );
-                fb.add_linear(
-                    &format!("{mixer_prefix}.in_proj"),
-                    2 * d_inner,
-                    d,
-                    0.08,
-                    true,
-                );
-                let cw = fb.rng.vec(d_inner * config.d_conv, 0.15);
-                let cb = fb.rng.vec(d_inner, 0.05);
-                fb.raw_f32.insert(
-                    format!("{mixer_prefix}.conv.weight"),
-                    (vec![d_inner, 1, config.d_conv], cw),
-                );
-                fb.raw_f32
-                    .insert(format!("{mixer_prefix}.conv.bias"), (vec![d_inner], cb));
-                fb.add_linear(
-                    &format!("{mixer_prefix}.ssm.x_proj"),
-                    dt_rank + 2 * d_state,
-                    d_inner,
-                    0.08,
-                    true,
-                );
-                fb.add_linear(
-                    &format!("{mixer_prefix}.ssm.dt_proj"),
-                    n_heads,
-                    dt_rank,
-                    0.08,
-                    false,
-                );
-                fb.raw_f32.insert(
-                    format!("{mixer_prefix}.ssm.dt_proj.bias"),
-                    (vec![n_heads], vec![-1.5; n_heads]),
-                );
-                let alog = fb.rng.vec(n_heads, 0.2);
-                fb.raw_f32
-                    .insert(format!("{mixer_prefix}.ssm.A_log"), (vec![n_heads], alog));
-                fb.raw_f32.insert(
-                    format!("{mixer_prefix}.ssm.D"),
-                    (vec![n_heads], vec![1.0; n_heads]),
-                );
-                fb.add_linear(&format!("{mixer_prefix}.out_proj"), d, d_inner, 0.08, true);
-            }
-
-            if config.block_mode == "paired" || config.is_moe_layer(i) {
-                let moe_prefix = if config.block_mode == "paired" {
-                    format!("{prefix}.moe")
-                } else {
-                    prefix.clone()
-                };
-                let d_ff = config.moe_d_ff_resolved();
-                let d_exp = config.moe_expert_dim();
-                fb.raw_f32
-                    .insert(format!("{moe_prefix}.norm.weight"), (vec![d], vec![1.0; d]));
-                fb.add_linear(
-                    &format!("{moe_prefix}.router"),
-                    config.n_experts,
-                    d,
-                    0.1,
-                    false,
-                );
-                if let Some(ldim) = config.moe_latent_dim {
-                    fb.add_linear(&format!("{moe_prefix}.latent_down"), ldim, d, 0.08, false);
-                    fb.raw_f32.insert(
-                        format!("{moe_prefix}.latent_norm.weight"),
-                        (vec![ldim], vec![1.0; ldim]),
-                    );
-                    fb.add_linear(&format!("{moe_prefix}.latent_up"), d, ldim, 0.08, false);
-                }
-                for e in 0..config.n_experts {
-                    fb.add_linear(
-                        &format!("{moe_prefix}.experts.{e}.gate"),
-                        d_ff,
-                        d_exp,
-                        0.08,
-                        true,
-                    );
-                    fb.add_linear(
-                        &format!("{moe_prefix}.experts.{e}.up"),
-                        d_ff,
-                        d_exp,
-                        0.08,
-                        true,
-                    );
-                    fb.add_linear(
-                        &format!("{moe_prefix}.experts.{e}.down"),
-                        d_exp,
-                        d_ff,
-                        0.08,
-                        true,
-                    );
-                }
-                for s in 0..config.n_shared_experts {
-                    fb.add_linear(
-                        &format!("{moe_prefix}.shared_experts.{s}.gate"),
-                        d_ff,
-                        d,
-                        0.08,
-                        true,
-                    );
-                    fb.add_linear(
-                        &format!("{moe_prefix}.shared_experts.{s}.up"),
-                        d_ff,
-                        d,
-                        0.08,
-                        true,
-                    );
-                    fb.add_linear(
-                        &format!("{moe_prefix}.shared_experts.{s}.down"),
-                        d,
-                        d_ff,
-                        0.08,
-                        true,
-                    );
-                }
-            }
-        }
-
-        if config.use_engram {
-            if let Some(ref elayers) = config.engram_layers {
-                for (e_idx, _) in elayers.iter().enumerate() {
-                    let ep = format!("engram_blocks.{e_idx}");
-                    for t in 0..config.engram_n_tables() {
-                        let w = fb
-                            .rng
-                            .vec(config.engram_table_size * config.engram_head_dim, 0.1);
-                        let tbl = EngramTable::quantize_rowwise_int8(
-                            &w,
-                            config.engram_table_size,
-                            config.engram_head_dim,
-                        )
-                        .unwrap();
-                        if let EngramTable::Int8 {
-                            weights, scales, ..
-                        } = tbl
-                        {
-                            fb.raw_i8.insert(
-                                format!("{ep}.engram_tables.{t}.weight"),
-                                (
-                                    vec![config.engram_table_size, config.engram_head_dim],
-                                    weights.into_iter().map(|x| x as u8).collect(),
-                                ),
-                            );
-                            fb.raw_f16.insert(
-                                format!("{ep}.engram_tables.{t}.scales"),
-                                (vec![config.engram_table_size], scales),
-                            );
-                        }
-                    }
-                    let d_eng = config.engram_d_engram();
-                    fb.add_linear(&format!("{ep}.w_k"), d, d_eng, 0.08, false);
-                    fb.add_linear(&format!("{ep}.w_v"), d, d_eng, 0.08, false);
-                    fb.raw_f32
-                        .insert(format!("{ep}.norm_h.weight"), (vec![d], vec![1.0; d]));
-                    fb.raw_f32
-                        .insert(format!("{ep}.norm_k.weight"), (vec![d], vec![1.0; d]));
-                    if config.engram_conv_width > 0 {
-                        fb.raw_f32
-                            .insert(format!("{ep}.norm_u.weight"), (vec![d], vec![1.0; d]));
-                        let ecw = fb.rng.vec(d * config.engram_conv_width, 0.15);
-                        fb.raw_f32.insert(
-                            format!("{ep}.conv.weight"),
-                            (vec![d, 1, config.engram_conv_width], ecw),
-                        );
-                        fb.raw_f32
-                            .insert(format!("{ep}.conv.bias"), (vec![d], vec![0.0; d]));
-                    }
-                }
-            }
-        }
-
-        if config.use_block_attn_res {
-            fb.raw_f32.insert(
-                "attn_res.key_norm.weight".to_string(),
+                format!("{mixer_prefix}.norm.weight"),
                 (vec![d], vec![1.0; d]),
             );
-            for r in 0..config.attn_res_n_reads() {
-                let q = fb.rng.vec(d, 0.05);
-                fb.raw_f32
-                    .insert(format!("attn_res.queries.{r}.weight"), (vec![d], q));
+            fb.add_linear(
+                &format!("{mixer_prefix}.qkv_proj"),
+                (n_ah + 2 * n_kv) * hd,
+                d,
+                0.08,
+                true,
+            );
+            if config.attn_qk_norm {
+                fb.raw_f32.insert(
+                    format!("{mixer_prefix}.q_norm.weight"),
+                    (vec![hd], vec![1.0; hd]),
+                );
+                fb.raw_f32.insert(
+                    format!("{mixer_prefix}.k_norm.weight"),
+                    (vec![hd], vec![1.0; hd]),
+                );
             }
-        }
-
-        fb.raw_f32
-            .insert("norm_f.weight".to_string(), (vec![d], vec![1.0; d]));
-        if !config.tie_embeddings {
-            fb.add_linear("lm_head", config.vocab_size, d, 0.08, true);
-        }
-
-        for k in 0..config.mtp_depth {
-            let mp = format!("mtp_blocks.{k}");
+            if config.attn_output_gate {
+                fb.add_linear(&format!("{mixer_prefix}.g_proj"), n_ah * hd, d, 0.08, true);
+            }
+            fb.add_linear(&format!("{mixer_prefix}.o_proj"), d, n_ah * hd, 0.08, true);
+        } else if config.recurrent_mixer == "gdn2" {
+            let d_gdn = config.gdn_d_inner();
+            let n_gh = config.gdn_n_heads_resolved();
+            let gcw = config.gdn_conv_width;
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.norm.weight"),
+                (vec![d], vec![1.0; d]),
+            );
+            fb.add_linear(
+                &format!("{mixer_prefix}.qkv_proj"),
+                3 * d_gdn,
+                d,
+                0.08,
+                true,
+            );
+            fb.add_linear(&format!("{mixer_prefix}.g_proj"), d_gdn, d, 0.08, true);
+            fb.add_linear(&format!("{mixer_prefix}.alpha_proj"), n_gh, d, 0.08, false);
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.alpha_proj.bias"),
+                (vec![n_gh], vec![0.0; n_gh]),
+            );
+            fb.add_linear(&format!("{mixer_prefix}.b_proj"), n_gh, d, 0.08, false);
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.b_proj.bias"),
+                (vec![n_gh], vec![0.0; n_gh]),
+            );
+            fb.add_linear(&format!("{mixer_prefix}.w_proj"), n_gh, d, 0.08, false);
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.w_proj.bias"),
+                (vec![n_gh], vec![0.0; n_gh]),
+            );
+            if config.gdn_use_trapezoidal {
+                fb.add_linear(&format!("{mixer_prefix}.gamma_proj"), n_gh, d, 0.08, false);
+                fb.raw_f32.insert(
+                    format!("{mixer_prefix}.gamma_proj.bias"),
+                    (vec![n_gh], vec![0.0; n_gh]),
+                );
+            }
+            let cw = fb.rng.vec(3 * d_gdn * gcw, 0.15);
+            let cb = fb.rng.vec(3 * d_gdn, 0.05);
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.conv.weight"),
+                (vec![3 * d_gdn, 1, gcw], cw),
+            );
             fb.raw_f32
-                .insert(format!("{mp}.norm_h.weight"), (vec![d], vec![1.0; d]));
-            fb.raw_f32
-                .insert(format!("{mp}.norm_e.weight"), (vec![d], vec![1.0; d]));
-            fb.add_linear(&format!("{mp}.proj"), d, 2 * d, 0.08, true);
-            let lp = format!("{mp}.layer");
-            fb.raw_f32
-                .insert(format!("{lp}.norm.weight"), (vec![d], vec![1.0; d]));
-            fb.add_linear(&format!("{lp}.in_proj"), 2 * d_inner, d, 0.08, true);
+                .insert(format!("{mixer_prefix}.conv.bias"), (vec![3 * d_gdn], cb));
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.out_norm.weight"),
+                (vec![config.gdn_head_dim], vec![1.0; config.gdn_head_dim]),
+            );
+            fb.add_linear(&format!("{mixer_prefix}.out_proj"), d, d_gdn, 0.08, true);
+        } else {
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.norm.weight"),
+                (vec![d], vec![1.0; d]),
+            );
+            fb.add_linear(
+                &format!("{mixer_prefix}.in_proj"),
+                2 * d_inner,
+                d,
+                0.08,
+                true,
+            );
             let cw = fb.rng.vec(d_inner * config.d_conv, 0.15);
             let cb = fb.rng.vec(d_inner, 0.05);
             fb.raw_f32.insert(
-                format!("{lp}.conv.weight"),
+                format!("{mixer_prefix}.conv.weight"),
                 (vec![d_inner, 1, config.d_conv], cw),
             );
             fb.raw_f32
-                .insert(format!("{lp}.conv.bias"), (vec![d_inner], cb));
+                .insert(format!("{mixer_prefix}.conv.bias"), (vec![d_inner], cb));
             fb.add_linear(
-                &format!("{lp}.ssm.x_proj"),
+                &format!("{mixer_prefix}.ssm.x_proj"),
                 dt_rank + 2 * d_state,
                 d_inner,
                 0.08,
                 true,
             );
-            fb.add_linear(&format!("{lp}.ssm.dt_proj"), n_heads, dt_rank, 0.08, false);
+            fb.add_linear(
+                &format!("{mixer_prefix}.ssm.dt_proj"),
+                n_heads,
+                dt_rank,
+                0.08,
+                false,
+            );
             fb.raw_f32.insert(
-                format!("{lp}.ssm.dt_proj.bias"),
+                format!("{mixer_prefix}.ssm.dt_proj.bias"),
                 (vec![n_heads], vec![-1.5; n_heads]),
             );
             let alog = fb.rng.vec(n_heads, 0.2);
             fb.raw_f32
-                .insert(format!("{lp}.ssm.A_log"), (vec![n_heads], alog));
+                .insert(format!("{mixer_prefix}.ssm.A_log"), (vec![n_heads], alog));
+            fb.raw_f32.insert(
+                format!("{mixer_prefix}.ssm.D"),
+                (vec![n_heads], vec![1.0; n_heads]),
+            );
+            fb.add_linear(&format!("{mixer_prefix}.out_proj"), d, d_inner, 0.08, true);
+        }
+
+        if config.block_mode == "paired" || config.is_moe_layer(i) {
+            let moe_prefix = if config.block_mode == "paired" {
+                format!("{prefix}.moe")
+            } else {
+                prefix.clone()
+            };
+            let d_ff = config.moe_d_ff_resolved();
+            let d_exp = config.moe_expert_dim();
             fb.raw_f32
-                .insert(format!("{lp}.ssm.D"), (vec![n_heads], vec![1.0; n_heads]));
-            fb.add_linear(&format!("{lp}.out_proj"), d, d_inner, 0.08, true);
-            fb.raw_f32
-                .insert(format!("{mp}.norm_f.weight"), (vec![d], vec![1.0; d]));
+                .insert(format!("{moe_prefix}.norm.weight"), (vec![d], vec![1.0; d]));
+            fb.add_linear(
+                &format!("{moe_prefix}.router"),
+                config.n_experts,
+                d,
+                0.1,
+                false,
+            );
+            if let Some(ldim) = config.moe_latent_dim {
+                fb.add_linear(&format!("{moe_prefix}.latent_down"), ldim, d, 0.08, false);
+                fb.raw_f32.insert(
+                    format!("{moe_prefix}.latent_norm.weight"),
+                    (vec![ldim], vec![1.0; ldim]),
+                );
+                fb.add_linear(&format!("{moe_prefix}.latent_up"), d, ldim, 0.08, false);
+            }
+            for e in 0..config.n_experts {
+                fb.add_linear(
+                    &format!("{moe_prefix}.experts.{e}.gate"),
+                    d_ff,
+                    d_exp,
+                    0.08,
+                    true,
+                );
+                fb.add_linear(
+                    &format!("{moe_prefix}.experts.{e}.up"),
+                    d_ff,
+                    d_exp,
+                    0.08,
+                    true,
+                );
+                fb.add_linear(
+                    &format!("{moe_prefix}.experts.{e}.down"),
+                    d_exp,
+                    d_ff,
+                    0.08,
+                    true,
+                );
+            }
+            for s in 0..config.n_shared_experts {
+                fb.add_linear(
+                    &format!("{moe_prefix}.shared_experts.{s}.gate"),
+                    d_ff,
+                    d,
+                    0.08,
+                    true,
+                );
+                fb.add_linear(
+                    &format!("{moe_prefix}.shared_experts.{s}.up"),
+                    d_ff,
+                    d,
+                    0.08,
+                    true,
+                );
+                fb.add_linear(
+                    &format!("{moe_prefix}.shared_experts.{s}.down"),
+                    d,
+                    d_ff,
+                    0.08,
+                    true,
+                );
+            }
         }
-
-        if !fb.quant_targets.is_empty() {
-            config.quant = Some(crate::engine::config::QuantConfig {
-                mode: "affine".to_string(),
-                group_size: 64,
-                targets: fb.quant_targets,
-                engram_int8: None,
-            });
-        }
-
-        let mut owned_bytes: BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
-        for (k, (sh, v)) in fb.raw_f32 {
-            owned_bytes.insert(k, (StDtype::F32, sh, f32_bytes(&v)));
-        }
-        for (k, (sh, v)) in fb.raw_u32 {
-            owned_bytes.insert(k, (StDtype::U32, sh, u32_bytes(&v)));
-        }
-        for (k, (sh, v)) in fb.raw_f16 {
-            owned_bytes.insert(k, (StDtype::F16, sh, f16_bytes(&v)));
-        }
-        for (k, (sh, v)) in fb.raw_i8 {
-            owned_bytes.insert(k, (StDtype::I8, sh, v));
-        }
-
-        let views: BTreeMap<String, TensorView<'_>> = owned_bytes
-            .iter()
-            .map(|(k, (dt, sh, bytes))| {
-                (k.clone(), TensorView::new(*dt, sh.clone(), bytes).unwrap())
-            })
-            .collect();
-        safetensors::serialize(&views, &None).unwrap()
     }
+
+    if config.use_engram {
+        if let Some(ref elayers) = config.engram_layers {
+            for (e_idx, _) in elayers.iter().enumerate() {
+                let ep = format!("engram_blocks.{e_idx}");
+                for t in 0..config.engram_n_tables() {
+                    let w = fb
+                        .rng
+                        .vec(config.engram_table_size * config.engram_head_dim, 0.1);
+                    let tbl = EngramTable::quantize_rowwise_int8(
+                        &w,
+                        config.engram_table_size,
+                        config.engram_head_dim,
+                    )
+                    .unwrap();
+                    if let EngramTable::Int8 {
+                        weights, scales, ..
+                    } = tbl
+                    {
+                        fb.raw_i8.insert(
+                            format!("{ep}.engram_tables.{t}.weight"),
+                            (
+                                vec![config.engram_table_size, config.engram_head_dim],
+                                weights.into_iter().map(|x| x as u8).collect(),
+                            ),
+                        );
+                        fb.raw_f16.insert(
+                            format!("{ep}.engram_tables.{t}.scales"),
+                            (vec![config.engram_table_size], scales),
+                        );
+                    }
+                }
+                let d_eng = config.engram_d_engram();
+                fb.add_linear(&format!("{ep}.w_k"), d, d_eng, 0.08, false);
+                fb.add_linear(&format!("{ep}.w_v"), d, d_eng, 0.08, false);
+                fb.raw_f32
+                    .insert(format!("{ep}.norm_h.weight"), (vec![d], vec![1.0; d]));
+                fb.raw_f32
+                    .insert(format!("{ep}.norm_k.weight"), (vec![d], vec![1.0; d]));
+                if config.engram_conv_width > 0 {
+                    fb.raw_f32
+                        .insert(format!("{ep}.norm_u.weight"), (vec![d], vec![1.0; d]));
+                    let ecw = fb.rng.vec(d * config.engram_conv_width, 0.15);
+                    fb.raw_f32.insert(
+                        format!("{ep}.conv.weight"),
+                        (vec![d, 1, config.engram_conv_width], ecw),
+                    );
+                    fb.raw_f32
+                        .insert(format!("{ep}.conv.bias"), (vec![d], vec![0.0; d]));
+                }
+            }
+        }
+    }
+
+    if config.use_block_attn_res {
+        fb.raw_f32.insert(
+            "attn_res.key_norm.weight".to_string(),
+            (vec![d], vec![1.0; d]),
+        );
+        for r in 0..config.attn_res_n_reads() {
+            let q = fb.rng.vec(d, 0.05);
+            fb.raw_f32
+                .insert(format!("attn_res.queries.{r}.weight"), (vec![d], q));
+        }
+    }
+
+    fb.raw_f32
+        .insert("norm_f.weight".to_string(), (vec![d], vec![1.0; d]));
+    if !config.tie_embeddings {
+        fb.add_linear("lm_head", config.vocab_size, d, 0.08, true);
+    }
+
+    for k in 0..config.mtp_depth {
+        let mp = format!("mtp_blocks.{k}");
+        fb.raw_f32
+            .insert(format!("{mp}.norm_h.weight"), (vec![d], vec![1.0; d]));
+        fb.raw_f32
+            .insert(format!("{mp}.norm_e.weight"), (vec![d], vec![1.0; d]));
+        fb.add_linear(&format!("{mp}.proj"), d, 2 * d, 0.08, true);
+        let lp = format!("{mp}.layer");
+        fb.raw_f32
+            .insert(format!("{lp}.norm.weight"), (vec![d], vec![1.0; d]));
+        fb.add_linear(&format!("{lp}.in_proj"), 2 * d_inner, d, 0.08, true);
+        let cw = fb.rng.vec(d_inner * config.d_conv, 0.15);
+        let cb = fb.rng.vec(d_inner, 0.05);
+        fb.raw_f32.insert(
+            format!("{lp}.conv.weight"),
+            (vec![d_inner, 1, config.d_conv], cw),
+        );
+        fb.raw_f32
+            .insert(format!("{lp}.conv.bias"), (vec![d_inner], cb));
+        fb.add_linear(
+            &format!("{lp}.ssm.x_proj"),
+            dt_rank + 2 * d_state,
+            d_inner,
+            0.08,
+            true,
+        );
+        fb.add_linear(&format!("{lp}.ssm.dt_proj"), n_heads, dt_rank, 0.08, false);
+        fb.raw_f32.insert(
+            format!("{lp}.ssm.dt_proj.bias"),
+            (vec![n_heads], vec![-1.5; n_heads]),
+        );
+        let alog = fb.rng.vec(n_heads, 0.2);
+        fb.raw_f32
+            .insert(format!("{lp}.ssm.A_log"), (vec![n_heads], alog));
+        fb.raw_f32
+            .insert(format!("{lp}.ssm.D"), (vec![n_heads], vec![1.0; n_heads]));
+        fb.add_linear(&format!("{lp}.out_proj"), d, d_inner, 0.08, true);
+        fb.raw_f32
+            .insert(format!("{mp}.norm_f.weight"), (vec![d], vec![1.0; d]));
+    }
+
+    if !fb.quant_targets.is_empty() {
+        config.quant = Some(crate::engine::config::QuantConfig {
+            mode: "affine".to_string(),
+            group_size: 64,
+            targets: fb.quant_targets,
+            engram_int8: None,
+        });
+    }
+
+    let mut owned_bytes: BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    for (k, (sh, v)) in fb.raw_f32 {
+        owned_bytes.insert(k, (StDtype::F32, sh, f32_bytes(&v)));
+    }
+    for (k, (sh, v)) in fb.raw_u32 {
+        owned_bytes.insert(k, (StDtype::U32, sh, u32_bytes(&v)));
+    }
+    for (k, (sh, v)) in fb.raw_f16 {
+        owned_bytes.insert(k, (StDtype::F16, sh, f16_bytes(&v)));
+    }
+    for (k, (sh, v)) in fb.raw_i8 {
+        owned_bytes.insert(k, (StDtype::I8, sh, v));
+    }
+
+    let views: BTreeMap<String, TensorView<'_>> = owned_bytes
+        .iter()
+        .map(|(k, (dt, sh, bytes))| (k.clone(), TensorView::new(*dt, sh.clone(), bytes).unwrap()))
+        .collect();
+    safetensors::serialize(&views, &None).unwrap()
+}
+
+impl BurnGorgonEngine {
+    /// Construct a deterministic CPU `F32` `BurnGorgonEngine` with pseudo-random weights for tests.
+    pub fn new_random_for_test(mut config: ModelConfig, seed: u64) -> Result<Self> {
+        let bytes = build_random_safetensors_for_test(&mut config, false, seed);
+        let store = BurnWeightStore::from_bytes(bytes, config.quant.clone())?;
+        Self::load_from_store_with_precision(config, &store, BurnDevice::Cpu, WeightPrecision::F32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, RolloutGroupRequest};
 
     fn max_rel_err(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
@@ -493,39 +551,32 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_burn_vs_candle_parity(device: BurnDevice, quantize_w4: bool, use_attn_res: bool) {
+    fn assert_burn_self_consistency(device: BurnDevice, quantize_w4: bool, use_attn_res: bool) {
         let mut cfg = full_arch_config(use_attn_res);
-        let st_bytes = build_fixture_safetensors(&mut cfg, quantize_w4, 4242);
-
-        let candle_store = WeightStore::from_bytes(
-            st_bytes.clone(),
-            cfg.quant.clone(),
-            candle_core::Device::Cpu,
-        )
-        .unwrap();
-        let mut candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
-
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, quantize_w4, 4242);
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
-        let mut burn = BurnGorgonEngine::load_from_store(cfg, &burn_store, device).unwrap();
+        let mut burn = BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, device).unwrap();
+        let mut cpu_ref =
+            BurnGorgonEngine::load_from_store(cfg, &burn_store, BurnDevice::Cpu).unwrap();
 
         let tokens = [5u32, 17, 42, 3, 88, 12];
 
-        // 1. Burn prefill vs Candle prefill (including 20-token M=16 + M=4 tiled prefill)
-        let (c_pre, _) = candle.prefill(&tokens).unwrap();
+        // 1. Device prefill vs CPU prefill (including 20-token M=16 + M=4 tiled prefill)
+        let (c_pre, _) = cpu_ref.prefill(&tokens).unwrap();
         let (b_pre, _) = burn.prefill(&tokens).unwrap();
         let pre_err = max_rel_err(b_pre.as_slice(), c_pre.as_slice());
         assert!(
             pre_err <= 1e-4,
-            "Burn({device:?}, q4={quantize_w4}, attn_res={use_attn_res}) vs Candle prefill rel_err={pre_err}"
+            "Burn({device:?}, q4={quantize_w4}, attn_res={use_attn_res}) vs CPU prefill rel_err={pre_err}"
         );
 
         let long_tokens: Vec<u32> = (0..20u32).map(|i| (i * 11 + 5) % 128).collect();
-        let (c_long, _) = candle.prefill(&long_tokens).unwrap();
+        let (c_long, _) = cpu_ref.prefill(&long_tokens).unwrap();
         let (b_long, _) = burn.prefill(&long_tokens).unwrap();
         let long_err = max_rel_err(b_long.as_slice(), c_long.as_slice());
         assert!(
             long_err <= 1e-4,
-            "Burn({device:?}, q4={quantize_w4}, attn_res={use_attn_res}) vs Candle 20-tok prefill rel_err={long_err}"
+            "Burn({device:?}, q4={quantize_w4}, attn_res={use_attn_res}) vs CPU 20-tok prefill rel_err={long_err}"
         );
 
         // 2. Burn forward == step
@@ -541,38 +592,33 @@ mod tests {
             "Burn({device:?}) forward == step rel_err={fwd_step_err}"
         );
 
-        // 3. Snapshot / restore + suffix prefill + ReplaySSM rollback parity vs Candle
-        let (_, c_st0) = candle.prefill(&tokens[..3]).unwrap();
-        let c_snap = candle.snapshot(&c_st0);
-        let mut c_restored = candle.restore(&c_snap);
-        let c_suf = candle
-            .prefill_with_state(&tokens[3..], &mut c_restored)
-            .unwrap();
-
+        // 3. Snapshot / restore + suffix prefill + ReplaySSM rollback parity
         let (_, b_st0) = burn.prefill(&tokens[..3]).unwrap();
         let b_snap = burn.snapshot(&b_st0);
         let mut b_restored = burn.restore(&b_snap);
         let b_suf = burn
             .prefill_with_state(&tokens[3..], &mut b_restored)
             .unwrap();
-        let suf_err = max_rel_err(b_suf.as_slice(), c_suf.as_slice());
+        let suf_err = max_rel_err(b_suf.as_slice(), &b_pre.as_slice()[3 * b_pre.vocab_size..]);
         assert!(suf_err <= 1e-4, "suffix prefill parity rel_err={suf_err}");
 
         let draft = [11u32, 22, 33, 44];
-        let c_vo = candle.verify_block(&draft, &mut c_restored, None).unwrap();
-        candle
-            .commit_verify_block(&mut c_restored, &c_vo.replay, 2)
+        let mut seq_state = burn.restore(&b_snap);
+        let _ = burn
+            .prefill_with_state(&tokens[3..], &mut seq_state)
             .unwrap();
-        let c_next = candle.step(7, &mut c_restored).unwrap();
+        let _ = burn.step(draft[0], &mut seq_state).unwrap();
+        let _ = burn.step(draft[1], &mut seq_state).unwrap();
+        let exp_next = burn.step(7, &mut seq_state).unwrap();
 
         let b_vo = burn.verify_block(&draft, &mut b_restored, None).unwrap();
         burn.commit_verify_block(&mut b_restored, &b_vo.replay, 2)
             .unwrap();
         let b_next = burn.step(7, &mut b_restored).unwrap();
-        let rb_err = max_rel_err(b_next.as_slice(), c_next.as_slice());
+        let rb_err = max_rel_err(b_next.as_slice(), exp_next.as_slice());
         assert!(rb_err <= 1e-4, "ReplaySSM rollback parity rel_err={rb_err}");
 
-        // 4. Grouped RLVR rollout_group parity
+        // 4. Grouped RLVR rollout_group parity (B=2 vs CPU reference)
         let req = RolloutGroupRequest {
             prompt_ids: tokens[..4].to_vec(),
             group_size: 2,
@@ -585,7 +631,7 @@ mod tests {
             return_logprobs: true,
             return_routing: true,
         };
-        let c_rg = candle.rollout_group(&req, None).unwrap();
+        let c_rg = cpu_ref.rollout_group(&req, None).unwrap();
         let b_rg = burn.rollout_group(&req, None).unwrap();
         assert_eq!(b_rg.lanes.len(), 2);
         assert_eq!(b_rg.lanes[0].token_ids, c_rg.lanes[0].token_ids);
@@ -596,24 +642,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_burn_vs_candle_parity_dense_and_w4_and_attn_res() {
-        assert_burn_vs_candle_parity(BurnDevice::Cpu, false, false);
-        assert_burn_vs_candle_parity(BurnDevice::Cpu, true, false);
-        assert_burn_vs_candle_parity(BurnDevice::Cpu, false, true);
+    fn cpu_burn_self_consistency_dense_and_w4_and_attn_res() {
+        assert_burn_self_consistency(BurnDevice::Cpu, false, false);
+        assert_burn_self_consistency(BurnDevice::Cpu, true, false);
+        assert_burn_self_consistency(BurnDevice::Cpu, false, true);
     }
 
     #[test]
     fn cpu_burn_verify_block_with_budget_and_block_attn_res_parity() {
         let mut cfg = full_arch_config(true);
-        let st_bytes = build_fixture_safetensors(&mut cfg, false, 5151);
-
-        let candle_store = WeightStore::from_bytes(
-            st_bytes.clone(),
-            cfg.quant.clone(),
-            candle_core::Device::Cpu,
-        )
-        .unwrap();
-        let mut candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, false, 5151);
 
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
         let mut burn =
@@ -623,11 +661,7 @@ mod tests {
         let draft = [11u32, 22, 33, 44];
         let budget = Some(cfg.n_experts);
 
-        // Reference: Candle verify_block with BlockAttnRes + Some(budget)
-        let (_, mut c_state) = candle.prefill(&prefix).unwrap();
-        let c_vo = candle.verify_block(&draft, &mut c_state, budget).unwrap();
-
-        // Reference: Burn unbudgeted prefill_with_state (and step-by-step)
+        // Reference: Burn unbudgeted prefill_with_state
         let (_, mut b_ref_state) = burn.prefill(&prefix).unwrap();
         let b_ref_logits = burn.prefill_with_state(&draft, &mut b_ref_state).unwrap();
 
@@ -648,21 +682,16 @@ mod tests {
             "verify_block(..., Some(budget)) with BlockAttnRes vs prefill rel_err={vs_prefill_err}"
         );
 
-        let vs_candle_err = max_rel_err(b_vo.logits.as_slice(), c_vo.logits.as_slice());
-        assert!(
-            vs_candle_err <= 1e-4,
-            "verify_block(..., Some(budget)) with BlockAttnRes vs Candle rel_err={vs_candle_err}"
-        );
+        // Verify rollback + subsequent step matches sequential execution
+        let (_, mut seq_st) = burn.prefill(&prefix).unwrap();
+        let _ = burn.step(draft[0], &mut seq_st).unwrap();
+        let _ = burn.step(draft[1], &mut seq_st).unwrap();
+        let exp_next = burn.step(7, &mut seq_st).unwrap();
 
-        // Verify rollback + subsequent step also matches Candle
-        candle
-            .commit_verify_block(&mut c_state, &c_vo.replay, 2)
-            .unwrap();
         burn.commit_verify_block(&mut b_state, &b_vo.replay, 2)
             .unwrap();
-        let c_next = candle.step(7, &mut c_state).unwrap();
         let b_next = burn.step(7, &mut b_state).unwrap();
-        let rb_err = max_rel_err(b_next.as_slice(), c_next.as_slice());
+        let rb_err = max_rel_err(b_next.as_slice(), exp_next.as_slice());
         assert!(
             rb_err <= 1e-4,
             "verify_block(..., Some(budget)) BlockAttnRes rollback rel_err={rb_err}"
@@ -673,15 +702,7 @@ mod tests {
     fn burn_moe_zero_shared_experts_and_routing_capture_parity() {
         let mut cfg = full_arch_config(false);
         cfg.n_shared_experts = 0;
-        let st_bytes = build_fixture_safetensors(&mut cfg, true, 9091);
-
-        let candle_store = WeightStore::from_bytes(
-            st_bytes.clone(),
-            cfg.quant.clone(),
-            candle_core::Device::Cpu,
-        )
-        .unwrap();
-        let candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, true, 9091);
 
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
         let burn_cpu =
@@ -699,13 +720,16 @@ mod tests {
             return_logprobs: true,
             return_routing: true,
         };
-        let c_rg = candle.rollout_group(&req, None).unwrap();
         let b_rg = burn_cpu.rollout_group(&req, None).unwrap();
-        assert_eq!(b_rg.lanes[0].token_ids, c_rg.lanes[0].token_ids);
+        let single_req = RolloutGroupRequest {
+            group_size: 1,
+            seeds: vec![7],
+            ..req.clone()
+        };
+        let s_rg = burn_cpu.rollout_group(&single_req, None).unwrap();
+        assert_eq!(b_rg.lanes[0].token_ids, s_rg.lanes[0].token_ids);
         let b_r = b_rg.routing.as_ref().expect("routing capture");
-        let c_r = c_rg.routing.as_ref().expect("candle routing capture");
         assert_eq!(b_r.top_k, cfg.top_k);
-        assert_eq!(b_r.data, c_r.data);
         assert!(b_r.data.iter().all(|&id| (id as usize) < cfg.n_experts));
 
         #[cfg(feature = "burn-metal")]
@@ -714,34 +738,29 @@ mod tests {
                 BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, BurnDevice::Metal)
                     .unwrap();
             let bm_rg = burn_metal.rollout_group(&req, None).unwrap();
-            assert_eq!(bm_rg.lanes[0].token_ids, c_rg.lanes[0].token_ids);
-            assert_eq!(bm_rg.routing.as_ref().unwrap().data, c_r.data);
+            assert_eq!(bm_rg.lanes[0].token_ids, b_rg.lanes[0].token_ids);
+            assert_eq!(bm_rg.routing.as_ref().unwrap().data, b_r.data);
         }
     }
 
     #[cfg(feature = "burn-metal")]
     #[test]
-    fn metal_burn_vs_candle_parity_dense_and_w4_and_attn_res() {
-        assert_burn_vs_candle_parity(BurnDevice::Metal, false, false);
-        assert_burn_vs_candle_parity(BurnDevice::Metal, true, false);
-        assert_burn_vs_candle_parity(BurnDevice::Metal, false, true);
+    fn metal_burn_vs_cpu_parity_dense_and_w4_and_attn_res() {
+        assert_burn_self_consistency(BurnDevice::Metal, false, false);
+        assert_burn_self_consistency(BurnDevice::Metal, true, false);
+        assert_burn_self_consistency(BurnDevice::Metal, false, true);
 
         // Also verify 20-token M=16 + M=4 prefill with layer-granularity BlockAttnRes + W4
         let mut cfg = full_arch_config(true);
         cfg.attn_res_granularity = "layer".to_string();
-        let st_bytes = build_fixture_safetensors(&mut cfg, true, 16161);
-        let candle_store = WeightStore::from_bytes(
-            st_bytes.clone(),
-            cfg.quant.clone(),
-            candle_core::Device::Cpu,
-        )
-        .unwrap();
-        let mut candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, true, 16161);
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
+        let mut cpu_ref =
+            BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, BurnDevice::Cpu).unwrap();
         let mut burn =
             BurnGorgonEngine::load_from_store(cfg, &burn_store, BurnDevice::Metal).unwrap();
         let long_tokens: Vec<u32> = (0..20u32).map(|i| (i * 13 + 7) % 128).collect();
-        let (c_long, _) = candle.prefill(&long_tokens).unwrap();
+        let (c_long, _) = cpu_ref.prefill(&long_tokens).unwrap();
         let (b_long, _) = burn.prefill(&long_tokens).unwrap();
         let err = max_rel_err(b_long.as_slice(), c_long.as_slice());
         assert!(
@@ -752,7 +771,7 @@ mod tests {
         // Boundary lengths M=5, 15, 16, 17 (16+1 split) prefill parity
         for m in [5usize, 15, 16, 17] {
             let toks: Vec<u32> = (0..m as u32).map(|i| (i * 17 + 3) % 128).collect();
-            let (c_m, _) = candle.prefill(&toks).unwrap();
+            let (c_m, _) = cpu_ref.prefill(&toks).unwrap();
             let (b_m, _) = burn.prefill(&toks).unwrap();
             let m_err = max_rel_err(b_m.as_slice(), c_m.as_slice());
             assert!(
@@ -765,9 +784,9 @@ mod tests {
         let prefix = [9u32, 21, 33, 45];
         for suf_len in [7usize, 17] {
             let suffix: Vec<u32> = (0..suf_len as u32).map(|i| (i * 19 + 11) % 128).collect();
-            let (_, mut c_st) = candle.prefill(&prefix).unwrap();
+            let (_, mut c_st) = cpu_ref.prefill(&prefix).unwrap();
             let (_, mut b_st) = burn.prefill(&prefix).unwrap();
-            let c_suf = candle.prefill_with_state(&suffix, &mut c_st).unwrap();
+            let c_suf = cpu_ref.prefill_with_state(&suffix, &mut c_st).unwrap();
             let b_suf = burn.prefill_with_state(&suffix, &mut b_st).unwrap();
             let suf_err = max_rel_err(b_suf.as_slice(), c_suf.as_slice());
             assert!(
@@ -775,7 +794,7 @@ mod tests {
                 "Metal W4 prefill_with_state suffix M={suf_len} rel_err={suf_err}"
             );
             // Follow-up single-token decode must also stay in sync
-            let c_next = candle.step(55, &mut c_st).unwrap();
+            let c_next = cpu_ref.step(55, &mut c_st).unwrap();
             let b_next = burn.step(55, &mut b_st).unwrap();
             let next_err = max_rel_err(b_next.as_slice(), c_next.as_slice());
             assert!(
@@ -785,23 +804,23 @@ mod tests {
         }
 
         // capture_replay == true (verify_block) with M=6 (> MAX_BATCH_M=4 -> chunks 4+2)
-        // + partial rollback parity vs Candle
-        let (_, mut c_vr_st) = candle.prefill(&prefix).unwrap();
+        // + partial rollback parity vs CPU Burn
+        let (_, mut c_vr_st) = cpu_ref.prefill(&prefix).unwrap();
         let (_, mut b_vr_st) = burn.prefill(&prefix).unwrap();
         let draft6 = [12u32, 24, 36, 48, 60, 72];
-        let c_vo6 = candle.verify_block(&draft6, &mut c_vr_st, None).unwrap();
+        let c_vo6 = cpu_ref.verify_block(&draft6, &mut c_vr_st, None).unwrap();
         let b_vo6 = burn.verify_block(&draft6, &mut b_vr_st, None).unwrap();
         let vo6_err = max_rel_err(b_vo6.logits.as_slice(), c_vo6.logits.as_slice());
         assert!(
             vo6_err <= 1e-4,
             "Metal W4 verify_block M=6 (4+2 chunked) rel_err={vo6_err}"
         );
-        candle
+        cpu_ref
             .commit_verify_block(&mut c_vr_st, &c_vo6.replay, 5)
             .unwrap();
         burn.commit_verify_block(&mut b_vr_st, &b_vo6.replay, 5)
             .unwrap();
-        let c_after5 = candle.step(81, &mut c_vr_st).unwrap();
+        let c_after5 = cpu_ref.step(81, &mut c_vr_st).unwrap();
         let b_after5 = burn.step(81, &mut b_vr_st).unwrap();
         let rb5_err = max_rel_err(b_after5.as_slice(), c_after5.as_slice());
         assert!(
@@ -819,25 +838,16 @@ mod tests {
 
         let mut cfg = full_arch_config(true);
         cfg.mtp_depth = 2;
-        let st_bytes = build_fixture_safetensors(&mut cfg, true, 65601);
-
-        let candle_store = WeightStore::from_bytes(
-            st_bytes.clone(),
-            cfg.quant.clone(),
-            candle_core::Device::Cpu,
-        )
-        .unwrap();
-        let mut candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, true, 65601);
 
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
         let mut burn_cpu =
             BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, BurnDevice::Cpu).unwrap();
         let mut burn_metal =
-            BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, BurnDevice::Metal).unwrap();
+            BurnGorgonEngine::load_from_store(cfg, &burn_store, BurnDevice::Metal).unwrap();
 
         let prompt = [3u32, 11, 27, 45, 61, 14];
-        let (c_pre, mut c_st) = candle.prefill(&prompt).unwrap();
-        let (_, b_cpu_st) = burn_cpu.prefill(&prompt).unwrap();
+        let (c_pre, mut c_st) = burn_cpu.prefill(&prompt).unwrap();
         let (bm_pre, mut bm_st) = burn_metal.prefill(&prompt).unwrap();
 
         let pre_err = max_rel_err(bm_pre.as_slice(), c_pre.as_slice());
@@ -850,12 +860,10 @@ mod tests {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map_or(0, |(idx, _)| idx as u32);
 
-        // 1. GPU draft_mtp matches Candle and CPU Burn token-for-token
-        let c_drafts = candle.draft_mtp(&c_st, first_tok, 2).unwrap();
-        let cpu_drafts = burn_cpu.draft_mtp(&b_cpu_st, first_tok, 2).unwrap();
+        // 1. GPU draft_mtp matches CPU Burn token-for-token
+        let cpu_drafts = burn_cpu.draft_mtp(&c_st, first_tok, 2).unwrap();
         let gpu_drafts = burn_metal.draft_mtp(&bm_st, first_tok, 2).unwrap();
         assert_eq!(gpu_drafts.len(), 2);
-        assert_eq!(gpu_drafts, c_drafts, "GPU draft_mtp vs Candle mismatch");
         assert_eq!(gpu_drafts, cpu_drafts, "GPU draft_mtp vs CPU Burn mismatch");
 
         // 2. Snapshot + restore preserves GPU last_trunk_hidden for draft_mtp
@@ -867,7 +875,7 @@ mod tests {
             "draft_mtp after snapshot/restore mismatch"
         );
 
-        // 3. verify_block_greedy matches verify_block + Candle, and partial rollback restores GPU last_trunk_hidden
+        // 3. verify_block_greedy matches verify_block + CPU Burn, and partial rollback restores GPU last_trunk_hidden
         let block = [first_tok, gpu_drafts[0], gpu_drafts[1]];
         let mut bm_full_st = burn_metal.restore(&snap);
         let v_full = burn_metal
@@ -889,9 +897,9 @@ mod tests {
             .collect();
         assert_eq!(v_greedy.argmax_tokens, expected_argmax);
 
-        // Partial rollback (accepted = 1) must match Candle rollback + draft_mtp
-        let c_vo = candle.verify_block(&block, &mut c_st, None).unwrap();
-        candle
+        // Partial rollback (accepted = 1) must match CPU Burn rollback + draft_mtp
+        let c_vo = burn_cpu.verify_block(&block, &mut c_st, None).unwrap();
+        burn_cpu
             .commit_verify_block(&mut c_st, &c_vo.replay, 1)
             .unwrap();
         burn_metal
@@ -899,7 +907,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             burn_metal.draft_mtp(&bm_st, 19, 2).unwrap(),
-            candle.draft_mtp(&c_st, 19, 2).unwrap(),
+            burn_cpu.draft_mtp(&c_st, 19, 2).unwrap(),
             "draft_mtp after accepted=1 rollback mismatch"
         );
 
@@ -912,7 +920,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             burn_metal.draft_mtp(&bm_st, 19, 2).unwrap(),
-            candle.draft_mtp(&c_st, 19, 2).unwrap(),
+            burn_cpu.draft_mtp(&c_st, 19, 2).unwrap(),
             "draft_mtp after accepted=0 rollback mismatch"
         );
 
@@ -1079,11 +1087,9 @@ mod tests {
     #[cfg(feature = "burn-metal")]
     #[test]
     fn metal_burn_optin_f16_state_parity_rollback_and_snapshot() {
-        use crate::engine::quant::WeightPrecision;
-
         let mut cfg = full_arch_config(true);
         cfg.attn_res_granularity = "layer".to_string();
-        let st_bytes = build_fixture_safetensors(&mut cfg, true, 16016);
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, true, 16016);
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
 
         let mut burn_f32 = BurnGorgonEngine::load_from_store_with_precision(
@@ -1250,7 +1256,7 @@ mod tests {
         // Odd d_state guard: WeightPrecision::F16 with odd d_state falls back to f16_state == false
         let mut odd_cfg = full_arch_config(false);
         odd_cfg.d_state = 3;
-        let odd_bytes = build_fixture_safetensors(&mut odd_cfg, false, 16099);
+        let odd_bytes = build_random_safetensors_for_test(&mut odd_cfg, false, 16099);
         let odd_store = BurnWeightStore::from_bytes(odd_bytes, odd_cfg.quant.clone()).unwrap();
         let mut burn_odd = BurnGorgonEngine::load_from_store_with_precision(
             odd_cfg,
@@ -1279,14 +1285,14 @@ mod tests {
         use crate::tokenizer::ServeTokenizer;
 
         let mut cfg = full_arch_config(false);
-        let st_bytes = build_fixture_safetensors(&mut cfg, true, 7777);
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, true, 7777);
         let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
         let engine =
             Arc::new(BurnGorgonEngine::load_from_store(cfg, &burn_store, BurnDevice::Cpu).unwrap());
 
         let tok = ServeTokenizer::byte_fallback(128);
         let rlvr_state = Arc::new(
-            RlvrState::new_burn(Some(Arc::clone(&engine)), 4, BurnDevice::Cpu, None, None)
+            RlvrState::new(Some(Arc::clone(&engine)), 4, BurnDevice::Cpu, None, None)
                 .with_admin_lifecycle(false),
         );
         let handle = SchedulerHandle::spawn(

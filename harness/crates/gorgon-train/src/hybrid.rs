@@ -1788,8 +1788,7 @@ mod tests {
 
     #[test]
     fn mini_010_paired_hybrid_gqa_moe_engram_block_attn_res_trains_and_serves_with_fp32_parity() {
-        use candle_core::Device as CandleDevice;
-        use gorgon_serve::engine::{CandleGorgonEngine, Engine};
+        use gorgon_serve::engine::{BurnDevice, BurnGorgonEngine, Engine};
 
         let cfg = mini_010_config();
         let device = Default::default();
@@ -1831,7 +1830,7 @@ mod tests {
             "expected paired hybrid loss descent: first={first_loss:.4}, last={last_loss:.4}"
         );
 
-        // Export portable safetensors + .config.json and load directly into Candle gorgon-serve!
+        // Export portable safetensors + .config.json and load directly into Burn gorgon-serve!
         let biases: Vec<Vec<f32>> = balancers.iter().map(|b| b.biases().to_vec()).collect();
         let dir = tempdir().unwrap();
         let weights_path = dir.path().join("weights.safetensors");
@@ -1839,7 +1838,7 @@ mod tests {
         std::fs::write(&weights_path, model.to_safetensors_bytes(&biases).unwrap()).unwrap();
         std::fs::write(&sidecar_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
 
-        let mut serve = CandleGorgonEngine::load_from_files(&weights_path, None, CandleDevice::Cpu)
+        let mut serve = BurnGorgonEngine::load_from_files(&weights_path, None, BurnDevice::Cpu)
             .expect("gorgon-serve loads GorgonHybridLm checkpoint");
 
         let prompt_u32: Vec<u32> = (0..10u32).map(|i| (i * 11 + 7) % 128).collect();
@@ -1860,14 +1859,14 @@ mod tests {
             &serve_prefill,
             FP32_RTOL,
             FP32_ATOL,
-            "hybrid_burn_train_vs_candle_serve_prefill",
+            "hybrid_burn_train_vs_burn_serve_prefill",
         );
         assert_allclose(
             &burn_logits[10 * v..11 * v],
             &serve_step,
             FP32_RTOL,
             FP32_ATOL,
-            "hybrid_burn_train_vs_candle_serve_step",
+            "hybrid_burn_train_vs_burn_serve_step",
         );
     }
 

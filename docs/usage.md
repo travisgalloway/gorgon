@@ -1210,7 +1210,7 @@ For full operator and integrator workflows — TCP/Unix-socket startup, `GET /v1
 
 #### Running `gorgon` against `gorgon-serve` or `src/serve/server.py` (`#427`, `#429`, `#553`)
 
-The `gorgon` binary (`harness/crates/gorgon-cli`) runs end-to-end coding sessions against either the local Rust/Candle server (`gorgon-serve` via `--serve-url`, OpenAI `/v1/chat/completions` + `delta.tool_calls` + prefix cache) or the stateful 5-endpoint Python server (`src/serve/server.py` via `--server`, default `http://127.0.0.1:8080`). `--server`, `--serve-url`, and `--openai-url` are mutually exclusive:
+The `gorgon` binary (`harness/crates/gorgon-cli`) runs end-to-end coding sessions against either the local Rust/Burn server (`gorgon-serve` via `--serve-url`, OpenAI `/v1/chat/completions` + `delta.tool_calls` + prefix cache) or the stateful 5-endpoint Python server (`src/serve/server.py` via `--server`, default `http://127.0.0.1:8080`). `--server`, `--serve-url`, and `--openai-url` are mutually exclusive:
 
 ```bash
 # 1. Against local `gorgon-serve` (`--serve-url`) with bounded timeouts:
@@ -1669,32 +1669,27 @@ checkpoints in `f64` (copying `<inputs[0]>.config.json` automatically for `gorgo
 
 ---
 
-## Local Rust model server (`gorgon-serve`, `#552`)
+## Local Rust model server (`gorgon-serve`, `#552`, `#669`)
 
-`harness/crates/gorgon-serve` is a zero-Python, single-binary Rust inference server supporting
-both the **Burn + CubeCL** (`--engine burn`) and **Candle** (`--engine candle`, default
-reference/fallback) backends for portable Gorgon `0.1.0` `.safetensors` + `.config.json`
-checkpoints and frozen HuggingFace `tokenizer.json` files (workspace `unsafe_code = "forbid"`
-across `harness/`):
+`harness/crates/gorgon-serve` is a zero-Python, single-binary Rust inference server powered by
+**Burn `0.21` + CubeCL `0.10`** (`BurnGorgonEngine`) for portable Gorgon `0.1.0` `.safetensors`
++ `.config.json` checkpoints and frozen HuggingFace `tokenizer.json` files (workspace
+`unsafe_code = "forbid"` across `harness/`; the legacy Candle backend was retired in `#669`):
 
 ```bash
 # Build with Burn + CubeCL GPU acceleration (produces `./harness/target/release/gorgon-serve`):
-(cd harness && cargo build --release --features metal,burn-metal -p gorgon-serve --bin gorgon-serve) # Apple Silicon Metal
-(cd harness && cargo build --release --features cuda,burn-cuda -p gorgon-serve --bin gorgon-serve)   # Linux/Windows CUDA
+(cd harness && cargo build --release --features metal -p gorgon-serve --bin gorgon-serve) # Apple Silicon Metal (`metal` aliases `burn-metal`)
+(cd harness && cargo build --release --features cuda -p gorgon-serve --bin gorgon-serve)  # Linux/Windows CUDA (`cuda` aliases `burn-cuda`)
+(cd harness && cargo build --release -p gorgon-serve)                                     # CPU-only (`default = ["burn-cpu"]`)
 
-# Build CPU-only or Candle-only binaries:
-(cd harness && cargo build --release -p gorgon-serve)                 # CPU (default: burn-cpu + candle)
-(cd harness && cargo build --release -p gorgon-serve --features metal) # macOS Metal (Candle only)
-(cd harness && cargo build --release -p gorgon-serve --features cuda)  # Linux/Windows CUDA (Candle only)
-
-# Launch with Burn + CubeCL on Apple Silicon Metal using a release bundle directory
-# (pass `--spec-max-k 0` for pure greedy decode; `--engine candle` remains available as reference/fallback):
+# Launch on Apple Silicon Metal using a release bundle directory
+# (pass `--spec-max-k 0` for pure greedy decode):
 ./harness/target/release/gorgon-serve \
-    --engine burn --bundle runs/releases/0.1.0 --device metal --port 8080
+    --bundle runs/releases/0.1.0 --device metal --port 8080
 
 # Pure greedy decode (disables speculative decoding):
 ./harness/target/release/gorgon-serve \
-    --engine burn --bundle runs/releases/0.1.0 --device metal --port 8080 --spec-max-k 0
+    --bundle runs/releases/0.1.0 --device metal --port 8080 --spec-max-k 0
 
 # Direct Cargo launch with explicit weights/tokenizer paths (pass `--config <path.config.json>`
 # if the sidecar is not co-located with `--weights`):
@@ -1706,19 +1701,19 @@ across `harness/`):
     --spec-max-k 3 --moe-spec-budget 8)
 ```
 
-CLI flags (`harness/crates/gorgon-serve/src/main.rs`): `--engine` (`candle|burn`, default
-`candle`), `--bundle <dir>` (auto-resolves `weights.q4.safetensors` or `weights.safetensors` and
-`tokenizer.json`), `--weights`, `--config` (optional sidecar override), `--tokenizer`, `--host`
-(`127.0.0.1`), `--port` (`8080`), `--device` (`cpu|metal|cuda`), `--model-id` (`gorgon-0.1.0`),
-`--cache-entries` (`64`), `--quantum-tokens` (`6`), `--spec-max-k` (`3`; `0` disables speculative
-decoding for pure greedy decode), `--moe-spec-budget` (`8`; applied when `K >= 3`), and
-`--parity-fixture <dir>`.
+CLI flags (`harness/crates/gorgon-serve/src/main.rs`): `--engine` (`burn`, default `burn`;
+retained for script compatibility), `--bundle <dir>` (auto-resolves `weights.q4.safetensors` or
+`weights.safetensors` and `tokenizer.json`), `--weights`, `--config` (optional sidecar override),
+`--tokenizer`, `--host` (`127.0.0.1`), `--port` (`8080`), `--device` (`cpu|metal|cuda`),
+`--dtype` (`f32|f16|bf16`, defaults to `f16` on Metal/CUDA and `f32` on CPU), `--model-id`
+(`gorgon-0.1.0`), `--cache-entries` (`64`), `--quantum-tokens` (`6`), `--spec-max-k` (`3`; `0`
+disables speculative decoding for pure greedy decode), `--moe-spec-budget` (`8`; applied when
+`K >= 3`), and `--parity-fixture <dir>`.
 
-**Measured Apple M1 Pro Metal performance (`--engine burn`):** `39.17 tok/s` sustained decode,
-`18.1s` load + warmup, and `~3.2 GiB` GPU packed W4A16/W8A16 footprint (no weight
-materialization) with zero Python runtime dependency. Full profiling numbers and provenance are
-recorded in [`benchmarks.md`](benchmarks.md#2-candle-gorgon-serve-local-profiling-437-575) and
-[`results/burn_throughput.json`](../results/burn_throughput.json).
+**Measured Apple M1 Pro Metal performance (`BurnGorgonEngine`):** `78.13 tok/s` sustained decode
+and `~3.2 GiB` GPU packed W4A16/W8A16 footprint (no weight materialization) with zero Python
+runtime dependency. Full profiling numbers and provenance are recorded in
+[`benchmarks.md`](benchmarks.md) and [`results/burn_throughput.json`](../results/burn_throughput.json).
 
 Connecting external agents & clients:
 - **Antigravity CLI / Gemini CLI (Phase 1 — Google GenAI `v1beta`):**
@@ -1745,13 +1740,12 @@ Cross-language Python → Rust fp32 parity verification (`<= 1e-4` rel across de
 # End-to-end pytest harness (exports tiny fixtures and invokes `gorgon-serve --parity-fixture`):
 .venv/bin/python -m pytest tests/test_gorgon_serve_parity.py -q
 
-# Direct CLI run against an exported fixture directory (Candle default or Burn + CubeCL):
+# Direct CLI run against an exported fixture directory (Burn + CubeCL):
 (cd harness && cargo run -p gorgon-serve -- --parity-fixture /path/to/fixture-dir)
-(cd harness && cargo run -p gorgon-serve -- --engine burn --parity-fixture /path/to/fixture-dir)
 
 # Zero-cloud-cost synthetic 0.1.0 E2E seam test (#576):
 # Drives mvp_pretrain -> mvp_sft -> mvp_dpo -> mvp_rlvr -> quantize_checkpoint.py (W4A16 + INT8 Engram)
-# -> Rust/Candle gorgon-serve (--parity-fixture + live HTTP) -> native gorgon CLI with 0 missing keys
+# -> Rust/Burn gorgon-serve (--parity-fixture + live HTTP) -> native gorgon CLI with 0 missing keys
 # and <= 1e-4 rel fp32 logit parity:
 .venv/bin/python -m pytest tests/test_e2e_synthetic_010_seam.py -q
 ```

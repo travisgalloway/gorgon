@@ -1,17 +1,15 @@
-//! `gorgon-serve` CLI binary — pure-Rust Candle local inference server for Gorgon 0.1.0.
+//! `gorgon-serve` CLI binary — pure-Rust Burn + CubeCL local inference server for Gorgon 0.1.0.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use candle_core::Device;
 use clap::{Parser, ValueEnum};
-use gorgon_serve::engine::parity::{run_parity_fixture, run_parity_fixture_with_engine};
+use gorgon_serve::engine::parity::run_parity_fixture_with_engine;
 use gorgon_serve::{
-    build_rlvr_router, build_router_with_rlvr, BurnDevice, BurnGorgonEngine, CandleGorgonEngine,
-    RlvrState, SchedulerConfig, SchedulerHandle, ServeTokenizer, SpeculativeConfig,
-    WeightPrecision,
+    build_rlvr_router, build_router_with_rlvr, BurnDevice, BurnGorgonEngine, RlvrState,
+    SchedulerConfig, SchedulerHandle, ServeTokenizer, SpeculativeConfig, WeightPrecision,
 };
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -19,7 +17,6 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum EngineArg {
-    Candle,
     Burn,
 }
 
@@ -82,7 +79,7 @@ impl LogLevelArg {
 #[command(
     name = "gorgon-serve",
     version,
-    about = "Pure-Rust Candle local inference server for Gorgon 0.1.0"
+    about = "Pure-Rust Burn + CubeCL local inference server for Gorgon 0.1.0"
 )]
 struct Cli {
     /// Path to a release bundle directory containing `weights.q4.safetensors` (or
@@ -119,27 +116,18 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     rlvr_only: bool,
 
-    /// Inference engine backend (`candle` or `burn`).
-    #[arg(long, value_enum, ignore_case = true, default_value_t = EngineArg::Candle)]
+    /// Inference engine backend (`burn`).
+    #[arg(long, value_enum, ignore_case = true, default_value_t = EngineArg::Burn)]
     engine: EngineArg,
 
     /// Compute device (`cpu`, `metal`, or `cuda`).
     #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
     device: DeviceArg,
 
-    /// Linear weight / matmul precision (`f32`, `f16`, `bf16`). Defaults to `f16` on Metal,
-    /// `bf16` on CUDA, and `f32` on CPU.
+    /// Precision for GPU recurrent/KV caches (`f32`, `f16`, `bf16`). Defaults to `f16` on Metal/CUDA
+    /// and `f32` on CPU.
     #[arg(long, value_enum)]
     dtype: Option<DtypeArg>,
-
-    /// Materialize W4/W8 quantized linears on load into pre-transposed device tensors for fast
-    /// decode (defaults to `true` when `--dtype` is `f16`/`bf16`, `false` for `f32`).
-    #[arg(long, conflicts_with = "no_materialize_quant")]
-    materialize_quant: bool,
-
-    /// Keep W4/W8 quantized linears in compact packed `u32` storage (lower RAM, parallel CPU dequant).
-    #[arg(long, conflicts_with = "materialize_quant")]
-    no_materialize_quant: bool,
 
     /// Public model identifier returned by `/v1/models` and `/v1beta/models`.
     #[arg(long, default_value = "gorgon-0.1.0")]
@@ -177,35 +165,6 @@ struct Cli {
     /// Run cross-language Python -> Rust fp32 parity verification against a fixture directory and exit.
     #[arg(long)]
     parity_fixture: Option<PathBuf>,
-}
-
-fn resolve_device(arg: DeviceArg) -> Result<Device, Box<dyn std::error::Error>> {
-    match arg {
-        DeviceArg::Cpu => Ok(Device::Cpu),
-        DeviceArg::Metal => {
-            #[cfg(feature = "metal")]
-            {
-                Ok(Device::new_metal(0)?)
-            }
-            #[cfg(not(feature = "metal"))]
-            {
-                Err(
-                    "binary built without `--features metal`; rebuild with `--features metal`"
-                        .into(),
-                )
-            }
-        }
-        DeviceArg::Cuda => {
-            #[cfg(feature = "cuda")]
-            {
-                Ok(Device::new_cuda(0)?)
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                Err("binary built without `--features cuda`; rebuild with `--features cuda`".into())
-            }
-        }
-    }
 }
 
 fn build_env_filter(log_level: Option<LogLevelArg>, quiet: bool) -> EnvFilter {
@@ -305,31 +264,28 @@ async fn bind_listener_early(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let EngineArg::Burn = cli.engine;
 
     tracing_subscriber::fmt()
         .with_env_filter(build_env_filter(cli.log_level, cli.quiet))
         .init();
 
+    let burn_dev = BurnDevice::from(cli.device);
+
     if let Some(dir) = cli.parity_fixture {
-        let report = match cli.engine {
-            EngineArg::Candle => run_parity_fixture(&dir)?,
-            EngineArg::Burn => {
-                let burn_dev = BurnDevice::from(cli.device);
-                burn_dev.validate_compiled()?;
-                let weights_path = dir.join("model.safetensors");
-                let precision = cli
-                    .dtype
-                    .map(WeightPrecision::from)
-                    .unwrap_or(WeightPrecision::F32);
-                let mut engine = BurnGorgonEngine::load_from_files_with_precision(
-                    &weights_path,
-                    None,
-                    burn_dev,
-                    precision,
-                )?;
-                run_parity_fixture_with_engine(&dir, &mut engine)?
-            }
-        };
+        burn_dev.validate_compiled()?;
+        let weights_path = dir.join("model.safetensors");
+        let precision = cli
+            .dtype
+            .map(WeightPrecision::from)
+            .unwrap_or(WeightPrecision::F32);
+        let mut engine = BurnGorgonEngine::load_from_files_with_precision(
+            &weights_path,
+            None,
+            burn_dev,
+            precision,
+        )?;
+        let report = run_parity_fixture_with_engine(&dir, &mut engine)?;
         println!(
             "PARITY OK: prefill={:.3e} step={:.3e} suffix={:.3e} rollback={:.3e}",
             report.prefill_rel_err,
@@ -344,223 +300,104 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolve_bundle_paths(cli.bundle.as_deref(), cli.weights, cli.tokenizer);
 
     // Validate backend/device feature flags BEFORE binding ports or touching Unix sockets.
-    let prevalidated_candle_device = match cli.engine {
-        EngineArg::Burn => {
-            BurnDevice::from(cli.device).validate_compiled()?;
-            None
-        }
-        EngineArg::Candle => Some(resolve_device(cli.device)?),
-    };
+    burn_dev.validate_compiled()?;
 
     // Fail fast on port/socket bind errors BEFORE spending 15-30s loading weights.
     let bound = bind_listener_early(&cli.host, cli.port, cli.unix_socket.as_deref()).await?;
     let t_load = Instant::now();
 
-    let app = match cli.engine {
-        EngineArg::Burn => {
-            let burn_dev = BurnDevice::from(cli.device);
-            let precision = cli.dtype.map(WeightPrecision::from).unwrap_or_else(|| {
-                if matches!(burn_dev, BurnDevice::Metal | BurnDevice::Cuda) {
-                    WeightPrecision::F16
-                } else {
-                    WeightPrecision::F32
-                }
-            });
-            if cli.rlvr_only {
-                let engine = match weights_opt.as_ref() {
-                    Some(wp) => {
-                        tracing::info!(
-                            "loading Burn RLVR weights from {} on {:?} (dtype={:?})...",
-                            wp.display(),
-                            burn_dev,
-                            precision,
-                        );
-                        let eng = BurnGorgonEngine::load_from_files_with_precision(
-                            wp,
-                            cli.config.as_deref(),
-                            burn_dev,
-                            precision,
-                        )?;
-                        tracing::info!(
-                            "loaded and warmed Burn weights in {:.2}s",
-                            t_load.elapsed().as_secs_f64()
-                        );
-                        Some(Arc::new(eng))
-                    }
-                    None => None,
-                };
-                let rlvr_state = Arc::new(
-                    RlvrState::new_burn(
-                        engine,
-                        cli.cache_entries,
-                        burn_dev,
-                        weights_opt,
-                        cli.config.clone(),
-                    )
-                    .with_load_options(precision, false),
-                );
-                build_rlvr_router(rlvr_state)
-                    .layer(CorsLayer::permissive())
-                    .layer(TraceLayer::new_for_http())
-            } else {
-                let weights_path = weights_opt.ok_or(
-                    "--weights <path.safetensors> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
-                )?;
-                let tokenizer_path = tokenizer_opt.ok_or(
-                    "--tokenizer <tokenizer.json> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
-                )?;
+    let precision = cli
+        .dtype
+        .map(WeightPrecision::from)
+        .unwrap_or_else(|| WeightPrecision::default_for_device(burn_dev));
+
+    let app = if cli.rlvr_only {
+        let engine = match weights_opt.as_ref() {
+            Some(wp) => {
                 tracing::info!(
-                    "starting gorgon-serve (engine=burn, model={}, device={:?}, dtype={:?}, weights={})",
-                    cli.model_id,
+                    "loading Burn RLVR weights from {} on {:?} (dtype={:?})...",
+                    wp.display(),
                     burn_dev,
                     precision,
-                    weights_path.display()
                 );
-                let engine = Arc::new(BurnGorgonEngine::load_from_files_with_precision(
-                    &weights_path,
+                let eng = BurnGorgonEngine::load_from_files_with_precision(
+                    wp,
                     cli.config.as_deref(),
                     burn_dev,
                     precision,
-                )?);
-                let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
+                )?;
                 tracing::info!(
-                    "loaded and warmed Burn weights + tokenizer in {:.2}s",
+                    "loaded and warmed Burn weights in {:.2}s",
                     t_load.elapsed().as_secs_f64()
                 );
-                let rlvr_state = Arc::new(
-                    RlvrState::new_burn(
-                        Some(Arc::clone(&engine)),
-                        cli.cache_entries,
-                        burn_dev,
-                        Some(weights_path),
-                        cli.config.clone(),
-                    )
-                    .with_load_options(precision, false)
-                    .with_admin_lifecycle(false),
-                );
-                let sched_cfg = SchedulerConfig {
-                    model_id: cli.model_id.clone(),
-                    cache_entries: cli.cache_entries,
-                    quantum_tokens: cli.quantum_tokens,
-                    speculative: SpeculativeConfig {
-                        max_k: cli.spec_max_k,
-                        moe_spec_budget: Some(cli.moe_spec_budget),
-                        mtp_max_ctx: cli.mtp_max_ctx,
-                        ..Default::default()
-                    },
-                };
-                let handle = SchedulerHandle::spawn(Box::new(engine), tokenizer, sched_cfg);
-                build_router_with_rlvr(handle, Some(rlvr_state))
-                    .layer(CorsLayer::permissive())
-                    .layer(TraceLayer::new_for_http())
+                Some(Arc::new(eng))
             }
-        }
-        EngineArg::Candle => {
-            let device = prevalidated_candle_device.expect("candle device prevalidated");
-            let precision = cli
-                .dtype
-                .map(WeightPrecision::from)
-                .unwrap_or_else(|| WeightPrecision::default_for_device(&device));
-            let materialize_quant = if cli.materialize_quant {
-                true
-            } else if cli.no_materialize_quant {
-                false
-            } else {
-                precision != WeightPrecision::F32
-            };
-
-            if cli.rlvr_only {
-                let engine = match weights_opt.as_ref() {
-                    Some(wp) => {
-                        tracing::info!(
-                            "loading RLVR weights from {} on {:?} (dtype={:?}, materialize_quant={})...",
-                            wp.display(),
-                            cli.device,
-                            precision,
-                            materialize_quant
-                        );
-                        let eng = CandleGorgonEngine::load_from_files_with_options(
-                            wp,
-                            cli.config.as_deref(),
-                            device.clone(),
-                            precision,
-                            materialize_quant,
-                        )?;
-                        tracing::info!("loaded weights in {:.2}s", t_load.elapsed().as_secs_f64());
-                        Some(Arc::new(eng))
-                    }
-                    None => None,
-                };
-                let rlvr_state = Arc::new(
-                    RlvrState::new(
-                        engine,
-                        cli.cache_entries,
-                        device,
-                        weights_opt,
-                        cli.config.clone(),
-                    )
-                    .with_load_options(precision, materialize_quant),
-                );
-                build_rlvr_router(rlvr_state)
-                    .layer(CorsLayer::permissive())
-                    .layer(TraceLayer::new_for_http())
-            } else {
-                let weights_path = weights_opt.ok_or(
-                    "--weights <path.safetensors> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
-                )?;
-                let tokenizer_path = tokenizer_opt.ok_or(
-                    "--tokenizer <tokenizer.json> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
-                )?;
-
-                tracing::info!(
-                    "starting gorgon-serve (engine=candle, model={}, device={:?}, dtype={:?}, materialize_quant={}, weights={})",
-                    cli.model_id,
-                    cli.device,
-                    precision,
-                    materialize_quant,
-                    weights_path.display()
-                );
-                let engine = CandleGorgonEngine::load_from_files_with_options(
-                    &weights_path,
-                    cli.config.as_deref(),
-                    device.clone(),
-                    precision,
-                    materialize_quant,
-                )?;
-                let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
-                tracing::info!(
-                    "loaded weights and tokenizer in {:.2}s",
-                    t_load.elapsed().as_secs_f64()
-                );
-                let rlvr_state = Arc::new(
-                    RlvrState::new(
-                        Some(Arc::new(engine.clone())),
-                        cli.cache_entries,
-                        device,
-                        Some(weights_path),
-                        cli.config.clone(),
-                    )
-                    .with_load_options(precision, materialize_quant)
-                    .with_admin_lifecycle(false),
-                );
-
-                let sched_cfg = SchedulerConfig {
-                    model_id: cli.model_id.clone(),
-                    cache_entries: cli.cache_entries,
-                    quantum_tokens: cli.quantum_tokens,
-                    speculative: SpeculativeConfig {
-                        max_k: cli.spec_max_k,
-                        moe_spec_budget: Some(cli.moe_spec_budget),
-                        mtp_max_ctx: cli.mtp_max_ctx,
-                        ..Default::default()
-                    },
-                };
-                let handle = SchedulerHandle::spawn(Box::new(engine), tokenizer, sched_cfg);
-                build_router_with_rlvr(handle, Some(rlvr_state))
-                    .layer(CorsLayer::permissive())
-                    .layer(TraceLayer::new_for_http())
-            }
-        }
+            None => None,
+        };
+        let rlvr_state = Arc::new(
+            RlvrState::new(
+                engine,
+                cli.cache_entries,
+                burn_dev,
+                weights_opt,
+                cli.config.clone(),
+            )
+            .with_precision(precision),
+        );
+        build_rlvr_router(rlvr_state)
+            .layer(CorsLayer::permissive())
+            .layer(TraceLayer::new_for_http())
+    } else {
+        let weights_path = weights_opt.ok_or(
+            "--weights <path.safetensors> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
+        )?;
+        let tokenizer_path = tokenizer_opt.ok_or(
+            "--tokenizer <tokenizer.json> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
+        )?;
+        tracing::info!(
+            "starting gorgon-serve (engine=burn, model={}, device={:?}, dtype={:?}, weights={})",
+            cli.model_id,
+            burn_dev,
+            precision,
+            weights_path.display()
+        );
+        let engine = Arc::new(BurnGorgonEngine::load_from_files_with_precision(
+            &weights_path,
+            cli.config.as_deref(),
+            burn_dev,
+            precision,
+        )?);
+        let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
+        tracing::info!(
+            "loaded and warmed Burn weights + tokenizer in {:.2}s",
+            t_load.elapsed().as_secs_f64()
+        );
+        let rlvr_state = Arc::new(
+            RlvrState::new(
+                Some(Arc::clone(&engine)),
+                cli.cache_entries,
+                burn_dev,
+                Some(weights_path),
+                cli.config.clone(),
+            )
+            .with_precision(precision)
+            .with_admin_lifecycle(false),
+        );
+        let sched_cfg = SchedulerConfig {
+            model_id: cli.model_id.clone(),
+            cache_entries: cli.cache_entries,
+            quantum_tokens: cli.quantum_tokens,
+            speculative: SpeculativeConfig {
+                max_k: cli.spec_max_k,
+                moe_spec_budget: Some(cli.moe_spec_budget),
+                mtp_max_ctx: cli.mtp_max_ctx,
+                ..Default::default()
+            },
+        };
+        let handle = SchedulerHandle::spawn(Box::new(engine), tokenizer, sched_cfg);
+        build_router_with_rlvr(handle, Some(rlvr_state))
+            .layer(CorsLayer::permissive())
+            .layer(TraceLayer::new_for_http())
     };
 
     match bound {
@@ -582,9 +419,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_engine_flag_defaults_to_candle_and_accepts_burn_case_insensitively() {
+    fn cli_engine_flag_defaults_to_burn_and_rejects_candle() {
         let def = Cli::try_parse_from(["gorgon-serve"]).unwrap();
-        assert_eq!(def.engine, EngineArg::Candle);
+        assert_eq!(def.engine, EngineArg::Burn);
 
         let burn_lo = Cli::try_parse_from(["gorgon-serve", "--engine", "burn"]).unwrap();
         assert_eq!(burn_lo.engine, EngineArg::Burn);
@@ -592,9 +429,8 @@ mod tests {
         let burn_hi = Cli::try_parse_from(["gorgon-serve", "--engine", "BURN"]).unwrap();
         assert_eq!(burn_hi.engine, EngineArg::Burn);
 
-        let candle_hi = Cli::try_parse_from(["gorgon-serve", "--engine", "Candle"]).unwrap();
-        assert_eq!(candle_hi.engine, EngineArg::Candle);
-
+        assert!(Cli::try_parse_from(["gorgon-serve", "--engine", "candle"]).is_err());
+        assert!(Cli::try_parse_from(["gorgon-serve", "--engine", "Candle"]).is_err());
         assert!(Cli::try_parse_from(["gorgon-serve", "--engine", "invalid"]).is_err());
     }
 
@@ -659,7 +495,7 @@ mod tests {
                 .expect_err("expected error when burn-cuda feature is disabled");
             let msg = err.to_string();
             assert!(
-                msg.contains("--features burn-cuda"),
+                msg.contains("--features cuda"),
                 "unexpected error message: {msg}"
             );
         }
@@ -671,7 +507,7 @@ mod tests {
                 .expect_err("expected error when burn-metal feature is disabled");
             let msg = err.to_string();
             assert!(
-                msg.contains("--features burn-metal"),
+                msg.contains("--features metal"),
                 "unexpected error message: {msg}"
             );
         }

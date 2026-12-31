@@ -10,7 +10,7 @@ Gorgon enforces numerical correctness, protocol safety, and cross-platform deter
   - `forward == step` (chunked prefill vs. recurrent step)
   - `prefill == decode` and `prefill_with_state(suffix, state) == prefill(prefix + suffix)`
   - `doc_boundary` (strict `seg_ids` isolation across chunk-aligned, mid-chunk, and `L % chunk_size != 0` boundaries, forward and backward Jacobian causality)
-  - **Python ↔ Rust parity (`tests/test_gorgon_serve_parity.py`, `tests/test_e2e_synthetic_010_seam.py`).** `gorgon-serve` (Burn and Candle) and `gorgon-train` must match the deprecated Python `src/model/` fp32 reference oracle within `<= 1e-4` relative error across dense `fp32` and `W4A16 + INT8 Engram` checkpoints with `0` missing or unexpected keys.
+  - **Python ↔ Rust parity (`tests/test_gorgon_serve_parity.py`, `tests/test_e2e_synthetic_010_seam.py`).** `gorgon-serve` (Burn + CubeCL) and `gorgon-train` must match the deprecated Python `src/model/` fp32 reference oracle within `<= 1e-4` relative error across dense `fp32` and `W4A16 + INT8 Engram` checkpoints with `0` missing or unexpected keys.
   - **`dt_bias` invariant.** Inverse-softplus per-head timescale initialization is preserved across all backends.
 - **Shared tolerance contract.** `config/parity_tolerances.json` defines `fp32` and low-precision (`fp16`/`bf16`) parity bands shared across Python and Rust verifiers (Swift engine retired; `#298` closed).
 

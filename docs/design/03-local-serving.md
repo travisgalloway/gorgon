@@ -1,4 +1,4 @@
-# 03. Local Model Server (`gorgon-serve`, Burn and Candle)
+# 03. Local Model Server (`gorgon-serve`, Burn + CubeCL)
 
 > **Deployment Boundary (Locked).** `gorgon-serve` (`harness/crates/gorgon-serve`) is intended **strictly to run locally on a user machine or an ephemeral training pod** (loopback, local Unix domain socket, or colocated RLVR pod). It is **never** intended for remote, multi-tenant, or public internet serving.
 
@@ -6,24 +6,22 @@
 flowchart LR
   Clients["Local Clients<br/>gorgon CLI · Antigravity · Claude Code · OpenAI SDK"] --> HTTP["axum HTTP / SSE Router<br/>OpenAI · Anthropic · Google GenAI · RLVR Admin"]
   HTTP --> Sched["Token-Quantum Scheduler + PrefixStateCache"]
-  Sched --> Burn["--engine burn (Primary GPU)<br/>Burn 0.21 + CubeCL 0.10 + gorgon-kernels"]
-  Sched --> Candle["--engine candle (CPU / Fallback)<br/>candle-core + W4A16"]
+  Sched --> Burn["BurnGorgonEngine (Sole Engine)<br/>Burn 0.21 + CubeCL 0.10 + gorgon-kernels<br/>CPU · Metal (wgpu) · CUDA"]
   Burn --> Spec["Cascaded Speculative Decode<br/>SuffixDecoding → GPU Soft-MTP + ReplaySSM"]
 ```
 
 ---
 
-## 1. Dual-Engine Architecture (`#552`, `#658`)
+## 1. Burn + CubeCL Serving Architecture (`#552`, `#658`, `#669`)
 
-- **Primary GPU engine (`--engine burn`, `#658`).** Powered by **Burn `0.21` + CubeCL `0.10`** and shared zero-`unsafe` `harness/crates/gorgon-kernels`, the Burn engine implements the following components.
+- **Sole serving engine (`BurnGorgonEngine`, default; `--engine burn` accepted for compatibility).** Powered by **Burn `0.21` + CubeCL `0.10`** and shared zero-`unsafe` `harness/crates/gorgon-kernels`, `gorgon-serve` runs across CPU (`burn/ndarray`, default), Apple Silicon Metal (`--features metal` / `burn-metal`), and NVIDIA CUDA (`--features cuda` / `burn-cuda`), implementing:
   - On-device `W4A16`/`W8A16` `g64` GEMV with packed `f16` `(scale, bias)`
   - GPU-indexed batched top-k MoE dispatch/combine
   - Fused Mamba-2 `M=1` recurrent step and **`M=16` prefill tiling**
   - GPU-resident Block AttnRes, Gated GQA KV cache, and INT8 Engram with 1 host sync per token
   - **GPU Soft-MTP** speculative decoding and **opt-in `f16` SSM/KV state**
-  - Verified `<= 1e-4` rel `fp32` parity against Python and Candle, with **`78.13 tok/s`** measured live on Apple M1 Pro Metal (`0.1.0` 3.14 GiB W4A16 bundle; CUDA verification tracked in `#657`)
-- **Fallback / CPU-safe engine (`--engine candle`, `#552`).** Pure-Rust `candle-core` backend that compiles and passes tests on macOS, Linux, and Windows without GPU toolchains.
-- **Retired engines.** `swift/engine/` (`mlx-swift`) is deprecated and removed. `src/serve/server.py` (Python) remains strictly as a parity and benchmark reference.
+  - Verified `<= 1e-4` rel `fp32` parity against Python and `gorgon-train`, with **`78.13 tok/s`** measured live on Apple M1 Pro Metal (`0.1.0` 3.14 GiB W4A16 bundle; CUDA verification tracked in `#657`)
+- **Retired engines.** `CandleGorgonEngine` (`candle-core` / `candle-nn`, `#669`) and `swift/engine/` (`mlx-swift`) are retired and removed from the workspace. `src/serve/server.py` (Python) remains strictly as a parity and benchmark reference.
 
 ## 2. Local Protocol Surfaces
 

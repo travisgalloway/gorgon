@@ -8,7 +8,7 @@ Living architecture and engineering specifications for **Gorgon** (`v0.1.0+`). P
 |---|---|
 | [`01-architecture.md`](01-architecture.md) | Model architecture: paired `[Mixer + MoE]` Mamba-2 / Option C GDN-2, Gated GQA + QK-Norm + SDPA gate, Engram, Block AttnRes, LatentMoE, Soft-MTP |
 | [`02-rust-training.md`](02-rust-training.md) | **Primary** Rust training and post-training harness (`harness/crates/gorgon-train`, Burn 0.21 + CubeCL 0.10), Muon/AdamW, WSD/curriculum, checkpointing, and parity-only seam to deprecated Python `src/train/` |
-| [`03-local-serving.md`](03-local-serving.md) | Local model server (`harness/crates/gorgon-serve`, Burn + Candle engines, W4A16/KV8/INT8 Engram, GPU Soft-MTP, ReplaySSM, RLVR rollout offload; **local machine / training pod only**) |
+| [`03-local-serving.md`](03-local-serving.md) | Local model server (`harness/crates/gorgon-serve`, Burn + CubeCL engine, W4A16/KV8/INT8 Engram, GPU Soft-MTP, ReplaySSM, RLVR rollout offload; **local machine / training pod only**) |
 | [`04-agent-harness.md`](04-agent-harness.md) | Cross-platform Rust workspace (`harness/`, all 9 crates, `gorgon` CLI/agent/tools/client, `gorgon-tok` BPE & Parquet packer, S* TTS, zero live LSP) |
 | [`05-data-and-rlvr.md`](05-data-and-rlvr.md) | Clean-license corpus pipeline, Rust `gorgon-tok` packing, and Python/Linux RLVR-only verifiers (`src/lsp/`, `src/runtime/sandbox.py`, SSI contract) |
 | [`06-verification-and-parity.md`](06-verification-and-parity.md) | Numerical conformance (`fp32 <= 1e-4` Python↔Rust oracle), `forward==step`/`prefill==decode`/`doc_boundary`, Quint/Apalache & Kani formal proofs, `workflow_dispatch`-only CI |
@@ -22,7 +22,7 @@ Living architecture and engineering specifications for **Gorgon** (`v0.1.0+`). P
 |---|---|---|
 | **Primary training harness** | Rust `harness/crates/gorgon-train` (Burn `0.21` + CubeCL `0.10`, zero-`unsafe` `gorgon-kernels`). All further training, debugging, and optimization runs here. | `02-rust-training.md` (`#655`) |
 | **Legacy Python training** | **Deprecated** (`src/train/`, `scripts/train*.py`, `scripts/mvp_*.py`). Retained strictly for benchmarking and validating `fp32` numerical parity (`<= 1e-4` rel), with no new Python feature investment. | `AGENTS.md`, `docs/history.md` |
-| **Local serving boundary** | `harness/crates/gorgon-serve` (Burn GPU primary `--engine burn`, Candle fallback `--engine candle`) runs **strictly on local user machines and training pods**, never remote or public serving. | `03-local-serving.md` (`#552`, `#658`) |
+| **Local serving boundary** | `harness/crates/gorgon-serve` (Burn + CubeCL sole engine across CPU, Metal, and CUDA; Candle retired in `#669`) runs **strictly on local user machines and training pods**, never remote or public serving. | `03-local-serving.md` (`#552`, `#658`, `#669`) |
 | **Cross-platform harness** | Single 9-crate Rust workspace (`harness/`) building and passing tests on macOS, Linux, and Windows with `unsafe_code = "forbid"`. | `04-agent-harness.md` (`#466`–`#468`, `#655`) |
 | **Swift track** | **Deprecated and removed** (`swift/`, `swift/engine/`, `GorgonTokenizer`, `GorgonLSP`). `#298` closed. | `docs/history.md` |
 | **Live LSP boundary** | `src/lsp/` (`tsserver`, `tsc`, `prettier`, `opengrep`) runs **strictly in Python/Linux RLVR reward verification**, never in live user-facing inference or `harness/`. | `05-data-and-rlvr.md` (`#467`) |

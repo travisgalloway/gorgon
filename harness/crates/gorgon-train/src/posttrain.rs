@@ -1006,8 +1006,7 @@ print("PYTHON_POSTTRAIN_PARITY_OK")
 
     #[test]
     fn posttrain_checkpoint_resume_and_gorgon_serve_load() {
-        use candle_core::Device as CandleDevice;
-        use gorgon_serve::engine::{CandleGorgonEngine, Engine};
+        use gorgon_serve::engine::{BurnDevice, BurnGorgonEngine, Engine};
 
         use crate::checkpoint::CheckpointStore;
         use crate::data::StreamState;
@@ -1085,7 +1084,7 @@ print("PYTHON_POSTTRAIN_PARITY_OK")
             .unwrap();
 
         let weights_path = store.latest_weights_path().unwrap().unwrap();
-        let mut serve = CandleGorgonEngine::load_from_files(&weights_path, None, CandleDevice::Cpu)
+        let mut serve = BurnGorgonEngine::load_from_files(&weights_path, None, BurnDevice::Cpu)
             .expect("gorgon-serve loads post-trained checkpoint");
         let (prefill_logits, _) = serve.prefill(&[1, 2, 3, 4]).unwrap();
         assert_eq!(prefill_logits.seq_len, 4);

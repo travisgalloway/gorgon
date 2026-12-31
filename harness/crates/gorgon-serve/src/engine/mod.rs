@@ -1,29 +1,16 @@
-//! Pure-Rust Candle Gorgon 0.1.0 inference engine and minimal `Engine` trait.
+//! Pure-Rust Burn + CubeCL Gorgon 0.1.0 inference engine and minimal `Engine` trait.
 
-pub mod attention;
 pub mod burn_engine;
 pub mod config;
-pub mod engram;
-pub mod gdn2;
-pub mod mamba2;
-pub mod model;
-pub mod moe;
-pub mod ops;
 pub mod parity;
-pub mod quant;
 
-use candle_core::{DType, Tensor};
-
-use crate::engine::attention::AttentionState;
+use crate::engine::burn_engine::model::BurnTrunkHiddensReplay;
 use crate::engine::config::ModelConfig;
-use crate::engine::engram::{EngramBlockState, EngramReplay};
-use crate::engine::gdn2::{Gdn2Replay, Gdn2State};
-use crate::engine::mamba2::{MambaReplay, MambaState};
-use crate::error::{Result, ServeError};
+use crate::error::Result;
 
-pub use burn_engine::{BurnDevice, BurnEngineState, BurnGorgonEngine, BurnReplayBuffer};
-pub use model::CandleGorgonEngine;
-pub use quant::WeightPrecision;
+pub use burn_engine::{
+    BurnDevice, BurnEngineState, BurnGorgonEngine, BurnReplayBuffer, WeightPrecision,
+};
 
 /// Backend-agnostic fp32 logits buffer of logical shape `(1, seq_len, vocab_size)`
 /// stored in row-major order.
@@ -53,36 +40,6 @@ impl EngineLogits {
         }
     }
 
-    pub fn from_candle_2d(t: &Tensor) -> Result<Self> {
-        let (b, v) = t.dims2()?;
-        if b != 1 {
-            return Err(ServeError::State(format!(
-                "expected (1, V) step logits, got ({b}, {v})"
-            )));
-        }
-        let data = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-        Ok(Self {
-            data,
-            seq_len: 1,
-            vocab_size: v,
-        })
-    }
-
-    pub fn from_candle_3d(t: &Tensor) -> Result<Self> {
-        let (b, l, v) = t.dims3()?;
-        if b != 1 {
-            return Err(ServeError::State(format!(
-                "expected (1, L, V) sequence logits, got ({b}, {l}, {v})"
-            )));
-        }
-        let data = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-        Ok(Self {
-            data,
-            seq_len: l,
-            vocab_size: v,
-        })
-    }
-
     pub fn row(&self, idx: usize) -> &[f32] {
         let start = idx * self.vocab_size;
         &self.data[start..start + self.vocab_size]
@@ -101,43 +58,16 @@ impl EngineLogits {
     }
 }
 
-/// Per-layer recurrent/KV inference state.
-#[derive(Debug, Clone)]
-pub enum LayerState {
-    Mamba2(MambaState),
-    Gdn2(Gdn2State),
-    Attention(AttentionState),
-    Stateless,
-}
-
-/// Per-layer lightweight ReplaySSM buffer captured during `verify_block`.
-#[derive(Debug, Clone)]
-pub enum LayerReplay {
-    Mamba2(MambaReplay),
-    Gdn2(Gdn2Replay),
-    Attention { pre_len: usize },
-}
-
-/// Complete mutable Candle inference state for one session.
-#[derive(Debug, Clone)]
-pub struct CandleEngineState {
-    pub layer_states: Vec<LayerState>,
-    pub engram_states: Vec<EngramBlockState>,
-    pub engram_token_history: Vec<u32>,
-    pub position: usize,
-    pub last_trunk_hidden: Option<Tensor>,
-}
-
 /// Backend-agnostic mutable inference state for one session.
 #[derive(Debug, Clone)]
 pub enum EngineState {
-    Candle(CandleEngineState),
     Burn(BurnEngineState),
 }
 
 impl EngineState {
-    pub fn empty_candle() -> Self {
-        Self::Candle(CandleEngineState {
+    /// Construct an empty `EngineState` (useful for lightweight mock `Engine` implementations).
+    pub fn empty() -> Self {
+        Self::Burn(BurnEngineState {
             layer_states: Vec::new(),
             engram_states: Vec::new(),
             engram_token_history: Vec::new(),
@@ -146,45 +76,20 @@ impl EngineState {
         })
     }
 
-    pub fn as_candle(&self) -> Result<&CandleEngineState> {
-        match self {
-            Self::Candle(st) => Ok(st),
-            Self::Burn(_) => Err(ServeError::State(
-                "expected Candle EngineState, got Burn".to_string(),
-            )),
-        }
-    }
-
-    pub fn as_candle_mut(&mut self) -> Result<&mut CandleEngineState> {
-        match self {
-            Self::Candle(st) => Ok(st),
-            Self::Burn(_) => Err(ServeError::State(
-                "expected Candle EngineState, got Burn".to_string(),
-            )),
-        }
-    }
-
     pub fn as_burn(&self) -> Result<&BurnEngineState> {
         match self {
             Self::Burn(st) => Ok(st),
-            Self::Candle(_) => Err(ServeError::State(
-                "expected Burn EngineState, got Candle".to_string(),
-            )),
         }
     }
 
     pub fn as_burn_mut(&mut self) -> Result<&mut BurnEngineState> {
         match self {
             Self::Burn(st) => Ok(st),
-            Self::Candle(_) => Err(ServeError::State(
-                "expected Burn EngineState, got Candle".to_string(),
-            )),
         }
     }
 
     pub fn position(&self) -> usize {
         match self {
-            Self::Candle(st) => st.position,
             Self::Burn(st) => st.position,
         }
     }
@@ -194,73 +99,6 @@ impl EngineState {
 #[derive(Debug, Clone)]
 pub struct StateSnapshot {
     pub state: EngineState,
-}
-
-/// Batched (`B = G`) inference state broadcast from a single `B = 1` prompt `StateSnapshot`.
-#[derive(Debug, Clone)]
-pub struct BatchedEngineState {
-    pub batch_size: usize,
-    pub layer_states: Vec<LayerState>,
-    pub engram_states: Vec<EngramBlockState>,
-    pub engram_token_histories: Vec<Vec<u32>>,
-    pub position: usize,
-}
-
-impl BatchedEngineState {
-    /// Broadcast/clone a single-sequence (`B = 1`) `EngineState` into `batch_size = G`
-    /// independent decoding lanes.
-    pub fn from_single(state: &EngineState, batch_size: usize) -> Result<Self> {
-        if batch_size == 0 {
-            return Err(ServeError::BadRequest(
-                "batch_size must be >= 1".to_string(),
-            ));
-        }
-        let state = state.as_candle()?;
-        let mut layer_states = Vec::with_capacity(state.layer_states.len());
-        for ls in &state.layer_states {
-            let batched = match ls {
-                LayerState::Mamba2(m) => LayerState::Mamba2(MambaState {
-                    conv_state: m.conv_state.repeat((batch_size, 1, 1))?,
-                    ssm_state: m.ssm_state.repeat((batch_size, 1, 1, 1))?,
-                }),
-                LayerState::Gdn2(g) => LayerState::Gdn2(Gdn2State {
-                    conv_state: g.conv_state.repeat((batch_size, 1, 1))?,
-                    s_state: g.s_state.repeat((batch_size, 1, 1, 1))?,
-                    prev_v: g.prev_v.repeat((batch_size, 1, 1))?,
-                    pos_offset: g.pos_offset,
-                }),
-                LayerState::Attention(a) => LayerState::Attention(AttentionState {
-                    k_cache: match &a.k_cache {
-                        Some(k) => Some(k.repeat((batch_size, 1, 1, 1))?),
-                        None => None,
-                    },
-                    v_cache: match &a.v_cache {
-                        Some(v) => Some(v.repeat((batch_size, 1, 1, 1))?),
-                        None => None,
-                    },
-                }),
-                LayerState::Stateless => LayerState::Stateless,
-            };
-            layer_states.push(batched);
-        }
-
-        let mut engram_states = Vec::with_capacity(state.engram_states.len());
-        for es in &state.engram_states {
-            let conv_state = match &es.conv_state {
-                Some(c) => Some(c.repeat((batch_size, 1, 1))?),
-                None => None,
-            };
-            engram_states.push(EngramBlockState { conv_state });
-        }
-
-        Ok(Self {
-            batch_size,
-            layer_states,
-            engram_states,
-            engram_token_histories: vec![state.engram_token_history.clone(); batch_size],
-            position: state.position,
-        })
-    }
 }
 
 /// Request parameters for grouped RLVR rollout decoding (`B = G` from a single `B = 1` prefill).
@@ -324,41 +162,31 @@ pub struct RolloutGroupOutput {
     pub routing: Option<RolloutRoutingCapture>,
 }
 
-/// Candle ReplaySSM buffer captured across all layers during a `verify_block` call.
-#[derive(Debug, Clone)]
-pub struct CandleReplayBuffer {
-    pub pre_position: usize,
-    pub tokens: Vec<u32>,
-    pub pre_engram_history: Vec<u32>,
-    pub layer_replays: Vec<Option<LayerReplay>>,
-    pub engram_replays: Vec<Option<EngramReplay>>,
-    pub pre_last_trunk_hidden: Option<Tensor>,
-    pub trunk_hiddens: Option<Tensor>,
-}
-
 /// Backend-agnostic ReplaySSM buffer captured during a `verify_block` call.
 #[derive(Debug, Clone)]
 pub enum ReplayBuffer {
-    Candle(CandleReplayBuffer),
     Burn(BurnReplayBuffer),
 }
 
 impl ReplayBuffer {
-    pub fn as_candle(&self) -> Result<&CandleReplayBuffer> {
-        match self {
-            Self::Candle(buf) => Ok(buf),
-            Self::Burn(_) => Err(ServeError::State(
-                "expected Candle ReplayBuffer, got Burn".to_string(),
-            )),
-        }
+    /// Construct an empty `ReplayBuffer` recording `pre_position` and `tokens`
+    /// (useful for lightweight mock `Engine` implementations).
+    pub fn empty(pre_position: usize, tokens: Vec<u32>) -> Self {
+        Self::Burn(BurnReplayBuffer {
+            pre_position,
+            tokens,
+            pre_engram_history: Vec::new(),
+            layer_replays: Vec::new(),
+            engram_replays: Vec::new(),
+            gpu_engram_replays: Vec::new(),
+            pre_last_trunk_hidden: None,
+            trunk_hiddens: BurnTrunkHiddensReplay::Host(Vec::new()),
+        })
     }
 
     pub fn as_burn(&self) -> Result<&BurnReplayBuffer> {
         match self {
             Self::Burn(buf) => Ok(buf),
-            Self::Candle(_) => Err(ServeError::State(
-                "expected Burn ReplayBuffer, got Candle".to_string(),
-            )),
         }
     }
 }

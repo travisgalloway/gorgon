@@ -8,8 +8,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use gorgon_serve::engine::config::ModelConfig;
 use gorgon_serve::engine::{
-    CandleGorgonEngine, CandleReplayBuffer, Engine, EngineLogits, EngineState, ReplayBuffer,
-    StateSnapshot, VerifyBlockOutput,
+    BurnGorgonEngine, Engine, EngineLogits, EngineState, ReplayBuffer, StateSnapshot,
+    VerifyBlockOutput,
 };
 use gorgon_serve::error::Result;
 use gorgon_serve::{
@@ -80,7 +80,7 @@ impl ScriptedEngine {
 
 impl Engine for ScriptedEngine {
     fn init_state(&self) -> Result<EngineState> {
-        Ok(EngineState::empty_candle())
+        Ok(EngineState::empty())
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
@@ -89,9 +89,9 @@ impl Engine for ScriptedEngine {
         let mut state = self.init_state()?;
         // Store scripted sequence in `engram_token_history` and cursor in `position`.
         {
-            let cst = state.as_candle_mut()?;
-            cst.engram_token_history = seq;
-            cst.position = 1;
+            let bst = state.as_burn_mut()?;
+            bst.engram_token_history = seq;
+            bst.position = 1;
         }
         Ok((self.one_hot_logits(first), state))
     }
@@ -107,7 +107,7 @@ impl Engine for ScriptedEngine {
     }
 
     fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<EngineLogits> {
-        let st = state.as_candle_mut()?;
+        let st = state.as_burn_mut()?;
         let idx = st.position;
         let tok = st.engram_token_history.get(idx).copied().unwrap_or(0);
         st.position += 1;
@@ -126,18 +126,10 @@ impl Engine for ScriptedEngine {
             data.extend_from_slice(l.as_slice());
         }
         let logits = EngineLogits::new(data, tokens.len(), self.cfg.vocab_size);
-        let st = state.as_candle()?;
+        let st = state.as_burn()?;
         Ok(VerifyBlockOutput {
             logits,
-            replay: ReplayBuffer::Candle(CandleReplayBuffer {
-                pre_position: st.position.saturating_sub(tokens.len()),
-                tokens: tokens.to_vec(),
-                pre_engram_history: st.engram_token_history.clone(),
-                layer_replays: Vec::new(),
-                engram_replays: Vec::new(),
-                pre_last_trunk_hidden: None,
-                trunk_hiddens: None,
-            }),
+            replay: ReplayBuffer::empty(st.position.saturating_sub(tokens.len()), tokens.to_vec()),
             max_active_experts: 0,
         })
     }
@@ -148,7 +140,7 @@ impl Engine for ScriptedEngine {
         replay: &ReplayBuffer,
         accepted: usize,
     ) -> Result<()> {
-        state.as_candle_mut()?.position = replay.as_candle()?.pre_position + accepted;
+        state.as_burn_mut()?.position = replay.as_burn()?.pre_position + accepted;
         Ok(())
     }
 
@@ -314,7 +306,7 @@ async fn genai_json_constrained_decoding_produces_valid_json() {
         }"#,
     )
     .unwrap();
-    let engine = CandleGorgonEngine::new_random_for_test(cfg, 404).unwrap();
+    let engine = BurnGorgonEngine::new_random_for_test(cfg, 404).unwrap();
     let tok = ServeTokenizer::byte_fallback(256);
     let handle = SchedulerHandle::spawn(
         Box::new(engine),

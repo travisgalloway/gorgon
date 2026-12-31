@@ -69,7 +69,7 @@ PR_PUSH_JOBS = {
 }
 
 # The 3 dispatch/schedule-only Python macOS/MLX parity & probe jobs
-# (all legacy Swift engine/tokenizer jobs retired in favor of Rust/Candle harness).
+# (all legacy Swift engine/tokenizer jobs retired in favor of the Rust harness).
 HEAVY_JOBS = {
     "mlx-buffer-reuse-probe",
     "full-macos",

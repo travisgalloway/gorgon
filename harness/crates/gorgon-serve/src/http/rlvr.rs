@@ -5,7 +5,7 @@
 //!   with `fp32`/`fp64` log-probabilities and optional `u16` R3 MoE routing capture.
 //! - `POST /v1/admin/reload_weights` — atomic `safetensors` weight swap + mandatory
 //!   `PrefixStateCache` eviction + `policy_version` bump.
-//! - `POST /v1/admin/sleep` — drop active `Arc<CandleGorgonEngine>` and `PrefixStateCache`
+//! - `POST /v1/admin/sleep` — drop active `Arc<BurnGorgonEngine>` and `PrefixStateCache`
 //!   to release device VRAM on colocated `1x-2x` GPU spot pods; subsequent rollouts return
 //!   HTTP `503 Service Unavailable` until `/v1/admin/wake`.
 //! - `POST /v1/admin/wake` — reload weights from disk/tmpfs and resume serving.
@@ -18,40 +18,19 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use candle_core::Device;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::engine::{
-    BurnDevice, BurnGorgonEngine, CandleGorgonEngine, RolloutGroupOutput, RolloutGroupRequest,
-    RolloutLaneOutput, RolloutRoutingCapture, WeightPrecision,
+    BurnDevice, BurnGorgonEngine, RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture,
+    WeightPrecision,
 };
 use crate::prefix_cache::PrefixStateCache;
-
-/// Backend engine held by `RlvrState` (`Candle` or `Burn`).
-#[derive(Clone)]
-pub enum RlvrEngine {
-    Candle(Arc<CandleGorgonEngine>),
-    Burn(Arc<BurnGorgonEngine>),
-}
-
-impl RlvrEngine {
-    pub fn rollout_group(
-        &self,
-        req: &RolloutGroupRequest,
-        cache: Option<&mut PrefixStateCache>,
-    ) -> crate::error::Result<RolloutGroupOutput> {
-        match self {
-            Self::Candle(e) => e.rollout_group(req, cache),
-            Self::Burn(e) => e.rollout_group(req, cache),
-        }
-    }
-}
 
 /// Active rollout policy state guarded by a single `RwLock` so `(engine, policy_version, epoch)`
 /// transitions are observed atomically by concurrent rollouts and admin lifecycle calls.
 pub struct ActivePolicy {
-    pub engine: Option<RlvrEngine>,
+    pub engine: Option<Arc<BurnGorgonEngine>>,
     pub policy_version: u64,
     pub epoch: u64,
 }
@@ -62,10 +41,8 @@ pub struct RlvrState {
     pub policy: RwLock<ActivePolicy>,
     /// Paired `(epoch, PrefixStateCache)`; only used by a rollout when `cache.epoch == rollout_epoch`.
     pub cache: Mutex<(u64, PrefixStateCache)>,
-    pub device: Device,
-    pub burn_device: Option<BurnDevice>,
+    pub device: BurnDevice,
     pub precision: WeightPrecision,
-    pub materialize_quant: bool,
     pub last_weights_path: Mutex<Option<PathBuf>>,
     pub last_config_path: Mutex<Option<PathBuf>>,
     /// When `false` (dual-mode alongside `SchedulerHandle`), `/v1/admin/{sleep,wake,reload_weights}`
@@ -75,47 +52,21 @@ pub struct RlvrState {
 
 impl RlvrState {
     pub fn new(
-        engine: Option<Arc<CandleGorgonEngine>>,
+        engine: Option<Arc<BurnGorgonEngine>>,
         cache_entries: usize,
-        device: Device,
+        device: BurnDevice,
         weights_path: Option<PathBuf>,
         config_path: Option<PathBuf>,
     ) -> Self {
         Self {
             policy: RwLock::new(ActivePolicy {
-                engine: engine.map(RlvrEngine::Candle),
+                engine,
                 policy_version: 0,
                 epoch: 0,
             }),
             cache: Mutex::new((0, PrefixStateCache::new(cache_entries))),
             device,
-            burn_device: None,
             precision: WeightPrecision::F32,
-            materialize_quant: false,
-            last_weights_path: Mutex::new(weights_path),
-            last_config_path: Mutex::new(config_path),
-            admin_lifecycle_enabled: true,
-        }
-    }
-
-    pub fn new_burn(
-        engine: Option<Arc<BurnGorgonEngine>>,
-        cache_entries: usize,
-        burn_device: BurnDevice,
-        weights_path: Option<PathBuf>,
-        config_path: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            policy: RwLock::new(ActivePolicy {
-                engine: engine.map(RlvrEngine::Burn),
-                policy_version: 0,
-                epoch: 0,
-            }),
-            cache: Mutex::new((0, PrefixStateCache::new(cache_entries))),
-            device: Device::Cpu,
-            burn_device: Some(burn_device),
-            precision: WeightPrecision::F32,
-            materialize_quant: false,
             last_weights_path: Mutex::new(weights_path),
             last_config_path: Mutex::new(config_path),
             admin_lifecycle_enabled: true,
@@ -128,14 +79,9 @@ impl RlvrState {
         self
     }
 
-    /// Configure weight precision and quantized materialization used by `/v1/admin/{reload_weights,wake}`.
-    pub fn with_load_options(
-        mut self,
-        precision: WeightPrecision,
-        materialize_quant: bool,
-    ) -> Self {
+    /// Configure weight/cache precision used by `/v1/admin/{reload_weights,wake}`.
+    pub fn with_precision(mut self, precision: WeightPrecision) -> Self {
         self.precision = precision;
-        self.materialize_quant = materialize_quant;
         self
     }
 
@@ -249,7 +195,7 @@ pub async fn rollout_group(
             )
                 .into_response();
         };
-        (eng.clone(), guard.policy_version, guard.epoch)
+        (Arc::clone(eng), guard.policy_version, guard.epoch)
     };
 
     let state_bg = Arc::clone(&state);
@@ -306,29 +252,19 @@ pub async fn reload_weights(
         );
     }
     let config_path = req.config_path.as_ref().map(PathBuf::from);
-    let device = state.device.clone();
-    let burn_device = state.burn_device;
+    let device = state.device;
     let precision = state.precision;
-    let materialize_quant = state.materialize_quant;
     let wp_load = weights_path.clone();
     let cp_load = config_path.clone();
 
-    let loaded = tokio::task::spawn_blocking(move || match burn_device {
-        Some(bdev) => BurnGorgonEngine::load_from_files_with_precision(
-            &wp_load,
-            cp_load.as_deref(),
-            bdev,
-            precision,
-        )
-        .map(|e| RlvrEngine::Burn(Arc::new(e))),
-        None => CandleGorgonEngine::load_from_files_with_options(
+    let loaded = tokio::task::spawn_blocking(move || {
+        BurnGorgonEngine::load_from_files_with_precision(
             &wp_load,
             cp_load.as_deref(),
             device,
             precision,
-            materialize_quant,
         )
-        .map(|e| RlvrEngine::Candle(Arc::new(e))),
+        .map(Arc::new)
     })
     .await;
 
@@ -468,29 +404,19 @@ pub async fn wake_engine(
         .config_path
         .map(PathBuf::from)
         .or_else(|| state.last_config_path.lock().ok().and_then(|g| g.clone()));
-    let device = state.device.clone();
-    let burn_device = state.burn_device;
+    let device = state.device;
     let precision = state.precision;
-    let materialize_quant = state.materialize_quant;
     let wp_load = weights_path.clone();
     let cp_load = config_path.clone();
 
-    let loaded = tokio::task::spawn_blocking(move || match burn_device {
-        Some(bdev) => BurnGorgonEngine::load_from_files_with_precision(
-            &wp_load,
-            cp_load.as_deref(),
-            bdev,
-            precision,
-        )
-        .map(|e| RlvrEngine::Burn(Arc::new(e))),
-        None => CandleGorgonEngine::load_from_files_with_options(
+    let loaded = tokio::task::spawn_blocking(move || {
+        BurnGorgonEngine::load_from_files_with_precision(
             &wp_load,
             cp_load.as_deref(),
             device,
             precision,
-            materialize_quant,
         )
-        .map(|e| RlvrEngine::Candle(Arc::new(e))),
+        .map(Arc::new)
     })
     .await;
 
@@ -556,15 +482,13 @@ pub async fn wake_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use axum::body::Body;
     use axum::http::Request;
-    use candle_core::Tensor;
     use http_body_util::BodyExt;
-    use safetensors::tensor::{Dtype, TensorView};
     use tower::ServiceExt;
 
+    use crate::engine::burn_engine::build_random_safetensors_for_test;
     use crate::engine::config::ModelConfig;
 
     fn tiny_rlvr_config() -> ModelConfig {
@@ -592,135 +516,20 @@ mod tests {
         .unwrap()
     }
 
-    fn export_engine_to_safetensors(
-        engine: &CandleGorgonEngine,
+    fn write_random_policy_to_disk(
+        mut cfg: ModelConfig,
+        seed: u64,
         dir: &std::path::Path,
         stem: &str,
-    ) -> PathBuf {
-        let mut raw_bytes: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
-        let mut insert_t = |name: String, t: &Tensor| {
-            let dims = t.dims().to_vec();
-            let vals = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-            let mut bytes = Vec::with_capacity(vals.len() * 4);
-            for v in vals {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            raw_bytes.insert(name, (dims, bytes));
-        };
-
-        insert_t("embedding.weight".to_string(), &engine.embedding);
-        insert_t("norm_f.weight".to_string(), &engine.norm_f.weight);
-
-        for (i, layer) in engine.layers.iter().enumerate() {
-            let crate::engine::model::LayerBlock::Paired { mixer, moe } = layer else {
-                panic!("expected paired layer in test");
-            };
-            let mp = format!("layers.{i}.mixer");
-            match mixer.as_ref() {
-                crate::engine::model::MixerLayer::Mamba2(m) => {
-                    insert_t(format!("{mp}.norm.weight"), &m.norm.weight);
-                    insert_t(
-                        format!("{mp}.in_proj.weight"),
-                        &m.in_proj.to_dense_weight().unwrap(),
-                    );
-                    insert_t(format!("{mp}.conv.weight"), &m.conv_w);
-                    insert_t(format!("{mp}.conv.bias"), &m.conv_b);
-                    insert_t(
-                        format!("{mp}.ssm.x_proj.weight"),
-                        &m.x_proj.to_dense_weight().unwrap(),
-                    );
-                    insert_t(
-                        format!("{mp}.ssm.dt_proj.weight"),
-                        &m.dt_proj.to_dense_weight().unwrap(),
-                    );
-                    if let crate::engine::quant::LinearLayer::Dense {
-                        bias: Some(ref b), ..
-                    } = m.dt_proj
-                    {
-                        insert_t(format!("{mp}.ssm.dt_proj.bias"), b);
-                    }
-                    insert_t(format!("{mp}.ssm.A_log"), &m.a_log);
-                    insert_t(format!("{mp}.ssm.D"), &m.d_skip);
-                    insert_t(
-                        format!("{mp}.out_proj.weight"),
-                        &m.out_proj.to_dense_weight().unwrap(),
-                    );
-                }
-                crate::engine::model::MixerLayer::Attention(a) => {
-                    insert_t(format!("{mp}.norm.weight"), &a.norm.weight);
-                    insert_t(
-                        format!("{mp}.qkv_proj.weight"),
-                        &a.qkv_proj.to_dense_weight().unwrap(),
-                    );
-                    if let Some(ref qn) = a.q_norm {
-                        insert_t(format!("{mp}.q_norm.weight"), &qn.weight);
-                    }
-                    if let Some(ref kn) = a.k_norm {
-                        insert_t(format!("{mp}.k_norm.weight"), &kn.weight);
-                    }
-                    if let Some(ref gp) = a.g_proj {
-                        insert_t(
-                            format!("{mp}.g_proj.weight"),
-                            &gp.to_dense_weight().unwrap(),
-                        );
-                    }
-                    insert_t(
-                        format!("{mp}.o_proj.weight"),
-                        &a.o_proj.to_dense_weight().unwrap(),
-                    );
-                }
-                crate::engine::model::MixerLayer::Gdn2(_) => unreachable!(),
-            }
-            let ep = format!("layers.{i}.moe");
-            insert_t(format!("{ep}.norm.weight"), &moe.norm.weight);
-            insert_t(
-                format!("{ep}.router.weight"),
-                &moe.router.to_dense_weight().unwrap(),
-            );
-            for (e, exp) in moe.experts.iter().enumerate() {
-                insert_t(
-                    format!("{ep}.experts.{e}.gate.weight"),
-                    &exp.gate.to_dense_weight().unwrap(),
-                );
-                insert_t(
-                    format!("{ep}.experts.{e}.up.weight"),
-                    &exp.up.to_dense_weight().unwrap(),
-                );
-                insert_t(
-                    format!("{ep}.experts.{e}.down.weight"),
-                    &exp.down.to_dense_weight().unwrap(),
-                );
-            }
-            for (s, se) in moe.shared_experts.iter().enumerate() {
-                insert_t(
-                    format!("{ep}.shared_experts.{s}.gate.weight"),
-                    &se.gate.to_dense_weight().unwrap(),
-                );
-                insert_t(
-                    format!("{ep}.shared_experts.{s}.up.weight"),
-                    &se.up.to_dense_weight().unwrap(),
-                );
-                insert_t(
-                    format!("{ep}.shared_experts.{s}.down.weight"),
-                    &se.down.to_dense_weight().unwrap(),
-                );
-            }
-        }
-
-        let views: Vec<(String, TensorView<'_>)> = raw_bytes
-            .iter()
-            .map(|(k, (shape, data))| {
-                (
-                    k.clone(),
-                    TensorView::new(Dtype::F32, shape.clone(), data.as_slice()).unwrap(),
-                )
-            })
-            .collect();
+    ) -> (BurnGorgonEngine, PathBuf) {
+        let bytes = build_random_safetensors_for_test(&mut cfg, false, seed);
         let weights_path = dir.join(format!("{stem}.safetensors"));
-        safetensors::serialize_to_file(views, &None, &weights_path).unwrap();
+        std::fs::write(&weights_path, &bytes).unwrap();
         let cfg_path = ModelConfig::sidecar_path_for(&weights_path);
-        std::fs::write(&cfg_path, serde_json::to_string(&engine.config).unwrap()).unwrap();
-        weights_path
+        std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+        let engine =
+            BurnGorgonEngine::load_from_files(&weights_path, None, BurnDevice::Cpu).unwrap();
+        (engine, weights_path)
     }
 
     async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -741,16 +550,14 @@ mod tests {
     async fn rlvr_rollout_reload_sleep_wake_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tiny_rlvr_config();
-        let eng_v0 = CandleGorgonEngine::new_random_for_test(cfg.clone(), 11).unwrap();
-        let eng_v1 = CandleGorgonEngine::new_random_for_test(cfg, 22).unwrap();
-
-        let path_v0 = export_engine_to_safetensors(&eng_v0, tmp.path(), "policy_v0");
-        let path_v1 = export_engine_to_safetensors(&eng_v1, tmp.path(), "policy_v1");
+        let (eng_v0, path_v0) =
+            write_random_policy_to_disk(cfg.clone(), 11, tmp.path(), "policy_v0");
+        let (_eng_v1, path_v1) = write_random_policy_to_disk(cfg, 22, tmp.path(), "policy_v1");
 
         let state = Arc::new(RlvrState::new(
             Some(Arc::new(eng_v0)),
             8,
-            Device::Cpu,
+            BurnDevice::Cpu,
             Some(path_v0),
             None,
         ));
@@ -867,13 +674,12 @@ mod tests {
     async fn rlvr_adversarial_edge_cases_and_reload_failure_rollback() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tiny_rlvr_config(); // vocab_size = 64
-        let eng = CandleGorgonEngine::new_random_for_test(cfg, 33).unwrap();
-        let valid_path = export_engine_to_safetensors(&eng, tmp.path(), "valid");
+        let (eng, valid_path) = write_random_policy_to_disk(cfg, 33, tmp.path(), "valid");
 
         let state = Arc::new(RlvrState::new(
             Some(Arc::new(eng)),
             8,
-            Device::Cpu,
+            BurnDevice::Cpu,
             Some(valid_path),
             None,
         ));
@@ -930,7 +736,7 @@ mod tests {
         assert_eq!(zero_body["routing"]["seq_len"], 3);
         assert_eq!(state.cache_len(), 1);
 
-        // 5. Out-of-range eos_ids does not crash step_batch_with_routing
+        // 5. Out-of-range eos_ids does not crash rollout_group
         let (status, eos_body) = post_json(
             &app,
             "/v1/rlvr/rollout_group",
@@ -968,13 +774,12 @@ mod tests {
     async fn rlvr_epoch_isolates_cache_across_transitions_and_stale_rollouts() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tiny_rlvr_config();
-        let eng = CandleGorgonEngine::new_random_for_test(cfg, 44).unwrap();
-        let path_v0 = export_engine_to_safetensors(&eng, tmp.path(), "epoch_v0");
+        let (eng, path_v0) = write_random_policy_to_disk(cfg, 44, tmp.path(), "epoch_v0");
 
         let state = Arc::new(RlvrState::new(
             Some(Arc::new(eng)),
             8,
-            Device::Cpu,
+            BurnDevice::Cpu,
             Some(path_v0.clone()),
             None,
         ));
@@ -1050,14 +855,13 @@ mod tests {
     async fn rlvr_dual_mode_disables_admin_lifecycle_routes() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tiny_rlvr_config();
-        let eng = CandleGorgonEngine::new_random_for_test(cfg, 55).unwrap();
-        let path = export_engine_to_safetensors(&eng, tmp.path(), "dual_mode");
+        let (eng, path) = write_random_policy_to_disk(cfg, 55, tmp.path(), "dual_mode");
 
         let state = Arc::new(
             RlvrState::new(
                 Some(Arc::new(eng)),
                 8,
-                Device::Cpu,
+                BurnDevice::Cpu,
                 Some(path.clone()),
                 None,
             )

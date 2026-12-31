@@ -131,7 +131,7 @@ impl PrefixStateCache {
 mod tests {
     use super::*;
     use crate::engine::config::ModelConfig;
-    use crate::engine::{CandleGorgonEngine, Engine};
+    use crate::engine::{BurnGorgonEngine, Engine};
 
     fn test_config() -> ModelConfig {
         serde_json::from_str(
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn prefix_cache_multi_turn_suffix_prefill_matches_fresh_prefill() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(test_config(), 77).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(test_config(), 77).unwrap();
         let mut cache = PrefixStateCache::new(4);
 
         let turn1 = vec![4u32, 19, 27, 8, 51];
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn prefix_cache_lru_eviction_respects_capacity() {
-        let mut engine = CandleGorgonEngine::new_random_for_test(test_config(), 88).unwrap();
+        let mut engine = BurnGorgonEngine::new_random_for_test(test_config(), 88).unwrap();
         let mut cache = PrefixStateCache::new(2);
 
         let (_, s1) = engine.prefill(&[1, 2]).unwrap();

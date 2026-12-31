@@ -207,7 +207,7 @@ pub struct ModelConfig {
     pub mtp_soft_kl_weight: f64,
 
     // --- Auxiliary Decision Critic Heads ---
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub critic_heads: BTreeMap<String, CriticConfig>,
 
     // --- Engram conditional N-gram memory ---
@@ -243,6 +243,14 @@ pub struct ModelConfig {
     // --- Quantization sidecar ---
     #[serde(default)]
     pub quant: Option<QuantConfig>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn default_d_state() -> usize {
@@ -739,5 +747,13 @@ mod tests {
         }"#;
         let cfg_bad: ModelConfig = serde_json::from_str(bad_bits).unwrap();
         assert!(cfg_bad.validate().is_err());
+    }
+
+    #[test]
+    fn config_deserializes_null_critic_heads_as_empty() {
+        let raw = r#"{"d_model": 32, "n_layers": 2, "head_dim": 16, "vocab_size": 64, "critic_heads": null}"#;
+        let cfg: ModelConfig = serde_json::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.critic_heads.is_empty());
     }
 }

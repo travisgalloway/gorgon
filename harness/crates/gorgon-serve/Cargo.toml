@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust Candle local inference server for Gorgon 0.1.0 with prefix caching, ReplaySSM speculative decoding, RLVR grouped rollout offload, and multi-protocol HTTP/SSE shims"
+description = "Pure-Rust Burn + CubeCL local inference server for Gorgon 0.1.0 with prefix caching, ReplaySSM speculative decoding, RLVR grouped rollout offload, and multi-protocol HTTP/SSE shims"
 
 [lib]
 name = "gorgon_serve"
@@ -16,19 +16,17 @@ path = "src/main.rs"
 
 [features]
 default = ["burn-cpu"]
-metal = ["candle-core/metal", "candle-nn/metal"]
-cuda = ["candle-core/cuda", "candle-nn/cuda"]
-burn-cpu = ["dep:burn", "gorgon-kernels/cpu"]
+metal = ["burn-metal"]
+cuda = ["burn-cuda"]
+burn-cpu = ["gorgon-kernels/cpu"]
 burn-metal = ["burn-cpu", "burn/metal", "gorgon-kernels/metal", "dep:burn-cubecl", "dep:cubecl"]
 burn-cuda = ["burn-cpu", "burn/cuda", "gorgon-kernels/cuda", "dep:burn-cubecl", "dep:cubecl"]
 
 [dependencies]
 axum.workspace = true
-burn = { workspace = true, optional = true }
+burn.workspace = true
 burn-cubecl = { workspace = true, optional = true }
 bytes.workspace = true
-candle-core.workspace = true
-candle-nn.workspace = true
 clap.workspace = true
 cubecl = { workspace = true, optional = true }
 futures-util.workspace = true
