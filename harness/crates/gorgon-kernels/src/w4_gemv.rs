@@ -1718,7 +1718,944 @@ pub mod gpu {
         }
     }
 
-    /// Launch `w4_affine_g64_gemm_m_kernel` (`batch_m in 2..=4`).
+    /// Tiled `M`-token (`batch_m in 5..=16`) W4A16 (`group_size=64`) GEMM kernel.
+    ///
+    /// Processes 8-token sub-tiles along `CUBE_POS_Y` (`0..batch_m.div_ceil(8)`) in 8 explicit
+    /// scalar registers (`acc0..acc7`, zero stack spill) with runtime `batch_m` (single compiled
+    /// shader for all `5..=16`).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4_affine_g64_gemm_tile16_kernel(
+        x: &Tensor<f32>,
+        packed: &Tensor<u32>,
+        sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        batch_m: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] x_stride: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] accum_stride: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let t_base = (CUBE_POS_Y as usize) * 8usize;
+        let bm = batch_m as usize;
+        if t_base >= bm {
+            terminate!();
+        }
+        let rem = bm - t_base;
+        let rows_u = rows as usize;
+        let n_words = (cols / 8u32) as usize;
+        let n_groups = (cols / 64u32) as usize;
+        let xs = x_stride as usize;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        let mut acc4 = 0.0_f32;
+        let mut acc5 = 0.0_f32;
+        let mut acc6 = 0.0_f32;
+        let mut acc7 = 0.0_f32;
+
+        let has1 = rem >= 2usize;
+        let has2 = rem >= 3usize;
+        let has3 = rem >= 4usize;
+        let has4 = rem >= 5usize;
+        let has5 = rem >= 6usize;
+        let has6 = rem >= 7usize;
+        let has7 = rem >= 8usize;
+
+        if r < rows_u {
+            let p0 = r * n_words;
+            let g0 = r * n_groups;
+            let xb0 = t_base * xs;
+            let mut w_idx = tid;
+            while w_idx < n_words {
+                let g = w_idx / 8usize;
+                let c0 = w_idx * 8usize;
+                let w = packed[p0 + w_idx];
+                let sb = sb_packed[g0 + g];
+                let s = unpack_f16_lo(sb & 0xFFFFu32);
+                let b = unpack_f16_lo((sb >> 16u32) & 0xFFFFu32);
+
+                let q0 = f32::cast_from(w & 0xFu32);
+                let q1 = f32::cast_from((w >> 4u32) & 0xFu32);
+                let q2 = f32::cast_from((w >> 8u32) & 0xFu32);
+                let q3 = f32::cast_from((w >> 12u32) & 0xFu32);
+                let q4 = f32::cast_from((w >> 16u32) & 0xFu32);
+                let q5 = f32::cast_from((w >> 20u32) & 0xFu32);
+                let q6 = f32::cast_from((w >> 24u32) & 0xFu32);
+                let q7 = f32::cast_from((w >> 28u32) & 0xFu32);
+
+                let b0 = xb0 + c0;
+                let x0 = x[b0];
+                let x1 = x[b0 + 1usize];
+                let x2 = x[b0 + 2usize];
+                let x3 = x[b0 + 3usize];
+                let x4 = x[b0 + 4usize];
+                let x5 = x[b0 + 5usize];
+                let x6 = x[b0 + 6usize];
+                let x7 = x[b0 + 7usize];
+                acc0 += s
+                    * (x0 * q0
+                        + x1 * q1
+                        + x2 * q2
+                        + x3 * q3
+                        + x4 * q4
+                        + x5 * q5
+                        + x6 * q6
+                        + x7 * q7)
+                    + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+
+                if has1 {
+                    let b1 = xb0 + xs + c0;
+                    let x0 = x[b1];
+                    let x1 = x[b1 + 1usize];
+                    let x2 = x[b1 + 2usize];
+                    let x3 = x[b1 + 3usize];
+                    let x4 = x[b1 + 4usize];
+                    let x5 = x[b1 + 5usize];
+                    let x6 = x[b1 + 6usize];
+                    let x7 = x[b1 + 7usize];
+                    acc1 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                if has2 {
+                    let b2 = xb0 + 2usize * xs + c0;
+                    let x0 = x[b2];
+                    let x1 = x[b2 + 1usize];
+                    let x2 = x[b2 + 2usize];
+                    let x3 = x[b2 + 3usize];
+                    let x4 = x[b2 + 4usize];
+                    let x5 = x[b2 + 5usize];
+                    let x6 = x[b2 + 6usize];
+                    let x7 = x[b2 + 7usize];
+                    acc2 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                if has3 {
+                    let b3 = xb0 + 3usize * xs + c0;
+                    let x0 = x[b3];
+                    let x1 = x[b3 + 1usize];
+                    let x2 = x[b3 + 2usize];
+                    let x3 = x[b3 + 3usize];
+                    let x4 = x[b3 + 4usize];
+                    let x5 = x[b3 + 5usize];
+                    let x6 = x[b3 + 6usize];
+                    let x7 = x[b3 + 7usize];
+                    acc3 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                if has4 {
+                    let b4 = xb0 + 4usize * xs + c0;
+                    let x0 = x[b4];
+                    let x1 = x[b4 + 1usize];
+                    let x2 = x[b4 + 2usize];
+                    let x3 = x[b4 + 3usize];
+                    let x4 = x[b4 + 4usize];
+                    let x5 = x[b4 + 5usize];
+                    let x6 = x[b4 + 6usize];
+                    let x7 = x[b4 + 7usize];
+                    acc4 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                if has5 {
+                    let b5 = xb0 + 5usize * xs + c0;
+                    let x0 = x[b5];
+                    let x1 = x[b5 + 1usize];
+                    let x2 = x[b5 + 2usize];
+                    let x3 = x[b5 + 3usize];
+                    let x4 = x[b5 + 4usize];
+                    let x5 = x[b5 + 5usize];
+                    let x6 = x[b5 + 6usize];
+                    let x7 = x[b5 + 7usize];
+                    acc5 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                if has6 {
+                    let b6 = xb0 + 6usize * xs + c0;
+                    let x0 = x[b6];
+                    let x1 = x[b6 + 1usize];
+                    let x2 = x[b6 + 2usize];
+                    let x3 = x[b6 + 3usize];
+                    let x4 = x[b6 + 4usize];
+                    let x5 = x[b6 + 5usize];
+                    let x6 = x[b6 + 6usize];
+                    let x7 = x[b6 + 7usize];
+                    acc6 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                if has7 {
+                    let b7 = xb0 + 7usize * xs + c0;
+                    let x0 = x[b7];
+                    let x1 = x[b7 + 1usize];
+                    let x2 = x[b7 + 2usize];
+                    let x3 = x[b7 + 3usize];
+                    let x4 = x[b7 + 4usize];
+                    let x5 = x[b7 + 5usize];
+                    let x6 = x[b7 + 6usize];
+                    let x7 = x[b7 + 7usize];
+                    acc7 += s
+                        * (x0 * q0
+                            + x1 * q1
+                            + x2 * q2
+                            + x3 * q3
+                            + x4 * q4
+                            + x5 * q5
+                            + x6 * q6
+                            + x7 * q7)
+                        + b * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+                }
+                w_idx += 32usize;
+            }
+        }
+
+        let v0 = plane_sum(acc0);
+        let v1 = plane_sum(acc1);
+        let v2 = plane_sum(acc2);
+        let v3 = plane_sum(acc3);
+        let v4 = plane_sum(acc4);
+        let v5 = plane_sum(acc5);
+        let v6 = plane_sum(acc6);
+        let v7 = plane_sum(acc7);
+
+        if tid == 0usize && r < rows_u {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            let os = out_stride as usize;
+            let as_ = accum_stride as usize;
+
+            write_gemm_epilogue_slot(
+                out,
+                residual,
+                accum_out,
+                t_base,
+                r,
+                rows_u,
+                o_off,
+                os,
+                a_off,
+                as_,
+                v0,
+                epilogue_mode,
+            );
+            if has1 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 1usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v1,
+                    epilogue_mode,
+                );
+            }
+            if has2 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 2usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v2,
+                    epilogue_mode,
+                );
+            }
+            if has3 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 3usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v3,
+                    epilogue_mode,
+                );
+            }
+            if has4 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 4usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v4,
+                    epilogue_mode,
+                );
+            }
+            if has5 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 5usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v5,
+                    epilogue_mode,
+                );
+            }
+            if has6 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 6usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v6,
+                    epilogue_mode,
+                );
+            }
+            if has7 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 7usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v7,
+                    epilogue_mode,
+                );
+            }
+        }
+    }
+
+    /// Tiled `M`-token (`batch_m in 5..=16`) W8A16 (`group_size=64`) GEMM kernel
+    /// (8 explicit scalar registers per thread along `CUBE_POS_Y`, runtime `batch_m`).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn w8_affine_g64_gemm_tile16_kernel(
+        x: &Tensor<f32>,
+        packed: &Tensor<u32>,
+        sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        batch_m: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] x_stride: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] accum_stride: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let t_base = (CUBE_POS_Y as usize) * 8usize;
+        let bm = batch_m as usize;
+        if t_base >= bm {
+            terminate!();
+        }
+        let rem = bm - t_base;
+        let rows_u = rows as usize;
+        let n_words = (cols / 4u32) as usize;
+        let n_groups = (cols / 64u32) as usize;
+        let xs = x_stride as usize;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        let mut acc4 = 0.0_f32;
+        let mut acc5 = 0.0_f32;
+        let mut acc6 = 0.0_f32;
+        let mut acc7 = 0.0_f32;
+
+        let has1 = rem >= 2usize;
+        let has2 = rem >= 3usize;
+        let has3 = rem >= 4usize;
+        let has4 = rem >= 5usize;
+        let has5 = rem >= 6usize;
+        let has6 = rem >= 7usize;
+        let has7 = rem >= 8usize;
+
+        if r < rows_u {
+            let p0 = r * n_words;
+            let g0 = r * n_groups;
+            let xb0 = t_base * xs;
+            let mut w_idx = tid;
+            while w_idx < n_words {
+                let g = w_idx / 16usize;
+                let c0 = w_idx * 4usize;
+                let w = packed[p0 + w_idx];
+                let sb = sb_packed[g0 + g];
+                let s = unpack_f16_lo(sb & 0xFFFFu32);
+                let b = unpack_f16_lo((sb >> 16u32) & 0xFFFFu32);
+
+                let q0 = f32::cast_from(w & 0xFFu32);
+                let q1 = f32::cast_from((w >> 8u32) & 0xFFu32);
+                let q2 = f32::cast_from((w >> 16u32) & 0xFFu32);
+                let q3 = f32::cast_from((w >> 24u32) & 0xFFu32);
+
+                let b0 = xb0 + c0;
+                let x0 = x[b0];
+                let x1 = x[b0 + 1usize];
+                let x2 = x[b0 + 2usize];
+                let x3 = x[b0 + 3usize];
+                acc0 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+
+                if has1 {
+                    let b1 = xb0 + xs + c0;
+                    let x0 = x[b1];
+                    let x1 = x[b1 + 1usize];
+                    let x2 = x[b1 + 2usize];
+                    let x3 = x[b1 + 3usize];
+                    acc1 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                if has2 {
+                    let b2 = xb0 + 2usize * xs + c0;
+                    let x0 = x[b2];
+                    let x1 = x[b2 + 1usize];
+                    let x2 = x[b2 + 2usize];
+                    let x3 = x[b2 + 3usize];
+                    acc2 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                if has3 {
+                    let b3 = xb0 + 3usize * xs + c0;
+                    let x0 = x[b3];
+                    let x1 = x[b3 + 1usize];
+                    let x2 = x[b3 + 2usize];
+                    let x3 = x[b3 + 3usize];
+                    acc3 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                if has4 {
+                    let b4 = xb0 + 4usize * xs + c0;
+                    let x0 = x[b4];
+                    let x1 = x[b4 + 1usize];
+                    let x2 = x[b4 + 2usize];
+                    let x3 = x[b4 + 3usize];
+                    acc4 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                if has5 {
+                    let b5 = xb0 + 5usize * xs + c0;
+                    let x0 = x[b5];
+                    let x1 = x[b5 + 1usize];
+                    let x2 = x[b5 + 2usize];
+                    let x3 = x[b5 + 3usize];
+                    acc5 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                if has6 {
+                    let b6 = xb0 + 6usize * xs + c0;
+                    let x0 = x[b6];
+                    let x1 = x[b6 + 1usize];
+                    let x2 = x[b6 + 2usize];
+                    let x3 = x[b6 + 3usize];
+                    acc6 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                if has7 {
+                    let b7 = xb0 + 7usize * xs + c0;
+                    let x0 = x[b7];
+                    let x1 = x[b7 + 1usize];
+                    let x2 = x[b7 + 2usize];
+                    let x3 = x[b7 + 3usize];
+                    acc7 += s * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + b * (x0 + x1 + x2 + x3);
+                }
+                w_idx += 32usize;
+            }
+        }
+
+        let v0 = plane_sum(acc0);
+        let v1 = plane_sum(acc1);
+        let v2 = plane_sum(acc2);
+        let v3 = plane_sum(acc3);
+        let v4 = plane_sum(acc4);
+        let v5 = plane_sum(acc5);
+        let v6 = plane_sum(acc6);
+        let v7 = plane_sum(acc7);
+
+        if tid == 0usize && r < rows_u {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            let os = out_stride as usize;
+            let as_ = accum_stride as usize;
+
+            write_gemm_epilogue_slot(
+                out,
+                residual,
+                accum_out,
+                t_base,
+                r,
+                rows_u,
+                o_off,
+                os,
+                a_off,
+                as_,
+                v0,
+                epilogue_mode,
+            );
+            if has1 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 1usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v1,
+                    epilogue_mode,
+                );
+            }
+            if has2 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 2usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v2,
+                    epilogue_mode,
+                );
+            }
+            if has3 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 3usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v3,
+                    epilogue_mode,
+                );
+            }
+            if has4 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 4usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v4,
+                    epilogue_mode,
+                );
+            }
+            if has5 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 5usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v5,
+                    epilogue_mode,
+                );
+            }
+            if has6 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 6usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v6,
+                    epilogue_mode,
+                );
+            }
+            if has7 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 7usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v7,
+                    epilogue_mode,
+                );
+            }
+        }
+    }
+
+    /// Tiled `M`-token (`batch_m in 5..=16`) dense `f32` GEMM kernel
+    /// (8 explicit scalar registers per thread along `CUBE_POS_Y`, runtime `batch_m`).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_f32_gemm_tile16_kernel(
+        x: &Tensor<f32>,
+        weight: &Tensor<f32>,
+        bias: &Tensor<f32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        batch_m: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] x_stride: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] accum_stride: u32,
+        #[comptime] has_bias: bool,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let t_base = (CUBE_POS_Y as usize) * 8usize;
+        let bm = batch_m as usize;
+        if t_base >= bm {
+            terminate!();
+        }
+        let rem = bm - t_base;
+        let rows_u = rows as usize;
+        let cols_u = cols as usize;
+        let xs = x_stride as usize;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        let mut acc4 = 0.0_f32;
+        let mut acc5 = 0.0_f32;
+        let mut acc6 = 0.0_f32;
+        let mut acc7 = 0.0_f32;
+
+        let has1 = rem >= 2usize;
+        let has2 = rem >= 3usize;
+        let has3 = rem >= 4usize;
+        let has4 = rem >= 5usize;
+        let has5 = rem >= 6usize;
+        let has6 = rem >= 7usize;
+        let has7 = rem >= 8usize;
+
+        if r < rows_u {
+            let w0 = r * cols_u;
+            let xb0 = t_base * xs;
+            let mut c = tid;
+            while c < cols_u {
+                let w = weight[w0 + c];
+                acc0 += x[xb0 + c] * w;
+                if has1 {
+                    acc1 += x[xb0 + xs + c] * w;
+                }
+                if has2 {
+                    acc2 += x[xb0 + 2usize * xs + c] * w;
+                }
+                if has3 {
+                    acc3 += x[xb0 + 3usize * xs + c] * w;
+                }
+                if has4 {
+                    acc4 += x[xb0 + 4usize * xs + c] * w;
+                }
+                if has5 {
+                    acc5 += x[xb0 + 5usize * xs + c] * w;
+                }
+                if has6 {
+                    acc6 += x[xb0 + 6usize * xs + c] * w;
+                }
+                if has7 {
+                    acc7 += x[xb0 + 7usize * xs + c] * w;
+                }
+                c += 32usize;
+            }
+        }
+
+        let mut bv = 0.0_f32;
+        if has_bias && r < rows_u {
+            bv = bias[r];
+        }
+        let v0 = plane_sum(acc0) + bv;
+        let v1 = plane_sum(acc1) + bv;
+        let v2 = plane_sum(acc2) + bv;
+        let v3 = plane_sum(acc3) + bv;
+        let v4 = plane_sum(acc4) + bv;
+        let v5 = plane_sum(acc5) + bv;
+        let v6 = plane_sum(acc6) + bv;
+        let v7 = plane_sum(acc7) + bv;
+
+        if tid == 0usize && r < rows_u {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            let os = out_stride as usize;
+            let as_ = accum_stride as usize;
+
+            write_gemm_epilogue_slot(
+                out,
+                residual,
+                accum_out,
+                t_base,
+                r,
+                rows_u,
+                o_off,
+                os,
+                a_off,
+                as_,
+                v0,
+                epilogue_mode,
+            );
+            if has1 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 1usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v1,
+                    epilogue_mode,
+                );
+            }
+            if has2 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 2usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v2,
+                    epilogue_mode,
+                );
+            }
+            if has3 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 3usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v3,
+                    epilogue_mode,
+                );
+            }
+            if has4 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 4usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v4,
+                    epilogue_mode,
+                );
+            }
+            if has5 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 5usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v5,
+                    epilogue_mode,
+                );
+            }
+            if has6 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 6usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v6,
+                    epilogue_mode,
+                );
+            }
+            if has7 {
+                write_gemm_epilogue_slot(
+                    out,
+                    residual,
+                    accum_out,
+                    t_base + 7usize,
+                    r,
+                    rows_u,
+                    o_off,
+                    os,
+                    a_off,
+                    as_,
+                    v7,
+                    epilogue_mode,
+                );
+            }
+        }
+    }
+
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn write_gemm_epilogue_slot(
+        out: &mut Tensor<f32>,
+        residual: &Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        t: usize,
+        r: usize,
+        rows_u: usize,
+        o_off: usize,
+        os: usize,
+        a_off: usize,
+        as_: usize,
+        val: f32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let oi = o_off + t * os + r;
+        let ri = t * rows_u + r;
+        let ai = a_off + t * as_ + r;
+        if epilogue_mode == 0u32 {
+            out[oi] = val;
+        } else if epilogue_mode == 1u32 {
+            out[oi] = residual[ri] + val;
+        } else if epilogue_mode == 2u32 {
+            out[oi] = out[oi] + val;
+        } else if epilogue_mode == 3u32 {
+            out[oi] = residual[ri] + val;
+            accum_out[ai] = val;
+        } else {
+            out[oi] = residual[ri] + val;
+            accum_out[ai] = accum_out[ai] + val;
+        }
+    }
+
+    /// Launch batched W4A16 GEMM (`batch_m in 2..=16`; `2..=4` uses unrolled `gemm_m`,
+    /// `5..=16` uses `gemm_tile16`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_w4_affine_g64_gemm_m<R: CubeRuntime>(
         x: &CubeTensor<R>,
@@ -1737,35 +2674,60 @@ pub mod gpu {
         batch_m: usize,
         epilogue_mode: u32,
     ) {
-        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        assert!((2..=16).contains(&batch_m), "batch_m must be in 2..=16");
         assert!(
             cols.is_multiple_of(64),
             "w4_affine_g64_gemm_m_kernel requires cols ({cols}) to be a multiple of 64"
         );
         let cubes = rows.div_ceil(4) as u32;
-        w4_affine_g64_gemm_m_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, 1, 1),
-            CubeDim::new_2d(32, 4),
-            x.clone().into_tensor_arg(),
-            packed.clone().into_tensor_arg(),
-            sb_packed.clone().into_tensor_arg(),
-            residual.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            accum_out.clone().into_tensor_arg(),
-            out_offset as u32,
-            accum_offset as u32,
-            rows as u32,
-            cols as u32,
-            x_stride as u32,
-            out_stride as u32,
-            accum_stride as u32,
-            batch_m as u32,
-            epilogue_mode,
-        );
+        if batch_m <= 4 {
+            w4_affine_g64_gemm_m_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                packed.clone().into_tensor_arg(),
+                sb_packed.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                rows as u32,
+                cols as u32,
+                x_stride as u32,
+                out_stride as u32,
+                accum_stride as u32,
+                batch_m as u32,
+                epilogue_mode,
+            );
+        } else {
+            let y_tiles = batch_m.div_ceil(8) as u32;
+            w4_affine_g64_gemm_tile16_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, y_tiles, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                packed.clone().into_tensor_arg(),
+                sb_packed.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                batch_m as u32,
+                rows as u32,
+                cols as u32,
+                x_stride as u32,
+                out_stride as u32,
+                accum_stride as u32,
+                epilogue_mode,
+            );
+        }
     }
 
-    /// Launch `w8_affine_g64_gemm_m_kernel` (`batch_m in 2..=4`).
+    /// Launch batched W8A16 GEMM (`batch_m in 2..=16`; `2..=4` uses unrolled `gemm_m`,
+    /// `5..=16` uses `gemm_tile16`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_w8_affine_g64_gemm_m<R: CubeRuntime>(
         x: &CubeTensor<R>,
@@ -1784,35 +2746,60 @@ pub mod gpu {
         batch_m: usize,
         epilogue_mode: u32,
     ) {
-        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        assert!((2..=16).contains(&batch_m), "batch_m must be in 2..=16");
         assert!(
             cols.is_multiple_of(64),
             "w8_affine_g64_gemm_m_kernel requires cols ({cols}) to be a multiple of 64"
         );
         let cubes = rows.div_ceil(4) as u32;
-        w8_affine_g64_gemm_m_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, 1, 1),
-            CubeDim::new_2d(32, 4),
-            x.clone().into_tensor_arg(),
-            packed.clone().into_tensor_arg(),
-            sb_packed.clone().into_tensor_arg(),
-            residual.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            accum_out.clone().into_tensor_arg(),
-            out_offset as u32,
-            accum_offset as u32,
-            rows as u32,
-            cols as u32,
-            x_stride as u32,
-            out_stride as u32,
-            accum_stride as u32,
-            batch_m as u32,
-            epilogue_mode,
-        );
+        if batch_m <= 4 {
+            w8_affine_g64_gemm_m_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                packed.clone().into_tensor_arg(),
+                sb_packed.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                rows as u32,
+                cols as u32,
+                x_stride as u32,
+                out_stride as u32,
+                accum_stride as u32,
+                batch_m as u32,
+                epilogue_mode,
+            );
+        } else {
+            let y_tiles = batch_m.div_ceil(8) as u32;
+            w8_affine_g64_gemm_tile16_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, y_tiles, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                packed.clone().into_tensor_arg(),
+                sb_packed.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                batch_m as u32,
+                rows as u32,
+                cols as u32,
+                x_stride as u32,
+                out_stride as u32,
+                accum_stride as u32,
+                epilogue_mode,
+            );
+        }
     }
 
-    /// Launch `dense_f32_gemm_m_kernel` (`batch_m in 2..=4`).
+    /// Launch batched dense `f32` GEMM (`batch_m in 2..=16`; `2..=4` uses unrolled `gemm_m`,
+    /// `5..=16` uses `gemm_tile16`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dense_f32_gemm_m<R: CubeRuntime>(
         x: &CubeTensor<R>,
@@ -1832,29 +2819,54 @@ pub mod gpu {
         has_bias: bool,
         epilogue_mode: u32,
     ) {
-        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        assert!((2..=16).contains(&batch_m), "batch_m must be in 2..=16");
         let cubes = rows.div_ceil(4) as u32;
-        dense_f32_gemm_m_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, 1, 1),
-            CubeDim::new_2d(32, 4),
-            x.clone().into_tensor_arg(),
-            weight.clone().into_tensor_arg(),
-            bias.clone().into_tensor_arg(),
-            residual.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            accum_out.clone().into_tensor_arg(),
-            out_offset as u32,
-            accum_offset as u32,
-            rows as u32,
-            cols as u32,
-            x_stride as u32,
-            out_stride as u32,
-            accum_stride as u32,
-            batch_m as u32,
-            has_bias,
-            epilogue_mode,
-        );
+        if batch_m <= 4 {
+            dense_f32_gemm_m_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                weight.clone().into_tensor_arg(),
+                bias.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                rows as u32,
+                cols as u32,
+                x_stride as u32,
+                out_stride as u32,
+                accum_stride as u32,
+                batch_m as u32,
+                has_bias,
+                epilogue_mode,
+            );
+        } else {
+            let y_tiles = batch_m.div_ceil(8) as u32;
+            dense_f32_gemm_tile16_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, y_tiles, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                weight.clone().into_tensor_arg(),
+                bias.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                batch_m as u32,
+                rows as u32,
+                cols as u32,
+                x_stride as u32,
+                out_stride as u32,
+                accum_stride as u32,
+                has_bias,
+                epilogue_mode,
+            );
+        }
     }
 }
 
@@ -2100,6 +3112,431 @@ mod tests {
             assert!(
                 rel8 < 1e-4,
                 "W8 edge-case parity failed for rows={rows}: rel={rel8}"
+            );
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_gemm_tile16_w4_w8_dense_parity() {
+        use burn::backend::wgpu::{WgpuDevice, WgpuRuntime};
+        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_cubecl::CubeBackend;
+        use cubecl::prelude::CubeElement;
+
+        type RawMetal = CubeBackend<WgpuRuntime, f32, i32, u32>;
+        let dev = WgpuDevice::DefaultDevice;
+        let rows = 37usize;
+        let cols = 128usize;
+        let batch_m = 16usize;
+
+        let x_h: Vec<f32> = (0..batch_m * cols)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.6)
+            .collect();
+        let res_h: Vec<f32> = (0..batch_m * rows)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.4)
+            .collect();
+        let sb_h: Vec<u32> = (0..rows * (cols / 64))
+            .map(|i| {
+                pack_f16_pair(
+                    f16::from_f32(0.03 + ((i % 7) as f32) * 0.01),
+                    f16::from_f32(-0.12 + ((i % 5) as f32) * 0.04),
+                )
+            })
+            .collect();
+        let sb_ct = Tensor::<RawMetal, 1, Int>::from_data(
+            TensorData::new(
+                sb_h.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+                [sb_h.len()],
+            ),
+            &dev,
+        )
+        .into_primitive();
+        let x_ct =
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(x_h.clone(), [x_h.len()]), &dev)
+                .into_primitive()
+                .tensor();
+        let res_ct =
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(res_h.clone(), [res_h.len()]), &dev)
+                .into_primitive()
+                .tensor();
+
+        // 1. W4 tile16 with epilogue_mode=3 (AddResidualAndStoreAccum)
+        let p4_h: Vec<u32> = (0..rows * (cols / 8))
+            .map(|i| ((i as u32).wrapping_mul(2654435761)) ^ 0x5A5A_A5A5)
+            .collect();
+        let p4_ct = Tensor::<RawMetal, 1, Int>::from_data(
+            TensorData::new(
+                p4_h.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+                [p4_h.len()],
+            ),
+            &dev,
+        )
+        .into_primitive();
+        let out_ct = Tensor::<RawMetal, 1>::zeros([batch_m * rows], &dev)
+            .into_primitive()
+            .tensor();
+        let acc_ct = Tensor::<RawMetal, 1>::zeros([batch_m * rows], &dev)
+            .into_primitive()
+            .tensor();
+        gpu::launch_w4_affine_g64_gemm_m(
+            &x_ct, &p4_ct, &sb_ct, &res_ct, &out_ct, &acc_ct, 0, 0, rows, cols, cols, rows, rows,
+            batch_m, 3,
+        );
+        let got_out =
+            f32::from_bytes(&out_ct.client.read_one(out_ct.handle.clone()).unwrap()).to_vec();
+        let got_acc =
+            f32::from_bytes(&acc_ct.client.read_one(acc_ct.handle.clone()).unwrap()).to_vec();
+        for t in 0..batch_m {
+            let exp =
+                w4_affine_g64_gemv_cpu(&x_h[t * cols..(t + 1) * cols], &p4_h, &sb_h, rows, cols);
+            let scale = exp.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+            for r in 0..rows {
+                let err_acc = (got_acc[t * rows + r] - exp[r]).abs() / scale;
+                let err_out =
+                    (got_out[t * rows + r] - (res_h[t * rows + r] + exp[r])).abs() / scale;
+                assert!(
+                    err_acc < 1e-4 && err_out < 1e-4,
+                    "W4 tile16 mismatch t={t} r={r}"
+                );
+            }
+        }
+
+        // 2. W8 tile16 with epilogue_mode=0 (Store)
+        let p8_h: Vec<u32> = (0..rows * (cols / 4))
+            .map(|i| ((i as u32).wrapping_mul(2246822519)) ^ 0x3C3C_C3C3)
+            .collect();
+        let p8_ct = Tensor::<RawMetal, 1, Int>::from_data(
+            TensorData::new(
+                p8_h.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+                [p8_h.len()],
+            ),
+            &dev,
+        )
+        .into_primitive();
+        let out8_ct = Tensor::<RawMetal, 1>::zeros([batch_m * rows], &dev)
+            .into_primitive()
+            .tensor();
+        gpu::launch_w8_affine_g64_gemm_m(
+            &x_ct, &p8_ct, &sb_ct, &res_ct, &out8_ct, &acc_ct, 0, 0, rows, cols, cols, rows, rows,
+            batch_m, 0,
+        );
+        let got8 =
+            f32::from_bytes(&out8_ct.client.read_one(out8_ct.handle.clone()).unwrap()).to_vec();
+        for t in 0..batch_m {
+            let exp =
+                w8_affine_g64_gemv_cpu(&x_h[t * cols..(t + 1) * cols], &p8_h, &sb_h, rows, cols);
+            let scale = exp.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+            for r in 0..rows {
+                let err = (got8[t * rows + r] - exp[r]).abs() / scale;
+                assert!(err < 1e-4, "W8 tile16 mismatch t={t} r={r} err={err}");
+            }
+        }
+
+        // 3. Dense tile16 with bias + epilogue_mode=1 (AddResidual)
+        let w_h: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.25)
+            .collect();
+        let b_h: Vec<f32> = (0..rows).map(|r| -0.1 + (r as f32) * 0.01).collect();
+        let w_ct =
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(w_h.clone(), [w_h.len()]), &dev)
+                .into_primitive()
+                .tensor();
+        let b_ct =
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(b_h.clone(), [b_h.len()]), &dev)
+                .into_primitive()
+                .tensor();
+        let outd_ct = Tensor::<RawMetal, 1>::zeros([batch_m * rows], &dev)
+            .into_primitive()
+            .tensor();
+        gpu::launch_dense_f32_gemm_m(
+            &x_ct, &w_ct, &b_ct, &res_ct, &outd_ct, &acc_ct, 0, 0, rows, cols, cols, rows, rows,
+            batch_m, true, 1,
+        );
+        let gotd =
+            f32::from_bytes(&outd_ct.client.read_one(outd_ct.handle.clone()).unwrap()).to_vec();
+        for t in 0..batch_m {
+            for r in 0..rows {
+                let mut exp = b_h[r] + res_h[t * rows + r];
+                for c in 0..cols {
+                    exp += x_h[t * cols + c] * w_h[r * cols + c];
+                }
+                let err = (gotd[t * rows + r] - exp).abs() / exp.abs().max(1.0);
+                assert!(err < 1e-4, "Dense tile16 mismatch t={t} r={r} err={err}");
+            }
+        }
+
+        // 4. Boundary batch_m (5, 15, 16), all epilogue modes (0..=4), has_bias=false,
+        //    and strided out/accum buffers with non-zero offsets (e.g. BlockAttnRes bank).
+        let out_stride = rows * 3;
+        let accum_stride = rows * 3;
+        let out_offset = rows;
+        let accum_offset = 2 * rows;
+        for bm in [5usize, 15, 16] {
+            let x_sub = &x_h[..bm * cols];
+            let res_sub = &res_h[..bm * rows];
+            let x_sub_ct = Tensor::<RawMetal, 1>::from_data(
+                TensorData::new(x_sub.to_vec(), [x_sub.len()]),
+                &dev,
+            )
+            .into_primitive()
+            .tensor();
+            let res_sub_ct = Tensor::<RawMetal, 1>::from_data(
+                TensorData::new(res_sub.to_vec(), [res_sub.len()]),
+                &dev,
+            )
+            .into_primitive()
+            .tensor();
+            let init_out: Vec<f32> = (0..bm * out_stride)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.25)
+                .collect();
+            let init_acc: Vec<f32> = (0..bm * accum_stride)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.35)
+                .collect();
+
+            for mode in 0u32..=4u32 {
+                // W4 across all 5 epilogue modes with strided offsets
+                let o4_ct = Tensor::<RawMetal, 1>::from_data(
+                    TensorData::new(init_out.clone(), [init_out.len()]),
+                    &dev,
+                )
+                .into_primitive()
+                .tensor();
+                let a4_ct = Tensor::<RawMetal, 1>::from_data(
+                    TensorData::new(init_acc.clone(), [init_acc.len()]),
+                    &dev,
+                )
+                .into_primitive()
+                .tensor();
+                gpu::launch_w4_affine_g64_gemm_m(
+                    &x_sub_ct,
+                    &p4_ct,
+                    &sb_ct,
+                    &res_sub_ct,
+                    &o4_ct,
+                    &a4_ct,
+                    out_offset,
+                    accum_offset,
+                    rows,
+                    cols,
+                    cols,
+                    out_stride,
+                    accum_stride,
+                    bm,
+                    mode,
+                );
+                let got_o =
+                    f32::from_bytes(&o4_ct.client.read_one(o4_ct.handle.clone()).unwrap()).to_vec();
+                let got_a =
+                    f32::from_bytes(&a4_ct.client.read_one(a4_ct.handle.clone()).unwrap()).to_vec();
+                for t in 0..bm {
+                    let exp = w4_affine_g64_gemv_cpu(
+                        &x_sub[t * cols..(t + 1) * cols],
+                        &p4_h,
+                        &sb_h,
+                        rows,
+                        cols,
+                    );
+                    let scale = exp.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+                    for r in 0..rows {
+                        let oi = out_offset + t * out_stride + r;
+                        let ai = accum_offset + t * accum_stride + r;
+                        let exp_o = match mode {
+                            0 => exp[r],
+                            2 => init_out[oi] + exp[r],
+                            _ => res_sub[t * rows + r] + exp[r],
+                        };
+                        let err_o = (got_o[oi] - exp_o).abs() / scale;
+                        assert!(
+                            err_o < 1e-4,
+                            "W4 tile16 bm={bm} mode={mode} out mismatch t={t} r={r} err={err_o}"
+                        );
+                        if mode == 3 || mode == 4 {
+                            let exp_a = if mode == 3 {
+                                exp[r]
+                            } else {
+                                init_acc[ai] + exp[r]
+                            };
+                            let err_a = (got_a[ai] - exp_a).abs() / scale;
+                            assert!(
+                                err_a < 1e-4,
+                                "W4 tile16 bm={bm} mode={mode} acc mismatch t={t} r={r} err={err_a}"
+                            );
+                        }
+                    }
+                    // Adjacent untouched slot in out buffer must remain intact
+                    let untouched = t * out_stride;
+                    assert_eq!(got_o[untouched], init_out[untouched]);
+                }
+
+                // W8 across all 5 epilogue modes with strided offsets
+                let o8_ct = Tensor::<RawMetal, 1>::from_data(
+                    TensorData::new(init_out.clone(), [init_out.len()]),
+                    &dev,
+                )
+                .into_primitive()
+                .tensor();
+                let a8_ct = Tensor::<RawMetal, 1>::from_data(
+                    TensorData::new(init_acc.clone(), [init_acc.len()]),
+                    &dev,
+                )
+                .into_primitive()
+                .tensor();
+                gpu::launch_w8_affine_g64_gemm_m(
+                    &x_sub_ct,
+                    &p8_ct,
+                    &sb_ct,
+                    &res_sub_ct,
+                    &o8_ct,
+                    &a8_ct,
+                    out_offset,
+                    accum_offset,
+                    rows,
+                    cols,
+                    cols,
+                    out_stride,
+                    accum_stride,
+                    bm,
+                    mode,
+                );
+                let got_o8 =
+                    f32::from_bytes(&o8_ct.client.read_one(o8_ct.handle.clone()).unwrap()).to_vec();
+                let got_a8 =
+                    f32::from_bytes(&a8_ct.client.read_one(a8_ct.handle.clone()).unwrap()).to_vec();
+                for t in 0..bm {
+                    let exp = w8_affine_g64_gemv_cpu(
+                        &x_sub[t * cols..(t + 1) * cols],
+                        &p8_h,
+                        &sb_h,
+                        rows,
+                        cols,
+                    );
+                    let scale = exp.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+                    for r in 0..rows {
+                        let oi = out_offset + t * out_stride + r;
+                        let ai = accum_offset + t * accum_stride + r;
+                        let exp_o = match mode {
+                            0 => exp[r],
+                            2 => init_out[oi] + exp[r],
+                            _ => res_sub[t * rows + r] + exp[r],
+                        };
+                        let err_o = (got_o8[oi] - exp_o).abs() / scale;
+                        assert!(
+                            err_o < 1e-4,
+                            "W8 tile16 bm={bm} mode={mode} out mismatch t={t} r={r} err={err_o}"
+                        );
+                        if mode == 3 || mode == 4 {
+                            let exp_a = if mode == 3 {
+                                exp[r]
+                            } else {
+                                init_acc[ai] + exp[r]
+                            };
+                            let err_a = (got_a8[ai] - exp_a).abs() / scale;
+                            assert!(
+                                err_a < 1e-4,
+                                "W8 tile16 bm={bm} mode={mode} acc mismatch t={t} r={r} err={err_a}"
+                            );
+                        }
+                    }
+                }
+
+                // Dense across all 5 epilogue modes with has_bias=false and strided offsets
+                let od_ct = Tensor::<RawMetal, 1>::from_data(
+                    TensorData::new(init_out.clone(), [init_out.len()]),
+                    &dev,
+                )
+                .into_primitive()
+                .tensor();
+                let ad_ct = Tensor::<RawMetal, 1>::from_data(
+                    TensorData::new(init_acc.clone(), [init_acc.len()]),
+                    &dev,
+                )
+                .into_primitive()
+                .tensor();
+                gpu::launch_dense_f32_gemm_m(
+                    &x_sub_ct,
+                    &w_ct,
+                    &b_ct,
+                    &res_sub_ct,
+                    &od_ct,
+                    &ad_ct,
+                    out_offset,
+                    accum_offset,
+                    rows,
+                    cols,
+                    cols,
+                    out_stride,
+                    accum_stride,
+                    bm,
+                    false,
+                    mode,
+                );
+                let got_od =
+                    f32::from_bytes(&od_ct.client.read_one(od_ct.handle.clone()).unwrap()).to_vec();
+                let got_ad =
+                    f32::from_bytes(&ad_ct.client.read_one(ad_ct.handle.clone()).unwrap()).to_vec();
+                for t in 0..bm {
+                    for r in 0..rows {
+                        let mut exp = 0.0_f32;
+                        for c in 0..cols {
+                            exp += x_sub[t * cols + c] * w_h[r * cols + c];
+                        }
+                        let oi = out_offset + t * out_stride + r;
+                        let ai = accum_offset + t * accum_stride + r;
+                        let exp_o = match mode {
+                            0 => exp,
+                            2 => init_out[oi] + exp,
+                            _ => res_sub[t * rows + r] + exp,
+                        };
+                        let err_o = (got_od[oi] - exp_o).abs() / exp_o.abs().max(1.0);
+                        assert!(
+                            err_o < 1e-4,
+                            "Dense tile16 (no bias) bm={bm} mode={mode} out mismatch t={t} r={r} err={err_o}"
+                        );
+                        if mode == 3 || mode == 4 {
+                            let exp_a = if mode == 3 { exp } else { init_acc[ai] + exp };
+                            let err_a = (got_ad[ai] - exp_a).abs() / exp_a.abs().max(1.0);
+                            assert!(
+                                err_a < 1e-4,
+                                "Dense tile16 (no bias) bm={bm} mode={mode} acc mismatch t={t} r={r} err={err_a}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Panic guards for out-of-range batch_m (0, 1, 17)
+        for bad_m in [0usize, 1, 17] {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gpu::launch_w4_affine_g64_gemm_m(
+                        &x_ct, &p4_ct, &sb_ct, &res_ct, &out_ct, &acc_ct, 0, 0, rows, cols, cols,
+                        rows, rows, bad_m, 0,
+                    );
+                }))
+                .is_err(),
+                "W4 gemm_m must panic for batch_m={bad_m}"
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gpu::launch_w8_affine_g64_gemm_m(
+                        &x_ct, &p8_ct, &sb_ct, &res_ct, &out8_ct, &acc_ct, 0, 0, rows, cols, cols,
+                        rows, rows, bad_m, 0,
+                    );
+                }))
+                .is_err(),
+                "W8 gemm_m must panic for batch_m={bad_m}"
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gpu::launch_dense_f32_gemm_m(
+                        &x_ct, &w_ct, &b_ct, &res_ct, &outd_ct, &acc_ct, 0, 0, rows, cols, cols,
+                        rows, rows, bad_m, false, 0,
+                    );
+                }))
+                .is_err(),
+                "Dense gemm_m must panic for batch_m={bad_m}"
             );
         }
     }

@@ -374,6 +374,35 @@ pub struct VerifyBlockOutput {
     pub max_active_experts: usize,
 }
 
+/// Result of a fast-path greedy batched `verify_block_greedy` forward pass.
+#[derive(Debug, Clone)]
+pub struct VerifyBlockGreedyOutput {
+    /// Winning greedy argmax token ID for each of the `M = K + 1` input tokens.
+    pub argmax_tokens: Vec<u32>,
+    /// ReplaySSM rollback buffer.
+    pub replay: ReplayBuffer,
+    /// Maximum unique routed experts activated across any MoE layer in this block.
+    pub max_active_experts: usize,
+}
+
+/// Deterministic greedy argmax matching GPU `argmax_f32_kernel`:
+/// ignores NaN entries, breaks ties to the smallest index, and falls back to `0`
+/// if the slice is empty or all-NaN.
+pub(crate) fn greedy_argmax_f32(logits: &[f32]) -> u32 {
+    let mut best_idx: Option<usize> = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if best_idx.is_none() || v > best_val {
+            best_val = v;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx.unwrap_or(0) as u32
+}
+
 /// Minimal `Engine` trait isolating tensor execution from HTTP, prefix cache, and scheduler layers.
 pub trait Engine: Send {
     fn init_state(&self) -> Result<EngineState>;
@@ -395,12 +424,7 @@ pub trait Engine: Send {
     /// (allowing GPU engines to run argmax on-device and read back 4 bytes instead of full logits).
     fn step_greedy(&mut self, token: u32, state: &mut EngineState) -> Result<u32> {
         let logits = self.step(token, state)?;
-        Ok(logits
-            .last_row()
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map_or(0, |(idx, _)| idx as u32))
+        Ok(greedy_argmax_f32(logits.last_row()))
     }
 
     /// Batched speculative verification (`M = K + 1` tokens) with optional `MoE-Spec` expert budget.
@@ -410,6 +434,28 @@ pub trait Engine: Send {
         state: &mut EngineState,
         moe_budget: Option<usize>,
     ) -> Result<VerifyBlockOutput>;
+
+    /// Fast-path greedy batched speculative verification (`M = K + 1` tokens) returning the
+    /// `M` argmax token IDs directly (allowing GPU engines to run batched argmax on-device
+    /// and read back `4 * M` bytes instead of full `(M, vocab_size)` logits).
+    fn verify_block_greedy(
+        &mut self,
+        tokens: &[u32],
+        state: &mut EngineState,
+        moe_budget: Option<usize>,
+    ) -> Result<VerifyBlockGreedyOutput> {
+        let vout = self.verify_block(tokens, state, moe_budget)?;
+        let m = tokens.len();
+        let mut argmax_tokens = Vec::with_capacity(m);
+        for i in 0..m {
+            argmax_tokens.push(greedy_argmax_f32(vout.logits.row(i)));
+        }
+        Ok(VerifyBlockGreedyOutput {
+            argmax_tokens,
+            replay: vout.replay,
+            max_active_experts: vout.max_active_experts,
+        })
+    }
 
     /// Commit strictly the first `accepted` tokens (`0 <= accepted <= M`) using ReplaySSM rollback.
     fn commit_verify_block(

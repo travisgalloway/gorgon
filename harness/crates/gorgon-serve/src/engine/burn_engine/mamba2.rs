@@ -196,21 +196,25 @@ impl CpuMambaBlock {
 pub mod gpu {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
-    use gorgon_kernels::common::gpu::{launch_rms_norm, launch_vec_slice_copy};
+    use gorgon_kernels::common::gpu::{
+        launch_rms_norm, launch_vec_slice_copy, launch_vec_slice_copy_u32,
+    };
     use gorgon_kernels::mamba2_step::gpu::{
         launch_conv1d_silu_step, launch_conv1d_silu_step_offset,
-        launch_mamba2_dt_ssm_step_gated_offset, launch_mamba2_ssm_step_gated,
+        launch_mamba2_dt_ssm_step_gated_f16_offset, launch_mamba2_dt_ssm_step_gated_offset,
+        launch_mamba2_ssm_step_gated, launch_mamba2_ssm_step_gated_f16_offset,
         launch_mamba2_ssm_step_gated_offset,
     };
     use gorgon_kernels::w4_gemv::gpu::launch_w4_in_proj_conv1d_silu;
 
     use super::{BurnMambaReplay, CpuMambaBlock, HostMambaState};
     use crate::engine::burn_engine::quant::gpu::{
-        read_f32, upload_f32, zeros_f32, GemvEpilogue, GpuLinear,
+        read_f16_packed_as_f32, read_f32, upload_f32, upload_f32_as_f16_packed, zeros_f16_packed,
+        zeros_f32, GemvEpilogue, GpuLinear,
     };
     use crate::engine::burn_engine::quant::{BurnWeightStore, CpuLinear};
     use crate::engine::config::ModelConfig;
-    use crate::error::Result;
+    use crate::error::{Result, ServeError};
 
     /// Ping-pong GPU-resident Mamba-2 state: zero tensor allocations per `step()`.
     pub struct GpuMambaState<R: CubeRuntime> {
@@ -220,25 +224,63 @@ pub mod gpu {
         pub ssm_alt: CubeTensor<R>,
         pub conv_len: usize,
         pub ssm_len: usize,
+        pub f16_state: bool,
     }
 
     impl<R: CubeRuntime> GpuMambaState<R> {
         pub fn zeros(d_conv: usize, d_inner: usize, d_state: usize, dev: &R::Device) -> Self {
+            Self::zeros_with_precision(d_conv, d_inner, d_state, false, dev)
+        }
+
+        pub fn zeros_with_precision(
+            d_conv: usize,
+            d_inner: usize,
+            d_state: usize,
+            f16_state: bool,
+            dev: &R::Device,
+        ) -> Self {
             let conv_len = (d_conv - 1) * d_inner;
             let ssm_len = d_inner * d_state;
+            let use_f16 = f16_state && d_state.is_multiple_of(2);
+            let (ssm_cur, ssm_alt) = if use_f16 {
+                (
+                    zeros_f16_packed(ssm_len, dev),
+                    zeros_f16_packed(ssm_len, dev),
+                )
+            } else {
+                (zeros_f32(ssm_len, dev), zeros_f32(ssm_len, dev))
+            };
             Self {
                 conv_cur: zeros_f32(conv_len, dev),
                 conv_alt: zeros_f32(conv_len, dev),
-                ssm_cur: zeros_f32(ssm_len, dev),
-                ssm_alt: zeros_f32(ssm_len, dev),
+                ssm_cur,
+                ssm_alt,
                 conv_len,
                 ssm_len,
+                f16_state: use_f16,
             }
         }
 
         pub fn from_host(host: &HostMambaState, dev: &R::Device) -> Self {
+            Self::from_host_with_precision(host, false, dev)
+        }
+
+        pub fn from_host_with_precision(
+            host: &HostMambaState,
+            f16_state: bool,
+            dev: &R::Device,
+        ) -> Self {
             let conv_len = host.conv_state.len();
             let ssm_len = host.ssm_state.len();
+            let use_f16 = f16_state && ssm_len.is_multiple_of(2);
+            let (ssm_cur, ssm_alt) = if use_f16 {
+                (
+                    upload_f32_as_f16_packed(&host.ssm_state, dev),
+                    zeros_f16_packed(ssm_len, dev),
+                )
+            } else {
+                (upload_f32(&host.ssm_state, dev), zeros_f32(ssm_len, dev))
+            };
             Self {
                 conv_cur: if conv_len > 0 {
                     upload_f32(&host.conv_state, dev)
@@ -246,10 +288,11 @@ pub mod gpu {
                     zeros_f32(1, dev)
                 },
                 conv_alt: zeros_f32(conv_len, dev),
-                ssm_cur: upload_f32(&host.ssm_state, dev),
-                ssm_alt: zeros_f32(ssm_len, dev),
+                ssm_cur,
+                ssm_alt,
                 conv_len,
                 ssm_len,
+                f16_state: use_f16,
             }
         }
 
@@ -259,7 +302,11 @@ pub mod gpu {
             } else {
                 Vec::new()
             };
-            let ssm_state = read_f32(&self.ssm_cur, self.ssm_len)?;
+            let ssm_state = if self.f16_state {
+                read_f16_packed_as_f32(&self.ssm_cur, self.ssm_len)?
+            } else {
+                read_f32(&self.ssm_cur, self.ssm_len)?
+            };
             Ok(HostMambaState {
                 conv_state,
                 ssm_state,
@@ -273,15 +320,23 @@ pub mod gpu {
             if self.conv_len > 0 {
                 launch_vec_slice_copy(&self.conv_cur, &conv_cur, 0, self.conv_len);
             }
-            let ssm_cur = zeros_f32(self.ssm_len, dev);
-            launch_vec_slice_copy(&self.ssm_cur, &ssm_cur, 0, self.ssm_len);
+            let (ssm_cur, ssm_alt) = if self.f16_state {
+                let sc = zeros_f16_packed(self.ssm_len, dev);
+                launch_vec_slice_copy_u32(&self.ssm_cur, &sc, 0, self.ssm_len / 2);
+                (sc, zeros_f16_packed(self.ssm_len, dev))
+            } else {
+                let sc = zeros_f32(self.ssm_len, dev);
+                launch_vec_slice_copy(&self.ssm_cur, &sc, 0, self.ssm_len);
+                (sc, zeros_f32(self.ssm_len, dev))
+            };
             Self {
                 conv_cur,
                 conv_alt: zeros_f32(self.conv_len, dev),
                 ssm_cur,
-                ssm_alt: zeros_f32(self.ssm_len, dev),
+                ssm_alt,
                 conv_len: self.conv_len,
                 ssm_len: self.ssm_len,
+                f16_state: self.f16_state,
             }
         }
     }
@@ -297,6 +352,7 @@ pub mod gpu {
         pub cap: usize,
         pub conv_len: usize,
         pub ssm_len: usize,
+        pub f16_state: bool,
     }
 
     impl<R: CubeRuntime> Clone for GpuMambaReplay<R> {
@@ -311,6 +367,7 @@ pub mod gpu {
                 cap: self.cap,
                 conv_len: self.conv_len,
                 ssm_len: self.ssm_len,
+                f16_state: self.f16_state,
             }
         }
     }
@@ -323,8 +380,15 @@ pub mod gpu {
             if st.conv_len > 0 {
                 launch_vec_slice_copy(&st.conv_cur, &pre_conv_state, 0, st.conv_len);
             }
-            let pre_ssm_state = zeros_f32(st.ssm_len, dev);
-            launch_vec_slice_copy(&st.ssm_cur, &pre_ssm_state, 0, st.ssm_len);
+            let pre_ssm_state = if st.f16_state {
+                let ps = zeros_f16_packed(st.ssm_len, dev);
+                launch_vec_slice_copy_u32(&st.ssm_cur, &ps, 0, st.ssm_len / 2);
+                ps
+            } else {
+                let ps = zeros_f32(st.ssm_len, dev);
+                launch_vec_slice_copy(&st.ssm_cur, &ps, 0, st.ssm_len);
+                ps
+            };
             Self {
                 pre_conv_state,
                 pre_ssm_state,
@@ -335,6 +399,7 @@ pub mod gpu {
                 cap,
                 conv_len: st.conv_len,
                 ssm_len: st.ssm_len,
+                f16_state: st.f16_state,
             }
         }
 
@@ -630,12 +695,118 @@ pub mod gpu {
                         Some(b) => (b, true),
                         None => (&scratch.dummy_bias, false),
                     };
-                    launch_mamba2_dt_ssm_step_gated_offset(
+                    if state.f16_state {
+                        launch_mamba2_dt_ssm_step_gated_f16_offset(
+                            &scratch.xc_buf,
+                            &scratch.in_proj_buf,
+                            &scratch.x_proj_buf,
+                            weight,
+                            dt_b_ct,
+                            &self.a_log,
+                            &self.d_skip,
+                            &state.ssm_cur,
+                            &scratch.y_buf,
+                            &state.ssm_alt,
+                            0,
+                            self.d_inner,
+                            0,
+                            self.dt_rank,
+                            self.dt_rank + self.d_state,
+                            0,
+                            self.n_heads,
+                            self.head_dim,
+                            self.d_state,
+                            self.dt_rank,
+                            has_dt_bias,
+                            self.long_ctx_factor,
+                        );
+                    } else {
+                        launch_mamba2_dt_ssm_step_gated_offset(
+                            &scratch.xc_buf,
+                            &scratch.in_proj_buf,
+                            &scratch.x_proj_buf,
+                            weight,
+                            dt_b_ct,
+                            &self.a_log,
+                            &self.d_skip,
+                            &state.ssm_cur,
+                            &scratch.y_buf,
+                            &state.ssm_alt,
+                            0,
+                            self.d_inner,
+                            0,
+                            self.dt_rank,
+                            self.dt_rank + self.d_state,
+                            0,
+                            self.n_heads,
+                            self.head_dim,
+                            self.d_state,
+                            self.dt_rank,
+                            has_dt_bias,
+                            self.long_ctx_factor,
+                        );
+                    }
+                } else {
+                    self.dt_proj.gemv(
+                        &scratch.x_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.dummy_bias,
+                    );
+                    if state.f16_state {
+                        launch_mamba2_ssm_step_gated_f16_offset(
+                            &scratch.xc_buf,
+                            &scratch.in_proj_buf,
+                            &scratch.dt_raw_buf,
+                            &scratch.x_proj_buf,
+                            &self.a_log,
+                            &self.d_skip,
+                            &state.ssm_cur,
+                            &scratch.y_buf,
+                            &state.ssm_alt,
+                            0,
+                            self.d_inner,
+                            0,
+                            self.dt_rank,
+                            self.dt_rank + self.d_state,
+                            0,
+                            self.n_heads,
+                            self.head_dim,
+                            self.d_state,
+                            self.long_ctx_factor,
+                        );
+                    } else {
+                        launch_mamba2_ssm_step_gated(
+                            &scratch.xc_buf,
+                            &scratch.in_proj_buf,
+                            &scratch.dt_raw_buf,
+                            &scratch.x_proj_buf,
+                            &self.a_log,
+                            &self.d_skip,
+                            &state.ssm_cur,
+                            &scratch.y_buf,
+                            &state.ssm_alt,
+                            self.n_heads,
+                            self.head_dim,
+                            self.d_state,
+                            self.d_inner,
+                            self.dt_rank,
+                            self.dt_rank + self.d_state,
+                            self.long_ctx_factor,
+                        );
+                    }
+                }
+            } else {
+                self.dt_proj.gemv(
+                    &scratch.x_proj_buf,
+                    &scratch.dt_raw_buf,
+                    &scratch.dummy_bias,
+                );
+                if state.f16_state {
+                    launch_mamba2_ssm_step_gated_f16_offset(
                         &scratch.xc_buf,
                         &scratch.in_proj_buf,
+                        &scratch.dt_raw_buf,
                         &scratch.x_proj_buf,
-                        weight,
-                        dt_b_ct,
                         &self.a_log,
                         &self.d_skip,
                         &state.ssm_cur,
@@ -650,16 +821,9 @@ pub mod gpu {
                         self.n_heads,
                         self.head_dim,
                         self.d_state,
-                        self.dt_rank,
-                        has_dt_bias,
                         self.long_ctx_factor,
                     );
                 } else {
-                    self.dt_proj.gemv(
-                        &scratch.x_proj_buf,
-                        &scratch.dt_raw_buf,
-                        &scratch.dummy_bias,
-                    );
                     launch_mamba2_ssm_step_gated(
                         &scratch.xc_buf,
                         &scratch.in_proj_buf,
@@ -679,30 +843,6 @@ pub mod gpu {
                         self.long_ctx_factor,
                     );
                 }
-            } else {
-                self.dt_proj.gemv(
-                    &scratch.x_proj_buf,
-                    &scratch.dt_raw_buf,
-                    &scratch.dummy_bias,
-                );
-                launch_mamba2_ssm_step_gated(
-                    &scratch.xc_buf,
-                    &scratch.in_proj_buf,
-                    &scratch.dt_raw_buf,
-                    &scratch.x_proj_buf,
-                    &self.a_log,
-                    &self.d_skip,
-                    &state.ssm_cur,
-                    &scratch.y_buf,
-                    &state.ssm_alt,
-                    self.n_heads,
-                    self.head_dim,
-                    self.d_state,
-                    self.d_inner,
-                    self.dt_rank,
-                    self.dt_rank + self.d_state,
-                    self.long_ctx_factor,
-                );
             }
             std::mem::swap(&mut state.ssm_cur, &mut state.ssm_alt);
 
@@ -798,27 +938,51 @@ pub mod gpu {
             );
 
             for t in 0..batch_m {
-                launch_mamba2_ssm_step_gated_offset(
-                    &scratch.xc_buf,
-                    &scratch.in_proj_buf,
-                    &scratch.dt_raw_buf,
-                    &scratch.x_proj_buf,
-                    &self.a_log,
-                    &self.d_skip,
-                    &state.ssm_cur,
-                    &scratch.y_buf,
-                    &state.ssm_alt,
-                    t * self.d_inner,
-                    t * in_proj_stride + self.d_inner,
-                    t * self.n_heads,
-                    t * xp_stride + self.dt_rank,
-                    t * xp_stride + self.dt_rank + self.d_state,
-                    t * self.d_inner,
-                    self.n_heads,
-                    self.head_dim,
-                    self.d_state,
-                    self.long_ctx_factor,
-                );
+                if state.f16_state {
+                    launch_mamba2_ssm_step_gated_f16_offset(
+                        &scratch.xc_buf,
+                        &scratch.in_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.x_proj_buf,
+                        &self.a_log,
+                        &self.d_skip,
+                        &state.ssm_cur,
+                        &scratch.y_buf,
+                        &state.ssm_alt,
+                        t * self.d_inner,
+                        t * in_proj_stride + self.d_inner,
+                        t * self.n_heads,
+                        t * xp_stride + self.dt_rank,
+                        t * xp_stride + self.dt_rank + self.d_state,
+                        t * self.d_inner,
+                        self.n_heads,
+                        self.head_dim,
+                        self.d_state,
+                        self.long_ctx_factor,
+                    );
+                } else {
+                    launch_mamba2_ssm_step_gated_offset(
+                        &scratch.xc_buf,
+                        &scratch.in_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.x_proj_buf,
+                        &self.a_log,
+                        &self.d_skip,
+                        &state.ssm_cur,
+                        &scratch.y_buf,
+                        &state.ssm_alt,
+                        t * self.d_inner,
+                        t * in_proj_stride + self.d_inner,
+                        t * self.n_heads,
+                        t * xp_stride + self.dt_rank,
+                        t * xp_stride + self.dt_rank + self.d_state,
+                        t * self.d_inner,
+                        self.n_heads,
+                        self.head_dim,
+                        self.d_state,
+                        self.long_ctx_factor,
+                    );
+                }
                 std::mem::swap(&mut state.ssm_cur, &mut state.ssm_alt);
             }
 
@@ -842,13 +1006,28 @@ pub mod gpu {
             replay: &GpuMambaReplay<R>,
             accepted: usize,
             scratch: &MambaGpuScratch<R>,
-        ) {
+        ) -> Result<()> {
+            if state.f16_state != replay.f16_state {
+                return Err(ServeError::State(format!(
+                    "rollback_state_gpu precision mismatch: state.f16_state={} != replay.f16_state={}",
+                    state.f16_state, replay.f16_state
+                )));
+            }
             if replay.conv_len > 0 {
                 launch_vec_slice_copy(&replay.pre_conv_state, &state.conv_cur, 0, replay.conv_len);
             }
-            launch_vec_slice_copy(&replay.pre_ssm_state, &state.ssm_cur, 0, replay.ssm_len);
+            if state.f16_state {
+                launch_vec_slice_copy_u32(
+                    &replay.pre_ssm_state,
+                    &state.ssm_cur,
+                    0,
+                    replay.ssm_len / 2,
+                );
+            } else {
+                launch_vec_slice_copy(&replay.pre_ssm_state, &state.ssm_cur, 0, replay.ssm_len);
+            }
             if accepted == 0 {
-                return;
+                return Ok(());
             }
             for t in 0..accepted {
                 let t_off = t * self.d_inner;
@@ -875,26 +1054,51 @@ pub mod gpu {
                     &scratch.dt_raw_buf,
                     &scratch.dummy_bias,
                 );
-                launch_mamba2_ssm_step_gated(
-                    &scratch.xc_buf,
-                    &scratch.in_proj_buf,
-                    &scratch.dt_raw_buf,
-                    &scratch.x_proj_buf,
-                    &self.a_log,
-                    &self.d_skip,
-                    &state.ssm_cur,
-                    &scratch.y_buf,
-                    &state.ssm_alt,
-                    self.n_heads,
-                    self.head_dim,
-                    self.d_state,
-                    self.d_inner,
-                    self.dt_rank,
-                    self.dt_rank + self.d_state,
-                    self.long_ctx_factor,
-                );
+                if state.f16_state {
+                    launch_mamba2_ssm_step_gated_f16_offset(
+                        &scratch.xc_buf,
+                        &scratch.in_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.x_proj_buf,
+                        &self.a_log,
+                        &self.d_skip,
+                        &state.ssm_cur,
+                        &scratch.y_buf,
+                        &state.ssm_alt,
+                        0,
+                        self.d_inner,
+                        0,
+                        self.dt_rank,
+                        self.dt_rank + self.d_state,
+                        0,
+                        self.n_heads,
+                        self.head_dim,
+                        self.d_state,
+                        self.long_ctx_factor,
+                    );
+                } else {
+                    launch_mamba2_ssm_step_gated(
+                        &scratch.xc_buf,
+                        &scratch.in_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.x_proj_buf,
+                        &self.a_log,
+                        &self.d_skip,
+                        &state.ssm_cur,
+                        &scratch.y_buf,
+                        &state.ssm_alt,
+                        self.n_heads,
+                        self.head_dim,
+                        self.d_state,
+                        self.d_inner,
+                        self.dt_rank,
+                        self.dt_rank + self.d_state,
+                        self.long_ctx_factor,
+                    );
+                }
                 std::mem::swap(&mut state.ssm_cur, &mut state.ssm_alt);
             }
+            Ok(())
         }
     }
 }

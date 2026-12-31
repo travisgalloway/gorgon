@@ -231,16 +231,19 @@ pub mod gpu {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
     use gorgon_kernels::attention_step::gpu::{
-        launch_gqa_decode_attn_gated, launch_gqa_decode_attn_gated_offset,
-        launch_gqa_qk_norm_rope_cache, launch_gqa_qk_norm_rope_cache_offset,
+        launch_gqa_decode_attn_gated, launch_gqa_decode_attn_gated_f16_offset,
+        launch_gqa_decode_attn_gated_offset, launch_gqa_qk_norm_rope_cache,
+        launch_gqa_qk_norm_rope_cache_f16_offset, launch_gqa_qk_norm_rope_cache_offset,
     };
     use gorgon_kernels::common::gpu::{
-        launch_rms_norm, launch_vec_copy_to_offset, launch_vec_slice_copy,
+        launch_rms_norm, launch_vec_copy_to_offset, launch_vec_copy_to_offset_u32,
+        launch_vec_slice_copy, launch_vec_slice_copy_u32,
     };
 
     use super::{BurnAttentionState, CpuAttentionBlock};
     use crate::engine::burn_engine::quant::gpu::{
-        read_f32, upload_f32, zeros_f32, GemvEpilogue, GpuLinear,
+        read_f16_packed_as_f32, read_f32, upload_f32, upload_f32_as_f16_packed, zeros_f16_packed,
+        zeros_f32, GemvEpilogue, GpuLinear,
     };
     use crate::engine::burn_engine::quant::BurnWeightStore;
     use crate::engine::config::ModelConfig;
@@ -255,21 +258,48 @@ pub mod gpu {
         pub seq_len: usize,
         pub capacity: usize,
         pub kv_dim: usize,
+        pub f16_state: bool,
     }
 
     impl<R: CubeRuntime> GpuAttentionState<R> {
         pub fn empty(kv_dim: usize, dev: &R::Device) -> Self {
-            Self::with_capacity(kv_dim, INITIAL_KV_CAPACITY, dev)
+            Self::with_capacity_precision(kv_dim, INITIAL_KV_CAPACITY, false, dev)
+        }
+
+        pub fn empty_with_precision(kv_dim: usize, f16_state: bool, dev: &R::Device) -> Self {
+            Self::with_capacity_precision(kv_dim, INITIAL_KV_CAPACITY, f16_state, dev)
         }
 
         pub fn with_capacity(kv_dim: usize, capacity: usize, dev: &R::Device) -> Self {
+            Self::with_capacity_precision(kv_dim, capacity, false, dev)
+        }
+
+        pub fn with_capacity_precision(
+            kv_dim: usize,
+            capacity: usize,
+            f16_state: bool,
+            dev: &R::Device,
+        ) -> Self {
             let capacity = capacity.max(1);
+            let use_f16 = f16_state && kv_dim.is_multiple_of(2);
+            let (k_cache, v_cache) = if use_f16 {
+                (
+                    zeros_f16_packed(capacity * kv_dim, dev),
+                    zeros_f16_packed(capacity * kv_dim, dev),
+                )
+            } else {
+                (
+                    zeros_f32(capacity * kv_dim, dev),
+                    zeros_f32(capacity * kv_dim, dev),
+                )
+            };
             Self {
-                k_cache: zeros_f32(capacity * kv_dim, dev),
-                v_cache: zeros_f32(capacity * kv_dim, dev),
+                k_cache,
+                v_cache,
                 seq_len: 0,
                 capacity,
                 kv_dim,
+                f16_state: use_f16,
             }
         }
 
@@ -280,13 +310,24 @@ pub mod gpu {
             }
             let new_cap = (self.capacity.max(1) * 2).max(needed_len);
             let dev = &self.k_cache.device;
-            let new_k = zeros_f32(new_cap * self.kv_dim, dev);
-            let new_v = zeros_f32(new_cap * self.kv_dim, dev);
             let used = self.seq_len * self.kv_dim;
-            if used > 0 {
-                launch_vec_slice_copy(&self.k_cache, &new_k, 0, used);
-                launch_vec_slice_copy(&self.v_cache, &new_v, 0, used);
-            }
+            let (new_k, new_v) = if self.f16_state {
+                let nk = zeros_f16_packed(new_cap * self.kv_dim, dev);
+                let nv = zeros_f16_packed(new_cap * self.kv_dim, dev);
+                if used > 0 {
+                    launch_vec_slice_copy_u32(&self.k_cache, &nk, 0, used / 2);
+                    launch_vec_slice_copy_u32(&self.v_cache, &nv, 0, used / 2);
+                }
+                (nk, nv)
+            } else {
+                let nk = zeros_f32(new_cap * self.kv_dim, dev);
+                let nv = zeros_f32(new_cap * self.kv_dim, dev);
+                if used > 0 {
+                    launch_vec_slice_copy(&self.k_cache, &nk, 0, used);
+                    launch_vec_slice_copy(&self.v_cache, &nv, 0, used);
+                }
+                (nk, nv)
+            };
             self.k_cache = new_k;
             self.v_cache = new_v;
             self.capacity = new_cap;
@@ -303,8 +344,17 @@ pub mod gpu {
             if used == 0 {
                 return Ok(BurnAttentionState::empty(self.kv_dim));
             }
-            let k_cache = read_f32(&self.k_cache, used)?;
-            let v_cache = read_f32(&self.v_cache, used)?;
+            let (k_cache, v_cache) = if self.f16_state {
+                (
+                    read_f16_packed_as_f32(&self.k_cache, used)?,
+                    read_f16_packed_as_f32(&self.v_cache, used)?,
+                )
+            } else {
+                (
+                    read_f32(&self.k_cache, used)?,
+                    read_f32(&self.v_cache, used)?,
+                )
+            };
             Ok(BurnAttentionState {
                 k_cache,
                 v_cache,
@@ -314,41 +364,76 @@ pub mod gpu {
         }
 
         pub fn from_host(host: &BurnAttentionState, dev: &R::Device) -> Self {
+            Self::from_host_with_precision(host, false, dev)
+        }
+
+        pub fn from_host_with_precision(
+            host: &BurnAttentionState,
+            f16_state: bool,
+            dev: &R::Device,
+        ) -> Self {
             let capacity = host.seq_len.max(INITIAL_KV_CAPACITY);
-            let k_cache = zeros_f32(capacity * host.kv_dim, dev);
-            let v_cache = zeros_f32(capacity * host.kv_dim, dev);
+            let use_f16 = f16_state && host.kv_dim.is_multiple_of(2);
             let used = host.seq_len * host.kv_dim;
-            if used > 0 {
-                let k_up = upload_f32(&host.k_cache[..used], dev);
-                let v_up = upload_f32(&host.v_cache[..used], dev);
-                launch_vec_copy_to_offset(&k_up, &k_cache, 0, used);
-                launch_vec_copy_to_offset(&v_up, &v_cache, 0, used);
-            }
+            let (k_cache, v_cache) = if use_f16 {
+                let kc = zeros_f16_packed(capacity * host.kv_dim, dev);
+                let vc = zeros_f16_packed(capacity * host.kv_dim, dev);
+                if used > 0 {
+                    let k_up = upload_f32_as_f16_packed(&host.k_cache[..used], dev);
+                    let v_up = upload_f32_as_f16_packed(&host.v_cache[..used], dev);
+                    launch_vec_copy_to_offset_u32(&k_up, &kc, 0, used / 2);
+                    launch_vec_copy_to_offset_u32(&v_up, &vc, 0, used / 2);
+                }
+                (kc, vc)
+            } else {
+                let kc = zeros_f32(capacity * host.kv_dim, dev);
+                let vc = zeros_f32(capacity * host.kv_dim, dev);
+                if used > 0 {
+                    let k_up = upload_f32(&host.k_cache[..used], dev);
+                    let v_up = upload_f32(&host.v_cache[..used], dev);
+                    launch_vec_copy_to_offset(&k_up, &kc, 0, used);
+                    launch_vec_copy_to_offset(&v_up, &vc, 0, used);
+                }
+                (kc, vc)
+            };
             Self {
                 k_cache,
                 v_cache,
                 seq_len: host.seq_len,
                 capacity,
                 kv_dim: host.kv_dim,
+                f16_state: use_f16,
             }
         }
 
         /// Deep-copy GPU KV cache into fresh non-aliased GPU handles.
         pub fn deep_clone(&self) -> Self {
             let dev = &self.k_cache.device;
-            let k_cache = zeros_f32(self.capacity * self.kv_dim, dev);
-            let v_cache = zeros_f32(self.capacity * self.kv_dim, dev);
             let used = self.seq_len * self.kv_dim;
-            if used > 0 {
-                launch_vec_slice_copy(&self.k_cache, &k_cache, 0, used);
-                launch_vec_slice_copy(&self.v_cache, &v_cache, 0, used);
-            }
+            let (k_cache, v_cache) = if self.f16_state {
+                let kc = zeros_f16_packed(self.capacity * self.kv_dim, dev);
+                let vc = zeros_f16_packed(self.capacity * self.kv_dim, dev);
+                if used > 0 {
+                    launch_vec_slice_copy_u32(&self.k_cache, &kc, 0, used / 2);
+                    launch_vec_slice_copy_u32(&self.v_cache, &vc, 0, used / 2);
+                }
+                (kc, vc)
+            } else {
+                let kc = zeros_f32(self.capacity * self.kv_dim, dev);
+                let vc = zeros_f32(self.capacity * self.kv_dim, dev);
+                if used > 0 {
+                    launch_vec_slice_copy(&self.k_cache, &kc, 0, used);
+                    launch_vec_slice_copy(&self.v_cache, &vc, 0, used);
+                }
+                (kc, vc)
+            };
             Self {
                 k_cache,
                 v_cache,
                 seq_len: self.seq_len,
                 capacity: self.capacity,
                 kv_dim: self.kv_dim,
+                f16_state: self.f16_state,
             }
         }
     }
@@ -423,34 +508,67 @@ pub mod gpu {
                 (Some(qw), Some(kw)) => (qw, kw, true),
                 _ => (dummy_bias, dummy_bias, false),
             };
-            launch_gqa_qk_norm_rope_cache(
-                qkv_buf,
-                q_norm_ref,
-                k_norm_ref,
-                q_buf,
-                &state.k_cache,
-                &state.v_cache,
-                pos,
-                self.n_heads,
-                self.n_kv_heads,
-                self.head_dim,
-                self.rope_base,
-                has_qk_norm,
-            );
-            state.seq_len += 1;
+            if state.f16_state {
+                launch_gqa_qk_norm_rope_cache_f16_offset(
+                    qkv_buf,
+                    q_norm_ref,
+                    k_norm_ref,
+                    q_buf,
+                    &state.k_cache,
+                    &state.v_cache,
+                    pos,
+                    0,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    self.rope_base,
+                    has_qk_norm,
+                );
+                state.seq_len += 1;
+                launch_gqa_decode_attn_gated_f16_offset(
+                    q_buf,
+                    &state.k_cache,
+                    &state.v_cache,
+                    g_buf,
+                    attn_out_buf,
+                    state.seq_len,
+                    0,
+                    0,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    has_output_gate,
+                );
+            } else {
+                launch_gqa_qk_norm_rope_cache(
+                    qkv_buf,
+                    q_norm_ref,
+                    k_norm_ref,
+                    q_buf,
+                    &state.k_cache,
+                    &state.v_cache,
+                    pos,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    self.rope_base,
+                    has_qk_norm,
+                );
+                state.seq_len += 1;
 
-            launch_gqa_decode_attn_gated(
-                q_buf,
-                &state.k_cache,
-                &state.v_cache,
-                g_buf,
-                attn_out_buf,
-                state.seq_len,
-                self.n_heads,
-                self.n_kv_heads,
-                self.head_dim,
-                has_output_gate,
-            );
+                launch_gqa_decode_attn_gated(
+                    q_buf,
+                    &state.k_cache,
+                    &state.v_cache,
+                    g_buf,
+                    attn_out_buf,
+                    state.seq_len,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    has_output_gate,
+                );
+            }
 
             self.o_proj
                 .gemv_epilogue(attn_out_buf, out_dst, dummy_bias, epilogue);
@@ -516,36 +634,69 @@ pub mod gpu {
             };
             for t in 0..batch_m {
                 let pos = state.seq_len;
-                launch_gqa_qk_norm_rope_cache_offset(
-                    qkv_buf,
-                    q_norm_ref,
-                    k_norm_ref,
-                    q_buf,
-                    &state.k_cache,
-                    &state.v_cache,
-                    pos,
-                    t * qkv_stride,
-                    self.n_heads,
-                    self.n_kv_heads,
-                    self.head_dim,
-                    self.rope_base,
-                    has_qk_norm,
-                );
-                state.seq_len += 1;
-                launch_gqa_decode_attn_gated_offset(
-                    q_buf,
-                    &state.k_cache,
-                    &state.v_cache,
-                    g_buf,
-                    attn_out_buf,
-                    state.seq_len,
-                    t * d_attn,
-                    t * d_attn,
-                    self.n_heads,
-                    self.n_kv_heads,
-                    self.head_dim,
-                    has_output_gate,
-                );
+                if state.f16_state {
+                    launch_gqa_qk_norm_rope_cache_f16_offset(
+                        qkv_buf,
+                        q_norm_ref,
+                        k_norm_ref,
+                        q_buf,
+                        &state.k_cache,
+                        &state.v_cache,
+                        pos,
+                        t * qkv_stride,
+                        self.n_heads,
+                        self.n_kv_heads,
+                        self.head_dim,
+                        self.rope_base,
+                        has_qk_norm,
+                    );
+                    state.seq_len += 1;
+                    launch_gqa_decode_attn_gated_f16_offset(
+                        q_buf,
+                        &state.k_cache,
+                        &state.v_cache,
+                        g_buf,
+                        attn_out_buf,
+                        state.seq_len,
+                        t * d_attn,
+                        t * d_attn,
+                        self.n_heads,
+                        self.n_kv_heads,
+                        self.head_dim,
+                        has_output_gate,
+                    );
+                } else {
+                    launch_gqa_qk_norm_rope_cache_offset(
+                        qkv_buf,
+                        q_norm_ref,
+                        k_norm_ref,
+                        q_buf,
+                        &state.k_cache,
+                        &state.v_cache,
+                        pos,
+                        t * qkv_stride,
+                        self.n_heads,
+                        self.n_kv_heads,
+                        self.head_dim,
+                        self.rope_base,
+                        has_qk_norm,
+                    );
+                    state.seq_len += 1;
+                    launch_gqa_decode_attn_gated_offset(
+                        q_buf,
+                        &state.k_cache,
+                        &state.v_cache,
+                        g_buf,
+                        attn_out_buf,
+                        state.seq_len,
+                        t * d_attn,
+                        t * d_attn,
+                        self.n_heads,
+                        self.n_kv_heads,
+                        self.head_dim,
+                        has_output_gate,
+                    );
+                }
             }
 
             self.o_proj.gemm_m_epilogue(
@@ -741,6 +892,159 @@ mod tests {
                 .collect();
             assert_step_eq(&x, &mut gpu_state, &mut cpu_state, "post_rollback");
             assert_step_eq(&x, &mut cloned, &mut cpu_clone, "post_rollback_clone");
+        }
+    }
+
+    #[test]
+    fn metal_gpu_attention_state_f16_growth_truncate_clone_and_host_roundtrip() {
+        let dev = WgpuDevice::DefaultDevice;
+        let d_model = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 16usize;
+        let d_attn = n_heads * head_dim;
+        let d_kv = n_kv_heads * head_dim;
+        let rope_base = 1_000_000.0_f64;
+
+        let make_dense = |rows: usize, cols: usize, seed: usize| CpuLinear::Dense {
+            weight: (0..rows * cols)
+                .map(|i| (((i + seed * 19) as f32) * 0.029).sin() * 0.08)
+                .collect(),
+            bias: None,
+            out_features: rows,
+            in_features: cols,
+        };
+        let cpu_block = CpuAttentionBlock {
+            norm_w: vec![1.0_f32; d_model],
+            qkv_proj: make_dense(d_attn + 2 * d_kv, d_model, 1),
+            q_norm_w: Some(vec![1.0_f32; head_dim]),
+            k_norm_w: Some(vec![1.0_f32; head_dim]),
+            g_proj: Some(make_dense(d_attn, d_model, 2)),
+            o_proj: make_dense(d_model, d_attn, 3),
+            d_model,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_base,
+        };
+        let gpu_block = GpuAttentionBlock::<WgpuRuntime> {
+            norm_w: upload_f32(&cpu_block.norm_w, &dev),
+            qkv_proj: GpuLinear::from_cpu(&cpu_block.qkv_proj, &dev),
+            q_norm_w: cpu_block.q_norm_w.as_ref().map(|w| upload_f32(w, &dev)),
+            k_norm_w: cpu_block.k_norm_w.as_ref().map(|w| upload_f32(w, &dev)),
+            g_proj: cpu_block
+                .g_proj
+                .as_ref()
+                .map(|g| GpuLinear::from_cpu(g, &dev)),
+            o_proj: GpuLinear::from_cpu(&cpu_block.o_proj, &dev),
+            d_model,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_base,
+        };
+
+        // Start with small capacity=4 and f16_state=true to force 4 -> 8 -> 16 doublings.
+        let mut gpu_state =
+            GpuAttentionState::<WgpuRuntime>::with_capacity_precision(d_kv, 4, true, &dev);
+        assert!(gpu_state.f16_state);
+        let mut cpu_state = BurnAttentionState::empty(d_kv);
+
+        let norm_buf = zeros_f32(d_model, &dev);
+        let qkv_buf = zeros_f32(d_attn + 2 * d_kv, &dev);
+        let q_buf = zeros_f32(d_attn, &dev);
+        let g_buf = zeros_f32(d_attn, &dev);
+        let attn_out_buf = zeros_f32(d_attn, &dev);
+        let out_buf = zeros_f32(d_model, &dev);
+        let out_dst = zeros_f32(d_model, &dev);
+        let dummy_bias = zeros_f32(1, &dev);
+
+        let assert_step_eq = |x: &[f32],
+                              gpu_st: &mut GpuAttentionState<WgpuRuntime>,
+                              cpu_st: &mut BurnAttentionState,
+                              label: &str| {
+            let x_ct = upload_f32(x, &dev);
+            gpu_block
+                .step_gpu(
+                    &x_ct,
+                    gpu_st,
+                    &norm_buf,
+                    &qkv_buf,
+                    &q_buf,
+                    &g_buf,
+                    &attn_out_buf,
+                    &out_buf,
+                    &dummy_bias,
+                    &out_dst,
+                    false,
+                )
+                .unwrap();
+            let got = read_f32(&out_dst, d_model).unwrap();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "{label}: non-finite output"
+            );
+            let exp = cpu_block.step(x, cpu_st, false);
+            let scale = exp.iter().map(|v| v.abs()).fold(1e-6_f32, f32::max);
+            let rel = got
+                .iter()
+                .zip(exp.iter())
+                .map(|(a, b)| (a - b).abs() / scale)
+                .fold(0.0_f32, f32::max);
+            assert!(rel < 5e-3, "{label}: rel={rel}");
+        };
+
+        // 1. Grow across 4 -> 8
+        for t in 0..6 {
+            let x: Vec<f32> = (0..d_model)
+                .map(|i| (((t * 23 + i) as f32) * 0.05).sin() * 0.6)
+                .collect();
+            assert_step_eq(&x, &mut gpu_state, &mut cpu_state, "f16_growth");
+        }
+        assert_eq!(gpu_state.seq_len, 6);
+        assert_eq!(gpu_state.capacity, 8);
+        assert!(gpu_state.f16_state);
+
+        // 2. Grow across 8 -> 16, then truncate back to 8
+        for t in 6..10 {
+            let x: Vec<f32> = (0..d_model)
+                .map(|i| (((t * 41 + i) as f32) * 0.07).cos() * 1.1)
+                .collect();
+            assert_step_eq(&x, &mut gpu_state, &mut cpu_state, "f16_spec_draft");
+        }
+        assert_eq!(gpu_state.seq_len, 10);
+        assert_eq!(gpu_state.capacity, 16);
+        gpu_state.truncate(8);
+        cpu_state.truncate(8);
+
+        // 3. Verify deep_clone and to_host -> from_host_with_precision preserve f16_state and values
+        let mut cloned = gpu_state.deep_clone();
+        assert!(cloned.f16_state);
+        assert_eq!(cloned.seq_len, 8);
+
+        let host_snap = gpu_state.to_host().unwrap();
+        assert_eq!(host_snap.seq_len, 8);
+        assert_eq!(host_snap.k_cache.len(), 8 * d_kv);
+        assert_eq!(host_snap.v_cache.len(), 8 * d_kv);
+        let mut reloaded =
+            GpuAttentionState::<WgpuRuntime>::from_host_with_precision(&host_snap, true, &dev);
+        assert!(reloaded.f16_state);
+        assert_eq!(reloaded.seq_len, 8);
+
+        let mut cpu_clone = cpu_state.clone();
+        let mut cpu_reload = cpu_state.clone();
+        for t in 0..3 {
+            let x: Vec<f32> = (0..d_model)
+                .map(|i| (((t * 59 + i + 100) as f32) * 0.04).sin() * 0.9)
+                .collect();
+            assert_step_eq(&x, &mut gpu_state, &mut cpu_state, "f16_post_rollback");
+            assert_step_eq(&x, &mut cloned, &mut cpu_clone, "f16_post_rollback_clone");
+            assert_step_eq(
+                &x,
+                &mut reloaded,
+                &mut cpu_reload,
+                "f16_post_rollback_host_roundtrip",
+            );
         }
     }
 }

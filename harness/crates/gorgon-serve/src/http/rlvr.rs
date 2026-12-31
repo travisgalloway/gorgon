@@ -314,8 +314,13 @@ pub async fn reload_weights(
     let cp_load = config_path.clone();
 
     let loaded = tokio::task::spawn_blocking(move || match burn_device {
-        Some(bdev) => BurnGorgonEngine::load_from_files(&wp_load, cp_load.as_deref(), bdev)
-            .map(|e| RlvrEngine::Burn(Arc::new(e))),
+        Some(bdev) => BurnGorgonEngine::load_from_files_with_precision(
+            &wp_load,
+            cp_load.as_deref(),
+            bdev,
+            precision,
+        )
+        .map(|e| RlvrEngine::Burn(Arc::new(e))),
         None => CandleGorgonEngine::load_from_files_with_options(
             &wp_load,
             cp_load.as_deref(),
@@ -471,8 +476,13 @@ pub async fn wake_engine(
     let cp_load = config_path.clone();
 
     let loaded = tokio::task::spawn_blocking(move || match burn_device {
-        Some(bdev) => BurnGorgonEngine::load_from_files(&wp_load, cp_load.as_deref(), bdev)
-            .map(|e| RlvrEngine::Burn(Arc::new(e))),
+        Some(bdev) => BurnGorgonEngine::load_from_files_with_precision(
+            &wp_load,
+            cp_load.as_deref(),
+            bdev,
+            precision,
+        )
+        .map(|e| RlvrEngine::Burn(Arc::new(e))),
         None => CandleGorgonEngine::load_from_files_with_options(
             &wp_load,
             cp_load.as_deref(),

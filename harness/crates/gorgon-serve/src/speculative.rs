@@ -313,6 +313,92 @@ impl SpeculativeDecoder {
             draft_source,
         })
     }
+
+    /// Execute one greedy speculative decode round using `step_greedy` / `verify_block_greedy`
+    /// (allowing GPU engines to run batched argmax on-device and read back `4 * M` bytes
+    /// instead of full `(M, vocab_size)` `f32` logits).
+    pub fn decode_round_greedy(
+        &mut self,
+        engine: &mut dyn Engine,
+        state: &mut EngineState,
+        last_token: u32,
+        history: &[u32],
+    ) -> Result<SpecRoundOutcome> {
+        let (drafts, draft_source) =
+            self.propose_with_source(engine, state, last_token, history)?;
+        if drafts.is_empty() {
+            let next_tok = engine.step_greedy(last_token, state)?;
+            self.stats.rounds += 1;
+            self.stats.total_emitted += 1;
+            return Ok(SpecRoundOutcome {
+                emitted_tokens: vec![next_tok],
+                drafted: 0,
+                accepted_drafts: 0,
+                max_active_experts: 0,
+                draft_source: DraftSource::None,
+            });
+        }
+
+        let k = drafts.len();
+        let mut block = Vec::with_capacity(k + 1);
+        block.push(last_token);
+        block.extend_from_slice(&drafts);
+
+        let budget = if k >= 3 {
+            self.cfg.moe_spec_budget
+        } else {
+            None
+        };
+        let vout = engine.verify_block_greedy(&block, state, budget)?;
+        if vout.argmax_tokens.len() != block.len() {
+            return Err(crate::error::ServeError::State(format!(
+                "verify_block_greedy returned {} tokens for block of length {}",
+                vout.argmax_tokens.len(),
+                block.len()
+            )));
+        }
+
+        let mut emitted = Vec::with_capacity(k + 1);
+        let mut accepted = 0usize;
+        for (i, &draft_tok) in drafts.iter().enumerate() {
+            let sampled = vout.argmax_tokens[i];
+            if sampled == draft_tok {
+                emitted.push(draft_tok);
+                accepted += 1;
+            } else {
+                emitted.push(sampled);
+                break;
+            }
+        }
+        if accepted == k {
+            emitted.push(vout.argmax_tokens[k]);
+        }
+
+        // Commit strictly the `accepted + 1` consumed tokens (`last_token` + `drafts[..accepted]`).
+        engine.commit_verify_block(state, &vout.replay, accepted + 1)?;
+        self.record_acceptance(accepted, k);
+        self.stats.rounds += 1;
+        self.stats.total_emitted += emitted.len();
+        match draft_source {
+            DraftSource::Suffix => {
+                self.stats.suffix_drafted += k;
+                self.stats.suffix_accepted += accepted;
+            }
+            DraftSource::SoftMtp => {
+                self.stats.mtp_drafted += k;
+                self.stats.mtp_accepted += accepted;
+            }
+            DraftSource::None => {}
+        }
+
+        Ok(SpecRoundOutcome {
+            emitted_tokens: emitted,
+            drafted: k,
+            accepted_drafts: accepted,
+            max_active_experts: vout.max_active_experts,
+            draft_source,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -865,5 +951,154 @@ mod tests {
             max_rel <= 1e-4,
             "ReplaySSM + Soft-MTP rollback fp32 max_rel={max_rel:.3e} exceeded 1e-4"
         );
+    }
+
+    #[test]
+    fn decode_round_greedy_and_default_argmax_ties_nan_and_full_accept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::engine::{greedy_argmax_f32, EngineLogits, ReplayBuffer, VerifyBlockOutput};
+
+        // 1. Host greedy_argmax_f32 matches GPU argmax_f32_kernel on ties, NaNs, and empty slices.
+        assert_eq!(greedy_argmax_f32(&[]), 0);
+        assert_eq!(greedy_argmax_f32(&[f32::NAN, f32::NAN]), 0);
+        assert_eq!(greedy_argmax_f32(&[f32::NAN, -2.0, -5.0]), 1);
+        assert_eq!(greedy_argmax_f32(&[1.0, 5.0, 5.0, 2.0]), 1);
+
+        struct TieNanMockEngine {
+            cfg: ModelConfig,
+            drafts: Vec<u32>,
+            verify_logits: Vec<f32>,
+            step_calls: AtomicUsize,
+            commit_accepted: AtomicUsize,
+        }
+
+        impl Engine for TieNanMockEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState::empty_candle())
+            }
+            fn prefill(&mut self, _tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
+                unreachable!()
+            }
+            fn prefill_with_state(
+                &mut self,
+                _tokens: &[u32],
+                _state: &mut EngineState,
+            ) -> Result<EngineLogits> {
+                unreachable!()
+            }
+            fn step(&mut self, _token: u32, _state: &mut EngineState) -> Result<EngineLogits> {
+                self.step_calls.fetch_add(1, Ordering::SeqCst);
+                let mut row = vec![-1.0_f32; self.cfg.vocab_size];
+                row[0] = f32::NAN;
+                row[7] = 4.0;
+                row[9] = 4.0;
+                Ok(EngineLogits::new(row, 1, self.cfg.vocab_size))
+            }
+            fn verify_block(
+                &mut self,
+                tokens: &[u32],
+                _state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockOutput> {
+                Ok(VerifyBlockOutput {
+                    logits: EngineLogits::new(
+                        self.verify_logits.clone(),
+                        tokens.len(),
+                        self.cfg.vocab_size,
+                    ),
+                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
+                        pre_position: 0,
+                        tokens: tokens.to_vec(),
+                        layer_replays: Vec::new(),
+                        engram_replays: Vec::new(),
+                        pre_engram_history: Vec::new(),
+                        pre_last_trunk_hidden: None,
+                        trunk_hiddens: None,
+                    }),
+                    max_active_experts: 2,
+                })
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &ReplayBuffer,
+                accepted: usize,
+            ) -> Result<()> {
+                self.commit_accepted.store(accepted, Ordering::SeqCst);
+                Ok(())
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                max_k: usize,
+            ) -> Result<Vec<u32>> {
+                Ok(self.drafts.iter().copied().take(max_k).collect())
+            }
+            fn snapshot(&self, _state: &EngineState) -> crate::engine::StateSnapshot {
+                unreachable!()
+            }
+            fn restore(&self, _snap: &crate::engine::StateSnapshot) -> EngineState {
+                unreachable!()
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+        }
+
+        let cfg = test_config();
+        let v = cfg.vocab_size;
+
+        // 2. Empty drafts route through step_greedy with tie-to-smallest-index & NaN-skip.
+        let mut eng_empty = TieNanMockEngine {
+            cfg: cfg.clone(),
+            drafts: Vec::new(),
+            verify_logits: Vec::new(),
+            step_calls: AtomicUsize::new(0),
+            commit_accepted: AtomicUsize::new(0),
+        };
+        let mut st = eng_empty.init_state().unwrap();
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+            max_k: 2,
+            min_k: 1,
+            ..Default::default()
+        });
+        let out = dec
+            .decode_round_greedy(&mut eng_empty, &mut st, 1, &[1])
+            .unwrap();
+        assert_eq!(out.emitted_tokens, vec![7]);
+        assert_eq!(eng_empty.step_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Full acceptance (accepted == k) via default verify_block_greedy:
+        // row 0 ties at 3 & 8 -> picks 3 (matches draft[0]);
+        // row 1 has NaN at 0 and max at 5 -> picks 5 (matches draft[1]);
+        // row 2 (bonus) ties at 11 & 12 -> picks 11.
+        let mut logits = vec![-5.0_f32; 3 * v];
+        logits[3] = 2.0;
+        logits[8] = 2.0;
+        logits[v] = f32::NAN;
+        logits[v + 5] = 1.0;
+        logits[2 * v + 11] = 3.0;
+        logits[2 * v + 12] = 3.0;
+
+        let mut eng_full = TieNanMockEngine {
+            cfg,
+            drafts: vec![3, 5],
+            verify_logits: logits,
+            step_calls: AtomicUsize::new(0),
+            commit_accepted: AtomicUsize::new(0),
+        };
+        let mut st2 = eng_full.init_state().unwrap();
+        let out2 = dec
+            .decode_round_greedy(&mut eng_full, &mut st2, 1, &[1])
+            .unwrap();
+        assert_eq!(out2.emitted_tokens, vec![3, 5, 11]);
+        assert_eq!(out2.accepted_drafts, 2);
+        assert_eq!(out2.drafted, 2);
+        assert_eq!(eng_full.commit_accepted.load(Ordering::SeqCst), 3);
     }
 }

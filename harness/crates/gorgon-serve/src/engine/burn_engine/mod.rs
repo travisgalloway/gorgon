@@ -370,6 +370,47 @@ mod tests {
             fb.add_linear("lm_head", config.vocab_size, d, 0.08, true);
         }
 
+        for k in 0..config.mtp_depth {
+            let mp = format!("mtp_blocks.{k}");
+            fb.raw_f32
+                .insert(format!("{mp}.norm_h.weight"), (vec![d], vec![1.0; d]));
+            fb.raw_f32
+                .insert(format!("{mp}.norm_e.weight"), (vec![d], vec![1.0; d]));
+            fb.add_linear(&format!("{mp}.proj"), d, 2 * d, 0.08, true);
+            let lp = format!("{mp}.layer");
+            fb.raw_f32
+                .insert(format!("{lp}.norm.weight"), (vec![d], vec![1.0; d]));
+            fb.add_linear(&format!("{lp}.in_proj"), 2 * d_inner, d, 0.08, true);
+            let cw = fb.rng.vec(d_inner * config.d_conv, 0.15);
+            let cb = fb.rng.vec(d_inner, 0.05);
+            fb.raw_f32.insert(
+                format!("{lp}.conv.weight"),
+                (vec![d_inner, 1, config.d_conv], cw),
+            );
+            fb.raw_f32
+                .insert(format!("{lp}.conv.bias"), (vec![d_inner], cb));
+            fb.add_linear(
+                &format!("{lp}.ssm.x_proj"),
+                dt_rank + 2 * d_state,
+                d_inner,
+                0.08,
+                true,
+            );
+            fb.add_linear(&format!("{lp}.ssm.dt_proj"), n_heads, dt_rank, 0.08, false);
+            fb.raw_f32.insert(
+                format!("{lp}.ssm.dt_proj.bias"),
+                (vec![n_heads], vec![-1.5; n_heads]),
+            );
+            let alog = fb.rng.vec(n_heads, 0.2);
+            fb.raw_f32
+                .insert(format!("{lp}.ssm.A_log"), (vec![n_heads], alog));
+            fb.raw_f32
+                .insert(format!("{lp}.ssm.D"), (vec![n_heads], vec![1.0; n_heads]));
+            fb.add_linear(&format!("{lp}.out_proj"), d, d_inner, 0.08, true);
+            fb.raw_f32
+                .insert(format!("{mp}.norm_f.weight"), (vec![d], vec![1.0; d]));
+        }
+
         if !fb.quant_targets.is_empty() {
             config.quant = Some(crate::engine::config::QuantConfig {
                 mode: "affine".to_string(),
@@ -469,13 +510,22 @@ mod tests {
 
         let tokens = [5u32, 17, 42, 3, 88, 12];
 
-        // 1. Burn prefill vs Candle prefill
+        // 1. Burn prefill vs Candle prefill (including 20-token M=16 + M=4 tiled prefill)
         let (c_pre, _) = candle.prefill(&tokens).unwrap();
         let (b_pre, _) = burn.prefill(&tokens).unwrap();
         let pre_err = max_rel_err(b_pre.as_slice(), c_pre.as_slice());
         assert!(
             pre_err <= 1e-4,
             "Burn({device:?}, q4={quantize_w4}, attn_res={use_attn_res}) vs Candle prefill rel_err={pre_err}"
+        );
+
+        let long_tokens: Vec<u32> = (0..20u32).map(|i| (i * 11 + 5) % 128).collect();
+        let (c_long, _) = candle.prefill(&long_tokens).unwrap();
+        let (b_long, _) = burn.prefill(&long_tokens).unwrap();
+        let long_err = max_rel_err(b_long.as_slice(), c_long.as_slice());
+        assert!(
+            long_err <= 1e-4,
+            "Burn({device:?}, q4={quantize_w4}, attn_res={use_attn_res}) vs Candle 20-tok prefill rel_err={long_err}"
         );
 
         // 2. Burn forward == step
@@ -675,6 +725,543 @@ mod tests {
         assert_burn_vs_candle_parity(BurnDevice::Metal, false, false);
         assert_burn_vs_candle_parity(BurnDevice::Metal, true, false);
         assert_burn_vs_candle_parity(BurnDevice::Metal, false, true);
+
+        // Also verify 20-token M=16 + M=4 prefill with layer-granularity BlockAttnRes + W4
+        let mut cfg = full_arch_config(true);
+        cfg.attn_res_granularity = "layer".to_string();
+        let st_bytes = build_fixture_safetensors(&mut cfg, true, 16161);
+        let candle_store = WeightStore::from_bytes(
+            st_bytes.clone(),
+            cfg.quant.clone(),
+            candle_core::Device::Cpu,
+        )
+        .unwrap();
+        let mut candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
+        let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
+        let mut burn =
+            BurnGorgonEngine::load_from_store(cfg, &burn_store, BurnDevice::Metal).unwrap();
+        let long_tokens: Vec<u32> = (0..20u32).map(|i| (i * 13 + 7) % 128).collect();
+        let (c_long, _) = candle.prefill(&long_tokens).unwrap();
+        let (b_long, _) = burn.prefill(&long_tokens).unwrap();
+        let err = max_rel_err(b_long.as_slice(), c_long.as_slice());
+        assert!(
+            err <= 1e-4,
+            "Metal W4 layer-BlockAttnRes 20-tok M=16 prefill rel_err={err}"
+        );
+
+        // Boundary lengths M=5, 15, 16, 17 (16+1 split) prefill parity
+        for m in [5usize, 15, 16, 17] {
+            let toks: Vec<u32> = (0..m as u32).map(|i| (i * 17 + 3) % 128).collect();
+            let (c_m, _) = candle.prefill(&toks).unwrap();
+            let (b_m, _) = burn.prefill(&toks).unwrap();
+            let m_err = max_rel_err(b_m.as_slice(), c_m.as_slice());
+            assert!(
+                m_err <= 1e-4,
+                "Metal W4 layer-BlockAttnRes M={m} prefill rel_err={m_err}"
+            );
+        }
+
+        // Suffix prefill (prefill_with_state) with M=7 and M=17 (16+1) after an existing prefix
+        let prefix = [9u32, 21, 33, 45];
+        for suf_len in [7usize, 17] {
+            let suffix: Vec<u32> = (0..suf_len as u32).map(|i| (i * 19 + 11) % 128).collect();
+            let (_, mut c_st) = candle.prefill(&prefix).unwrap();
+            let (_, mut b_st) = burn.prefill(&prefix).unwrap();
+            let c_suf = candle.prefill_with_state(&suffix, &mut c_st).unwrap();
+            let b_suf = burn.prefill_with_state(&suffix, &mut b_st).unwrap();
+            let suf_err = max_rel_err(b_suf.as_slice(), c_suf.as_slice());
+            assert!(
+                suf_err <= 1e-4,
+                "Metal W4 prefill_with_state suffix M={suf_len} rel_err={suf_err}"
+            );
+            // Follow-up single-token decode must also stay in sync
+            let c_next = candle.step(55, &mut c_st).unwrap();
+            let b_next = burn.step(55, &mut b_st).unwrap();
+            let next_err = max_rel_err(b_next.as_slice(), c_next.as_slice());
+            assert!(
+                next_err <= 1e-4,
+                "Metal W4 post-suffix step M={suf_len} rel_err={next_err}"
+            );
+        }
+
+        // capture_replay == true (verify_block) with M=6 (> MAX_BATCH_M=4 -> chunks 4+2)
+        // + partial rollback parity vs Candle
+        let (_, mut c_vr_st) = candle.prefill(&prefix).unwrap();
+        let (_, mut b_vr_st) = burn.prefill(&prefix).unwrap();
+        let draft6 = [12u32, 24, 36, 48, 60, 72];
+        let c_vo6 = candle.verify_block(&draft6, &mut c_vr_st, None).unwrap();
+        let b_vo6 = burn.verify_block(&draft6, &mut b_vr_st, None).unwrap();
+        let vo6_err = max_rel_err(b_vo6.logits.as_slice(), c_vo6.logits.as_slice());
+        assert!(
+            vo6_err <= 1e-4,
+            "Metal W4 verify_block M=6 (4+2 chunked) rel_err={vo6_err}"
+        );
+        candle
+            .commit_verify_block(&mut c_vr_st, &c_vo6.replay, 5)
+            .unwrap();
+        burn.commit_verify_block(&mut b_vr_st, &b_vo6.replay, 5)
+            .unwrap();
+        let c_after5 = candle.step(81, &mut c_vr_st).unwrap();
+        let b_after5 = burn.step(81, &mut b_vr_st).unwrap();
+        let rb5_err = max_rel_err(b_after5.as_slice(), c_after5.as_slice());
+        assert!(
+            rb5_err <= 1e-4,
+            "Metal W4 verify_block M=6 accepted=5 rollback rel_err={rb5_err}"
+        );
+    }
+
+    #[cfg(feature = "burn-metal")]
+    #[test]
+    fn metal_burn_gpu_soft_mtp_and_verify_block_greedy_parity() {
+        use std::time::Instant;
+
+        use crate::speculative::{SpeculativeConfig, SpeculativeDecoder};
+
+        let mut cfg = full_arch_config(true);
+        cfg.mtp_depth = 2;
+        let st_bytes = build_fixture_safetensors(&mut cfg, true, 65601);
+
+        let candle_store = WeightStore::from_bytes(
+            st_bytes.clone(),
+            cfg.quant.clone(),
+            candle_core::Device::Cpu,
+        )
+        .unwrap();
+        let mut candle = CandleGorgonEngine::load_from_store(cfg.clone(), &candle_store).unwrap();
+
+        let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
+        let mut burn_cpu =
+            BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, BurnDevice::Cpu).unwrap();
+        let mut burn_metal =
+            BurnGorgonEngine::load_from_store(cfg.clone(), &burn_store, BurnDevice::Metal).unwrap();
+
+        let prompt = [3u32, 11, 27, 45, 61, 14];
+        let (c_pre, mut c_st) = candle.prefill(&prompt).unwrap();
+        let (_, b_cpu_st) = burn_cpu.prefill(&prompt).unwrap();
+        let (bm_pre, mut bm_st) = burn_metal.prefill(&prompt).unwrap();
+
+        let pre_err = max_rel_err(bm_pre.as_slice(), c_pre.as_slice());
+        assert!(pre_err <= 1e-4, "MTP prefill parity rel_err={pre_err}");
+
+        let first_tok = bm_pre
+            .last_row()
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(idx, _)| idx as u32);
+
+        // 1. GPU draft_mtp matches Candle and CPU Burn token-for-token
+        let c_drafts = candle.draft_mtp(&c_st, first_tok, 2).unwrap();
+        let cpu_drafts = burn_cpu.draft_mtp(&b_cpu_st, first_tok, 2).unwrap();
+        let gpu_drafts = burn_metal.draft_mtp(&bm_st, first_tok, 2).unwrap();
+        assert_eq!(gpu_drafts.len(), 2);
+        assert_eq!(gpu_drafts, c_drafts, "GPU draft_mtp vs Candle mismatch");
+        assert_eq!(gpu_drafts, cpu_drafts, "GPU draft_mtp vs CPU Burn mismatch");
+
+        // 2. Snapshot + restore preserves GPU last_trunk_hidden for draft_mtp
+        let snap = burn_metal.snapshot(&bm_st);
+        let restored = burn_metal.restore(&snap);
+        assert_eq!(
+            burn_metal.draft_mtp(&restored, first_tok, 2).unwrap(),
+            gpu_drafts,
+            "draft_mtp after snapshot/restore mismatch"
+        );
+
+        // 3. verify_block_greedy matches verify_block + Candle, and partial rollback restores GPU last_trunk_hidden
+        let block = [first_tok, gpu_drafts[0], gpu_drafts[1]];
+        let mut bm_full_st = burn_metal.restore(&snap);
+        let v_full = burn_metal
+            .verify_block(&block, &mut bm_full_st, None)
+            .unwrap();
+        let v_greedy = burn_metal
+            .verify_block_greedy(&block, &mut bm_st, None)
+            .unwrap();
+        let expected_argmax: Vec<u32> = (0..block.len())
+            .map(|r| {
+                v_full
+                    .logits
+                    .row(r)
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map_or(0, |(idx, _)| idx as u32)
+            })
+            .collect();
+        assert_eq!(v_greedy.argmax_tokens, expected_argmax);
+
+        // Partial rollback (accepted = 1) must match Candle rollback + draft_mtp
+        let c_vo = candle.verify_block(&block, &mut c_st, None).unwrap();
+        candle
+            .commit_verify_block(&mut c_st, &c_vo.replay, 1)
+            .unwrap();
+        burn_metal
+            .commit_verify_block(&mut bm_st, &v_greedy.replay, 1)
+            .unwrap();
+        assert_eq!(
+            burn_metal.draft_mtp(&bm_st, 19, 2).unwrap(),
+            candle.draft_mtp(&c_st, 19, 2).unwrap(),
+            "draft_mtp after accepted=1 rollback mismatch"
+        );
+
+        // Zero-accept rollback (accepted = 0) restores pre_last_trunk_hidden
+        let v_zero = burn_metal
+            .verify_block_greedy(&block, &mut bm_st, None)
+            .unwrap();
+        burn_metal
+            .commit_verify_block(&mut bm_st, &v_zero.replay, 0)
+            .unwrap();
+        assert_eq!(
+            burn_metal.draft_mtp(&bm_st, 19, 2).unwrap(),
+            candle.draft_mtp(&c_st, 19, 2).unwrap(),
+            "draft_mtp after accepted=0 rollback mismatch"
+        );
+
+        // 4. Edge cases: draft_mtp (max_k==0, max_k>mtp_depth, last_trunk_hidden==None),
+        //    verify_block_greedy (empty, M=1, M=5 > MAX_BATCH_M, moe_budget=Some(2), full accept),
+        //    and snapshot/restore -> verify_block_greedy -> partial rollback -> draft_mtp.
+        assert!(burn_metal
+            .draft_mtp(&bm_st, first_tok, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            burn_metal.draft_mtp(&bm_st, first_tok, 8).unwrap(),
+            burn_metal.draft_mtp(&bm_st, first_tok, 2).unwrap(),
+            "max_k > mtp_blocks.len() should clamp to mtp_blocks.len()"
+        );
+        let fresh_st = burn_metal.init_state().unwrap();
+        assert!(
+            burn_metal
+                .draft_mtp(&fresh_st, first_tok, 2)
+                .unwrap()
+                .is_empty(),
+            "draft_mtp with last_trunk_hidden == None must return empty"
+        );
+        assert!(
+            burn_metal
+                .verify_block_greedy(&[], &mut bm_st, None)
+                .is_err(),
+            "verify_block_greedy on empty slice must return Err"
+        );
+
+        // Single-token verify_block_greedy (M=1) + full acceptance (accepted == block.len())
+        let mut st_m1 = burn_metal.restore(&snap);
+        let mut st_m1_ref = burn_metal.restore(&snap);
+        let v_m1 = burn_metal
+            .verify_block_greedy(&[first_tok], &mut st_m1, Some(2))
+            .unwrap();
+        let ref_m1_tok = burn_metal.step_greedy(first_tok, &mut st_m1_ref).unwrap();
+        assert_eq!(v_m1.argmax_tokens, vec![ref_m1_tok]);
+        burn_metal
+            .commit_verify_block(&mut st_m1, &v_m1.replay, 1)
+            .unwrap();
+        assert_eq!(
+            burn_metal.draft_mtp(&st_m1, ref_m1_tok, 2).unwrap(),
+            burn_metal.draft_mtp(&st_m1_ref, ref_m1_tok, 2).unwrap(),
+            "full acceptance (M=1) must leave last_trunk_hidden matching sequential step"
+        );
+
+        // Multi-chunk verify_block_greedy (M=5 > MAX_BATCH_M=4) with moe_budget=Some(2)
+        // + full acceptance and partial rollback from a snapshot/restore state
+        let long_block = [first_tok, gpu_drafts[0], gpu_drafts[1], 7u32, 13u32];
+        let mut st_long = burn_metal.restore(&snap);
+        let mut st_long_ref = burn_metal.restore(&snap);
+        let v_long = burn_metal
+            .verify_block_greedy(&long_block, &mut st_long, Some(2))
+            .unwrap();
+        let mut expected_long = Vec::with_capacity(long_block.len());
+        for &tok in &long_block {
+            expected_long.push(burn_metal.step_greedy(tok, &mut st_long_ref).unwrap());
+        }
+        assert_eq!(
+            v_long.argmax_tokens, expected_long,
+            "verify_block_greedy M=5 (> MAX_BATCH_M) mismatch vs sequential step_greedy"
+        );
+        burn_metal
+            .commit_verify_block(&mut st_long, &v_long.replay, long_block.len())
+            .unwrap();
+        assert_eq!(
+            burn_metal.draft_mtp(&st_long, 23, 2).unwrap(),
+            burn_metal.draft_mtp(&st_long_ref, 23, 2).unwrap(),
+            "full acceptance on M=5 block must preserve GPU last_trunk_hidden"
+        );
+
+        // Snapshot -> restore -> verify_block_greedy (M=5) -> partial rollback (accepted=2)
+        let mut st_snap_rb = burn_metal.restore(&snap);
+        let mut st_snap_ref = burn_metal.restore(&snap);
+        let v_snap_rb = burn_metal
+            .verify_block_greedy(&long_block, &mut st_snap_rb, None)
+            .unwrap();
+        burn_metal
+            .commit_verify_block(&mut st_snap_rb, &v_snap_rb.replay, 2)
+            .unwrap();
+        let _ = burn_metal
+            .step_greedy(long_block[0], &mut st_snap_ref)
+            .unwrap();
+        let _ = burn_metal
+            .step_greedy(long_block[1], &mut st_snap_ref)
+            .unwrap();
+        assert_eq!(
+            burn_metal.draft_mtp(&st_snap_rb, 29, 2).unwrap(),
+            burn_metal.draft_mtp(&st_snap_ref, 29, 2).unwrap(),
+            "snapshot/restore -> verify_block_greedy -> partial rollback draft_mtp mismatch"
+        );
+
+        // CPU Burn verify_block_greedy with moe_budget=Some(2) vs None
+        let mut cpu_st_a = burn_cpu.prefill(&prompt).unwrap().1;
+        let mut cpu_st_b = burn_cpu.prefill(&prompt).unwrap().1;
+        let cpu_v_full = burn_cpu
+            .verify_block(&block, &mut cpu_st_a, Some(2))
+            .unwrap();
+        let cpu_v_greedy = burn_cpu
+            .verify_block_greedy(&block, &mut cpu_st_b, Some(2))
+            .unwrap();
+        let cpu_expected: Vec<u32> = (0..block.len())
+            .map(|r| crate::engine::greedy_argmax_f32(cpu_v_full.logits.row(r)))
+            .collect();
+        assert_eq!(cpu_v_greedy.argmax_tokens, cpu_expected);
+
+        // 5. End-to-end SpeculativeDecoder::decode_round_greedy matches --spec-max-k 0 token-for-token
+        let (_, mut ref_st) = burn_metal.prefill(&prompt).unwrap();
+        let mut ref_tokens = vec![first_tok];
+        let mut cur = first_tok;
+        for _ in 0..11 {
+            cur = burn_metal.step_greedy(cur, &mut ref_st).unwrap();
+            ref_tokens.push(cur);
+        }
+
+        let (_, mut spec_st) = burn_metal.prefill(&prompt).unwrap();
+        let mut spec = SpeculativeDecoder::new(SpeculativeConfig {
+            max_k: 2,
+            min_k: 1,
+            moe_spec_budget: None,
+            ..Default::default()
+        });
+        let mut history = prompt.to_vec();
+        history.push(first_tok);
+        let mut spec_tokens = vec![first_tok];
+        let mut last_tok = first_tok;
+        while spec_tokens.len() < ref_tokens.len() {
+            let out = spec
+                .decode_round_greedy(&mut burn_metal, &mut spec_st, last_tok, &history)
+                .unwrap();
+            for tok in out.emitted_tokens {
+                spec_tokens.push(tok);
+                history.push(tok);
+                last_tok = tok;
+                if spec_tokens.len() >= ref_tokens.len() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            spec_tokens, ref_tokens,
+            "decode_round_greedy with GPU Soft-MTP diverged from --spec-max-k 0"
+        );
+        assert!(
+            spec.stats().mtp_drafted > 0,
+            "expected Soft-MTP drafts to fire during greedy speculative decode"
+        );
+
+        // 6. Microbenchmark: confirm warm GPU draft_mtp latency
+        let iters = 10usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = burn_metal.draft_mtp(&spec_st, last_tok, 2).unwrap();
+        }
+        let ms_per_draft = t0.elapsed().as_secs_f64() * 1000.0 / ((iters * 2) as f64);
+        let max_ms = if cfg!(debug_assertions) { 25.0 } else { 1.2 };
+        assert!(
+            ms_per_draft <= max_ms,
+            "GPU draft_mtp too slow: {ms_per_draft:.3} ms/draft (limit {max_ms:.1} ms/draft)"
+        );
+    }
+
+    #[cfg(feature = "burn-metal")]
+    #[test]
+    fn metal_burn_optin_f16_state_parity_rollback_and_snapshot() {
+        use crate::engine::quant::WeightPrecision;
+
+        let mut cfg = full_arch_config(true);
+        cfg.attn_res_granularity = "layer".to_string();
+        let st_bytes = build_fixture_safetensors(&mut cfg, true, 16016);
+        let burn_store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
+
+        let mut burn_f32 = BurnGorgonEngine::load_from_store_with_precision(
+            cfg.clone(),
+            &burn_store,
+            BurnDevice::Metal,
+            WeightPrecision::F32,
+        )
+        .unwrap();
+        let mut burn_f16 = BurnGorgonEngine::load_from_store_with_precision(
+            cfg,
+            &burn_store,
+            BurnDevice::Metal,
+            WeightPrecision::F16,
+        )
+        .unwrap();
+
+        let prompt: Vec<u32> = (0..18u32).map(|i| (i * 7 + 3) % 128).collect();
+        let (l32, mut st32) = burn_f32.prefill(&prompt).unwrap();
+        let (l16, mut st16) = burn_f16.prefill(&prompt).unwrap();
+        assert!(l16.as_slice().iter().all(|v| v.is_finite()));
+        let pre_rel = max_rel_err(l16.as_slice(), l32.as_slice());
+        assert!(
+            pre_rel < 5e-3,
+            "Metal F16-state prefill vs F32 rel_err={pre_rel}"
+        );
+
+        // Step decode parity
+        for &tok in &[9u32, 23, 41, 67] {
+            let s32 = burn_f32.step(tok, &mut st32).unwrap();
+            let s16 = burn_f16.step(tok, &mut st16).unwrap();
+            let s_rel = max_rel_err(s16.as_slice(), s32.as_slice());
+            assert!(s_rel < 5e-3, "Metal F16-state step vs F32 rel_err={s_rel}");
+        }
+
+        // Snapshot -> restore -> verify_block + partial ReplaySSM rollback -> step
+        let snap16 = burn_f16.snapshot(&st16);
+        let mut restored16 = burn_f16.restore(&snap16);
+        let draft = [11u32, 22, 33, 44];
+
+        let mut seq16 = burn_f16.restore(&snap16);
+        for &tok in &draft[..2] {
+            let _ = burn_f16.step(tok, &mut seq16).unwrap();
+        }
+        let exp_next = burn_f16.step(7, &mut seq16).unwrap();
+
+        let vo16 = burn_f16
+            .verify_block(&draft, &mut restored16, None)
+            .unwrap();
+        burn_f16
+            .commit_verify_block(&mut restored16, &vo16.replay, 2)
+            .unwrap();
+        let got_next = burn_f16.step(7, &mut restored16).unwrap();
+        let rb_rel = max_rel_err(got_next.as_slice(), exp_next.as_slice());
+        assert!(
+            rb_rel < 5e-4,
+            "Metal F16-state ReplaySSM rollback rel_err={rb_rel}"
+        );
+
+        // Verify f16_state flags on GPU layer states
+        let assert_all_f16 = |es: &crate::engine::EngineState, expected: bool, label: &str| {
+            let bst = es.as_burn().unwrap();
+            for (idx, ls) in bst.layer_states.iter().enumerate() {
+                match ls {
+                    model::BurnLayerState::Mamba2Metal(s) => {
+                        assert_eq!(s.f16_state, expected, "{label}: layer {idx} Mamba2Metal");
+                    }
+                    model::BurnLayerState::AttentionMetal(s) => {
+                        assert_eq!(s.f16_state, expected, "{label}: layer {idx} AttentionMetal");
+                    }
+                    _ => {}
+                }
+            }
+        };
+        assert_all_f16(&st16, true, "f16_engine_active");
+        assert_all_f16(&st32, false, "f32_engine_active");
+        assert_all_f16(&restored16, true, "f16_restored_after_commit");
+
+        // Deep-clone of f16 GPU state preserves f16_state and exact outputs
+        let mut cloned16 = st16.clone();
+        assert_all_f16(&cloned16, true, "f16_deep_clone");
+        let c_out = burn_f16.step(19, &mut cloned16).unwrap();
+        let s_out = burn_f16.step(19, &mut st16).unwrap();
+        assert!(
+            max_rel_err(c_out.as_slice(), s_out.as_slice()) < 1e-5,
+            "Metal F16-state deep_clone diverged"
+        );
+
+        // accepted == 0 rollback and accepted == M full accept on f16_state
+        let snap_edge = burn_f16.snapshot(&st16);
+        let mut st_zero = burn_f16.restore(&snap_edge);
+        let vo_zero = burn_f16.verify_block(&draft, &mut st_zero, None).unwrap();
+        burn_f16
+            .commit_verify_block(&mut st_zero, &vo_zero.replay, 0)
+            .unwrap();
+        let after_zero = burn_f16.step(13, &mut st_zero).unwrap();
+        let mut st_base = burn_f16.restore(&snap_edge);
+        let exp_base = burn_f16.step(13, &mut st_base).unwrap();
+        assert!(
+            max_rel_err(after_zero.as_slice(), exp_base.as_slice()) < 5e-4,
+            "Metal F16-state accepted==0 rollback diverged"
+        );
+
+        let mut st_full = burn_f16.restore(&snap_edge);
+        let vo_full = burn_f16.verify_block(&draft, &mut st_full, None).unwrap();
+        burn_f16
+            .commit_verify_block(&mut st_full, &vo_full.replay, draft.len())
+            .unwrap();
+        let after_full = burn_f16.step(13, &mut st_full).unwrap();
+        let mut st_seq_full = burn_f16.restore(&snap_edge);
+        for &tok in &draft {
+            let _ = burn_f16.step(tok, &mut st_seq_full).unwrap();
+        }
+        let exp_full = burn_f16.step(13, &mut st_seq_full).unwrap();
+        assert!(
+            max_rel_err(after_full.as_slice(), exp_full.as_slice()) < 5e-4,
+            "Metal F16-state accepted==M full accept diverged"
+        );
+
+        // snapshot -> restore -> step_greedy / verify_block_greedy on f16_state
+        let mut st_greedy = burn_f16.restore(&snap_edge);
+        let g_tok = burn_f16.step_greedy(13, &mut st_greedy).unwrap();
+        let exp_g_tok = crate::engine::greedy_argmax_f32(exp_base.as_slice());
+        assert_eq!(g_tok, exp_g_tok, "Metal F16-state step_greedy mismatch");
+
+        let mut st_vg = burn_f16.restore(&snap_edge);
+        let vg = burn_f16
+            .verify_block_greedy(&draft, &mut st_vg, None)
+            .unwrap();
+        assert_eq!(vg.argmax_tokens.len(), draft.len());
+        burn_f16
+            .commit_verify_block(&mut st_vg, &vg.replay, 2)
+            .unwrap();
+        assert_all_f16(&st_vg, true, "f16_verify_block_greedy");
+
+        // commit_verify_block on a BurnEngineState restored from Host snapshot preserves f16_state
+        let mut st_before_host_commit = burn_f16.restore(&snap16);
+        let vo_hc = burn_f16
+            .verify_block(&draft, &mut st_before_host_commit, None)
+            .unwrap();
+        let snap_mid = burn_f16.snapshot(&st_before_host_commit);
+        let mut host_restored = burn_f16.restore(&snap_mid);
+        burn_f16
+            .commit_verify_block(&mut host_restored, &vo_hc.replay, 2)
+            .unwrap();
+        let hc_next = burn_f16.step(7, &mut host_restored).unwrap();
+        assert_all_f16(&host_restored, true, "f16_commit_on_host_restored");
+        assert!(
+            max_rel_err(hc_next.as_slice(), exp_next.as_slice()) < 5e-4,
+            "Metal F16-state commit_verify_block on host-restored state diverged"
+        );
+
+        // WeightPrecision::BF16 falls back to f16_state == false
+        let mut burn_bf16 = BurnGorgonEngine::load_from_store_with_precision(
+            burn_f16.config().clone(),
+            &burn_store,
+            BurnDevice::Metal,
+            WeightPrecision::BF16,
+        )
+        .unwrap();
+        let (_, st_bf16) = burn_bf16.prefill(&[1, 2, 3]).unwrap();
+        assert_all_f16(&st_bf16, false, "bf16_fallback_to_f32");
+
+        // Odd d_state guard: WeightPrecision::F16 with odd d_state falls back to f16_state == false
+        let mut odd_cfg = full_arch_config(false);
+        odd_cfg.d_state = 3;
+        let odd_bytes = build_fixture_safetensors(&mut odd_cfg, false, 16099);
+        let odd_store = BurnWeightStore::from_bytes(odd_bytes, odd_cfg.quant.clone()).unwrap();
+        let mut burn_odd = BurnGorgonEngine::load_from_store_with_precision(
+            odd_cfg,
+            &odd_store,
+            BurnDevice::Metal,
+            WeightPrecision::F16,
+        )
+        .unwrap();
+        let (odd_logits, st_odd) = burn_odd.prefill(&[1, 2, 3, 4]).unwrap();
+        assert!(odd_logits.as_slice().iter().all(|v| v.is_finite()));
+        assert_all_f16(&st_odd, false, "odd_d_state_guard");
     }
 
     #[tokio::test]

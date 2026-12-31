@@ -225,6 +225,15 @@ pub mod gpu {
         }
     }
 
+    /// Zero-fill a contiguous `f32` buffer on GPU: `out[i] = 0.0` for `i in 0..len`.
+    #[cube(launch)]
+    pub fn zero_f32_kernel(out: &mut Tensor<f32>, #[comptime] len: u32) {
+        let i = ABSOLUTE_POS;
+        if i < (len as usize) {
+            out[i] = 0.0_f32;
+        }
+    }
+
     /// Contiguous slice copy into a destination offset: `dst[dst_offset + i] = src[i]` for `i in 0..len`.
     #[cube(launch)]
     pub fn vec_copy_to_offset_kernel(
@@ -237,6 +246,105 @@ pub mod gpu {
         if i < (len as usize) {
             dst[(dst_offset as usize) + i] = src[i];
         }
+    }
+
+    /// Hardware 1-cycle IEEE-754 binary16 (low 16 bits of `bits`) -> `f32` via native `f16` reinterpret.
+    #[cube]
+    pub fn unpack_f16_lo(bits: u32) -> f32 {
+        f32::cast_from(half::f16::reinterpret(u16::cast_from(bits)))
+    }
+
+    /// Hardware 1-cycle `f32` -> IEEE-754 binary16 (low 16 bits of `u32`) via native `f16` reinterpret.
+    #[cube]
+    pub fn pack_f16_lo(v: f32) -> u32 {
+        u32::cast_from(u16::reinterpret(half::f16::cast_from(v)))
+    }
+
+    /// Contiguous `u32` slice copy: `dst[i] = src[src_offset + i]` for `i in 0..len`.
+    #[cube(launch)]
+    pub fn vec_slice_copy_u32_kernel(
+        src: &Tensor<u32>,
+        dst: &mut Tensor<u32>,
+        src_offset: u32,
+        len: u32,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i < (len as usize) {
+            dst[i] = src[(src_offset as usize) + i];
+        }
+    }
+
+    /// Contiguous `u32` slice copy into a destination offset: `dst[dst_offset + i] = src[i]`.
+    #[cube(launch)]
+    pub fn vec_copy_to_offset_u32_kernel(
+        src: &Tensor<u32>,
+        dst: &mut Tensor<u32>,
+        dst_offset: u32,
+        len: u32,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i < (len as usize) {
+            dst[(dst_offset as usize) + i] = src[i];
+        }
+    }
+
+    /// Launch `vec_slice_copy_u32_kernel` on GPU.
+    pub fn launch_vec_slice_copy_u32<R: CubeRuntime>(
+        src: &CubeTensor<R>,
+        dst: &CubeTensor<R>,
+        src_offset: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let cubes = (len as u32).div_ceil(256);
+        vec_slice_copy_u32_kernel::launch::<R>(
+            &src.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            src.clone().into_tensor_arg(),
+            dst.clone().into_tensor_arg(),
+            src_offset as u32,
+            len as u32,
+        );
+    }
+
+    /// Launch `vec_copy_to_offset_u32_kernel` on GPU.
+    pub fn launch_vec_copy_to_offset_u32<R: CubeRuntime>(
+        src: &CubeTensor<R>,
+        dst: &CubeTensor<R>,
+        dst_offset: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let cubes = (len as u32).div_ceil(256);
+        vec_copy_to_offset_u32_kernel::launch::<R>(
+            &src.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            src.clone().into_tensor_arg(),
+            dst.clone().into_tensor_arg(),
+            dst_offset as u32,
+            len as u32,
+        );
+    }
+
+    /// Launch `zero_f32_kernel` to zero-fill `out[0..len]` on GPU.
+    pub fn launch_zero_f32<R: CubeRuntime>(out: &CubeTensor<R>, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let cubes = (len as u32).div_ceil(256);
+        zero_f32_kernel::launch::<R>(
+            &out.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            out.clone().into_tensor_arg(),
+            len as u32,
+        );
     }
 
     /// Single-workgroup (or `batch_m`-workgroup along `CUBE_POS_Y`) GPU Block AttnRes read
@@ -571,9 +679,11 @@ pub mod gpu {
         }
     }
 
-    /// Single-workgroup GPU argmax over `logits[0..vocab_size]` -> writes winning index to `out_idx[0]`.
-    /// Eliminates 197 KB logits readback during greedy decode (reads back 4 bytes instead).
-    /// Launch with `CubeCount::Static(1, 1, 1)` and `CubeDim::new_2d(32, 8)` (256 threads).
+    /// Single-workgroup-per-row GPU argmax over `logits[row * vocab_size .. (row + 1) * vocab_size]`
+    /// -> writes winning index to `out_idx[row]`.
+    /// Eliminates `M * vocab_size * 4` byte logits readback during greedy decode / `verify_block_greedy`
+    /// (reads back `4 * M` bytes instead).
+    /// Launch with `CubeCount::Static(1, batch_m, 1)` and `CubeDim::new_2d(32, 8)` (256 threads).
     #[cube(launch)]
     #[allow(clippy::collapsible_if, clippy::eq_op)]
     pub fn argmax_f32_kernel(
@@ -584,15 +694,17 @@ pub mod gpu {
         let lane = UNIT_POS_X as usize;
         let warp = UNIT_POS_Y as usize;
         let tid = warp * 32usize + lane;
+        let row = CUBE_POS_Y as usize;
         let n = vocab_size as usize;
+        let base = row * n;
 
-        let mut best_val = logits[0];
+        let mut best_val = logits[base];
         let mut best_idx = 0usize;
         if best_val != best_val {
             best_val = -3.4e38_f32;
         }
         if tid < n {
-            let v0 = logits[tid];
+            let v0 = logits[base + tid];
             if v0 == v0 {
                 best_val = v0;
                 best_idx = tid;
@@ -600,7 +712,7 @@ pub mod gpu {
         }
         let mut i = tid + 256usize;
         while i < n {
-            let v = logits[i];
+            let v = logits[base + i];
             if v == v {
                 if v > best_val {
                     best_val = v;
@@ -658,20 +770,32 @@ pub mod gpu {
             if g_idx >= i32::cast_from(vocab_size) {
                 g_idx = 0i32;
             }
-            out_idx[0] = g_idx;
+            out_idx[row] = g_idx;
         }
     }
 
-    /// Launch `argmax_f32_kernel` on a CubeCL runtime.
+    /// Launch `argmax_f32_kernel` for a single row (`M = 1`) on a CubeCL runtime.
     pub fn launch_argmax_f32<R: CubeRuntime>(
         logits: &CubeTensor<R>,
         out_idx: &CubeTensor<R>,
         vocab_size: usize,
     ) {
+        launch_argmax_f32_batch(logits, out_idx, 1, vocab_size);
+    }
+
+    /// Launch batched `argmax_f32_kernel` for `batch_m` rows (`M` cubes along `CUBE_POS_Y`)
+    /// writing `batch_m` winning `i32` token indices into `out_idx[0..batch_m]`.
+    pub fn launch_argmax_f32_batch<R: CubeRuntime>(
+        logits: &CubeTensor<R>,
+        out_idx: &CubeTensor<R>,
+        batch_m: usize,
+        vocab_size: usize,
+    ) {
+        assert!(batch_m > 0, "argmax_f32_kernel requires batch_m > 0");
         assert!(vocab_size > 0, "argmax_f32_kernel requires vocab_size > 0");
         argmax_f32_kernel::launch::<R>(
             &logits.client,
-            CubeCount::Static(1, 1, 1),
+            CubeCount::Static(1, batch_m as u32, 1),
             CubeDim::new_2d(32, 8),
             logits.clone().into_tensor_arg(),
             out_idx.clone().into_tensor_arg(),
@@ -1239,5 +1363,61 @@ mod tests {
             .into_primitive()
             .tensor();
         gpu::launch_block_attn_res_read(&bank, &knw, &q, &out, 33, 64);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_argmax_f32_batch_ties_nan_and_zero_fill() {
+        use burn::backend::wgpu::{WgpuDevice, WgpuRuntime};
+        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_cubecl::CubeBackend;
+        use cubecl::prelude::CubeElement;
+
+        type RawMetal = CubeBackend<WgpuRuntime, f32, i32, u32>;
+        let dev = WgpuDevice::DefaultDevice;
+        let vocab = 600usize;
+        let batch_m = 4usize;
+        let mut logits = vec![-10.0_f32; batch_m * vocab];
+
+        // Row 0: clear unique max at index 417
+        logits[417] = 5.25;
+        // Row 1: tie between indices 19 and 511 -> must pick smallest index 19
+        logits[vocab + 19] = 3.5;
+        logits[vocab + 511] = 3.5;
+        // Row 2: NaN at index 0 and 200, finite max at 333
+        logits[2 * vocab] = f32::NAN;
+        logits[2 * vocab + 200] = f32::NAN;
+        logits[2 * vocab + 333] = -2.0;
+        // Row 3: all NaNs -> guarded fallback to 0
+        for c in 0..vocab {
+            logits[3 * vocab + c] = f32::NAN;
+        }
+
+        let logits_ct =
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(logits, [batch_m * vocab]), &dev)
+                .into_primitive()
+                .tensor();
+        let out_ct = Tensor::<RawMetal, 1, Int>::zeros([batch_m], &dev).into_primitive();
+        gpu::launch_argmax_f32_batch(&logits_ct, &out_ct, batch_m, vocab);
+
+        let got_bytes = out_ct
+            .client
+            .read_one(out_ct.handle.clone())
+            .expect("read argmax batch");
+        let got = i32::from_bytes(&got_bytes);
+        assert_eq!(got, &[417, 19, 333, 0]);
+
+        // Verify launch_zero_f32 clears a populated buffer on GPU
+        let buf_ct =
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(vec![7.5_f32; 512], [512]), &dev)
+                .into_primitive()
+                .tensor();
+        gpu::launch_zero_f32(&buf_ct, 512);
+        let z_bytes = buf_ct
+            .client
+            .read_one(buf_ct.handle.clone())
+            .expect("read zero_f32");
+        let z_got = f32::from_bytes(&z_bytes);
+        assert!(z_got.iter().all(|&v| v == 0.0));
     }
 }

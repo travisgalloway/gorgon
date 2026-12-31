@@ -542,7 +542,7 @@ pub mod gpu {
                     }
                     e_i += 1usize;
                 }
-                let mut s_i = 0usize;
+                let mut s_i: usize = 0usize;
                 while s_i < ns {
                     smem_ids[k + s_i] = i32::cast_from(n_experts + (s_i as u32));
                     smem_ws[k + s_i] = 1.0_f32;
@@ -946,7 +946,7 @@ pub mod gpu {
                 w_i += 1usize;
             }
 
-            let mut s_i = 0usize;
+            let mut s_i: usize = 0usize;
             while s_i < ns {
                 expert_ids_out[k + s_i] = i32::cast_from(n_experts + (s_i as u32));
                 expert_weights_out[k + s_i] = 1.0_f32;
@@ -1210,7 +1210,7 @@ pub mod gpu {
                 }
                 e += 1usize;
             }
-            let mut s_i = 0usize;
+            let mut s_i: usize = 0usize;
             while s_i < ns {
                 expert_ids_out[k + s_i] = i32::cast_from(n_experts + (s_i as u32));
                 expert_weights_out[k + s_i] = 1.0_f32;
@@ -1905,7 +1905,674 @@ pub mod gpu {
         }
     }
 
-    /// Launch deduplicated batched `M`-token (`batch_m in 2..=4`) W4A16 MoE (router + gate_up + down).
+    /// Tiled `M`-token (`batch_m in 5..=16`, `n_experts <= 32`) GPU router deduplicating active
+    /// experts across all `batch_m` tokens into `unique_ids[0..max_unique]` and
+    /// `unique_weights[u * 16 + t]` (runtime `batch_m` / `max_unique` for zero per-length JIT).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+    pub fn moe_router_unique_tile16_kernel(
+        logits: &Tensor<f32>,
+        route_bias: &Tensor<f32>,
+        unique_ids_out: &mut Tensor<i32>,
+        unique_weights_out: &mut Tensor<f32>,
+        batch_m: u32,
+        max_unique: u32,
+        #[comptime] n_experts: u32,
+        #[comptime] top_k: u32,
+        #[comptime] n_shared: u32,
+        #[comptime] has_bias: bool,
+    ) {
+        let tid_u32 = UNIT_POS_X;
+        let tid = tid_u32 as usize; // 0..32
+        let ne = n_experts as usize;
+        let ns = n_shared as usize;
+        let bm = batch_m as usize;
+        let mu = max_unique as usize;
+        let active = tid < ne;
+
+        let mut smem_w = SharedMemory::<f32>::new(512usize); // [16, 32]
+        let mut smem_any = SharedMemory::<u32>::new(32usize);
+
+        let mut any_sel: u32 = 0u32;
+
+        let mut t = 0usize;
+        while t < bm {
+            let l_base = t * ne;
+            let mut l = logits[l_base];
+            if active {
+                l = logits[l_base + tid];
+            } else {
+                l = -1.0e38_f32;
+            }
+            let max_l: f32 = plane_max(l);
+            let mut ev = f32::exp(l - max_l);
+            if !active {
+                ev = 0.0_f32;
+            }
+            let sum_e: f32 = plane_sum(ev);
+            let p = ev / sum_e;
+
+            let mut sc = p;
+            if has_bias {
+                if active {
+                    sc = l + route_bias[tid];
+                } else {
+                    sc = -1.0e38_f32;
+                }
+            } else if !active {
+                sc = -1.0e38_f32;
+            }
+
+            let mut selected: u32 = 0u32;
+            #[unroll]
+            for _slot in 0..(top_k as usize) {
+                let best_sc: f32 = plane_max(sc);
+                let mut cand_id = 999u32;
+                if active {
+                    if selected == 0u32 {
+                        if sc == best_sc {
+                            cand_id = tid_u32;
+                        }
+                    }
+                }
+                let win_id: u32 = plane_min(cand_id);
+                if tid_u32 == win_id {
+                    sc = -1.0e38_f32;
+                    selected = 1u32;
+                }
+            }
+
+            let mut sel_p = p;
+            if selected == 0u32 {
+                sel_p = 0.0_f32;
+            }
+            let raw_sum: f32 = plane_sum(sel_p);
+            let mut denom = 1.0_f32;
+            if raw_sum > 1.0e-12_f32 {
+                denom = raw_sum;
+            }
+
+            let mut rw = 0.0_f32;
+            if selected != 0u32 {
+                rw = p / denom;
+                any_sel = 1u32;
+            }
+            smem_w[t * 32usize + tid] = rw;
+            t += 1usize;
+        }
+        smem_any[tid] = any_sel;
+        sync_cube();
+
+        if tid == 0usize {
+            let mut u = 0usize;
+            let mut e = 0usize;
+            while e < ne {
+                if smem_any[e] != 0u32 {
+                    if u < mu {
+                        unique_ids_out[u] = i32::cast_from(e as u32);
+                        let w_base = u * 16usize;
+                        let mut tt = 0usize;
+                        while tt < 16usize {
+                            if tt < bm {
+                                unique_weights_out[w_base + tt] = smem_w[tt * 32usize + e];
+                            } else {
+                                unique_weights_out[w_base + tt] = 0.0_f32;
+                            }
+                            tt += 1usize;
+                        }
+                        u += 1usize;
+                    }
+                }
+                e += 1usize;
+            }
+            let mut s_i: usize = 0usize;
+            while s_i < ns {
+                if u < mu {
+                    let shared_id = (ne + s_i) as u32;
+                    unique_ids_out[u] = i32::cast_from(shared_id);
+                    let w_base = u * 16usize;
+                    let mut tt = 0usize;
+                    while tt < 16usize {
+                        if tt < bm {
+                            unique_weights_out[w_base + tt] = 1.0_f32;
+                        } else {
+                            unique_weights_out[w_base + tt] = 0.0_f32;
+                        }
+                        tt += 1usize;
+                    }
+                    u += 1usize;
+                }
+                s_i += 1usize;
+            }
+            while u < mu {
+                unique_ids_out[u] = 2_000_000_000i32;
+                let w_base = u * 16usize;
+                let mut tt = 0usize;
+                while tt < 16usize {
+                    unique_weights_out[w_base + tt] = 0.0_f32;
+                    tt += 1usize;
+                }
+                u += 1usize;
+            }
+        }
+    }
+
+    /// Tiled `M`-token (`batch_m in 5..=16`) GPU-indexed `gate_proj` + `up_proj` + `SiLU(gate)*up`
+    /// over deduplicated `unique_ids[0..max_unique]`, tiled in 4-token register sub-tiles along
+    /// `CUBE_POS_Z` (zero `Array<f32>` stack spills, runtime `batch_m`, skipping inactive sub-tiles).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_w4_moe_gate_up_silu_tile16_kernel(
+        x: &Tensor<f32>,
+        gate_packed: &Tensor<u32>,
+        gate_sb: &Tensor<u32>,
+        up_packed: &Tensor<u32>,
+        up_sb: &Tensor<u32>,
+        unique_ids: &Tensor<i32>,
+        unique_weights: &Tensor<f32>,
+        hidden: &mut Tensor<f32>,
+        batch_m: u32,
+        #[comptime] d_ff: u32,
+        #[comptime] d_in: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let row = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let u = CUBE_POS_Y as usize;
+        let t_base = (CUBE_POS_Z as usize) * 4usize;
+        let bm = batch_m as usize;
+        let d_ff_u = d_ff as usize;
+        let d_in_u = d_in as usize;
+        let n_words = (d_in / 8u32) as usize;
+        let n_groups = (d_in / 64u32) as usize;
+
+        let e_i32 = unique_ids[u];
+        if e_i32 >= 1_000_000_000i32 || row >= d_ff_u || t_base >= bm {
+            terminate!();
+        }
+        let e = e_i32 as usize;
+        let wb = u * 16usize + t_base;
+        let rem = bm - t_base;
+        let m0 = unique_weights[wb] != 0.0_f32;
+        let m1 = rem >= 2usize && unique_weights[wb + 1usize] != 0.0_f32;
+        let m2 = rem >= 3usize && unique_weights[wb + 2usize] != 0.0_f32;
+        let m3 = rem >= 4usize && unique_weights[wb + 3usize] != 0.0_f32;
+        if !m0 && !m1 && !m2 && !m3 {
+            terminate!();
+        }
+
+        let rg = e * d_ff_u + row;
+        let p_base = rg * n_words;
+        let g_base = rg * n_groups;
+
+        let mut ag0 = 0.0_f32;
+        let mut au0 = 0.0_f32;
+        let mut ag1 = 0.0_f32;
+        let mut au1 = 0.0_f32;
+        let mut ag2 = 0.0_f32;
+        let mut au2 = 0.0_f32;
+        let mut ag3 = 0.0_f32;
+        let mut au3 = 0.0_f32;
+
+        let xb0 = t_base * d_in_u;
+        let mut w_idx = tid;
+        while w_idx < n_words {
+            let g = w_idx / 8usize;
+            let c0 = w_idx * 8usize;
+
+            let wg = gate_packed[p_base + w_idx];
+            let sbg = gate_sb[g_base + g];
+            let sg = unpack_f16_lo(sbg & 0xFFFFu32);
+            let bg = unpack_f16_lo((sbg >> 16u32) & 0xFFFFu32);
+            let g0 = f32::cast_from(wg & 0xFu32);
+            let g1 = f32::cast_from((wg >> 4u32) & 0xFu32);
+            let g2 = f32::cast_from((wg >> 8u32) & 0xFu32);
+            let g3 = f32::cast_from((wg >> 12u32) & 0xFu32);
+            let g4 = f32::cast_from((wg >> 16u32) & 0xFu32);
+            let g5 = f32::cast_from((wg >> 20u32) & 0xFu32);
+            let g6 = f32::cast_from((wg >> 24u32) & 0xFu32);
+            let g7 = f32::cast_from((wg >> 28u32) & 0xFu32);
+
+            let wu = up_packed[p_base + w_idx];
+            let sbu = up_sb[g_base + g];
+            let su = unpack_f16_lo(sbu & 0xFFFFu32);
+            let bu = unpack_f16_lo((sbu >> 16u32) & 0xFFFFu32);
+            let u0 = f32::cast_from(wu & 0xFu32);
+            let u1 = f32::cast_from((wu >> 4u32) & 0xFu32);
+            let u2 = f32::cast_from((wu >> 8u32) & 0xFu32);
+            let u3 = f32::cast_from((wu >> 12u32) & 0xFu32);
+            let u4 = f32::cast_from((wu >> 16u32) & 0xFu32);
+            let u5 = f32::cast_from((wu >> 20u32) & 0xFu32);
+            let u6 = f32::cast_from((wu >> 24u32) & 0xFu32);
+            let u7 = f32::cast_from((wu >> 28u32) & 0xFu32);
+
+            if m0 {
+                let bt = xb0 + c0;
+                let x0 = x[bt];
+                let x1 = x[bt + 1usize];
+                let x2 = x[bt + 2usize];
+                let x3 = x[bt + 3usize];
+                let x4 = x[bt + 4usize];
+                let x5 = x[bt + 5usize];
+                let x6 = x[bt + 6usize];
+                let x7 = x[bt + 7usize];
+                let sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+                ag0 += sg
+                    * (x0 * g0
+                        + x1 * g1
+                        + x2 * g2
+                        + x3 * g3
+                        + x4 * g4
+                        + x5 * g5
+                        + x6 * g6
+                        + x7 * g7)
+                    + bg * sx;
+                au0 += su
+                    * (x0 * u0
+                        + x1 * u1
+                        + x2 * u2
+                        + x3 * u3
+                        + x4 * u4
+                        + x5 * u5
+                        + x6 * u6
+                        + x7 * u7)
+                    + bu * sx;
+            }
+            if m1 {
+                let bt = xb0 + d_in_u + c0;
+                let x0 = x[bt];
+                let x1 = x[bt + 1usize];
+                let x2 = x[bt + 2usize];
+                let x3 = x[bt + 3usize];
+                let x4 = x[bt + 4usize];
+                let x5 = x[bt + 5usize];
+                let x6 = x[bt + 6usize];
+                let x7 = x[bt + 7usize];
+                let sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+                ag1 += sg
+                    * (x0 * g0
+                        + x1 * g1
+                        + x2 * g2
+                        + x3 * g3
+                        + x4 * g4
+                        + x5 * g5
+                        + x6 * g6
+                        + x7 * g7)
+                    + bg * sx;
+                au1 += su
+                    * (x0 * u0
+                        + x1 * u1
+                        + x2 * u2
+                        + x3 * u3
+                        + x4 * u4
+                        + x5 * u5
+                        + x6 * u6
+                        + x7 * u7)
+                    + bu * sx;
+            }
+            if m2 {
+                let bt = xb0 + 2usize * d_in_u + c0;
+                let x0 = x[bt];
+                let x1 = x[bt + 1usize];
+                let x2 = x[bt + 2usize];
+                let x3 = x[bt + 3usize];
+                let x4 = x[bt + 4usize];
+                let x5 = x[bt + 5usize];
+                let x6 = x[bt + 6usize];
+                let x7 = x[bt + 7usize];
+                let sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+                ag2 += sg
+                    * (x0 * g0
+                        + x1 * g1
+                        + x2 * g2
+                        + x3 * g3
+                        + x4 * g4
+                        + x5 * g5
+                        + x6 * g6
+                        + x7 * g7)
+                    + bg * sx;
+                au2 += su
+                    * (x0 * u0
+                        + x1 * u1
+                        + x2 * u2
+                        + x3 * u3
+                        + x4 * u4
+                        + x5 * u5
+                        + x6 * u6
+                        + x7 * u7)
+                    + bu * sx;
+            }
+            if m3 {
+                let bt = xb0 + 3usize * d_in_u + c0;
+                let x0 = x[bt];
+                let x1 = x[bt + 1usize];
+                let x2 = x[bt + 2usize];
+                let x3 = x[bt + 3usize];
+                let x4 = x[bt + 4usize];
+                let x5 = x[bt + 5usize];
+                let x6 = x[bt + 6usize];
+                let x7 = x[bt + 7usize];
+                let sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+                ag3 += sg
+                    * (x0 * g0
+                        + x1 * g1
+                        + x2 * g2
+                        + x3 * g3
+                        + x4 * g4
+                        + x5 * g5
+                        + x6 * g6
+                        + x7 * g7)
+                    + bg * sx;
+                au3 += su
+                    * (x0 * u0
+                        + x1 * u1
+                        + x2 * u2
+                        + x3 * u3
+                        + x4 * u4
+                        + x5 * u5
+                        + x6 * u6
+                        + x7 * u7)
+                    + bu * sx;
+            }
+            w_idx += 32usize;
+        }
+
+        let h_u_base = u * 16usize * d_ff_u + t_base * d_ff_u;
+        let tg0 = plane_sum(ag0);
+        let tu0 = plane_sum(au0);
+        let tg1 = plane_sum(ag1);
+        let tu1 = plane_sum(au1);
+        let tg2 = plane_sum(ag2);
+        let tu2 = plane_sum(au2);
+        let tg3 = plane_sum(ag3);
+        let tu3 = plane_sum(au3);
+        if tid == 0usize {
+            if m0 {
+                hidden[h_u_base + row] = tg0 / (1.0_f32 + f32::exp(-tg0)) * tu0;
+            }
+            if m1 {
+                hidden[h_u_base + d_ff_u + row] = tg1 / (1.0_f32 + f32::exp(-tg1)) * tu1;
+            }
+            if m2 {
+                hidden[h_u_base + 2usize * d_ff_u + row] = tg2 / (1.0_f32 + f32::exp(-tg2)) * tu2;
+            }
+            if m3 {
+                hidden[h_u_base + 3usize * d_ff_u + row] = tg3 / (1.0_f32 + f32::exp(-tg3)) * tu3;
+            }
+        }
+    }
+
+    /// Tiled `M`-token (`batch_m in 5..=16`) GPU-indexed `down_proj` + weighted combine over
+    /// deduplicated `unique_ids[0..max_unique]`, tiled in 4-token register sub-tiles along
+    /// `CUBE_POS_Y` (zero `Array<f32>` stack spills, runtime `batch_m` / `max_unique`).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_w4_moe_down_combine_tile16_kernel(
+        hidden: &Tensor<f32>,
+        down_packed: &Tensor<u32>,
+        down_sb: &Tensor<u32>,
+        unique_ids: &Tensor<i32>,
+        unique_weights: &Tensor<f32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        out_offset: u32,
+        batch_m: u32,
+        max_unique: u32,
+        #[comptime] d_out: u32,
+        #[comptime] d_ff: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let row = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let t_base = (CUBE_POS_Y as usize) * 4usize;
+        let bm = batch_m as usize;
+        if t_base >= bm {
+            terminate!();
+        }
+        let rem = bm - t_base;
+        let d_out_u = d_out as usize;
+        let d_ff_u = d_ff as usize;
+        let n_words = (d_ff / 8u32) as usize;
+        let n_groups = (d_ff / 64u32) as usize;
+        let mu = max_unique as usize;
+
+        let mut tot0 = 0.0_f32;
+        let mut tot1 = 0.0_f32;
+        let mut tot2 = 0.0_f32;
+        let mut tot3 = 0.0_f32;
+
+        if row < d_out_u {
+            let mut u = 0usize;
+            while u < mu {
+                let e_i32 = unique_ids[u];
+                if e_i32 >= 1_000_000_000i32 {
+                    break;
+                }
+                let e = e_i32 as usize;
+                let wb = u * 16usize + t_base;
+                let rw0 = unique_weights[wb];
+                let mut rw1 = 0.0_f32;
+                if rem >= 2usize {
+                    rw1 = unique_weights[wb + 1usize];
+                }
+                let mut rw2 = 0.0_f32;
+                if rem >= 3usize {
+                    rw2 = unique_weights[wb + 2usize];
+                }
+                let mut rw3 = 0.0_f32;
+                if rem >= 4usize {
+                    rw3 = unique_weights[wb + 3usize];
+                }
+                let m0 = rw0 != 0.0_f32;
+                let m1 = rw1 != 0.0_f32;
+                let m2 = rw2 != 0.0_f32;
+                let m3 = rw3 != 0.0_f32;
+
+                if m0 || m1 || m2 || m3 {
+                    let rg = e * d_out_u + row;
+                    let p_base = rg * n_words;
+                    let g_base = rg * n_groups;
+                    let h_u_base = u * 16usize * d_ff_u + t_base * d_ff_u;
+
+                    let mut w_idx = tid;
+                    while w_idx < n_words {
+                        let g = w_idx / 8usize;
+                        let c0 = w_idx * 8usize;
+                        let wd = down_packed[p_base + w_idx];
+                        let sbd = down_sb[g_base + g];
+                        let sd = unpack_f16_lo(sbd & 0xFFFFu32);
+                        let bd = unpack_f16_lo((sbd >> 16u32) & 0xFFFFu32);
+                        let q0 = f32::cast_from(wd & 0xFu32);
+                        let q1 = f32::cast_from((wd >> 4u32) & 0xFu32);
+                        let q2 = f32::cast_from((wd >> 8u32) & 0xFu32);
+                        let q3 = f32::cast_from((wd >> 12u32) & 0xFu32);
+                        let q4 = f32::cast_from((wd >> 16u32) & 0xFu32);
+                        let q5 = f32::cast_from((wd >> 20u32) & 0xFu32);
+                        let q6 = f32::cast_from((wd >> 24u32) & 0xFu32);
+                        let q7 = f32::cast_from((wd >> 28u32) & 0xFu32);
+
+                        if m0 {
+                            let bt = h_u_base + c0;
+                            let x0 = hidden[bt];
+                            let x1 = hidden[bt + 1usize];
+                            let x2 = hidden[bt + 2usize];
+                            let x3 = hidden[bt + 3usize];
+                            let x4 = hidden[bt + 4usize];
+                            let x5 = hidden[bt + 5usize];
+                            let x6 = hidden[bt + 6usize];
+                            let x7 = hidden[bt + 7usize];
+                            tot0 += rw0
+                                * (sd
+                                    * (x0 * q0
+                                        + x1 * q1
+                                        + x2 * q2
+                                        + x3 * q3
+                                        + x4 * q4
+                                        + x5 * q5
+                                        + x6 * q6
+                                        + x7 * q7)
+                                    + bd * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7));
+                        }
+                        if m1 {
+                            let bt = h_u_base + d_ff_u + c0;
+                            let x0 = hidden[bt];
+                            let x1 = hidden[bt + 1usize];
+                            let x2 = hidden[bt + 2usize];
+                            let x3 = hidden[bt + 3usize];
+                            let x4 = hidden[bt + 4usize];
+                            let x5 = hidden[bt + 5usize];
+                            let x6 = hidden[bt + 6usize];
+                            let x7 = hidden[bt + 7usize];
+                            tot1 += rw1
+                                * (sd
+                                    * (x0 * q0
+                                        + x1 * q1
+                                        + x2 * q2
+                                        + x3 * q3
+                                        + x4 * q4
+                                        + x5 * q5
+                                        + x6 * q6
+                                        + x7 * q7)
+                                    + bd * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7));
+                        }
+                        if m2 {
+                            let bt = h_u_base + 2usize * d_ff_u + c0;
+                            let x0 = hidden[bt];
+                            let x1 = hidden[bt + 1usize];
+                            let x2 = hidden[bt + 2usize];
+                            let x3 = hidden[bt + 3usize];
+                            let x4 = hidden[bt + 4usize];
+                            let x5 = hidden[bt + 5usize];
+                            let x6 = hidden[bt + 6usize];
+                            let x7 = hidden[bt + 7usize];
+                            tot2 += rw2
+                                * (sd
+                                    * (x0 * q0
+                                        + x1 * q1
+                                        + x2 * q2
+                                        + x3 * q3
+                                        + x4 * q4
+                                        + x5 * q5
+                                        + x6 * q6
+                                        + x7 * q7)
+                                    + bd * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7));
+                        }
+                        if m3 {
+                            let bt = h_u_base + 3usize * d_ff_u + c0;
+                            let x0 = hidden[bt];
+                            let x1 = hidden[bt + 1usize];
+                            let x2 = hidden[bt + 2usize];
+                            let x3 = hidden[bt + 3usize];
+                            let x4 = hidden[bt + 4usize];
+                            let x5 = hidden[bt + 5usize];
+                            let x6 = hidden[bt + 6usize];
+                            let x7 = hidden[bt + 7usize];
+                            tot3 += rw3
+                                * (sd
+                                    * (x0 * q0
+                                        + x1 * q1
+                                        + x2 * q2
+                                        + x3 * q3
+                                        + x4 * q4
+                                        + x5 * q5
+                                        + x6 * q6
+                                        + x7 * q7)
+                                    + bd * (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7));
+                        }
+                        w_idx += 32usize;
+                    }
+                }
+                u += 1usize;
+            }
+        }
+
+        let v0 = plane_sum(tot0);
+        let v1 = plane_sum(tot1);
+        let v2 = plane_sum(tot2);
+        let v3 = plane_sum(tot3);
+
+        if tid == 0usize && row < d_out_u {
+            let o_off = out_offset as usize;
+            let os = out_stride as usize;
+            write_moe_down_epilogue(
+                out,
+                residual,
+                t_base,
+                row,
+                d_out_u,
+                o_off,
+                os,
+                v0,
+                epilogue_mode,
+            );
+            if rem >= 2usize {
+                write_moe_down_epilogue(
+                    out,
+                    residual,
+                    t_base + 1usize,
+                    row,
+                    d_out_u,
+                    o_off,
+                    os,
+                    v1,
+                    epilogue_mode,
+                );
+            }
+            if rem >= 3usize {
+                write_moe_down_epilogue(
+                    out,
+                    residual,
+                    t_base + 2usize,
+                    row,
+                    d_out_u,
+                    o_off,
+                    os,
+                    v2,
+                    epilogue_mode,
+                );
+            }
+            if rem >= 4usize {
+                write_moe_down_epilogue(
+                    out,
+                    residual,
+                    t_base + 3usize,
+                    row,
+                    d_out_u,
+                    o_off,
+                    os,
+                    v3,
+                    epilogue_mode,
+                );
+            }
+        }
+    }
+
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn write_moe_down_epilogue(
+        out: &mut Tensor<f32>,
+        residual: &Tensor<f32>,
+        t: usize,
+        row: usize,
+        d_out_u: usize,
+        o_off: usize,
+        os: usize,
+        val: f32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let oi = o_off + t * os + row;
+        let ri = t * d_out_u + row;
+        if epilogue_mode == 0u32 {
+            out[oi] = val;
+        } else if epilogue_mode == 1u32 {
+            out[oi] = residual[ri] + val;
+        } else {
+            out[oi] = out[oi] + val;
+        }
+    }
+
+    /// Launch deduplicated batched `M`-token (`batch_m in 2..=16`) W4A16 MoE (router + gate_up + down).
+    /// `2..=4` dispatches the unrolled `batch_m` kernels; `5..=16` dispatches `tile16` kernels.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_indexed_w4_moe_batch_m<R: CubeRuntime>(
         x: &CubeTensor<R>,
@@ -1934,66 +2601,118 @@ pub mod gpu {
         has_bias: bool,
         epilogue_mode: u32,
     ) {
-        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        assert!((2..=16).contains(&batch_m), "batch_m must be in 2..=16");
         assert!(
             (1..=32).contains(&n_experts),
             "batched MoE router requires 1 <= n_experts <= 32"
         );
         let max_unique = (batch_m * top_k).min(n_experts) + n_shared;
-        moe_router_unique_batch_m_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(32),
-            router_logits.clone().into_tensor_arg(),
-            route_bias.clone().into_tensor_arg(),
-            unique_ids.clone().into_tensor_arg(),
-            unique_weights.clone().into_tensor_arg(),
-            n_experts as u32,
-            top_k as u32,
-            n_shared as u32,
-            batch_m as u32,
-            max_unique as u32,
-            has_bias,
-        );
-
         let cubes_ff = d_ff.div_ceil(4) as u32;
-        indexed_w4_moe_gate_up_silu_batch_m_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes_ff, max_unique as u32, 1),
-            CubeDim::new_2d(32, 4),
-            x.clone().into_tensor_arg(),
-            gate_packed.clone().into_tensor_arg(),
-            gate_sb.clone().into_tensor_arg(),
-            up_packed.clone().into_tensor_arg(),
-            up_sb.clone().into_tensor_arg(),
-            unique_ids.clone().into_tensor_arg(),
-            unique_weights.clone().into_tensor_arg(),
-            hidden_scratch.clone().into_tensor_arg(),
-            d_ff as u32,
-            d_in as u32,
-            batch_m as u32,
-        );
-
         let cubes_out = d_out.div_ceil(4) as u32;
-        indexed_w4_moe_down_combine_batch_m_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes_out, 1, 1),
-            CubeDim::new_2d(32, 4),
-            hidden_scratch.clone().into_tensor_arg(),
-            down_packed.clone().into_tensor_arg(),
-            down_sb.clone().into_tensor_arg(),
-            unique_ids.clone().into_tensor_arg(),
-            unique_weights.clone().into_tensor_arg(),
-            residual.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            out_offset as u32,
-            d_out as u32,
-            d_ff as u32,
-            out_stride as u32,
-            batch_m as u32,
-            max_unique as u32,
-            epilogue_mode,
-        );
+        if batch_m <= 4 {
+            moe_router_unique_batch_m_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                router_logits.clone().into_tensor_arg(),
+                route_bias.clone().into_tensor_arg(),
+                unique_ids.clone().into_tensor_arg(),
+                unique_weights.clone().into_tensor_arg(),
+                n_experts as u32,
+                top_k as u32,
+                n_shared as u32,
+                batch_m as u32,
+                max_unique as u32,
+                has_bias,
+            );
+            indexed_w4_moe_gate_up_silu_batch_m_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes_ff, max_unique as u32, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                gate_packed.clone().into_tensor_arg(),
+                gate_sb.clone().into_tensor_arg(),
+                up_packed.clone().into_tensor_arg(),
+                up_sb.clone().into_tensor_arg(),
+                unique_ids.clone().into_tensor_arg(),
+                unique_weights.clone().into_tensor_arg(),
+                hidden_scratch.clone().into_tensor_arg(),
+                d_ff as u32,
+                d_in as u32,
+                batch_m as u32,
+            );
+            indexed_w4_moe_down_combine_batch_m_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes_out, 1, 1),
+                CubeDim::new_2d(32, 4),
+                hidden_scratch.clone().into_tensor_arg(),
+                down_packed.clone().into_tensor_arg(),
+                down_sb.clone().into_tensor_arg(),
+                unique_ids.clone().into_tensor_arg(),
+                unique_weights.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                out_offset as u32,
+                d_out as u32,
+                d_ff as u32,
+                out_stride as u32,
+                batch_m as u32,
+                max_unique as u32,
+                epilogue_mode,
+            );
+        } else {
+            let sub4 = batch_m.div_ceil(4) as u32;
+            moe_router_unique_tile16_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                router_logits.clone().into_tensor_arg(),
+                route_bias.clone().into_tensor_arg(),
+                unique_ids.clone().into_tensor_arg(),
+                unique_weights.clone().into_tensor_arg(),
+                batch_m as u32,
+                max_unique as u32,
+                n_experts as u32,
+                top_k as u32,
+                n_shared as u32,
+                has_bias,
+            );
+            indexed_w4_moe_gate_up_silu_tile16_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes_ff, max_unique as u32, sub4),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                gate_packed.clone().into_tensor_arg(),
+                gate_sb.clone().into_tensor_arg(),
+                up_packed.clone().into_tensor_arg(),
+                up_sb.clone().into_tensor_arg(),
+                unique_ids.clone().into_tensor_arg(),
+                unique_weights.clone().into_tensor_arg(),
+                hidden_scratch.clone().into_tensor_arg(),
+                batch_m as u32,
+                d_ff as u32,
+                d_in as u32,
+            );
+            indexed_w4_moe_down_combine_tile16_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes_out, sub4, 1),
+                CubeDim::new_2d(32, 4),
+                hidden_scratch.clone().into_tensor_arg(),
+                down_packed.clone().into_tensor_arg(),
+                down_sb.clone().into_tensor_arg(),
+                unique_ids.clone().into_tensor_arg(),
+                unique_weights.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                out_offset as u32,
+                batch_m as u32,
+                max_unique as u32,
+                d_out as u32,
+                d_ff as u32,
+                out_stride as u32,
+                epilogue_mode,
+            );
+        }
     }
 }
 
@@ -2244,5 +2963,215 @@ mod tests {
             .into_primitive()
             .tensor();
         gpu::launch_moe_router_topk(&logits_ct, &bias_ct, &ids_ct, &ws_ct, 129, 4, 0, false);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_moe_tile16_parity() {
+        use burn::backend::wgpu::{WgpuDevice, WgpuRuntime};
+        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_cubecl::CubeBackend;
+        use cubecl::prelude::CubeElement;
+
+        type RawMetal = CubeBackend<WgpuRuntime, f32, i32, u32>;
+        let dev = WgpuDevice::DefaultDevice;
+        let (n_experts, top_k, n_shared) = (12usize, 2usize, 1usize);
+        let n_tot = n_experts + n_shared;
+        let (d_in, d_ff, d_out, batch_m) = (64usize, 64usize, 64usize, 16usize);
+        let max_unique = (batch_m * top_k).min(n_experts) + n_shared;
+
+        let x_h: Vec<f32> = (0..batch_m * d_in)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let logits_h: Vec<f32> = (0..batch_m * n_experts)
+            .map(|i| ((i as f32) * 0.41).sin() * 2.0)
+            .collect();
+        let bias_h: Vec<f32> = (0..n_experts)
+            .map(|e| ((e as f32) * 0.27).cos() * 0.2)
+            .collect();
+        let res_h: Vec<f32> = (0..batch_m * d_out)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.3)
+            .collect();
+
+        let (gp_h, gsb_h) = make_quant(n_tot * d_ff, d_in, 11);
+        let (up_h, usb_h) = make_quant(n_tot * d_ff, d_in, 23);
+        let (dp_h, dsb_h) = make_quant(n_tot * d_out, d_ff, 37);
+
+        let to_u32_ct = |v: &[u32]| {
+            Tensor::<RawMetal, 1, Int>::from_data(
+                TensorData::new(v.iter().map(|&x| x as i32).collect::<Vec<_>>(), [v.len()]),
+                &dev,
+            )
+            .into_primitive()
+        };
+        let to_f32_ct = |v: &[f32]| {
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(v.to_vec(), [v.len()]), &dev)
+                .into_primitive()
+                .tensor()
+        };
+
+        let x_ct = to_f32_ct(&x_h);
+        let logits_ct = to_f32_ct(&logits_h);
+        let bias_ct = to_f32_ct(&bias_h);
+        let res_ct = to_f32_ct(&res_h);
+        let gp_ct = to_u32_ct(&gp_h);
+        let gsb_ct = to_u32_ct(&gsb_h);
+        let up_ct = to_u32_ct(&up_h);
+        let usb_ct = to_u32_ct(&usb_h);
+        let dp_ct = to_u32_ct(&dp_h);
+        let dsb_ct = to_u32_ct(&dsb_h);
+
+        let uids_ct = Tensor::<RawMetal, 1, Int>::zeros([max_unique], &dev).into_primitive();
+        let uws_ct = Tensor::<RawMetal, 1>::zeros([max_unique * 16], &dev)
+            .into_primitive()
+            .tensor();
+        let hid_ct = Tensor::<RawMetal, 1>::zeros([max_unique * 16 * d_ff], &dev)
+            .into_primitive()
+            .tensor();
+        let out_ct = Tensor::<RawMetal, 1>::zeros([batch_m * d_out], &dev)
+            .into_primitive()
+            .tensor();
+
+        gpu::launch_indexed_w4_moe_batch_m(
+            &x_ct, &logits_ct, &bias_ct, &gp_ct, &gsb_ct, &up_ct, &usb_ct, &dp_ct, &dsb_ct,
+            &uids_ct, &uws_ct, &hid_ct, &res_ct, &out_ct, 0, d_out, n_experts, top_k, n_shared,
+            d_in, d_ff, d_out, batch_m, true, 1,
+        );
+        let got = f32::from_bytes(&out_ct.client.read_one(out_ct.handle.clone()).unwrap()).to_vec();
+
+        for t in 0..batch_m {
+            let (ids, ws) = moe_router_topk_cpu(
+                &logits_h[t * n_experts..(t + 1) * n_experts],
+                Some(&bias_h),
+                top_k,
+                n_shared,
+            );
+            let exp = indexed_w4_moe_cpu(
+                &x_h[t * d_in..(t + 1) * d_in],
+                &gp_h,
+                &gsb_h,
+                &up_h,
+                &usb_h,
+                &dp_h,
+                &dsb_h,
+                &ids,
+                &ws,
+                d_in,
+                d_ff,
+                d_out,
+            );
+            let scale = exp.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+            for r in 0..d_out {
+                let err = (got[t * d_out + r] - (res_h[t * d_out + r] + exp[r])).abs() / scale;
+                assert!(err < 1e-4, "MoE tile16 mismatch t={t} r={r} err={err}");
+            }
+        }
+
+        // Edge cases: batch_m in [5, 15, 16], epilogue modes 0/1/2, n_shared=0, has_bias=false,
+        // and strided output buffer with non-zero out_offset (BlockAttnRes partial bank).
+        let out_stride = d_out * 3;
+        let out_offset = d_out;
+        for &(bm, ns, has_bias) in &[
+            (5usize, 0usize, false),
+            (15usize, 1usize, false),
+            (16usize, 0usize, true),
+        ] {
+            let x_sub = &x_h[..bm * d_in];
+            let logits_sub = &logits_h[..bm * n_experts];
+            let res_sub = &res_h[..bm * d_out];
+            let x_sub_ct = to_f32_ct(x_sub);
+            let logits_sub_ct = to_f32_ct(logits_sub);
+            let res_sub_ct = to_f32_ct(res_sub);
+            let init_out: Vec<f32> = (0..bm * out_stride)
+                .map(|i| ((i as f32) * 0.019).sin() * 0.2)
+                .collect();
+
+            for mode in 0u32..=2u32 {
+                let o_ct = to_f32_ct(&init_out);
+                gpu::launch_indexed_w4_moe_batch_m(
+                    &x_sub_ct,
+                    &logits_sub_ct,
+                    &bias_ct,
+                    &gp_ct,
+                    &gsb_ct,
+                    &up_ct,
+                    &usb_ct,
+                    &dp_ct,
+                    &dsb_ct,
+                    &uids_ct,
+                    &uws_ct,
+                    &hid_ct,
+                    &res_sub_ct,
+                    &o_ct,
+                    out_offset,
+                    out_stride,
+                    n_experts,
+                    top_k,
+                    ns,
+                    d_in,
+                    d_ff,
+                    d_out,
+                    bm,
+                    has_bias,
+                    mode,
+                );
+                let got_o =
+                    f32::from_bytes(&o_ct.client.read_one(o_ct.handle.clone()).unwrap()).to_vec();
+                for t in 0..bm {
+                    let (ids, ws) = moe_router_topk_cpu(
+                        &logits_sub[t * n_experts..(t + 1) * n_experts],
+                        if has_bias { Some(&bias_h) } else { None },
+                        top_k,
+                        ns,
+                    );
+                    let exp = indexed_w4_moe_cpu(
+                        &x_sub[t * d_in..(t + 1) * d_in],
+                        &gp_h,
+                        &gsb_h,
+                        &up_h,
+                        &usb_h,
+                        &dp_h,
+                        &dsb_h,
+                        &ids,
+                        &ws,
+                        d_in,
+                        d_ff,
+                        d_out,
+                    );
+                    let scale = exp.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+                    for r in 0..d_out {
+                        let oi = out_offset + t * out_stride + r;
+                        let exp_o = match mode {
+                            0 => exp[r],
+                            1 => res_sub[t * d_out + r] + exp[r],
+                            _ => init_out[oi] + exp[r],
+                        };
+                        let err = (got_o[oi] - exp_o).abs() / scale;
+                        assert!(
+                            err < 1e-4,
+                            "MoE tile16 bm={bm} ns={ns} bias={has_bias} mode={mode} t={t} r={r} err={err}"
+                        );
+                    }
+                    // Adjacent untouched slot in out buffer must remain intact
+                    let untouched = t * out_stride;
+                    assert_eq!(got_o[untouched], init_out[untouched]);
+                }
+            }
+        }
+
+        // Panic guards for out-of-range batch_m (0, 1, 17)
+        for bad_m in [0usize, 1, 17] {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gpu::launch_indexed_w4_moe_batch_m(
+                        &x_ct, &logits_ct, &bias_ct, &gp_ct, &gsb_ct, &up_ct, &usb_ct, &dp_ct,
+                        &dsb_ct, &uids_ct, &uws_ct, &hid_ct, &res_ct, &out_ct, 0, d_out, n_experts,
+                        top_k, n_shared, d_in, d_ff, d_out, bad_m, true, 0,
+                    );
+                }))
+                .is_err(),
+                "MoE batch_m must panic for batch_m={bad_m}"
+            );
+        }
     }
 }

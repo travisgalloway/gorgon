@@ -403,6 +403,175 @@ pub mod gpu {
         }
     }
 
+    use crate::common::gpu::{pack_f16_lo, unpack_f16_lo};
+
+    /// Fused `dt_proj` + packed `f16x2` (`u32`) Mamba-2 SSM state load/store with `f32`
+    /// recurrence math and SiLU gate (halves `ssm_state` DRAM traffic on Metal/CUDA).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_dt_ssm_step_gated_f16_vec4_kernel(
+        xc: &Tensor<f32>,
+        z_buf: &Tensor<f32>,
+        x_proj_buf: &Tensor<Vector<f32, Const<4>>>,
+        dt_w: &Tensor<Vector<f32, Const<4>>>,
+        dt_b: &Tensor<f32>,
+        a_log: &Tensor<f32>,
+        d_skip: &Tensor<f32>,
+        ssm_state_u32: &Tensor<u32>,
+        y_out: &mut Tensor<f32>,
+        next_ssm_state_u32: &mut Tensor<u32>,
+        xc_offset: u32,
+        z_offset: u32,
+        dt_pre_offset_v4: u32,
+        b_offset_v4: u32,
+        c_offset_v4: u32,
+        y_offset: u32,
+        #[comptime] n_heads: u32,
+        #[comptime] head_dim: u32,
+        #[comptime] d_state: u32,
+        #[comptime] dt_rank: u32,
+        #[comptime] has_dt_bias: bool,
+        long_ctx_factor: f32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let hp = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let d_inner = (n_heads * head_dim) as usize;
+        if hp >= d_inner {
+            terminate!();
+        }
+        let p_u = head_dim as usize;
+        let n_u32 = (d_state / 2u32) as usize;
+        let n_v4 = (d_state / 4u32) as usize;
+        let dtr_v4 = (dt_rank / 4u32) as usize;
+        let h = hp / p_u;
+
+        let mut dt_acc = 0.0_f32;
+        let w_base = h * dtr_v4;
+        let dt_pre_off = dt_pre_offset_v4 as usize;
+        let mut k = tid;
+        while k < dtr_v4 {
+            let p = dt_w[w_base + k] * x_proj_buf[dt_pre_off + k];
+            dt_acc += (p[0] + p[1]) + (p[2] + p[3]);
+            k += 32usize;
+        }
+        let mut dr = plane_sum(dt_acc);
+        if has_dt_bias {
+            dr += dt_b[h];
+        }
+
+        let mut sp = dr;
+        if dr <= 20.0_f32 {
+            sp = f32::ln(1.0_f32 + f32::exp(dr));
+        }
+        let delta = sp / long_ctx_factor;
+        let da = f32::exp(-f32::exp(a_log[h]) * delta);
+        let d_h = d_skip[h];
+
+        let xh = xc[(xc_offset as usize) + hp];
+        let dx = xh * delta;
+        let s_base = hp * n_u32;
+        let b_off = b_offset_v4 as usize;
+        let c_off = c_offset_v4 as usize;
+
+        let mut y_ssm = 0.0_f32;
+        let mut n = tid;
+        while n < n_v4 {
+            let su = s_base + n * 2usize;
+            let p01 = ssm_state_u32[su];
+            let p23 = ssm_state_u32[su + 1usize];
+            let bv = x_proj_buf[b_off + n];
+            let cv = x_proj_buf[c_off + n];
+            let h0 = unpack_f16_lo(p01 & 0xFFFFu32) * da + dx * bv[0];
+            let h1 = unpack_f16_lo((p01 >> 16u32) & 0xFFFFu32) * da + dx * bv[1];
+            let h2 = unpack_f16_lo(p23 & 0xFFFFu32) * da + dx * bv[2];
+            let h3 = unpack_f16_lo((p23 >> 16u32) & 0xFFFFu32) * da + dx * bv[3];
+            next_ssm_state_u32[su] = pack_f16_lo(h0) | (pack_f16_lo(h1) << 16u32);
+            next_ssm_state_u32[su + 1usize] = pack_f16_lo(h2) | (pack_f16_lo(h3) << 16u32);
+            y_ssm += (h0 * cv[0] + h1 * cv[1]) + (h2 * cv[2] + h3 * cv[3]);
+            n += 32usize;
+        }
+
+        let y_ssm_sum = plane_sum(y_ssm);
+        if tid == 0usize {
+            let y_un = y_ssm_sum + xh * d_h;
+            let zv = z_buf[(z_offset as usize) + hp];
+            let z_gate = zv / (1.0_f32 + f32::exp(-zv));
+            y_out[(y_offset as usize) + hp] = y_un * z_gate;
+        }
+    }
+
+    /// Scalar packed `f16x2` (`u32`) Mamba-2 SSM step + SiLU gate (`f32` recurrence math),
+    /// used by non-fused `dt_proj` paths and GPU ReplaySSM rollback when `f16_state == true`.
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_ssm_step_gated_f16_kernel(
+        xc: &Tensor<f32>,
+        z_buf: &Tensor<f32>,
+        dt_raw: &Tensor<f32>,
+        bc_buf: &Tensor<f32>,
+        a_log: &Tensor<f32>,
+        d_skip: &Tensor<f32>,
+        ssm_state_u32: &Tensor<u32>,
+        y_out: &mut Tensor<f32>,
+        next_ssm_state_u32: &mut Tensor<u32>,
+        xc_offset: u32,
+        z_offset: u32,
+        dt_offset: u32,
+        b_offset: u32,
+        c_offset: u32,
+        y_offset: u32,
+        #[comptime] n_heads: u32,
+        #[comptime] head_dim: u32,
+        #[comptime] d_state: u32,
+        long_ctx_factor: f32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let hp = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let d_inner = (n_heads * head_dim) as usize;
+        if hp >= d_inner {
+            terminate!();
+        }
+        let p_u = head_dim as usize;
+        let n_u32 = (d_state / 2u32) as usize;
+        let h = hp / p_u;
+
+        let dr = dt_raw[(dt_offset as usize) + h];
+        let mut sp = dr;
+        if dr <= 20.0_f32 {
+            sp = f32::ln(1.0_f32 + f32::exp(dr));
+        }
+        let delta = sp / long_ctx_factor;
+        let da = f32::exp(-f32::exp(a_log[h]) * delta);
+        let d_h = d_skip[h];
+
+        let xh = xc[(xc_offset as usize) + hp];
+        let dx = xh * delta;
+        let s_base = hp * n_u32;
+        let b_off = b_offset as usize;
+        let c_off = c_offset as usize;
+
+        let mut y_ssm = 0.0_f32;
+        let mut n2 = tid;
+        while n2 < n_u32 {
+            let pair = ssm_state_u32[s_base + n2];
+            let n0 = n2 * 2usize;
+            let h0 = unpack_f16_lo(pair & 0xFFFFu32) * da + dx * bc_buf[b_off + n0];
+            let h1 =
+                unpack_f16_lo((pair >> 16u32) & 0xFFFFu32) * da + dx * bc_buf[b_off + n0 + 1usize];
+            next_ssm_state_u32[s_base + n2] = pack_f16_lo(h0) | (pack_f16_lo(h1) << 16u32);
+            y_ssm += h0 * bc_buf[c_off + n0] + h1 * bc_buf[c_off + n0 + 1usize];
+            n2 += 32usize;
+        }
+
+        let y_ssm_sum = plane_sum(y_ssm);
+        if tid == 0usize {
+            let y_un = y_ssm_sum + xh * d_h;
+            let zv = z_buf[(z_offset as usize) + hp];
+            let z_gate = zv / (1.0_f32 + f32::exp(-zv));
+            y_out[(y_offset as usize) + hp] = y_un * z_gate;
+        }
+    }
+
     /// Launch `conv1d_silu_step_kernel` with explicit `x_offset` and `xc_offset`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_conv1d_silu_step_offset<R: CubeRuntime>(
@@ -647,6 +816,126 @@ pub mod gpu {
             long_ctx_factor,
         );
     }
+
+    /// Launch `mamba2_dt_ssm_step_gated_f16_vec4_kernel` (`f16` `ssm_state`, `f32` recurrence math).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mamba2_dt_ssm_step_gated_f16_offset<R: CubeRuntime>(
+        xc: &CubeTensor<R>,
+        z_buf: &CubeTensor<R>,
+        x_proj_buf: &CubeTensor<R>,
+        dt_w: &CubeTensor<R>,
+        dt_b: &CubeTensor<R>,
+        a_log: &CubeTensor<R>,
+        d_skip: &CubeTensor<R>,
+        ssm_state: &CubeTensor<R>,
+        y_out: &CubeTensor<R>,
+        next_ssm_state: &CubeTensor<R>,
+        xc_offset: usize,
+        z_offset: usize,
+        dt_pre_offset: usize,
+        b_offset: usize,
+        c_offset: usize,
+        y_offset: usize,
+        n_heads: usize,
+        head_dim: usize,
+        d_state: usize,
+        dt_rank: usize,
+        has_dt_bias: bool,
+        long_ctx_factor: f32,
+    ) {
+        assert!(
+            d_state.is_multiple_of(4)
+                && dt_rank.is_multiple_of(4)
+                && dt_pre_offset.is_multiple_of(4)
+                && b_offset.is_multiple_of(4)
+                && c_offset.is_multiple_of(4),
+            "launch_mamba2_dt_ssm_step_gated_f16_offset requires d_state, dt_rank, and dt_pre/b/c offsets divisible by 4"
+        );
+        let d_inner = n_heads * head_dim;
+        let cubes = d_inner.div_ceil(4) as u32;
+        mamba2_dt_ssm_step_gated_f16_vec4_kernel::launch::<R>(
+            &xc.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_2d(32, 4),
+            xc.clone().into_tensor_arg(),
+            z_buf.clone().into_tensor_arg(),
+            x_proj_buf.clone().into_tensor_arg(),
+            dt_w.clone().into_tensor_arg(),
+            dt_b.clone().into_tensor_arg(),
+            a_log.clone().into_tensor_arg(),
+            d_skip.clone().into_tensor_arg(),
+            ssm_state.clone().into_tensor_arg(),
+            y_out.clone().into_tensor_arg(),
+            next_ssm_state.clone().into_tensor_arg(),
+            xc_offset as u32,
+            z_offset as u32,
+            (dt_pre_offset / 4) as u32,
+            (b_offset / 4) as u32,
+            (c_offset / 4) as u32,
+            y_offset as u32,
+            n_heads as u32,
+            head_dim as u32,
+            d_state as u32,
+            dt_rank as u32,
+            has_dt_bias,
+            long_ctx_factor,
+        );
+    }
+
+    /// Launch `mamba2_ssm_step_gated_f16_kernel` (packed `f16x2` `u32` `ssm_state`, `f32` recurrence math).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mamba2_ssm_step_gated_f16_offset<R: CubeRuntime>(
+        xc: &CubeTensor<R>,
+        z_buf: &CubeTensor<R>,
+        dt_raw: &CubeTensor<R>,
+        bc_buf: &CubeTensor<R>,
+        a_log: &CubeTensor<R>,
+        d_skip: &CubeTensor<R>,
+        ssm_state: &CubeTensor<R>,
+        y_out: &CubeTensor<R>,
+        next_ssm_state: &CubeTensor<R>,
+        xc_offset: usize,
+        z_offset: usize,
+        dt_offset: usize,
+        b_offset: usize,
+        c_offset: usize,
+        y_offset: usize,
+        n_heads: usize,
+        head_dim: usize,
+        d_state: usize,
+        long_ctx_factor: f32,
+    ) {
+        assert!(
+            d_state.is_multiple_of(2),
+            "launch_mamba2_ssm_step_gated_f16_offset requires even d_state, got {d_state}"
+        );
+        let d_inner = n_heads * head_dim;
+        let cubes = d_inner.div_ceil(4) as u32;
+        mamba2_ssm_step_gated_f16_kernel::launch::<R>(
+            &xc.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_2d(32, 4),
+            xc.clone().into_tensor_arg(),
+            z_buf.clone().into_tensor_arg(),
+            dt_raw.clone().into_tensor_arg(),
+            bc_buf.clone().into_tensor_arg(),
+            a_log.clone().into_tensor_arg(),
+            d_skip.clone().into_tensor_arg(),
+            ssm_state.clone().into_tensor_arg(),
+            y_out.clone().into_tensor_arg(),
+            next_ssm_state.clone().into_tensor_arg(),
+            xc_offset as u32,
+            z_offset as u32,
+            dt_offset as u32,
+            b_offset as u32,
+            c_offset as u32,
+            y_offset as u32,
+            n_heads as u32,
+            head_dim as u32,
+            d_state as u32,
+            long_ctx_factor,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -845,5 +1134,179 @@ mod tests {
             s_rel < 1e-4,
             "mamba2_ssm_step_gated Metal state parity failed: {s_rel}"
         );
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_mamba2_f16_state_kernels_match_f32_reference() {
+        use burn::backend::wgpu::{WgpuDevice, WgpuRuntime};
+        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_cubecl::CubeBackend;
+        use cubecl::prelude::CubeElement;
+
+        use crate::{pack_f16_pair, unpack_f16_pair};
+
+        type RawMetal = CubeBackend<WgpuRuntime, f32, i32, u32>;
+        let dev = WgpuDevice::DefaultDevice;
+
+        let (n_heads, head_dim, d_state, dt_rank) = (4usize, 16usize, 32usize, 16usize);
+        let d_inner = n_heads * head_dim;
+
+        let xc: Vec<f32> = (0..d_inner)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        let z: Vec<f32> = (0..d_inner)
+            .map(|i| ((i as f32) * 0.07).cos() * 0.6)
+            .collect();
+        let dt_pre: Vec<f32> = (0..dt_rank)
+            .map(|i| ((i as f32) * 0.11).sin() * 0.3)
+            .collect();
+        let dt_w: Vec<f32> = (0..n_heads * dt_rank)
+            .map(|i| ((i as f32) * 0.13).cos() * 0.15)
+            .collect();
+        let dt_b: Vec<f32> = (0..n_heads).map(|h| -1.2 + (h as f32) * 0.1).collect();
+        let b_vec: Vec<f32> = (0..d_state)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.25)
+            .collect();
+        let c_vec: Vec<f32> = (0..d_state)
+            .map(|i| ((i as f32) * 0.19).cos() * 0.25)
+            .collect();
+        let a_log: Vec<f32> = (0..n_heads).map(|h| -0.3 + (h as f32) * 0.05).collect();
+        let d_skip: Vec<f32> = vec![1.0; n_heads];
+        let ssm_f32: Vec<f32> = (0..d_inner * d_state)
+            .map(|i| ((i as f32) * 0.03).sin() * 0.4)
+            .collect();
+        let ssm_u32: Vec<i32> = ssm_f32
+            .chunks_exact(2)
+            .map(|c| pack_f16_pair(half::f16::from_f32(c[0]), half::f16::from_f32(c[1])) as i32)
+            .collect();
+
+        let mut dt_raw = vec![0.0_f32; n_heads];
+        for h in 0..n_heads {
+            let mut acc = dt_b[h];
+            for k in 0..dt_rank {
+                acc += dt_w[h * dt_rank + k] * dt_pre[k];
+            }
+            dt_raw[h] = acc;
+        }
+        let mut x_proj = Vec::with_capacity(dt_rank + 2 * d_state);
+        x_proj.extend_from_slice(&dt_pre);
+        x_proj.extend_from_slice(&b_vec);
+        x_proj.extend_from_slice(&c_vec);
+
+        let to_f32 = |v: &[f32]| {
+            Tensor::<RawMetal, 1>::from_data(TensorData::new(v.to_vec(), [v.len()]), &dev)
+                .into_primitive()
+                .tensor()
+        };
+        let ssm_ct = Tensor::<RawMetal, 1, Int>::from_data(
+            TensorData::new(ssm_u32.clone(), [ssm_u32.len()]),
+            &dev,
+        )
+        .into_primitive();
+        let next_ssm_ct = Tensor::<RawMetal, 1, Int>::zeros([ssm_u32.len()], &dev).into_primitive();
+        let y_ct = Tensor::<RawMetal, 1>::zeros([d_inner], &dev)
+            .into_primitive()
+            .tensor();
+
+        let xc_ct = to_f32(&xc);
+        let z_ct = to_f32(&z);
+        let x_proj_ct = to_f32(&x_proj);
+        let dt_w_ct = to_f32(&dt_w);
+        let dt_b_ct = to_f32(&dt_b);
+        let a_log_ct = to_f32(&a_log);
+        let d_skip_ct = to_f32(&d_skip);
+
+        gpu::launch_mamba2_dt_ssm_step_gated_f16_offset(
+            &xc_ct,
+            &z_ct,
+            &x_proj_ct,
+            &dt_w_ct,
+            &dt_b_ct,
+            &a_log_ct,
+            &d_skip_ct,
+            &ssm_ct,
+            &y_ct,
+            &next_ssm_ct,
+            0,
+            0,
+            0,
+            dt_rank,
+            dt_rank + d_state,
+            0,
+            n_heads,
+            head_dim,
+            d_state,
+            dt_rank,
+            true,
+            1.0,
+        );
+
+        let (exp_y, exp_nss) = mamba2_ssm_step_gated_cpu(
+            &xc, &z, &dt_raw, &b_vec, &c_vec, &a_log, &d_skip, &ssm_f32, n_heads, head_dim,
+            d_state, 1.0,
+        );
+        let got_y = f32::from_bytes(&y_ct.client.read_one(y_ct.handle.clone()).unwrap()).to_vec();
+        let y_scale = exp_y.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+        let y_rel = got_y
+            .iter()
+            .zip(exp_y.iter())
+            .map(|(a, b)| (a - b).abs() / y_scale)
+            .fold(0.0_f32, f32::max);
+        assert!(y_rel < 2e-3, "mamba2 f16 fused y rel={y_rel}");
+
+        let got_nss_b = next_ssm_ct
+            .client
+            .read_one(next_ssm_ct.handle.clone())
+            .unwrap();
+        let mut got_nss = Vec::with_capacity(exp_nss.len());
+        for &w in u32::from_bytes(&got_nss_b) {
+            let (a, b) = unpack_f16_pair(w);
+            got_nss.push(a);
+            got_nss.push(b);
+        }
+        let s_scale = exp_nss.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
+        let s_rel = got_nss
+            .iter()
+            .zip(exp_nss.iter())
+            .map(|(a, b)| (a - b).abs() / s_scale)
+            .fold(0.0_f32, f32::max);
+        assert!(s_rel < 2e-3, "mamba2 f16 fused state rel={s_rel}");
+
+        // Also verify scalar f16 kernel
+        let dt_raw_ct = to_f32(&dt_raw);
+        let y_sc_ct = Tensor::<RawMetal, 1>::zeros([d_inner], &dev)
+            .into_primitive()
+            .tensor();
+        let nss_sc_ct = Tensor::<RawMetal, 1, Int>::zeros([ssm_u32.len()], &dev).into_primitive();
+        gpu::launch_mamba2_ssm_step_gated_f16_offset(
+            &xc_ct,
+            &z_ct,
+            &dt_raw_ct,
+            &x_proj_ct,
+            &a_log_ct,
+            &d_skip_ct,
+            &ssm_ct,
+            &y_sc_ct,
+            &nss_sc_ct,
+            0,
+            0,
+            0,
+            dt_rank,
+            dt_rank + d_state,
+            0,
+            n_heads,
+            head_dim,
+            d_state,
+            1.0,
+        );
+        let got_y_sc =
+            f32::from_bytes(&y_sc_ct.client.read_one(y_sc_ct.handle.clone()).unwrap()).to_vec();
+        let y_sc_rel = got_y_sc
+            .iter()
+            .zip(exp_y.iter())
+            .map(|(a, b)| (a - b).abs() / y_scale)
+            .fold(0.0_f32, f32::max);
+        assert!(y_sc_rel < 2e-3, "mamba2 f16 scalar y rel={y_sc_rel}");
     }
 }

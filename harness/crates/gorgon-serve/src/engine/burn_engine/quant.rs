@@ -808,6 +808,62 @@ pub mod gpu {
         Ok(slice[..len.min(slice.len())].to_vec())
     }
 
+    /// Allocate a zero-initialized packed `f16x2` (`u32`) GPU buffer holding `n_elems` half-precision values.
+    pub fn zeros_f16_packed<R: CubeRuntime>(n_elems: usize, dev: &R::Device) -> CubeTensor<R> {
+        zeros_i32(n_elems.div_ceil(2), dev)
+    }
+
+    /// Upload an `f32` slice to GPU as packed `f16x2` (`u32`) words (2 bytes/element).
+    /// Clamps finite values safely to IEEE-754 binary16 range `[-65504.0, 65504.0]`.
+    pub fn upload_f32_as_f16_packed<R: CubeRuntime>(
+        data: &[f32],
+        dev: &R::Device,
+    ) -> CubeTensor<R> {
+        if data.is_empty() {
+            return zeros_i32(1, dev);
+        }
+        let clamp_f16 = |v: f32| {
+            if v.is_finite() {
+                half::f16::from_f32(v.clamp(-65504.0, 65504.0))
+            } else {
+                half::f16::from_f32(v)
+            }
+        };
+        let n_words = data.len().div_ceil(2);
+        let mut words = Vec::with_capacity(n_words);
+        for chunk in data.chunks(2) {
+            let a = clamp_f16(chunk[0]);
+            let b = if chunk.len() > 1 {
+                clamp_f16(chunk[1])
+            } else {
+                half::f16::ZERO
+            };
+            words.push(gorgon_kernels::pack_f16_pair(a, b));
+        }
+        upload_u32(&words, dev)
+    }
+
+    /// Read back a packed `f16x2` (`u32`) GPU buffer as `n_elems` `f32` values.
+    pub fn read_f16_packed_as_f32<R: CubeRuntime>(
+        t: &CubeTensor<R>,
+        n_elems: usize,
+    ) -> Result<Vec<f32>> {
+        let bytes = t
+            .client
+            .read_one(t.handle.clone())
+            .map_err(|e| ServeError::State(format!("CubeCL read_one f16_packed failed: {e:?}")))?;
+        let words = u32::from_bytes(&bytes);
+        let mut out = Vec::with_capacity(n_elems);
+        for &w in words.iter().take(n_elems.div_ceil(2)) {
+            let (a, b) = gorgon_kernels::unpack_f16_pair(w);
+            out.push(a);
+            if out.len() < n_elems {
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+
     /// On-device linear layer storing W4/W8 weights in compact packed `u32` + `sb_packed` `u32`
     /// without full `f16`/`f32` materialization.
     pub enum GpuLinear<R: CubeRuntime> {

@@ -13,9 +13,11 @@ use crate::engine::burn_engine::moe::CpuMoEBlock;
 use crate::engine::burn_engine::quant::{BurnDevice, BurnEmbedding, BurnWeightStore, CpuLinear};
 use crate::engine::config::ModelConfig;
 use crate::engine::engram::compute_engram_indices;
+use crate::engine::quant::WeightPrecision;
 use crate::engine::{
     Engine, EngineLogits, EngineState, ReplayBuffer, RolloutGroupOutput, RolloutGroupRequest,
-    RolloutLaneOutput, RolloutRoutingCapture, StateSnapshot, VerifyBlockOutput,
+    RolloutLaneOutput, RolloutRoutingCapture, StateSnapshot, VerifyBlockGreedyOutput,
+    VerifyBlockOutput,
 };
 use crate::error::{Result, ServeError};
 use crate::prefix_cache::PrefixStateCache;
@@ -202,6 +204,103 @@ impl BurnEngramSlotState {
     }
 }
 
+/// Trunk hidden state `[d_model]` kept on host (CPU) or GPU (Metal / CUDA) for Soft-MTP drafting.
+pub enum BurnLastTrunkHidden {
+    Host(Vec<f32>),
+    #[cfg(feature = "burn-metal")]
+    Metal(Box<burn_cubecl::tensor::CubeTensor<burn::backend::wgpu::WgpuRuntime>>),
+    #[cfg(feature = "burn-cuda")]
+    Cuda(Box<burn_cubecl::tensor::CubeTensor<burn::backend::cuda::CudaRuntime>>),
+}
+
+impl std::fmt::Debug for BurnLastTrunkHidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host(v) => f
+                .debug_tuple("BurnLastTrunkHidden::Host")
+                .field(&v.len())
+                .finish(),
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(_) => f.write_str("BurnLastTrunkHidden::Metal(..)"),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(_) => f.write_str("BurnLastTrunkHidden::Cuda(..)"),
+        }
+    }
+}
+
+impl Clone for BurnLastTrunkHidden {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Host(v) => Self::Host(v.clone()),
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(ct) => Self::Metal(ct.clone()),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(ct) => Self::Cuda(ct.clone()),
+        }
+    }
+}
+
+impl BurnLastTrunkHidden {
+    /// Convert any GPU-resident trunk hidden state to a host `Vec<f32>` for immutable snapshots.
+    pub fn to_host_snapshot(&self, #[allow(unused_variables)] d_model: usize) -> Result<Self> {
+        match self {
+            Self::Host(v) => Ok(Self::Host(v.clone())),
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(ct) => Ok(Self::Host(
+                crate::engine::burn_engine::quant::gpu::read_f32(ct, d_model)?,
+            )),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(ct) => Ok(Self::Host(
+                crate::engine::burn_engine::quant::gpu::read_f32(ct, d_model)?,
+            )),
+        }
+    }
+
+    pub fn as_host(&self) -> Option<&[f32]> {
+        match self {
+            Self::Host(v) => Some(v.as_slice()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
+/// Captured per-token trunk hidden states `[M, d_model]` for ReplaySSM rollback with Soft-MTP.
+pub enum BurnTrunkHiddensReplay {
+    Host(Vec<Vec<f32>>),
+    #[cfg(feature = "burn-metal")]
+    Metal(Box<burn_cubecl::tensor::CubeTensor<burn::backend::wgpu::WgpuRuntime>>),
+    #[cfg(feature = "burn-cuda")]
+    Cuda(Box<burn_cubecl::tensor::CubeTensor<burn::backend::cuda::CudaRuntime>>),
+}
+
+impl std::fmt::Debug for BurnTrunkHiddensReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host(v) => f
+                .debug_tuple("BurnTrunkHiddensReplay::Host")
+                .field(&v.len())
+                .finish(),
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(_) => f.write_str("BurnTrunkHiddensReplay::Metal(..)"),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(_) => f.write_str("BurnTrunkHiddensReplay::Cuda(..)"),
+        }
+    }
+}
+
+impl Clone for BurnTrunkHiddensReplay {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Host(v) => Self::Host(v.clone()),
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(ct) => Self::Metal(ct.clone()),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(ct) => Self::Cuda(ct.clone()),
+        }
+    }
+}
+
 /// Complete mutable Burn inference state for one session.
 #[derive(Debug, Clone)]
 pub struct BurnEngineState {
@@ -209,7 +308,7 @@ pub struct BurnEngineState {
     pub engram_states: Vec<BurnEngramSlotState>,
     pub engram_token_history: Vec<u32>,
     pub position: usize,
-    pub last_trunk_hidden: Option<Vec<f32>>,
+    pub last_trunk_hidden: Option<BurnLastTrunkHidden>,
 }
 
 /// Per-layer ReplaySSM buffer for `BurnGorgonEngine`.
@@ -323,8 +422,8 @@ pub struct BurnReplayBuffer {
     pub layer_replays: Vec<Option<BurnLayerReplay>>,
     pub engram_replays: Vec<Option<BurnEngramReplay>>,
     pub gpu_engram_replays: Vec<Option<BurnEngramReplaySlot>>,
-    pub pre_last_trunk_hidden: Option<Vec<f32>>,
-    pub trunk_hiddens: Vec<Vec<f32>>,
+    pub pre_last_trunk_hidden: Option<BurnLastTrunkHidden>,
+    pub trunk_hiddens: BurnTrunkHiddensReplay,
 }
 
 /// Block Attention Residuals (#547) in pure fp32.
@@ -904,7 +1003,7 @@ impl CpuGorgonModel {
 
         let normed = rms_norm_cpu(&h_final, &self.norm_f_w, 1, self.config.d_model, 1e-5);
         let logits = self.lm_head.gemv(&normed);
-        state.last_trunk_hidden = Some(normed.clone());
+        state.last_trunk_hidden = Some(BurnLastTrunkHidden::Host(normed.clone()));
         state.position += 1;
         Ok((logits, normed, captured_routing))
     }
@@ -996,7 +1095,7 @@ impl CpuGorgonModel {
                     engram_replays: engram_replays.unwrap_or_default(),
                     gpu_engram_replays: Vec::new(),
                     pre_last_trunk_hidden,
-                    trunk_hiddens,
+                    trunk_hiddens: BurnTrunkHiddensReplay::Host(trunk_hiddens),
                 })
             } else {
                 None
@@ -1121,7 +1220,7 @@ impl CpuGorgonModel {
             all_logits.extend_from_slice(&self.lm_head.gemv(&normed));
             trunk_hiddens.push(normed);
         }
-        state.last_trunk_hidden = trunk_hiddens.last().cloned();
+        state.last_trunk_hidden = trunk_hiddens.last().cloned().map(BurnLastTrunkHidden::Host);
         state.position += l;
 
         let replay = if capture_replay {
@@ -1133,7 +1232,7 @@ impl CpuGorgonModel {
                 engram_replays,
                 gpu_engram_replays: Vec::new(),
                 pre_last_trunk_hidden,
-                trunk_hiddens,
+                trunk_hiddens: BurnTrunkHiddensReplay::Host(trunk_hiddens),
             })
         } else {
             None
@@ -1213,7 +1312,13 @@ impl CpuGorgonModel {
         state.last_trunk_hidden = if accepted == 0 {
             replay.pre_last_trunk_hidden.clone()
         } else {
-            replay.trunk_hiddens.get(accepted - 1).cloned()
+            match replay.trunk_hiddens {
+                BurnTrunkHiddensReplay::Host(ref v) => {
+                    v.get(accepted - 1).cloned().map(BurnLastTrunkHidden::Host)
+                }
+                #[allow(unreachable_patterns)]
+                _ => None,
+            }
         };
         Ok(())
     }
@@ -1227,22 +1332,18 @@ impl CpuGorgonModel {
         if self.mtp_blocks.is_empty() || max_k == 0 {
             return Ok(Vec::new());
         }
-        let Some(ref h0) = state.last_trunk_hidden else {
+        let Some(h0) = state.last_trunk_hidden.as_ref().and_then(|h| h.as_host()) else {
             return Ok(Vec::new());
         };
         let depth = max_k.min(self.mtp_blocks.len());
-        let mut h = h0.clone();
+        let mut h = h0.to_vec();
         let mut cur_tok = last_token;
         let mut drafts = Vec::with_capacity(depth);
         for mtp in self.mtp_blocks.iter().take(depth) {
             let emb = self.embedding.lookup_row(cur_tok)?;
             let mut m_state = mtp.layer.init_state();
             let (logits, h_next) = mtp.step_draft(&h, &emb, &mut m_state, &self.lm_head);
-            let next_tok = logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map_or(0, |(idx, _)| idx as u32);
+            let next_tok = crate::engine::greedy_argmax_f32(&logits);
             drafts.push(next_tok);
             cur_tok = next_tok;
             h = h_next;
@@ -1260,14 +1361,16 @@ mod gpu_model {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
     use gorgon_kernels::common::gpu::{
-        launch_argmax_f32, launch_block_attn_res_read, launch_block_attn_res_read_batch,
-        launch_block_attn_res_read_rms_norm, launch_rms_norm, launch_vec_add,
-        launch_vec_add_inplace, launch_vec_copy_to_offset, launch_vec_slice_copy,
+        launch_argmax_f32, launch_argmax_f32_batch, launch_block_attn_res_read,
+        launch_block_attn_res_read_batch, launch_block_attn_res_read_rms_norm, launch_rms_norm,
+        launch_vec_add, launch_vec_add_inplace, launch_vec_copy_to_offset, launch_vec_slice_copy,
+        launch_zero_f32,
     };
 
     use super::{
         BurnBlockAttnRes, BurnEngineState, BurnEngramReplaySlot, BurnEngramSlotState,
-        BurnLayerReplay, BurnLayerState, BurnMtpBlock, BurnReplayBuffer, RoutingStep, SeqRunOutput,
+        BurnLastTrunkHidden, BurnLayerReplay, BurnLayerState, BurnReplayBuffer,
+        BurnTrunkHiddensReplay, RoutingStep, SeqRunOutput,
     };
     use crate::engine::burn_engine::attention::gpu::{GpuAttentionBlock, GpuAttentionState};
     use crate::engine::burn_engine::engram::gpu::{
@@ -1281,9 +1384,10 @@ mod gpu_model {
     use crate::engine::burn_engine::quant::gpu::{
         read_f32, read_i32, upload_f32, zeros_f32, zeros_i32, GemvEpilogue, GpuLinear,
     };
-    use crate::engine::burn_engine::quant::{BurnEmbedding, BurnWeightStore, CpuLinear};
+    use crate::engine::burn_engine::quant::{BurnEmbedding, BurnWeightStore};
     use crate::engine::config::ModelConfig;
     use crate::engine::engram::compute_engram_indices;
+    use crate::engine::quant::WeightPrecision;
     use crate::engine::EngineLogits;
     use crate::error::{Result, ServeError};
 
@@ -1326,6 +1430,7 @@ mod gpu_model {
     }
 
     const MAX_BATCH_M: usize = 4;
+    const MAX_PREFILL_M: usize = 16;
 
     /// Pre-allocated reusable GPU scratch buffers for ZERO allocations per `step()` / `step_batch_m()`.
     pub struct GpuScratch<R: CubeRuntime> {
@@ -1343,6 +1448,10 @@ mod gpu_model {
         pub attn_out_buf: CubeTensor<R>,
         pub logits_buf: CubeTensor<R>,
         pub argmax_buf: CubeTensor<R>,
+        pub mtp_he_buf: CubeTensor<R>,
+        pub mtp_h_buf: CubeTensor<R>,
+        pub mtp_h_next_buf: CubeTensor<R>,
+        pub mtp_mamba_state: Option<GpuMambaState<R>>,
     }
 
     impl<R: CubeRuntime> GpuScratch<R> {
@@ -1354,7 +1463,7 @@ mod gpu_model {
             let n_heads = config.n_heads();
             let n_experts = config.n_experts.max(1);
             let k_active = (config.top_k + config.n_shared_experts).max(1);
-            let max_unique = ((MAX_BATCH_M * config.top_k).min(n_experts)
+            let max_unique = ((MAX_PREFILL_M * config.top_k).min(n_experts)
                 + config.n_shared_experts)
                 .max(k_active);
             let moe_d_ff = config.moe_d_ff_resolved();
@@ -1369,32 +1478,32 @@ mod gpu_model {
                 (1, 1)
             };
 
-            let norm_buf = zeros_f32(MAX_BATCH_M * d_model, dev);
-            let out_buf = zeros_f32(MAX_BATCH_M * d_model, dev);
+            let norm_buf = zeros_f32(MAX_PREFILL_M * d_model, dev);
+            let out_buf = zeros_f32(MAX_PREFILL_M * d_model, dev);
             let dummy_bias = zeros_f32(1, dev);
 
             Self {
-                x_buf: zeros_f32(MAX_BATCH_M * d_model, dev),
-                x_alt_buf: zeros_f32(MAX_BATCH_M * d_model, dev),
-                attn_res_bank: zeros_f32(MAX_BATCH_M * attn_res_bank_stride, dev),
+                x_buf: zeros_f32(MAX_PREFILL_M * d_model, dev),
+                x_alt_buf: zeros_f32(MAX_PREFILL_M * d_model, dev),
+                attn_res_bank: zeros_f32(MAX_PREFILL_M * attn_res_bank_stride, dev),
                 attn_res_bank_stride,
-                attn_res_in: zeros_f32(MAX_BATCH_M * attn_res_vec_len, dev),
+                attn_res_in: zeros_f32(MAX_PREFILL_M * attn_res_vec_len, dev),
                 mamba: MambaGpuScratch {
                     norm_buf: norm_buf.clone(),
-                    in_proj_buf: zeros_f32(MAX_BATCH_M * 2 * d_inner, dev),
-                    xc_buf: zeros_f32(MAX_BATCH_M * d_inner, dev),
-                    x_proj_buf: zeros_f32(MAX_BATCH_M * (dt_rank + 2 * d_state), dev),
-                    dt_raw_buf: zeros_f32(MAX_BATCH_M * n_heads, dev),
-                    y_buf: zeros_f32(MAX_BATCH_M * d_inner, dev),
+                    in_proj_buf: zeros_f32(MAX_PREFILL_M * 2 * d_inner, dev),
+                    xc_buf: zeros_f32(MAX_PREFILL_M * d_inner, dev),
+                    x_proj_buf: zeros_f32(MAX_PREFILL_M * (dt_rank + 2 * d_state), dev),
+                    dt_raw_buf: zeros_f32(MAX_PREFILL_M * n_heads, dev),
+                    y_buf: zeros_f32(MAX_PREFILL_M * d_inner, dev),
                     out_buf: out_buf.clone(),
                     dummy_bias: dummy_bias.clone(),
                 },
                 moe: MoEGpuScratch {
                     norm_buf,
-                    router_logits_buf: zeros_f32(MAX_BATCH_M * n_experts, dev),
+                    router_logits_buf: zeros_f32(MAX_PREFILL_M * n_experts, dev),
                     expert_ids_buf: zeros_i32(max_unique, dev),
-                    expert_weights_buf: zeros_f32(max_unique * MAX_BATCH_M, dev),
-                    moe_hidden_buf: zeros_f32(max_unique * MAX_BATCH_M * moe_d_ff, dev),
+                    expert_weights_buf: zeros_f32(max_unique * MAX_PREFILL_M, dev),
+                    moe_hidden_buf: zeros_f32(max_unique * MAX_PREFILL_M * moe_d_ff, dev),
                     out_buf,
                     dummy_bias: dummy_bias.clone(),
                 },
@@ -1406,13 +1515,62 @@ mod gpu_model {
                     uc_buf: zeros_f32(d_model, dev),
                     dummy_bias,
                 },
-                qkv_buf: zeros_f32(MAX_BATCH_M * qkv_len, dev),
+                qkv_buf: zeros_f32(MAX_PREFILL_M * qkv_len, dev),
                 q_buf: zeros_f32(d_attn.max(1), dev),
-                g_buf: zeros_f32(MAX_BATCH_M * d_attn.max(1), dev),
-                attn_out_buf: zeros_f32(MAX_BATCH_M * d_attn.max(1), dev),
-                logits_buf: zeros_f32(MAX_BATCH_M * config.vocab_size, dev),
-                argmax_buf: zeros_i32(1, dev),
+                g_buf: zeros_f32(MAX_PREFILL_M * d_attn.max(1), dev),
+                attn_out_buf: zeros_f32(MAX_PREFILL_M * d_attn.max(1), dev),
+                logits_buf: zeros_f32(MAX_PREFILL_M * config.vocab_size, dev),
+                argmax_buf: zeros_i32(MAX_PREFILL_M, dev),
+                mtp_he_buf: zeros_f32(if config.mtp_depth > 0 { 2 * d_model } else { 1 }, dev),
+                mtp_h_buf: zeros_f32(if config.mtp_depth > 0 { d_model } else { 1 }, dev),
+                mtp_h_next_buf: zeros_f32(if config.mtp_depth > 0 { d_model } else { 1 }, dev),
+                mtp_mamba_state: if config.mtp_depth > 0 {
+                    Some(GpuMambaState::zeros(config.d_conv, d_inner, d_state, dev))
+                } else {
+                    None
+                },
             }
+        }
+    }
+
+    /// GPU-resident Soft-MTP sequential draft block (`mtp_depth > 0`).
+    pub struct GpuMtpBlock<R: CubeRuntime> {
+        pub norm_h_w: CubeTensor<R>,
+        pub norm_e_w: CubeTensor<R>,
+        pub proj: GpuLinear<R>,
+        pub layer: GpuMambaBlock<R>,
+        pub norm_f_w: CubeTensor<R>,
+    }
+
+    impl<R: CubeRuntime> GpuMtpBlock<R> {
+        pub fn load(
+            store: &BurnWeightStore,
+            prefix: &str,
+            config: &ModelConfig,
+            dev: &R::Device,
+        ) -> Result<Self> {
+            let norm_h_w = upload_f32(
+                &store.get_f32_vec(&format!("{prefix}.norm_h.weight"))?.0,
+                dev,
+            );
+            let norm_e_w = upload_f32(
+                &store.get_f32_vec(&format!("{prefix}.norm_e.weight"))?.0,
+                dev,
+            );
+            let proj_cpu = store.get_linear_cpu(&format!("{prefix}.proj"), false)?;
+            let proj = GpuLinear::from_cpu(&proj_cpu, dev);
+            let layer = GpuMambaBlock::load(store, &format!("{prefix}.layer"), config, dev)?;
+            let norm_f_w = upload_f32(
+                &store.get_f32_vec(&format!("{prefix}.norm_f.weight"))?.0,
+                dev,
+            );
+            Ok(Self {
+                norm_h_w,
+                norm_e_w,
+                proj,
+                layer,
+                norm_f_w,
+            })
         }
     }
 
@@ -1421,11 +1579,13 @@ mod gpu_model {
         fn get_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &R::Device,
+            f16_state: bool,
         ) -> Result<&'a mut GpuMambaState<R>>;
         fn wrap_attn(st: GpuAttentionState<R>) -> BurnLayerState;
         fn get_attn_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &R::Device,
+            f16_state: bool,
         ) -> Result<&'a mut GpuAttentionState<R>>;
         fn wrap_engram(st: GpuEngramState<R>) -> BurnEngramSlotState;
         fn get_engram_mut<'a>(
@@ -1442,6 +1602,10 @@ mod gpu_model {
             slot: &mut Option<BurnEngramReplaySlot>,
         ) -> Result<&mut GpuEngramReplay<R>>;
         fn get_engram_replay(rep: &BurnEngramReplaySlot) -> Option<&GpuEngramReplay<R>>;
+        fn wrap_trunk_hidden(ct: CubeTensor<R>) -> BurnLastTrunkHidden;
+        fn get_trunk_hidden(h: &BurnLastTrunkHidden, dev: &R::Device) -> Result<CubeTensor<R>>;
+        fn wrap_trunk_replay(ct: CubeTensor<R>) -> BurnTrunkHiddensReplay;
+        fn get_trunk_replay(r: &BurnTrunkHiddensReplay) -> Option<&CubeTensor<R>>;
     }
 
     #[cfg(feature = "burn-metal")]
@@ -1454,9 +1618,10 @@ mod gpu_model {
         fn get_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &burn::backend::wgpu::WgpuDevice,
+            f16_state: bool,
         ) -> Result<&'a mut GpuMambaState<burn::backend::wgpu::WgpuRuntime>> {
             if let BurnLayerState::Mamba2Host(host) = ls {
-                let gpu_st = GpuMambaState::from_host(host, dev);
+                let gpu_st = GpuMambaState::from_host_with_precision(host, f16_state, dev);
                 *ls = BurnLayerState::Mamba2Metal(Box::new(gpu_st));
             }
             match ls {
@@ -1472,9 +1637,10 @@ mod gpu_model {
         fn get_attn_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &burn::backend::wgpu::WgpuDevice,
+            f16_state: bool,
         ) -> Result<&'a mut GpuAttentionState<burn::backend::wgpu::WgpuRuntime>> {
             if let BurnLayerState::Attention(host) = ls {
-                let gpu_st = GpuAttentionState::from_host(host, dev);
+                let gpu_st = GpuAttentionState::from_host_with_precision(host, f16_state, dev);
                 *ls = BurnLayerState::AttentionMetal(Box::new(gpu_st));
             }
             match ls {
@@ -1549,6 +1715,37 @@ mod gpu_model {
                 _ => None,
             }
         }
+        fn wrap_trunk_hidden(
+            ct: CubeTensor<burn::backend::wgpu::WgpuRuntime>,
+        ) -> BurnLastTrunkHidden {
+            BurnLastTrunkHidden::Metal(Box::new(ct))
+        }
+        fn get_trunk_hidden(
+            h: &BurnLastTrunkHidden,
+            dev: &burn::backend::wgpu::WgpuDevice,
+        ) -> Result<CubeTensor<burn::backend::wgpu::WgpuRuntime>> {
+            match h {
+                BurnLastTrunkHidden::Metal(ct) => Ok((**ct).clone()),
+                BurnLastTrunkHidden::Host(v) => Ok(upload_f32(v, dev)),
+                #[allow(unreachable_patterns)]
+                _ => Err(ServeError::State(
+                    "expected Metal or Host last_trunk_hidden for Metal GPU engine".to_string(),
+                )),
+            }
+        }
+        fn wrap_trunk_replay(
+            ct: CubeTensor<burn::backend::wgpu::WgpuRuntime>,
+        ) -> BurnTrunkHiddensReplay {
+            BurnTrunkHiddensReplay::Metal(Box::new(ct))
+        }
+        fn get_trunk_replay(
+            r: &BurnTrunkHiddensReplay,
+        ) -> Option<&CubeTensor<burn::backend::wgpu::WgpuRuntime>> {
+            match r {
+                BurnTrunkHiddensReplay::Metal(ct) => Some(ct.as_ref()),
+                _ => None,
+            }
+        }
     }
 
     #[cfg(feature = "burn-cuda")]
@@ -1561,9 +1758,10 @@ mod gpu_model {
         fn get_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &burn::backend::cuda::CudaDevice,
+            f16_state: bool,
         ) -> Result<&'a mut GpuMambaState<burn::backend::cuda::CudaRuntime>> {
             if let BurnLayerState::Mamba2Host(host) = ls {
-                let gpu_st = GpuMambaState::from_host(host, dev);
+                let gpu_st = GpuMambaState::from_host_with_precision(host, f16_state, dev);
                 *ls = BurnLayerState::Mamba2Cuda(Box::new(gpu_st));
             }
             match ls {
@@ -1579,9 +1777,10 @@ mod gpu_model {
         fn get_attn_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &burn::backend::cuda::CudaDevice,
+            f16_state: bool,
         ) -> Result<&'a mut GpuAttentionState<burn::backend::cuda::CudaRuntime>> {
             if let BurnLayerState::Attention(host) = ls {
-                let gpu_st = GpuAttentionState::from_host(host, dev);
+                let gpu_st = GpuAttentionState::from_host_with_precision(host, f16_state, dev);
                 *ls = BurnLayerState::AttentionCuda(Box::new(gpu_st));
             }
             match ls {
@@ -1654,6 +1853,37 @@ mod gpu_model {
                 _ => None,
             }
         }
+        fn wrap_trunk_hidden(
+            ct: CubeTensor<burn::backend::cuda::CudaRuntime>,
+        ) -> BurnLastTrunkHidden {
+            BurnLastTrunkHidden::Cuda(Box::new(ct))
+        }
+        fn get_trunk_hidden(
+            h: &BurnLastTrunkHidden,
+            dev: &burn::backend::cuda::CudaDevice,
+        ) -> Result<CubeTensor<burn::backend::cuda::CudaRuntime>> {
+            match h {
+                BurnLastTrunkHidden::Cuda(ct) => Ok((**ct).clone()),
+                BurnLastTrunkHidden::Host(v) => Ok(upload_f32(v, dev)),
+                #[allow(unreachable_patterns)]
+                _ => Err(ServeError::State(
+                    "expected Cuda or Host last_trunk_hidden for CUDA GPU engine".to_string(),
+                )),
+            }
+        }
+        fn wrap_trunk_replay(
+            ct: CubeTensor<burn::backend::cuda::CudaRuntime>,
+        ) -> BurnTrunkHiddensReplay {
+            BurnTrunkHiddensReplay::Cuda(Box::new(ct))
+        }
+        fn get_trunk_replay(
+            r: &BurnTrunkHiddensReplay,
+        ) -> Option<&CubeTensor<burn::backend::cuda::CudaRuntime>> {
+            match r {
+                BurnTrunkHiddensReplay::Cuda(ct) => Some(ct.as_ref()),
+                _ => None,
+            }
+        }
     }
 
     pub struct GpuGorgonModel<R: CubeRuntime> {
@@ -1666,13 +1896,18 @@ mod gpu_model {
         pub attn_res_gpu: Option<GpuBlockAttnRes<R>>,
         pub norm_f_w: CubeTensor<R>,
         pub lm_head: GpuLinear<R>,
-        pub lm_head_cpu: Option<CpuLinear>,
-        pub mtp_blocks: Vec<BurnMtpBlock>,
+        pub mtp_blocks: Vec<GpuMtpBlock<R>>,
+        pub f16_state: bool,
         pub scratch: Mutex<GpuScratch<R>>,
     }
 
     impl<R: CubeRuntime> GpuGorgonModel<R> {
-        pub fn load(config: ModelConfig, store: &BurnWeightStore, dev: R::Device) -> Result<Self> {
+        pub fn load(
+            config: ModelConfig,
+            store: &BurnWeightStore,
+            dev: R::Device,
+            precision: WeightPrecision,
+        ) -> Result<Self> {
             config.validate()?;
             let embedding = store.get_embedding("embedding")?;
             let route_biases = store.get_route_biases()?;
@@ -1766,30 +2001,21 @@ mod gpu_model {
             for k in 0..config.mtp_depth {
                 let prefix = format!("mtp_blocks.{k}");
                 if store.contains(&format!("{prefix}.norm_h.weight"))? {
-                    mtp_blocks.push(BurnMtpBlock::load(store, &prefix, &config)?);
+                    mtp_blocks.push(GpuMtpBlock::load(store, &prefix, &config, &dev)?);
                 }
             }
 
-            let (lm_head, lm_head_cpu) = if config.tie_embeddings {
+            let lm_head = if config.tie_embeddings {
                 let cpu_h = embedding.to_cpu_linear();
-                let gpu_h = GpuLinear::from_cpu(&cpu_h, &dev);
-                let keep_cpu = if mtp_blocks.is_empty() {
-                    None
-                } else {
-                    Some(cpu_h)
-                };
-                (gpu_h, keep_cpu)
+                GpuLinear::from_cpu(&cpu_h, &dev)
             } else {
                 let cpu_h = store.get_linear_cpu("lm_head", false)?;
-                let gpu_h = GpuLinear::from_cpu(&cpu_h, &dev);
-                let keep_cpu = if mtp_blocks.is_empty() {
-                    None
-                } else {
-                    Some(cpu_h)
-                };
-                (gpu_h, keep_cpu)
+                GpuLinear::from_cpu(&cpu_h, &dev)
             };
 
+            let f16_state = precision == WeightPrecision::F16
+                && config.d_state.is_multiple_of(2)
+                && config.attn_head_dim().is_multiple_of(2);
             let scratch = Mutex::new(GpuScratch::new(&config, &dev));
             Ok(Self {
                 config,
@@ -1801,8 +2027,8 @@ mod gpu_model {
                 attn_res_gpu,
                 norm_f_w,
                 lm_head,
-                lm_head_cpu,
                 mtp_blocks,
+                f16_state,
                 scratch,
             })
         }
@@ -1813,14 +2039,23 @@ mod gpu_model {
                 let ls = match layer {
                     GpuLayerBlock::Paired { mixer, .. } | GpuLayerBlock::Mixer(mixer) => {
                         match mixer.as_ref() {
-                            GpuMixerLayer::Mamba2(m) => C::wrap(GpuMambaState::zeros(
-                                m.d_conv, m.d_inner, m.d_state, &self.dev,
-                            )),
+                            GpuMixerLayer::Mamba2(m) => {
+                                C::wrap(GpuMambaState::zeros_with_precision(
+                                    m.d_conv,
+                                    m.d_inner,
+                                    m.d_state,
+                                    self.f16_state,
+                                    &self.dev,
+                                ))
+                            }
                             GpuMixerLayer::Gdn2(g) => BurnLayerState::Gdn2(g.init_state()),
-                            GpuMixerLayer::Attention(a) => C::wrap_attn(GpuAttentionState::empty(
-                                a.n_kv_heads * a.head_dim,
-                                &self.dev,
-                            )),
+                            GpuMixerLayer::Attention(a) => {
+                                C::wrap_attn(GpuAttentionState::empty_with_precision(
+                                    a.n_kv_heads * a.head_dim,
+                                    self.f16_state,
+                                    &self.dev,
+                                ))
+                            }
                         }
                     }
                     GpuLayerBlock::MoE(_) => BurnLayerState::Stateless,
@@ -1868,7 +2103,18 @@ mod gpu_model {
             let mut st = self.init_state::<C>();
             let _ = self.step_one::<C>(0, &mut st, false, None, None)?;
             if self.can_batch_m() {
-                let _ = self.step_batch_m::<C>(&[0, 0, 0, 0], &mut st, None, None, 4)?;
+                let _ = self.step_batch_m::<C>(&[0, 0, 0, 0], &mut st, None, None, 4, None)?;
+                let _ = self.step_batch_m::<C>(
+                    &[0u32; MAX_PREFILL_M],
+                    &mut st,
+                    None,
+                    None,
+                    MAX_PREFILL_M,
+                    None,
+                )?;
+            }
+            if !self.mtp_blocks.is_empty() {
+                let _ = self.draft_mtp::<C>(&st, 0, self.mtp_blocks.len())?;
             }
             Ok(())
         }
@@ -1950,7 +2196,7 @@ mod gpu_model {
         ) -> Result<()> {
             match mixer {
                 GpuMixerLayer::Mamba2(m) => {
-                    let st = C::get_mut(ls, &self.dev)?;
+                    let st = C::get_mut(ls, &self.dev, self.f16_state)?;
                     if let Some(slot) = replay_slot {
                         if slot.is_none() {
                             *slot = Some(C::wrap_mamba_replay(GpuMambaReplay::capture_pre_state(
@@ -1988,7 +2234,7 @@ mod gpu_model {
                     Ok(())
                 }
                 GpuMixerLayer::Attention(a) => {
-                    let st = C::get_attn_mut(ls, &self.dev)?;
+                    let st = C::get_attn_mut(ls, &self.dev, self.f16_state)?;
                     if let Some(slot) = replay_slot {
                         if slot.is_none() {
                             *slot = Some(BurnLayerReplay::Attention {
@@ -2142,7 +2388,7 @@ mod gpu_model {
             capture_routing: bool,
             layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
             engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
-        ) -> Result<(Vec<f32>, Option<Vec<f32>>, RoutingStep)> {
+        ) -> Result<(Vec<f32>, RoutingStep)> {
             self.step_one_with_cap::<C>(
                 token,
                 state,
@@ -2150,9 +2396,11 @@ mod gpu_model {
                 layer_replays,
                 engram_replays,
                 MAX_BATCH_M,
+                None,
             )
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn step_one_with_cap<C: MambaStateCodec<R>>(
             &self,
             token: u32,
@@ -2161,21 +2409,19 @@ mod gpu_model {
             layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
             engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
             replay_cap: usize,
-        ) -> Result<(Vec<f32>, Option<Vec<f32>>, RoutingStep)> {
-            let (logits_opt, _, normed_opt, routing) = self.step_one_impl::<C>(
+            trunk_hiddens_out: Option<(&CubeTensor<R>, usize)>,
+        ) -> Result<(Vec<f32>, RoutingStep)> {
+            let (logits_opt, _, routing) = self.step_one_impl::<C>(
                 token,
                 state,
                 capture_routing,
                 layer_replays,
                 engram_replays,
                 replay_cap,
+                trunk_hiddens_out,
                 false,
             )?;
-            Ok((
-                logits_opt.expect("full logits requested"),
-                normed_opt,
-                routing,
-            ))
+            Ok((logits_opt.expect("full logits requested"), routing))
         }
 
         /// Fast-path greedy `M=1` step on GPU: runs `argmax_f32_kernel` on-device and reads back
@@ -2185,8 +2431,8 @@ mod gpu_model {
             token: u32,
             state: &mut BurnEngineState,
         ) -> Result<u32> {
-            let (_, tok, _, _) =
-                self.step_one_impl::<C>(token, state, false, None, None, MAX_BATCH_M, true)?;
+            let (_, tok, _) =
+                self.step_one_impl::<C>(token, state, false, None, None, MAX_BATCH_M, None, true)?;
             Ok(tok)
         }
 
@@ -2199,8 +2445,9 @@ mod gpu_model {
             mut layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
             mut engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
             replay_cap: usize,
+            trunk_hiddens_out: Option<(&CubeTensor<R>, usize)>,
             greedy_only: bool,
-        ) -> Result<(Option<Vec<f32>>, u32, Option<Vec<f32>>, RoutingStep)> {
+        ) -> Result<(Option<Vec<f32>>, u32, RoutingStep)> {
             let h0 = self.embedding.lookup_row(token)?;
             let engram_indices = if self.config.use_engram && !self.engram_blocks.is_empty() {
                 let (idx, new_hist) = compute_engram_indices(
@@ -2621,6 +2868,21 @@ mod gpu_model {
                 &scratch.mamba.dummy_bias,
             );
 
+            // Capture GPU-resident trunk hidden state for Soft-MTP (zero host sync).
+            if !self.mtp_blocks.is_empty() {
+                if let Some((dst_all, tok_offset)) = trunk_hiddens_out {
+                    launch_vec_copy_to_offset(
+                        &scratch.mamba.norm_buf,
+                        dst_all,
+                        tok_offset * d_model,
+                        d_model,
+                    );
+                }
+                let last_h = zeros_f32(d_model, &self.dev);
+                launch_vec_slice_copy(&scratch.mamba.norm_buf, &last_h, 0, d_model);
+                state.last_trunk_hidden = Some(C::wrap_trunk_hidden(last_h));
+            }
+
             // Single host sync at the end of step(): 4-byte GPU argmax for greedy decode,
             // or full logits readback when sampling/inspection is needed.
             let (logits_opt, greedy_tok) = if greedy_only {
@@ -2635,23 +2897,13 @@ mod gpu_model {
                 let logits = read_f32(&scratch.logits_buf, self.config.vocab_size)?;
                 (Some(logits), 0u32)
             };
-            let normed_opt = if !self.mtp_blocks.is_empty() {
-                let n = read_f32(&scratch.mamba.norm_buf, d_model)?;
-                state.last_trunk_hidden = Some(n.clone());
-                Some(n)
-            } else {
-                None
-            };
             state.position += 1;
-            Ok((logits_opt, greedy_tok, normed_opt, captured_routing))
+            Ok((logits_opt, greedy_tok, captured_routing))
         }
 
         /// True when this model can execute batched `M in 2..=4` GPU forward passes
         /// (reading all W4/W8 weights ONCE per `M`-token block in `verify_block` and `prefill`).
         fn can_batch_m(&self) -> bool {
-            if !self.mtp_blocks.is_empty() {
-                return false;
-            }
             if let Some(ref ar) = self.attn_res_gpu {
                 if ar.sublayer_granularity {
                     return false;
@@ -2698,19 +2950,45 @@ mod gpu_model {
             true
         }
 
-        /// Batched `M`-token (`batch_m in 2..=4`) GPU forward pass: reads every W4/W8 weight
+        /// Batched `M`-token (`batch_m in 2..=16`) GPU forward pass: reads every W4/W8 weight
         /// (Mamba-2, Attention, deduplicated MoE experts, and `lm_head`) ONCE across all `M`
-        /// tokens with a single GPU->CPU `read_f32` at the end.
+        /// tokens with a single GPU->CPU readback at the end.
+        #[allow(clippy::too_many_arguments)]
         fn step_batch_m<C: MambaStateCodec<R>>(
+            &self,
+            tokens: &[u32],
+            state: &mut BurnEngineState,
+            layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
+            engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
+            replay_cap: usize,
+            trunk_hiddens_out: Option<(&CubeTensor<R>, usize)>,
+        ) -> Result<Vec<f32>> {
+            let (logits_opt, _) = self.step_batch_m_impl::<C>(
+                tokens,
+                state,
+                layer_replays,
+                engram_replays,
+                replay_cap,
+                trunk_hiddens_out,
+                false,
+            )?;
+            Ok(logits_opt.expect("full logits requested"))
+        }
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn step_batch_m_impl<C: MambaStateCodec<R>>(
             &self,
             tokens: &[u32],
             state: &mut BurnEngineState,
             mut layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
             mut engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
             replay_cap: usize,
-        ) -> Result<Vec<f32>> {
+            trunk_hiddens_out: Option<(&CubeTensor<R>, usize)>,
+            greedy_only: bool,
+        ) -> Result<(Option<Vec<f32>>, Vec<u32>)> {
             let batch_m = tokens.len();
-            debug_assert!((2..=MAX_BATCH_M).contains(&batch_m));
+            debug_assert!((2..=MAX_PREFILL_M).contains(&batch_m));
+            debug_assert!(!greedy_only || batch_m <= MAX_BATCH_M);
             let d_model = self.config.d_model;
 
             let mut h0_all = Vec::with_capacity(batch_m * d_model);
@@ -2859,7 +3137,11 @@ mod gpu_model {
                             };
                             match mixer.as_ref() {
                                 GpuMixerLayer::Mamba2(m) => {
-                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(C::wrap_mamba_replay(
@@ -2899,8 +3181,11 @@ mod gpu_model {
                                     }
                                 }
                                 GpuMixerLayer::Attention(a) => {
-                                    let st =
-                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_attn_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(BurnLayerReplay::Attention {
@@ -2954,7 +3239,11 @@ mod gpu_model {
                             };
                             match mixer.as_ref() {
                                 GpuMixerLayer::Mamba2(m) => {
-                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(C::wrap_mamba_replay(
@@ -2994,8 +3283,11 @@ mod gpu_model {
                                     }
                                 }
                                 GpuMixerLayer::Attention(a) => {
-                                    let st =
-                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_attn_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(BurnLayerReplay::Attention {
@@ -3125,7 +3417,11 @@ mod gpu_model {
                             };
                             match mixer.as_ref() {
                                 GpuMixerLayer::Mamba2(m) => {
-                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(C::wrap_mamba_replay(
@@ -3165,8 +3461,11 @@ mod gpu_model {
                                     }
                                 }
                                 GpuMixerLayer::Attention(a) => {
-                                    let st =
-                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_attn_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(BurnLayerReplay::Attention {
@@ -3226,7 +3525,11 @@ mod gpu_model {
                             };
                             match mixer.as_ref() {
                                 GpuMixerLayer::Mamba2(m) => {
-                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(C::wrap_mamba_replay(
@@ -3266,8 +3569,11 @@ mod gpu_model {
                                     }
                                 }
                                 GpuMixerLayer::Attention(a) => {
-                                    let st =
-                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    let st = C::get_attn_mut(
+                                        &mut state.layer_states[i],
+                                        &self.dev,
+                                        self.f16_state,
+                                    )?;
                                     if let Some(ref mut reps) = layer_replays {
                                         if reps[i].is_none() {
                                             reps[i] = Some(BurnLayerReplay::Attention {
@@ -3335,6 +3641,24 @@ mod gpu_model {
                     1e-5,
                 );
             }
+            if !self.mtp_blocks.is_empty() {
+                if let Some((dst_all, tok_offset)) = trunk_hiddens_out {
+                    launch_vec_copy_to_offset(
+                        &scratch.mamba.norm_buf,
+                        dst_all,
+                        tok_offset * d_model,
+                        batch_m * d_model,
+                    );
+                }
+                let last_h = zeros_f32(d_model, &self.dev);
+                launch_vec_slice_copy(
+                    &scratch.mamba.norm_buf,
+                    &last_h,
+                    (batch_m - 1) * d_model,
+                    d_model,
+                );
+                state.last_trunk_hidden = Some(C::wrap_trunk_hidden(last_h));
+            }
             self.lm_head.gemm_m_epilogue(
                 &scratch.mamba.norm_buf,
                 &scratch.logits_buf,
@@ -3346,13 +3670,26 @@ mod gpu_model {
                 GemvEpilogue::Store { out_offset: 0 },
             );
 
-            let logits = read_f32(&scratch.logits_buf, batch_m * self.config.vocab_size)?;
+            let (logits_opt, greedy_toks) = if greedy_only {
+                launch_argmax_f32_batch(
+                    &scratch.logits_buf,
+                    &scratch.argmax_buf,
+                    batch_m,
+                    self.config.vocab_size,
+                );
+                let idxs = read_i32(&scratch.argmax_buf, batch_m)?;
+                let toks = idxs.into_iter().map(|i| i.max(0) as u32).collect();
+                (None, toks)
+            } else {
+                let logits = read_f32(&scratch.logits_buf, batch_m * self.config.vocab_size)?;
+                (Some(logits), Vec::new())
+            };
             state.position += batch_m;
-            Ok(logits)
+            Ok((logits_opt, greedy_toks))
         }
 
-        /// Sequence forward on GPU via batched `M in 2..=4` weight-reusing steps (when eligible)
-        /// or `M=1` steps.
+        /// Sequence forward on GPU via batched `M in 2..=16` weight-reusing steps
+        /// (`2..=4` when `capture_replay=true`, or `M=1` steps when ineligible).
         pub fn run_sequence<C: MambaStateCodec<R>>(
             &self,
             tokens: &[u32],
@@ -3382,59 +3719,63 @@ mod gpu_model {
             } else {
                 None
             };
+            let trunk_hiddens_gpu = if capture_replay && !self.mtp_blocks.is_empty() {
+                Some(zeros_f32(tokens.len() * self.config.d_model, &self.dev))
+            } else {
+                None
+            };
             let mut all_logits = Vec::with_capacity(tokens.len() * self.config.vocab_size);
-            let mut trunk_hiddens = Vec::with_capacity(tokens.len());
             let mut per_layer_routing: Vec<Vec<Vec<u16>>> = Vec::new();
 
             if !capture_routing && tokens.len() >= 2 && self.can_batch_m() {
+                let max_m = if capture_replay {
+                    MAX_BATCH_M
+                } else {
+                    MAX_PREFILL_M
+                };
                 let mut offset = 0usize;
                 while offset < tokens.len() {
                     let rem = tokens.len() - offset;
+                    let th_out = trunk_hiddens_gpu.as_ref().map(|buf| (buf, offset));
                     if rem >= 2 {
-                        let m = rem.min(MAX_BATCH_M);
+                        let m = rem.min(max_m);
                         let batch_logits = self.step_batch_m::<C>(
                             &tokens[offset..offset + m],
                             state,
                             layer_replays.as_mut(),
                             gpu_engram_replays.as_mut(),
                             tokens.len(),
+                            th_out,
                         )?;
                         all_logits.extend_from_slice(&batch_logits);
                         offset += m;
                     } else {
-                        let (logits, normed_opt, _) = self.step_one_with_cap::<C>(
+                        let (logits, _) = self.step_one_with_cap::<C>(
                             tokens[offset],
                             state,
                             false,
                             layer_replays.as_mut(),
                             gpu_engram_replays.as_mut(),
                             tokens.len(),
+                            th_out,
                         )?;
                         all_logits.extend_from_slice(&logits);
-                        if let Some(n) = normed_opt {
-                            if capture_replay {
-                                trunk_hiddens.push(n);
-                            }
-                        }
                         offset += 1;
                     }
                 }
             } else {
-                for &tok in tokens {
-                    let (logits, normed_opt, step_routes) = self.step_one_with_cap::<C>(
+                for (tok_idx, &tok) in tokens.iter().enumerate() {
+                    let th_out = trunk_hiddens_gpu.as_ref().map(|buf| (buf, tok_idx));
+                    let (logits, step_routes) = self.step_one_with_cap::<C>(
                         tok,
                         state,
                         capture_routing,
                         layer_replays.as_mut(),
                         gpu_engram_replays.as_mut(),
                         tokens.len(),
+                        th_out,
                     )?;
                     all_logits.extend_from_slice(&logits);
-                    if let Some(n) = normed_opt {
-                        if capture_replay {
-                            trunk_hiddens.push(n);
-                        }
-                    }
                     if !step_routes.is_empty() {
                         if per_layer_routing.is_empty() {
                             per_layer_routing =
@@ -3459,6 +3800,10 @@ mod gpu_model {
             }
 
             let replay = if capture_replay {
+                let trunk_hiddens = match trunk_hiddens_gpu {
+                    Some(ct) => C::wrap_trunk_replay(ct),
+                    None => BurnTrunkHiddensReplay::Host(Vec::new()),
+                };
                 Some(BurnReplayBuffer {
                     pre_position,
                     tokens: tokens.to_vec(),
@@ -3482,6 +3827,104 @@ mod gpu_model {
                     Vec::new()
                 },
             ))
+        }
+
+        /// Fast-path greedy batched speculative verification on GPU: runs `launch_argmax_f32_batch`
+        /// on-device and reads back `4 * M` bytes instead of `M * vocab_size * 4` bytes.
+        pub fn run_sequence_greedy<C: MambaStateCodec<R>>(
+            &self,
+            tokens: &[u32],
+            state: &mut BurnEngineState,
+        ) -> Result<(Vec<u32>, BurnReplayBuffer, usize)> {
+            if tokens.is_empty() {
+                return Err(ServeError::BadRequest(
+                    "cannot run verify_block_greedy on empty token slice".to_string(),
+                ));
+            }
+            let pre_position = state.position;
+            let pre_engram_history = state.engram_token_history.clone();
+            let pre_last_trunk_hidden = state.last_trunk_hidden.clone();
+            let mut layer_replays: Option<Vec<Option<BurnLayerReplay>>> =
+                Some(vec![None; self.layers.len()]);
+            let mut gpu_engram_replays: Option<Vec<Option<BurnEngramReplaySlot>>> =
+                Some(vec![None; self.engram_blocks.len()]);
+            let trunk_hiddens_gpu = if !self.mtp_blocks.is_empty() {
+                Some(zeros_f32(tokens.len() * self.config.d_model, &self.dev))
+            } else {
+                None
+            };
+            let mut argmax_tokens = Vec::with_capacity(tokens.len());
+
+            if tokens.len() >= 2 && self.can_batch_m() {
+                let mut offset = 0usize;
+                while offset < tokens.len() {
+                    let rem = tokens.len() - offset;
+                    let th_out = trunk_hiddens_gpu.as_ref().map(|buf| (buf, offset));
+                    if rem >= 2 {
+                        let m = rem.min(MAX_BATCH_M);
+                        let (_, toks) = self.step_batch_m_impl::<C>(
+                            &tokens[offset..offset + m],
+                            state,
+                            layer_replays.as_mut(),
+                            gpu_engram_replays.as_mut(),
+                            tokens.len(),
+                            th_out,
+                            true,
+                        )?;
+                        argmax_tokens.extend_from_slice(&toks);
+                        offset += m;
+                    } else {
+                        let (_, tok, _) = self.step_one_impl::<C>(
+                            tokens[offset],
+                            state,
+                            false,
+                            layer_replays.as_mut(),
+                            gpu_engram_replays.as_mut(),
+                            tokens.len(),
+                            th_out,
+                            true,
+                        )?;
+                        argmax_tokens.push(tok);
+                        offset += 1;
+                    }
+                }
+            } else {
+                for (tok_idx, &tok) in tokens.iter().enumerate() {
+                    let th_out = trunk_hiddens_gpu.as_ref().map(|buf| (buf, tok_idx));
+                    let (_, win, _) = self.step_one_impl::<C>(
+                        tok,
+                        state,
+                        false,
+                        layer_replays.as_mut(),
+                        gpu_engram_replays.as_mut(),
+                        tokens.len(),
+                        th_out,
+                        true,
+                    )?;
+                    argmax_tokens.push(win);
+                }
+            }
+
+            let max_active = if self.config.n_experts > 0 {
+                (self.config.top_k * tokens.len()).min(self.config.n_experts)
+            } else {
+                0
+            };
+            let trunk_hiddens = match trunk_hiddens_gpu {
+                Some(ct) => C::wrap_trunk_replay(ct),
+                None => BurnTrunkHiddensReplay::Host(Vec::new()),
+            };
+            let replay = BurnReplayBuffer {
+                pre_position,
+                tokens: tokens.to_vec(),
+                pre_engram_history,
+                layer_replays: layer_replays.unwrap_or_default(),
+                engram_replays: Vec::new(),
+                gpu_engram_replays: gpu_engram_replays.unwrap_or_default(),
+                pre_last_trunk_hidden,
+                trunk_hiddens,
+            };
+            Ok((argmax_tokens, replay, max_active))
         }
 
         pub fn commit_verify_block<C: MambaStateCodec<R>>(
@@ -3510,8 +3953,12 @@ mod gpu_model {
                             layer
                         {
                             if let GpuMixerLayer::Mamba2(mb) = mixer.as_ref() {
-                                let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
-                                mb.rollback_state_gpu(st, mrep_gpu, accepted, &scratch.mamba);
+                                let st = C::get_mut(
+                                    &mut state.layer_states[i],
+                                    &self.dev,
+                                    self.f16_state,
+                                )?;
+                                mb.rollback_state_gpu(st, mrep_gpu, accepted, &scratch.mamba)?;
                             }
                         }
                         continue;
@@ -3524,7 +3971,11 @@ mod gpu_model {
                             if let GpuMixerLayer::Mamba2(mb) = mixer.as_ref() {
                                 let rolled = mb.cpu_rollback_helper.rollback_state(mrep, accepted);
                                 state.layer_states[i] =
-                                    C::wrap(GpuMambaState::from_host(&rolled, &self.dev));
+                                    C::wrap(GpuMambaState::from_host_with_precision(
+                                        &rolled,
+                                        self.f16_state,
+                                        &self.dev,
+                                    ));
                             }
                         }
                         (
@@ -3583,13 +4034,20 @@ mod gpu_model {
             state.position = replay.pre_position + accepted;
             state.last_trunk_hidden = if accepted == 0 {
                 replay.pre_last_trunk_hidden.clone()
+            } else if let Some(th_gpu) = C::get_trunk_replay(&replay.trunk_hiddens) {
+                let d_model = self.config.d_model;
+                let last_h = zeros_f32(d_model, &self.dev);
+                launch_vec_slice_copy(th_gpu, &last_h, (accepted - 1) * d_model, d_model);
+                Some(C::wrap_trunk_hidden(last_h))
+            } else if let BurnTrunkHiddensReplay::Host(ref v) = replay.trunk_hiddens {
+                v.get(accepted - 1).cloned().map(BurnLastTrunkHidden::Host)
             } else {
-                replay.trunk_hiddens.get(accepted - 1).cloned()
+                None
             };
             Ok(())
         }
 
-        pub fn draft_mtp(
+        pub fn draft_mtp<C: MambaStateCodec<R>>(
             &self,
             state: &BurnEngineState,
             last_token: u32,
@@ -3598,27 +4056,105 @@ mod gpu_model {
             if self.mtp_blocks.is_empty() || max_k == 0 {
                 return Ok(Vec::new());
             }
-            let (Some(ref h0), Some(ref head_cpu)) = (&state.last_trunk_hidden, &self.lm_head_cpu)
-            else {
+            let Some(ref h0_slot) = state.last_trunk_hidden else {
                 return Ok(Vec::new());
             };
+            let h0_ct = C::get_trunk_hidden(h0_slot, &self.dev)?;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| ServeError::State("GPU scratch mutex poisoned".to_string()))?;
+            let d_model = self.config.d_model;
             let depth = max_k.min(self.mtp_blocks.len());
-            let mut h = h0.clone();
+            launch_vec_slice_copy(&h0_ct, &scratch.mtp_h_buf, 0, d_model);
+
             let mut cur_tok = last_token;
             let mut drafts = Vec::with_capacity(depth);
-            for mtp in self.mtp_blocks.iter().take(depth) {
-                let emb = self.embedding.lookup_row(cur_tok)?;
-                let mut m_state = mtp.layer.init_state();
-                let (logits, h_next) = mtp.step_draft(&h, &emb, &mut m_state, head_cpu);
-                let next_tok = logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map_or(0, |(idx, _)| idx as u32);
-                drafts.push(next_tok);
-                cur_tok = next_tok;
-                h = h_next;
-            }
+            let mut mtp_state = scratch.mtp_mamba_state.take().unwrap_or_else(|| {
+                GpuMambaState::zeros(
+                    self.config.d_conv,
+                    self.config.d_inner(),
+                    self.config.d_state,
+                    &self.dev,
+                )
+            });
+            let conv_len = self.config.d_conv.saturating_sub(1) * self.config.d_inner();
+            let ssm_len = self.config.d_inner() * self.config.d_state;
+
+            let draft_res: Result<()> = (|| {
+                for mtp in self.mtp_blocks.iter().take(depth) {
+                    let emb = self.embedding.lookup_row(cur_tok)?;
+                    let emb_ct = upload_f32(&emb, &self.dev);
+                    launch_rms_norm(
+                        &scratch.mtp_h_buf,
+                        &mtp.norm_h_w,
+                        &scratch.mtp_he_buf,
+                        1,
+                        d_model,
+                        1e-5,
+                    );
+                    launch_rms_norm(
+                        &emb_ct,
+                        &mtp.norm_e_w,
+                        &scratch.mtp_h_next_buf,
+                        1,
+                        d_model,
+                        1e-5,
+                    );
+                    launch_vec_copy_to_offset(
+                        &scratch.mtp_h_next_buf,
+                        &scratch.mtp_he_buf,
+                        d_model,
+                        d_model,
+                    );
+                    mtp.proj.gemv(
+                        &scratch.mtp_he_buf,
+                        &scratch.mtp_h_next_buf,
+                        &scratch.mamba.dummy_bias,
+                    );
+                    if conv_len > 0 {
+                        launch_zero_f32(&mtp_state.conv_cur, conv_len);
+                    }
+                    launch_zero_f32(&mtp_state.ssm_cur, ssm_len);
+                    mtp.layer.step_gpu_epilogue(
+                        &scratch.mtp_h_next_buf,
+                        &mut mtp_state,
+                        &scratch.mamba,
+                        &scratch.mamba.out_buf,
+                        false,
+                        false,
+                        GemvEpilogue::AddResidual {
+                            residual: &scratch.mtp_h_next_buf,
+                            out_offset: 0,
+                        },
+                    );
+                    launch_rms_norm(
+                        &scratch.mamba.out_buf,
+                        &mtp.norm_f_w,
+                        &scratch.mtp_h_buf,
+                        1,
+                        d_model,
+                        1e-5,
+                    );
+                    self.lm_head.gemv(
+                        &scratch.mtp_h_buf,
+                        &scratch.logits_buf,
+                        &scratch.mamba.dummy_bias,
+                    );
+                    launch_argmax_f32(
+                        &scratch.logits_buf,
+                        &scratch.argmax_buf,
+                        self.config.vocab_size,
+                    );
+                    let idx = read_i32(&scratch.argmax_buf, 1)?;
+                    let next_tok = idx[0].max(0) as u32;
+                    drafts.push(next_tok);
+                    cur_tok = next_tok;
+                }
+                Ok(())
+            })();
+            scratch.mtp_mamba_state = Some(mtp_state);
+            draft_res?;
             Ok(drafts)
         }
     }
@@ -3640,12 +4176,28 @@ pub struct BurnGorgonEngine {
 }
 
 impl BurnGorgonEngine {
-    /// Load a Gorgon checkpoint (`weights.q4.safetensors` or dense `.safetensors`) onto `device`.
-    /// Runs a single cold-start kernel warmup pass on GPU devices before returning.
+    /// Load a Gorgon checkpoint (`weights.q4.safetensors` or dense `.safetensors`) onto `device`
+    /// with default `WeightPrecision::F32` state storage.
     pub fn load_from_files(
         weights_path: &Path,
         config_path: Option<&Path>,
         device: BurnDevice,
+    ) -> Result<Self> {
+        Self::load_from_files_with_precision(
+            weights_path,
+            config_path,
+            device,
+            WeightPrecision::F32,
+        )
+    }
+
+    /// Load a Gorgon checkpoint onto `device` with explicit `WeightPrecision` (`F16` enables packed
+    /// FP16 GPU `ssm_state` and KV cache storage; `F32` keeps full FP32 state for strict parity).
+    pub fn load_from_files_with_precision(
+        weights_path: &Path,
+        config_path: Option<&Path>,
+        device: BurnDevice,
+        precision: WeightPrecision,
     ) -> Result<Self> {
         device.validate_compiled()?;
         let cfg_path = match config_path {
@@ -3654,14 +4206,24 @@ impl BurnGorgonEngine {
         };
         let config = ModelConfig::from_file(&cfg_path)?;
         let store = BurnWeightStore::from_file(weights_path, config.quant.clone())?;
-        Self::load_from_store(config, &store, device)
+        Self::load_from_store_with_precision(config, &store, device, precision)
     }
 
-    /// Load from an in-memory `BurnWeightStore` onto `device` (with GPU kernel warmup).
+    /// Load from an in-memory `BurnWeightStore` onto `device` with default `WeightPrecision::F32`.
     pub fn load_from_store(
         config: ModelConfig,
         store: &BurnWeightStore,
         device: BurnDevice,
+    ) -> Result<Self> {
+        Self::load_from_store_with_precision(config, store, device, WeightPrecision::F32)
+    }
+
+    /// Load from an in-memory `BurnWeightStore` onto `device` with explicit `WeightPrecision`.
+    pub fn load_from_store_with_precision(
+        config: ModelConfig,
+        store: &BurnWeightStore,
+        device: BurnDevice,
+        #[allow(unused_variables)] precision: WeightPrecision,
     ) -> Result<Self> {
         device.validate_compiled()?;
         let inner = match device {
@@ -3677,6 +4239,7 @@ impl BurnGorgonEngine {
                             config.clone(),
                             store,
                             dev,
+                            precision,
                         )?;
                     model.warmup::<gpu_model::MetalCodec>()?;
                     BurnEngineInner::Metal(Box::new(model))
@@ -3695,6 +4258,7 @@ impl BurnGorgonEngine {
                             config.clone(),
                             store,
                             dev,
+                            precision,
                         )?;
                     model.warmup::<gpu_model::CudaCodec>()?;
                     BurnEngineInner::Cuda(Box::new(model))
@@ -3774,15 +4338,72 @@ impl BurnGorgonEngine {
             }
             #[cfg(feature = "burn-metal")]
             BurnEngineInner::Metal(m) => {
-                let (logits, _, routes) =
+                let (logits, routes) =
                     m.step_one::<gpu_model::MetalCodec>(token, state, capture_routing, None, None)?;
                 Ok((logits, routes))
             }
             #[cfg(feature = "burn-cuda")]
             BurnEngineInner::Cuda(m) => {
-                let (logits, _, routes) =
+                let (logits, routes) =
                     m.step_one::<gpu_model::CudaCodec>(token, state, capture_routing, None, None)?;
                 Ok((logits, routes))
+            }
+        }
+    }
+
+    fn verify_block_greedy_internal(
+        &self,
+        tokens: &[u32],
+        state: &mut BurnEngineState,
+        moe_budget: Option<usize>,
+    ) -> Result<VerifyBlockGreedyOutput> {
+        match &self.inner {
+            BurnEngineInner::Cpu(_) => {
+                let (logits, replay, max_active_experts, _) =
+                    self.run_seq_internal(tokens, state, moe_budget, true, false)?;
+                let mut argmax_tokens = Vec::with_capacity(tokens.len());
+                for i in 0..tokens.len() {
+                    argmax_tokens.push(crate::engine::greedy_argmax_f32(logits.row(i)));
+                }
+                Ok(VerifyBlockGreedyOutput {
+                    argmax_tokens,
+                    replay: ReplayBuffer::Burn(
+                        replay.expect("capture_replay=true always yields BurnReplayBuffer"),
+                    ),
+                    max_active_experts,
+                })
+            }
+            #[cfg(feature = "burn-metal")]
+            BurnEngineInner::Metal(m) => {
+                if let Some(budget) = moe_budget {
+                    tracing::debug!(
+                        moe_budget = budget,
+                        "GPU fused indexed_w4_moe evaluates only top_k active experts per token with zero host sync; ignoring multi-token moe_budget on Metal"
+                    );
+                }
+                let (argmax_tokens, replay, max_active_experts) =
+                    m.run_sequence_greedy::<gpu_model::MetalCodec>(tokens, state)?;
+                Ok(VerifyBlockGreedyOutput {
+                    argmax_tokens,
+                    replay: ReplayBuffer::Burn(replay),
+                    max_active_experts,
+                })
+            }
+            #[cfg(feature = "burn-cuda")]
+            BurnEngineInner::Cuda(m) => {
+                if let Some(budget) = moe_budget {
+                    tracing::debug!(
+                        moe_budget = budget,
+                        "GPU fused indexed_w4_moe evaluates only top_k active experts per token with zero host sync; ignoring multi-token moe_budget on CUDA"
+                    );
+                }
+                let (argmax_tokens, replay, max_active_experts) =
+                    m.run_sequence_greedy::<gpu_model::CudaCodec>(tokens, state)?;
+                Ok(VerifyBlockGreedyOutput {
+                    argmax_tokens,
+                    replay: ReplayBuffer::Burn(replay),
+                    max_active_experts,
+                })
             }
         }
     }
@@ -4122,11 +4743,7 @@ impl Engine for BurnGorgonEngine {
         match &self.inner {
             BurnEngineInner::Cpu(m) => {
                 let (logits, _, _) = m.step_one(token, st, false, None, None)?;
-                Ok(logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map_or(0, |(idx, _)| idx as u32))
+                Ok(crate::engine::greedy_argmax_f32(&logits))
             }
             #[cfg(feature = "burn-metal")]
             BurnEngineInner::Metal(m) => m.step_greedy_one::<gpu_model::MetalCodec>(token, st),
@@ -4150,6 +4767,15 @@ impl Engine for BurnGorgonEngine {
             ),
             max_active_experts,
         })
+    }
+
+    fn verify_block_greedy(
+        &mut self,
+        tokens: &[u32],
+        state: &mut EngineState,
+        moe_budget: Option<usize>,
+    ) -> Result<VerifyBlockGreedyOutput> {
+        self.verify_block_greedy_internal(tokens, state.as_burn_mut()?, moe_budget)
     }
 
     fn commit_verify_block(
@@ -4178,9 +4804,11 @@ impl Engine for BurnGorgonEngine {
         match &self.inner {
             BurnEngineInner::Cpu(m) => m.draft_mtp(st, last_token, max_k),
             #[cfg(feature = "burn-metal")]
-            BurnEngineInner::Metal(m) => m.draft_mtp(st, last_token, max_k),
+            BurnEngineInner::Metal(m) => {
+                m.draft_mtp::<gpu_model::MetalCodec>(st, last_token, max_k)
+            }
             #[cfg(feature = "burn-cuda")]
-            BurnEngineInner::Cuda(m) => m.draft_mtp(st, last_token, max_k),
+            BurnEngineInner::Cuda(m) => m.draft_mtp::<gpu_model::CudaCodec>(st, last_token, max_k),
         }
     }
 
@@ -4211,12 +4839,20 @@ impl Engine for BurnGorgonEngine {
                         })
                     })
                     .collect();
+                let last_trunk_hidden = st.last_trunk_hidden.as_ref().map(|h| {
+                    h.to_host_snapshot(self.config.d_model).unwrap_or_else(|e| {
+                        tracing::warn!(
+                            "failed to snapshot GPU last_trunk_hidden to host: {e}; falling back to GPU clone"
+                        );
+                        h.clone()
+                    })
+                });
                 EngineState::Burn(BurnEngineState {
                     layer_states,
                     engram_states,
                     engram_token_history: st.engram_token_history.clone(),
                     position: st.position,
-                    last_trunk_hidden: st.last_trunk_hidden.clone(),
+                    last_trunk_hidden,
                 })
             }
             other => other.clone(),
@@ -4269,11 +4905,7 @@ impl Engine for std::sync::Arc<BurnGorgonEngine> {
         match &self.inner {
             BurnEngineInner::Cpu(m) => {
                 let (logits, _, _) = m.step_one(token, st, false, None, None)?;
-                Ok(logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map_or(0, |(idx, _)| idx as u32))
+                Ok(crate::engine::greedy_argmax_f32(&logits))
             }
             #[cfg(feature = "burn-metal")]
             BurnEngineInner::Metal(m) => m.step_greedy_one::<gpu_model::MetalCodec>(token, st),
@@ -4297,6 +4929,15 @@ impl Engine for std::sync::Arc<BurnGorgonEngine> {
             ),
             max_active_experts,
         })
+    }
+
+    fn verify_block_greedy(
+        &mut self,
+        tokens: &[u32],
+        state: &mut EngineState,
+        moe_budget: Option<usize>,
+    ) -> Result<VerifyBlockGreedyOutput> {
+        (**self).verify_block_greedy_internal(tokens, state.as_burn_mut()?, moe_budget)
     }
 
     fn commit_verify_block(

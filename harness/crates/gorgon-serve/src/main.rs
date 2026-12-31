@@ -317,7 +317,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let burn_dev = BurnDevice::from(cli.device);
                 burn_dev.validate_compiled()?;
                 let weights_path = dir.join("model.safetensors");
-                let mut engine = BurnGorgonEngine::load_from_files(&weights_path, None, burn_dev)?;
+                let precision = cli
+                    .dtype
+                    .map(WeightPrecision::from)
+                    .unwrap_or(WeightPrecision::F32);
+                let mut engine = BurnGorgonEngine::load_from_files_with_precision(
+                    &weights_path,
+                    None,
+                    burn_dev,
+                    precision,
+                )?;
                 run_parity_fixture_with_engine(&dir, &mut engine)?
             }
         };
@@ -350,16 +359,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = match cli.engine {
         EngineArg::Burn => {
             let burn_dev = BurnDevice::from(cli.device);
+            let precision = cli.dtype.map(WeightPrecision::from).unwrap_or_else(|| {
+                if matches!(burn_dev, BurnDevice::Metal | BurnDevice::Cuda) {
+                    WeightPrecision::F16
+                } else {
+                    WeightPrecision::F32
+                }
+            });
             if cli.rlvr_only {
                 let engine = match weights_opt.as_ref() {
                     Some(wp) => {
                         tracing::info!(
-                            "loading Burn RLVR weights from {} on {:?}...",
+                            "loading Burn RLVR weights from {} on {:?} (dtype={:?})...",
                             wp.display(),
                             burn_dev,
+                            precision,
                         );
-                        let eng =
-                            BurnGorgonEngine::load_from_files(wp, cli.config.as_deref(), burn_dev)?;
+                        let eng = BurnGorgonEngine::load_from_files_with_precision(
+                            wp,
+                            cli.config.as_deref(),
+                            burn_dev,
+                            precision,
+                        )?;
                         tracing::info!(
                             "loaded and warmed Burn weights in {:.2}s",
                             t_load.elapsed().as_secs_f64()
@@ -368,13 +389,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     None => None,
                 };
-                let rlvr_state = Arc::new(RlvrState::new_burn(
-                    engine,
-                    cli.cache_entries,
-                    burn_dev,
-                    weights_opt,
-                    cli.config.clone(),
-                ));
+                let rlvr_state = Arc::new(
+                    RlvrState::new_burn(
+                        engine,
+                        cli.cache_entries,
+                        burn_dev,
+                        weights_opt,
+                        cli.config.clone(),
+                    )
+                    .with_load_options(precision, false),
+                );
                 build_rlvr_router(rlvr_state)
                     .layer(CorsLayer::permissive())
                     .layer(TraceLayer::new_for_http())
@@ -386,15 +410,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--tokenizer <tokenizer.json> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
                 )?;
                 tracing::info!(
-                    "starting gorgon-serve (engine=burn, model={}, device={:?}, weights={})",
+                    "starting gorgon-serve (engine=burn, model={}, device={:?}, dtype={:?}, weights={})",
                     cli.model_id,
                     burn_dev,
+                    precision,
                     weights_path.display()
                 );
-                let engine = Arc::new(BurnGorgonEngine::load_from_files(
+                let engine = Arc::new(BurnGorgonEngine::load_from_files_with_precision(
                     &weights_path,
                     cli.config.as_deref(),
                     burn_dev,
+                    precision,
                 )?);
                 let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
                 tracing::info!(
@@ -409,6 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(weights_path),
                         cli.config.clone(),
                     )
+                    .with_load_options(precision, false)
                     .with_admin_lifecycle(false),
                 );
                 let sched_cfg = SchedulerConfig {

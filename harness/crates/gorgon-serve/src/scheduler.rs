@@ -340,11 +340,7 @@ impl ActiveSession {
         self.apply_think_mask(&mut masked);
 
         if self.sampling.temperature <= 1e-5 {
-            return masked
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map_or(0, |(idx, _)| idx as u32);
+            return crate::engine::greedy_argmax_f32(&masked);
         }
 
         let inv_t = 1.0 / self.sampling.temperature;
@@ -577,9 +573,13 @@ fn execute_quantum(
         } else if use_spec {
             let mut spec = sess.spec.clone();
             let history = sess.all_tokens.clone();
-            let round = spec.decode_round(engine, &mut state, last_tok, &history, |logits| {
-                sess.sample_logits(logits)
-            });
+            let round = if sess.sampling.temperature <= 1e-5 {
+                spec.decode_round_greedy(engine, &mut state, last_tok, &history)
+            } else {
+                spec.decode_round(engine, &mut state, last_tok, &history, |logits| {
+                    sess.sample_logits(logits)
+                })
+            };
             sess.spec = spec;
             match round {
                 Ok(out) => out.emitted_tokens,
@@ -1931,6 +1931,260 @@ mod tests {
         assert!(
             answer.contains(&expected_answer),
             "expected HF forced </think> to route answer deltas, got thoughts={thoughts:?} answer={answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_routes_greedy_spec_vs_sampled_and_constrained_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::engine::{
+            EngineLogits, ReplayBuffer, VerifyBlockGreedyOutput, VerifyBlockOutput,
+        };
+
+        #[derive(Default)]
+        struct RouteCounts {
+            verify_block: AtomicUsize,
+            verify_block_greedy: AtomicUsize,
+            step: AtomicUsize,
+            step_greedy: AtomicUsize,
+        }
+
+        struct RoutingSpyEngine {
+            cfg: ModelConfig,
+            counts: Arc<RouteCounts>,
+        }
+
+        impl RoutingSpyEngine {
+            fn logits_for(&self, tok: u32, rows: usize) -> EngineLogits {
+                let mut data = vec![-5.0_f32; rows * self.cfg.vocab_size];
+                for r in 0..rows {
+                    data[r * self.cfg.vocab_size + (tok as usize)] = 5.0;
+                }
+                EngineLogits::new(data, rows, self.cfg.vocab_size)
+            }
+        }
+
+        impl Engine for RoutingSpyEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState::empty_candle())
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
+                let mut st = self.init_state()?;
+                st.as_candle_mut()?.position = tokens.len();
+                Ok((self.logits_for(b'a' as u32, tokens.len()), st))
+            }
+            fn prefill_with_state(
+                &mut self,
+                tokens: &[u32],
+                state: &mut EngineState,
+            ) -> Result<EngineLogits> {
+                state.as_candle_mut()?.position += tokens.len();
+                Ok(self.logits_for(b'a' as u32, tokens.len()))
+            }
+            fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<EngineLogits> {
+                self.counts.step.fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += 1;
+                Ok(self.logits_for(b'b' as u32, 1))
+            }
+            fn step_greedy(&mut self, _token: u32, state: &mut EngineState) -> Result<u32> {
+                self.counts.step_greedy.fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += 1;
+                Ok(b'b' as u32)
+            }
+            fn verify_block(
+                &mut self,
+                tokens: &[u32],
+                state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockOutput> {
+                self.counts.verify_block.fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += tokens.len();
+                Ok(VerifyBlockOutput {
+                    logits: self.logits_for(b'b' as u32, tokens.len()),
+                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
+                        pre_position: 0,
+                        tokens: tokens.to_vec(),
+                        layer_replays: Vec::new(),
+                        engram_replays: Vec::new(),
+                        pre_engram_history: Vec::new(),
+                        pre_last_trunk_hidden: None,
+                        trunk_hiddens: None,
+                    }),
+                    max_active_experts: 0,
+                })
+            }
+            fn verify_block_greedy(
+                &mut self,
+                tokens: &[u32],
+                state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockGreedyOutput> {
+                self.counts
+                    .verify_block_greedy
+                    .fetch_add(1, Ordering::SeqCst);
+                state.as_candle_mut()?.position += tokens.len();
+                Ok(VerifyBlockGreedyOutput {
+                    argmax_tokens: vec![b'b' as u32; tokens.len()],
+                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
+                        pre_position: 0,
+                        tokens: tokens.to_vec(),
+                        layer_replays: Vec::new(),
+                        engram_replays: Vec::new(),
+                        pre_engram_history: Vec::new(),
+                        pre_last_trunk_hidden: None,
+                        trunk_hiddens: None,
+                    }),
+                    max_active_experts: 0,
+                })
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &ReplayBuffer,
+                _accepted: usize,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                max_k: usize,
+            ) -> Result<Vec<u32>> {
+                Ok(vec![b'b' as u32; max_k.min(2)])
+            }
+            fn snapshot(&self, state: &EngineState) -> crate::engine::StateSnapshot {
+                crate::engine::StateSnapshot {
+                    state: state.clone(),
+                }
+            }
+            fn restore(&self, snapshot: &crate::engine::StateSnapshot) -> EngineState {
+                snapshot.state.clone()
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+        }
+
+        async fn run_case(max_k: usize, sampling: SamplingParams) -> (usize, usize, usize, usize) {
+            let counts = Arc::new(RouteCounts::default());
+            let engine = RoutingSpyEngine {
+                cfg: test_config(),
+                counts: Arc::clone(&counts),
+            };
+            let handle = SchedulerHandle::spawn(
+                Box::new(engine),
+                ServeTokenizer::byte_fallback(256),
+                SchedulerConfig {
+                    speculative: SpeculativeConfig {
+                        max_k,
+                        min_k: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut rx = handle
+                .submit(GenerationRequest {
+                    prompt_tokens: vec![b'>' as u32],
+                    sampling,
+                })
+                .unwrap();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenerationEvent::Finished { .. } => break,
+                    GenerationEvent::Error(e) => panic!("unexpected error: {e}"),
+                    _ => {}
+                }
+            }
+            (
+                counts.verify_block_greedy.load(Ordering::SeqCst),
+                counts.verify_block.load(Ordering::SeqCst),
+                counts.step_greedy.load(Ordering::SeqCst),
+                counts.step.load(Ordering::SeqCst),
+            )
+        }
+
+        // 1. Greedy + use_spec -> verify_block_greedy only
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            vbg > 0 && vb == 0 && sg == 0 && st == 0,
+            "greedy spec: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 2. Non-greedy (temperature > 1e-5) + use_spec -> verify_block only
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.8,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            vb > 0 && vbg == 0 && sg == 0 && st == 0,
+            "sampled spec: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 3. JSON constraint + greedy -> step only (disables spec and step_greedy)
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                json_mode: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            st > 0 && vbg == 0 && vb == 0 && sg == 0,
+            "json_mode: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 4. thinking_budget + greedy -> step only
+        let (vbg, vb, sg, st) = run_case(
+            2,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                thinking_budget: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            st > 0 && vbg == 0 && vb == 0 && sg == 0,
+            "thinking_budget: ({vbg},{vb},{sg},{st})"
+        );
+
+        // 5. use_spec == false (max_k == 0) + greedy -> step_greedy only
+        let (vbg, vb, sg, st) = run_case(
+            0,
+            SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            sg > 0 && vbg == 0 && vb == 0 && st == 0,
+            "no spec greedy: ({vbg},{vb},{sg},{st})"
         );
     }
 }
