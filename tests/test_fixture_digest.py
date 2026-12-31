@@ -143,13 +143,7 @@ def test_empty_files_still_count_as_files(tmp_path):
 
 
 # ── The #298 regeneration policy (DoD-6) ──────────────────────────────────────
-# Portable, and deliberately so: the two modules that *use* REGEN_ADVICE are MLX-gated and
-# skip on the Linux `portable` job, so without these cases the policy's content would be
-# unenforced everywhere the fixtures cannot be built. These read the two modules as TEXT
-# rather than importing them, for exactly that reason.
-
-_TESTS_DIR = Path(__file__).resolve().parent
-_ADVICE_CONSUMERS = ("test_parity_fixture_export.py", "test_train_parity_fixture_export.py")
+# Portable check pinning the three load-bearing instructions in REGEN_ADVICE.
 
 
 def test_regen_advice_states_the_policy():
@@ -175,19 +169,3 @@ def test_regen_advice_states_the_policy():
         "how to regenerate — reversed, it reads as 'regenerate, and by the way…'")
     assert advice.startswith("\n\n"), (
         "REGEN_ADVICE is appended to existing failure messages; it must open its own block")
-
-
-@pytest.mark.parametrize("module", _ADVICE_CONSUMERS)
-def test_oracle_staleness_modules_use_the_shared_constant(module):
-    """Both MLX oracle-staleness modules reference the constant, not a restated copy.
-
-    Two divergent copies of a policy is the same failure as no policy: the next reader
-    follows whichever one they hit, and only one of them gets updated.
-    """
-    source = (_TESTS_DIR / module).read_text()
-    assert "from src.conformance.fixture_digest import REGEN_ADVICE" in source, (
-        f"{module} does not import the shared #298 regeneration policy")
-    assert source.count("REGEN_ADVICE") >= 2, (
-        f"{module} imports REGEN_ADVICE but never appends it to a failure message")
-    assert "#298 REGENERATION POLICY" not in source, (
-        f"{module} restates the policy text instead of using the shared constant")

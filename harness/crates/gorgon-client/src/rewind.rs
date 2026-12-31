@@ -332,7 +332,7 @@ impl<T> RewindTree<T> {
 
     /// Returns all currently retained snapshot IDs in LRU order (oldest first).
     pub fn retained_ids(&self) -> Vec<u64> {
-        self.lru.as_slice().to_vec()
+        self.lru.clone()
     }
 
     /// Returns the maximum capacity (`max_depth`) of this tree.
