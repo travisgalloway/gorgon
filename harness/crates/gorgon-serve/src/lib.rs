@@ -33,8 +33,9 @@ pub use scheduler::{
     SchedulerHandle, MAX_GENERATION_TOKENS,
 };
 pub use speculative::{
-    DraftSource, SpecRoundOutcome, SpeculativeConfig, SpeculativeDecoder, SpeculativeStats,
-    SuffixDecoder,
+    DraftSource, PromptLookupProposer, SpecRoundOutcome, SpeculativeConfig, SpeculativeDecoder,
+    SpeculativeMode, SpeculativeStats, SuffixDecoder, DEFAULT_MTP_MAX_CTX,
+    DEFAULT_PROMPT_LOOKUP_MAX, DEFAULT_PROMPT_LOOKUP_MIN, MAX_SPECULATIVE_TOKENS,
 };
 pub use stream_fsm::{StreamFsmEvent, StreamTagFsm};
 pub use think_guard::{

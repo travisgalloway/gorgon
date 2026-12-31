@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::speculative::SpeculativeStats;
+
 /// Default thinking token budgets per [`ReasoningEffort`] tier.
 pub const THINK_BUDGET_NONE: usize = 0;
 pub const THINK_BUDGET_LOW: usize = 2048;
@@ -82,6 +84,7 @@ pub enum ServeTelemetryEvent {
         reason: ThinkLoopReason,
         think_tokens: usize,
     },
+    SpeculativeSummary(SpeculativeStats),
 }
 
 const MULTI_WORD_RECONSIDERATION_MARKERS: &[&str] = &[

@@ -1712,8 +1712,7 @@ local RLVR offload on Linux/macOS), `--rlvr-only` (serves only `/v1/rlvr/rollout
 `--weights` or `--bundle`), `--device` (`cpu|metal|cuda`), `--dtype` (`f32|f16|bf16`, defaults to
 `f16` on Metal/CUDA and `f32` on CPU), `--model-id` (`gorgon-0.1.0`; also reported by
 `GET /healthz` alongside `"status": "ok"|"sleeping"`), `--cache-entries` (`64`),
-`--quantum-tokens` (`6`), `--spec-max-k` (`3`; `0` disables speculative decoding for pure greedy
-decode), `--moe-spec-budget` (`8`; applied when `K >= 3`), and `--parity-fixture <dir>`.
+`--quantum-tokens` (`6`), `--spec-mode` (`pld-then-mtp`; options `off`, `pld`, `pld-then-mtp` / `mtp-fallback`, `mtp-only`), `--prompt-lookup-min` (`2`), `--prompt-lookup-max` (`8`), `--spec-max-k` / `--num-speculative-tokens` (`3`; `0..=16`, `0` disables speculative decoding for pure greedy decode), `--moe-spec-budget` (`8`; applied when `K >= 3`), `--mtp-max-ctx` (`32768`), and `--parity-fixture <dir>`.
 
 **Measured Apple M1 Pro Metal performance (`BurnGorgonEngine`):** `78.13 tok/s` sustained decode
 and `~3.2 GiB` GPU packed W4A16/W8A16 footprint (no weight materialization) with zero Python

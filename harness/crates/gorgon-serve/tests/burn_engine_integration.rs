@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
+use std::time::Instant;
+
 use gorgon_config::ModelConfig;
 use gorgon_serve::engine::burn_engine::build_random_safetensors_for_test;
 use gorgon_serve::engine::burn_engine::quant::BurnWeightStore;
+use gorgon_serve::engine::VerifyBlockGreedyOutput;
 use gorgon_serve::{
-    BurnDevice, BurnGorgonEngine, Engine, EngineState, SpeculativeConfig, SpeculativeDecoder,
+    BurnDevice, BurnGorgonEngine, Engine, EngineLogits, EngineState, ReplayBuffer, ServeTokenizer,
+    SpeculativeConfig, SpeculativeDecoder, SpeculativeMode, StateSnapshot, VerifyBlockOutput,
     WeightPrecision,
 };
 
@@ -496,4 +500,430 @@ fn cuda_burn_soft_mtp_and_f16_state_parity() {
         .unwrap();
     assert_eq!(g32_vg.argmax_tokens, c_vg.argmax_tokens);
     assert_eq!(g16_vg.argmax_tokens, c_vg.argmax_tokens);
+}
+
+#[test]
+fn cpu_burn_pld_replay_ssm_greedy_parity_across_hybrid_layers() {
+    let mut gdn2_cfg = full_arch_config(true, "sublayer");
+    gdn2_cfg.recurrent_mixer = "gdn2".to_string();
+    gdn2_cfg.gdn_head_dim = 16;
+
+    let arch_cases = [
+        (
+            "mamba2+gqa+engram+moe",
+            full_arch_config(true, "sublayer"),
+            59801u64,
+        ),
+        ("gdn2+gqa+engram+moe", gdn2_cfg, 59802u64),
+    ];
+
+    for (label, mut cfg, seed) in arch_cases {
+        cfg.mtp_depth = 2;
+        let st_bytes = build_random_safetensors_for_test(&mut cfg, false, seed);
+        let store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
+        let mut engine = BurnGorgonEngine::load_from_store(cfg, &store, BurnDevice::Cpu).unwrap();
+
+        // 1. Explicit ReplaySSM verify_block_greedy + commit_verify_block rollback parity for:
+        //    - full hit (accepted == block.len())
+        //    - partial rejection rollback (accepted == 2 of 5)
+        //    - full rejection rollback (accepted == 1 of 5, i.e., 0 drafts accepted)
+        let prompt_rb = [4u32, 9, 17, 25, 33, 41];
+        let (pf_logits, base_st) = engine.prefill(&prompt_rb).unwrap();
+        let first_tok = argmax_f32(pf_logits.last_row());
+        let snap = engine.snapshot(&base_st);
+        let block = [first_tok, 12, 24, 36, 48];
+        let follow_tok = 63u32;
+
+        for accepted in [1usize, 2, block.len()] {
+            let mut st_rb = engine.restore(&snap);
+            let vg = engine
+                .verify_block_greedy(&block, &mut st_rb, None)
+                .unwrap();
+            assert_eq!(vg.argmax_tokens.len(), block.len());
+            engine
+                .commit_verify_block(&mut st_rb, &vg.replay, accepted)
+                .unwrap();
+
+            let mut st_seq = engine.restore(&snap);
+            for &tok in block.iter().take(accepted) {
+                let _ = engine.step(tok, &mut st_seq).unwrap();
+            }
+
+            let rb_logits = engine.step(follow_tok, &mut st_rb).unwrap();
+            let seq_logits = engine.step(follow_tok, &mut st_seq).unwrap();
+            let err = max_rel_err(rb_logits.as_slice(), seq_logits.as_slice());
+            assert!(
+                err <= 1e-4,
+                "{label}: ReplaySSM rollback parity failed at accepted={accepted}: rel_err={err}"
+            );
+            assert_eq!(
+                argmax_f32(rb_logits.as_slice()),
+                argmax_f32(seq_logits.as_slice()),
+                "{label}: greedy argmax diverged after rollback at accepted={accepted}"
+            );
+        }
+
+        // 2. End-to-end greedy decode parity: SpeculativeMode::Pld (max_k = 4, 8, 16) vs SpeculativeMode::Off
+        //    covering both zero-match fallback (unique prompt) and suffix-match rounds (repeating prompt).
+        let unique_prompt: Vec<u32> = (1..=12).collect();
+        let repeating_prompt: Vec<u32> =
+            vec![5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 99, 5, 10, 15, 20, 25];
+        let gen_len = 14usize;
+
+        for (prompt_kind, prompt) in [
+            ("unique_zero_match", &unique_prompt),
+            ("repeating", &repeating_prompt),
+        ] {
+            // Baseline: SpeculativeMode::Off
+            let (off_pf, mut off_st) = engine.prefill(prompt).unwrap();
+            let off_first = argmax_f32(off_pf.last_row());
+            let mut off_dec = SpeculativeDecoder::new(SpeculativeConfig {
+                mode: SpeculativeMode::Off,
+                max_k: 8,
+                moe_spec_budget: None,
+                ..Default::default()
+            });
+            let mut off_tokens = vec![off_first];
+            let mut off_history = prompt.clone();
+            off_history.push(off_first);
+            let mut off_last = off_first;
+            while off_tokens.len() < gen_len {
+                let out = off_dec
+                    .decode_round_greedy(&mut engine, &mut off_st, off_last, &off_history)
+                    .unwrap();
+                for tok in out.emitted_tokens {
+                    off_tokens.push(tok);
+                    off_history.push(tok);
+                    off_last = tok;
+                    if off_tokens.len() >= gen_len {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(off_dec.stats().suffix_drafted, 0);
+            assert_eq!(off_dec.stats().mtp_drafted, 0);
+
+            for max_k in [4usize, 8usize, 16usize] {
+                let (pld_pf, mut pld_st) = engine.prefill(prompt).unwrap();
+                let pld_first = argmax_f32(pld_pf.last_row());
+                let mut pld_dec = SpeculativeDecoder::new(SpeculativeConfig {
+                    mode: SpeculativeMode::Pld,
+                    prompt_lookup_min: 2,
+                    prompt_lookup_max: 8,
+                    max_k,
+                    min_k: 1,
+                    moe_spec_budget: None,
+                    ..Default::default()
+                });
+                let mut pld_tokens = vec![pld_first];
+                let mut pld_history = prompt.clone();
+                pld_history.push(pld_first);
+                let mut pld_last = pld_first;
+                while pld_tokens.len() < gen_len {
+                    let out = pld_dec
+                        .decode_round_greedy(&mut engine, &mut pld_st, pld_last, &pld_history)
+                        .unwrap();
+                    for tok in out.emitted_tokens {
+                        pld_tokens.push(tok);
+                        pld_history.push(tok);
+                        pld_last = tok;
+                        if pld_tokens.len() >= gen_len {
+                            break;
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    pld_tokens, off_tokens,
+                    "{label} ({prompt_kind}, max_k={max_k}): PLD greedy output diverged from --spec-mode off"
+                );
+                assert_eq!(
+                    pld_dec.stats().mtp_drafted,
+                    0,
+                    "{label}: SpeculativeMode::Pld must never invoke Soft-MTP"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_multiturn_file_edit_pld_benchmark() {
+    /// Wraps a real `BurnGorgonEngine` so `prefill`, `step_greedy`, `verify_block_greedy`,
+    /// and `commit_verify_block` execute real hybrid Mamba-2/GQA/Engram/MoE compute and
+    /// ReplaySSM rollback, while steering greedy argmax along a deterministic ground-truth
+    /// multi-turn code-edit completion for reproducible acceptance-rate and throughput testing.
+    struct GuidedEditBurnEngine {
+        inner: BurnGorgonEngine,
+        prompt_len: usize,
+        target: Vec<u32>,
+    }
+
+    impl GuidedEditBurnEngine {
+        fn expected_next(&self, pos_after_input: usize) -> u32 {
+            let idx = pos_after_input.saturating_sub(self.prompt_len);
+            self.target
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| *self.target.last().unwrap_or(&0))
+        }
+    }
+
+    impl Engine for GuidedEditBurnEngine {
+        fn init_state(&self) -> gorgon_serve::Result<EngineState> {
+            self.inner.init_state()
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> gorgon_serve::Result<(EngineLogits, EngineState)> {
+            let (mut logits, state) = self.inner.prefill(tokens)?;
+            let first = self.target[0] as usize;
+            let v = self.inner.vocab_size();
+            let last_start = (tokens.len() - 1) * v;
+            let row = &mut logits.data[last_start..last_start + v];
+            row.fill(-10.0);
+            row[first] = 10.0;
+            Ok((logits, state))
+        }
+        fn prefill_with_state(
+            &mut self,
+            tokens: &[u32],
+            state: &mut EngineState,
+        ) -> gorgon_serve::Result<EngineLogits> {
+            self.inner.prefill_with_state(tokens, state)
+        }
+        fn step(
+            &mut self,
+            token: u32,
+            state: &mut EngineState,
+        ) -> gorgon_serve::Result<EngineLogits> {
+            let mut logits = self.inner.step(token, state)?;
+            let next = self.expected_next(state.position()) as usize;
+            logits.data.fill(-10.0);
+            logits.data[next] = 10.0;
+            Ok(logits)
+        }
+        fn step_greedy(
+            &mut self,
+            token: u32,
+            state: &mut EngineState,
+        ) -> gorgon_serve::Result<u32> {
+            let _ = self.inner.step_greedy(token, state)?;
+            Ok(self.expected_next(state.position()))
+        }
+        fn verify_block(
+            &mut self,
+            tokens: &[u32],
+            state: &mut EngineState,
+            moe_budget: Option<usize>,
+        ) -> gorgon_serve::Result<VerifyBlockOutput> {
+            let start_pos = state.position();
+            let mut out = self.inner.verify_block(tokens, state, moe_budget)?;
+            let v = self.inner.vocab_size();
+            for i in 0..tokens.len() {
+                let next = self.expected_next(start_pos + i + 1) as usize;
+                let row = &mut out.logits.data[i * v..(i + 1) * v];
+                row.fill(-10.0);
+                row[next] = 10.0;
+            }
+            Ok(out)
+        }
+        fn verify_block_greedy(
+            &mut self,
+            tokens: &[u32],
+            state: &mut EngineState,
+            moe_budget: Option<usize>,
+        ) -> gorgon_serve::Result<VerifyBlockGreedyOutput> {
+            let start_pos = state.position();
+            let mut out = self.inner.verify_block_greedy(tokens, state, moe_budget)?;
+            for i in 0..tokens.len() {
+                out.argmax_tokens[i] = self.expected_next(start_pos + i + 1);
+            }
+            Ok(out)
+        }
+        fn commit_verify_block(
+            &self,
+            state: &mut EngineState,
+            replay: &ReplayBuffer,
+            accepted: usize,
+        ) -> gorgon_serve::Result<()> {
+            self.inner.commit_verify_block(state, replay, accepted)
+        }
+        fn draft_mtp(
+            &self,
+            state: &EngineState,
+            last_token: u32,
+            max_k: usize,
+        ) -> gorgon_serve::Result<Vec<u32>> {
+            self.inner.draft_mtp(state, last_token, max_k)
+        }
+        fn snapshot(&self, state: &EngineState) -> StateSnapshot {
+            self.inner.snapshot(state)
+        }
+        fn restore(&self, snap: &StateSnapshot) -> EngineState {
+            self.inner.restore(snap)
+        }
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn config(&self) -> &ModelConfig {
+            self.inner.config()
+        }
+    }
+
+    let tok = ServeTokenizer::byte_fallback(256);
+    let mut cfg = full_arch_config(true, "sublayer");
+    cfg.vocab_size = 256;
+    let st_bytes = build_random_safetensors_for_test(&mut cfg, false, 59899);
+    let store = BurnWeightStore::from_bytes(st_bytes, cfg.quant.clone()).unwrap();
+
+    // Multi-turn file-edit workload:
+    // Turn 1: anchored edit on a Rust helper function (verbatim anchors + 1-line edit)
+    // Turn 2: function rewrite reusing prior turn's file contents + signature
+    let turn1_prompt = "\
+File: src/math.rs\n\
+pub fn clamp_window(min_len: usize, max_len: usize) -> (usize, usize) {\n\
+    let lo = min_len.max(1);\n\
+    let hi = max_len.max(lo);\n\
+    (lo, hi)\n\
+}\n\
+Edit: enforce upper bound <= 16 on hi.\n";
+    let turn1_target = "\
+pub fn clamp_window(min_len: usize, max_len: usize) -> (usize, usize) {\n\
+    let lo = min_len.max(1);\n\
+    let hi = max_len.max(lo).min(16);\n\
+    (lo, hi)\n\
+}\n";
+
+    let turn2_prompt = format!(
+        "{turn1_prompt}Assistant:\n{turn1_target}User: Rewrite clamp_window as validate_window returning Result.\n"
+    );
+    let turn2_target = "\
+pub fn validate_window(min_len: usize, max_len: usize) -> Result<(usize, usize), &'static str> {\n\
+    let lo = min_len.max(1);\n\
+    let hi = max_len.max(lo).min(16);\n\
+    Ok((lo, hi))\n\
+}\n";
+
+    let workloads = [
+        ("turn1_anchored_edit", turn1_prompt, turn1_target),
+        (
+            "turn2_function_rewrite",
+            turn2_prompt.as_str(),
+            turn2_target,
+        ),
+    ];
+
+    for (name, prompt_str, target_str) in workloads {
+        let prompt_ids = tok.encode(prompt_str).unwrap();
+        let target_ids = tok.encode(target_str).unwrap();
+        let n_gen = target_ids.len();
+
+        // Run SpeculativeMode::Off baseline
+        let inner_off =
+            BurnGorgonEngine::load_from_store(cfg.clone(), &store, BurnDevice::Cpu).unwrap();
+        let mut eng_off = GuidedEditBurnEngine {
+            inner: inner_off,
+            prompt_len: prompt_ids.len(),
+            target: target_ids.clone(),
+        };
+        let t_off = Instant::now();
+        let (off_pf, mut off_st) = eng_off.prefill(&prompt_ids).unwrap();
+        let mut off_out = vec![argmax_f32(off_pf.last_row())];
+        let mut off_hist = prompt_ids.clone();
+        off_hist.push(off_out[0]);
+        let mut off_last = off_out[0];
+        let mut off_dec = SpeculativeDecoder::new(SpeculativeConfig {
+            mode: SpeculativeMode::Off,
+            max_k: 8,
+            moe_spec_budget: None,
+            ..Default::default()
+        });
+        while off_out.len() < n_gen {
+            let round = off_dec
+                .decode_round_greedy(&mut eng_off, &mut off_st, off_last, &off_hist)
+                .unwrap();
+            for t in round.emitted_tokens {
+                off_out.push(t);
+                off_hist.push(t);
+                off_last = t;
+                if off_out.len() >= n_gen {
+                    break;
+                }
+            }
+        }
+        let off_ms = t_off.elapsed().as_secs_f64() * 1000.0;
+
+        // Run SpeculativeMode::Pld (max_k = 8, prompt_lookup_min = 2, prompt_lookup_max = 8)
+        let inner_pld =
+            BurnGorgonEngine::load_from_store(cfg.clone(), &store, BurnDevice::Cpu).unwrap();
+        let mut eng_pld = GuidedEditBurnEngine {
+            inner: inner_pld,
+            prompt_len: prompt_ids.len(),
+            target: target_ids.clone(),
+        };
+        let t_pld = Instant::now();
+        let (pld_pf, mut pld_st) = eng_pld.prefill(&prompt_ids).unwrap();
+        let mut pld_out = vec![argmax_f32(pld_pf.last_row())];
+        let mut pld_hist = prompt_ids.clone();
+        pld_hist.push(pld_out[0]);
+        let mut pld_last = pld_out[0];
+        let mut pld_dec = SpeculativeDecoder::new(SpeculativeConfig {
+            mode: SpeculativeMode::Pld,
+            prompt_lookup_min: 2,
+            prompt_lookup_max: 8,
+            max_k: 8,
+            min_k: 1,
+            moe_spec_budget: None,
+            ..Default::default()
+        });
+        while pld_out.len() < n_gen {
+            let round = pld_dec
+                .decode_round_greedy(&mut eng_pld, &mut pld_st, pld_last, &pld_hist)
+                .unwrap();
+            for t in round.emitted_tokens {
+                pld_out.push(t);
+                pld_hist.push(t);
+                pld_last = t;
+                if pld_out.len() >= n_gen {
+                    break;
+                }
+            }
+        }
+        let pld_ms = t_pld.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(
+            pld_out, off_out,
+            "{name}: PLD multi-turn edit output must be bit-identical to --spec-mode off"
+        );
+        assert_eq!(pld_out, target_ids);
+
+        let st = pld_dec.stats();
+        let wall_speedup = if pld_ms > 0.0 { off_ms / pld_ms } else { 1.0 };
+        println!(
+            "[PLD benchmark] {name}: emitted={} rounds={} tau={:.2} suffix_drafted={} suffix_accepted={} accept_rate={:.1}% off_ms={:.1} pld_ms={:.1} wall_speedup={:.2}x",
+            st.total_emitted,
+            st.rounds,
+            st.tau(),
+            st.suffix_drafted,
+            st.suffix_accepted,
+            st.suffix_acceptance_rate() * 100.0,
+            off_ms,
+            pld_ms,
+            wall_speedup,
+        );
+
+        assert!(st.suffix_drafted > 0, "{name}: expected suffix drafts");
+        assert!(
+            st.suffix_acceptance_rate() > 0.0,
+            "{name}: expected positive suffix acceptance rate"
+        );
+        assert!(st.tau() > 1.0, "{name}: expected tau > 1.0");
+        assert!(
+            st.rounds < st.total_emitted,
+            "{name}: expected fewer forward rounds than emitted tokens"
+        );
+        assert_eq!(
+            st.mtp_drafted, 0,
+            "{name}: standalone PLD must not invoke Soft-MTP"
+        );
+    }
 }

@@ -10,24 +10,42 @@ use std::collections::VecDeque;
 use crate::engine::{Engine, EngineState};
 use crate::error::Result;
 
-/// Zero-weight `SuffixDecoding` drafter matching repeated code spans and tool schemas
-/// in the active prompt and generation history.
+/// Default minimum n-gram match length for Prompt Lookup Decoding (`SuffixDecoding`).
+pub const DEFAULT_PROMPT_LOOKUP_MIN: usize = 2;
+/// Default maximum n-gram match length for Prompt Lookup Decoding (`SuffixDecoding`).
+pub const DEFAULT_PROMPT_LOOKUP_MAX: usize = 8;
+/// Maximum supported speculative draft length (`--spec-max-k` / `--num-speculative-tokens`).
+pub const MAX_SPECULATIVE_TOKENS: usize = 16;
+
+/// Zero-weight `SuffixDecoding` drafter (Prompt Lookup Decoding) matching repeated code spans
+/// and tool schemas in the active prompt and generation history.
 #[derive(Debug, Clone)]
 pub struct SuffixDecoder {
     pub max_match_len: usize,
     pub min_match_len: usize,
 }
 
+/// Public alias reconciling Prompt Lookup Decoding (`#598`) with `SuffixDecoder` (`#593`/`#607`).
+pub type PromptLookupProposer = SuffixDecoder;
+
 impl Default for SuffixDecoder {
     fn default() -> Self {
-        Self {
-            max_match_len: 16,
-            min_match_len: 2,
-        }
+        Self::new(DEFAULT_PROMPT_LOOKUP_MIN, DEFAULT_PROMPT_LOOKUP_MAX)
     }
 }
 
 impl SuffixDecoder {
+    /// Construct a bounded n-gram proposer, clamping `min_match_len >= 1` and
+    /// `max_match_len >= min_match_len`.
+    pub fn new(min_match_len: usize, max_match_len: usize) -> Self {
+        let min_match_len = min_match_len.max(1);
+        let max_match_len = max_match_len.max(min_match_len);
+        Self {
+            max_match_len,
+            min_match_len,
+        }
+    }
+
     /// Propose up to `max_k` continuation tokens by finding the longest recent suffix
     /// of `history` that appeared earlier in `history`.
     pub fn draft(&self, history: &[u32], max_k: usize) -> Vec<u32> {
@@ -53,12 +71,33 @@ impl SuffixDecoder {
     }
 }
 
+/// Speculative proposer selection mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeculativeMode {
+    /// Disable speculative decoding completely (always 1-token step).
+    Off,
+    /// Standalone draft-free n-gram Prompt Lookup Decoding (never invokes `draft_mtp`).
+    Pld,
+    /// Cascaded hybrid: Prompt Lookup Decoding first, falling back to `Soft-MTP`
+    /// when `mtp_max_ctx > 0 && history.len() <= mtp_max_ctx`.
+    #[default]
+    PldThenMtp,
+    /// Neural `Soft-MTP` drafting only (bypasses Prompt Lookup Decoding, respects `mtp_max_ctx`).
+    MtpOnly,
+}
+
 /// Default maximum prompt+context length (tokens) for `Soft-MTP` drafting.
 pub const DEFAULT_MTP_MAX_CTX: usize = 32768;
 
 /// Configuration for the cascaded speculative decoder.
 #[derive(Debug, Clone)]
 pub struct SpeculativeConfig {
+    /// Proposer selection mode (`Off`, `Pld`, `PldThenMtp`, `MtpOnly`).
+    pub mode: SpeculativeMode,
+    /// Minimum n-gram suffix length for Prompt Lookup Decoding.
+    pub prompt_lookup_min: usize,
+    /// Maximum n-gram suffix length for Prompt Lookup Decoding.
+    pub prompt_lookup_max: usize,
     pub max_k: usize,
     pub min_k: usize,
     /// `MoE-Spec` expert-union budget applied when drafting `K >= 3` tokens.
@@ -77,6 +116,9 @@ pub struct SpeculativeConfig {
 impl Default for SpeculativeConfig {
     fn default() -> Self {
         Self {
+            mode: SpeculativeMode::PldThenMtp,
+            prompt_lookup_min: DEFAULT_PROMPT_LOOKUP_MIN,
+            prompt_lookup_max: DEFAULT_PROMPT_LOOKUP_MAX,
             max_k: 3,
             min_k: 1,
             moe_spec_budget: Some(8),
@@ -116,6 +158,34 @@ impl SpeculativeStats {
             (self.total_emitted as f64) / (self.rounds as f64)
         }
     }
+
+    /// Fraction of Prompt Lookup (`SuffixDecoding`) drafted tokens accepted (`0.0` if none drafted).
+    pub fn suffix_acceptance_rate(&self) -> f64 {
+        if self.suffix_drafted == 0 {
+            0.0
+        } else {
+            (self.suffix_accepted as f64) / (self.suffix_drafted as f64)
+        }
+    }
+
+    /// Fraction of `Soft-MTP` drafted tokens accepted (`0.0` if none drafted).
+    pub fn mtp_acceptance_rate(&self) -> f64 {
+        if self.mtp_drafted == 0 {
+            0.0
+        } else {
+            (self.mtp_accepted as f64) / (self.mtp_drafted as f64)
+        }
+    }
+
+    /// Combined acceptance rate across both `SuffixDecoding` and `Soft-MTP` (`0.0` if none drafted).
+    pub fn overall_acceptance_rate(&self) -> f64 {
+        let total_drafted = self.suffix_drafted + self.mtp_drafted;
+        if total_drafted == 0 {
+            0.0
+        } else {
+            ((self.suffix_accepted + self.mtp_accepted) as f64) / (total_drafted as f64)
+        }
+    }
 }
 
 /// Outcome of one speculative decode round.
@@ -145,18 +215,23 @@ pub struct SpeculativeDecoder {
 
 impl SpeculativeDecoder {
     pub fn new(cfg: SpeculativeConfig) -> Self {
-        let initial_k = if cfg.max_k == 0 {
+        let initial_k = if cfg.mode == SpeculativeMode::Off || cfg.max_k == 0 {
             0
         } else {
             cfg.max_k.max(cfg.min_k).max(1)
         };
+        let suffix = SuffixDecoder::new(cfg.prompt_lookup_min, cfg.prompt_lookup_max);
         Self {
             cfg,
-            suffix: SuffixDecoder::default(),
+            suffix,
             current_k: initial_k,
             acceptance_history: VecDeque::new(),
             stats: SpeculativeStats::default(),
         }
+    }
+
+    pub fn mode(&self) -> SpeculativeMode {
+        self.cfg.mode
     }
 
     pub fn current_k(&self) -> usize {
@@ -165,6 +240,13 @@ impl SpeculativeDecoder {
 
     pub fn stats(&self) -> &SpeculativeStats {
         &self.stats
+    }
+
+    /// Subtract un-emitted tail tokens discarded from the latest speculative round
+    /// due to early termination (EOS, stop sequence, JSON completion, or `max_tokens`)
+    /// so `stats.total_emitted` and `stats.tau()` reflect only actually emitted tokens.
+    pub fn record_discarded_tokens(&mut self, discarded: usize) {
+        self.stats.total_emitted = self.stats.total_emitted.saturating_sub(discarded);
     }
 
     /// Record the outcome of a verification round and adjust `current_k` dynamically.
@@ -199,20 +281,43 @@ impl SpeculativeDecoder {
         last_token: u32,
         history: &[u32],
     ) -> Result<(Vec<u32>, DraftSource)> {
-        if self.current_k == 0 {
+        if self.cfg.mode == SpeculativeMode::Off || self.current_k == 0 {
             return Ok((Vec::new(), DraftSource::None));
         }
-        let drafts = self.suffix.draft(history, self.current_k);
-        if !drafts.is_empty() {
-            return Ok((drafts, DraftSource::Suffix));
-        }
-        if self.cfg.mtp_max_ctx > 0 && history.len() <= self.cfg.mtp_max_ctx {
-            let mtp_drafts = engine.draft_mtp(state, last_token, self.current_k)?;
-            if !mtp_drafts.is_empty() {
-                return Ok((mtp_drafts, DraftSource::SoftMtp));
+
+        match self.cfg.mode {
+            SpeculativeMode::Off => Ok((Vec::new(), DraftSource::None)),
+            SpeculativeMode::Pld => {
+                let drafts = self.suffix.draft(history, self.current_k);
+                if !drafts.is_empty() {
+                    Ok((drafts, DraftSource::Suffix))
+                } else {
+                    Ok((Vec::new(), DraftSource::None))
+                }
+            }
+            SpeculativeMode::PldThenMtp => {
+                let drafts = self.suffix.draft(history, self.current_k);
+                if !drafts.is_empty() {
+                    return Ok((drafts, DraftSource::Suffix));
+                }
+                if self.cfg.mtp_max_ctx > 0 && history.len() <= self.cfg.mtp_max_ctx {
+                    let mtp_drafts = engine.draft_mtp(state, last_token, self.current_k)?;
+                    if !mtp_drafts.is_empty() {
+                        return Ok((mtp_drafts, DraftSource::SoftMtp));
+                    }
+                }
+                Ok((Vec::new(), DraftSource::None))
+            }
+            SpeculativeMode::MtpOnly => {
+                if self.cfg.mtp_max_ctx > 0 && history.len() <= self.cfg.mtp_max_ctx {
+                    let mtp_drafts = engine.draft_mtp(state, last_token, self.current_k)?;
+                    if !mtp_drafts.is_empty() {
+                        return Ok((mtp_drafts, DraftSource::SoftMtp));
+                    }
+                }
+                Ok((Vec::new(), DraftSource::None))
             }
         }
-        Ok((Vec::new(), DraftSource::None))
     }
 
     /// Propose up to `current_k` draft tokens using `SuffixDecoding` first, then `Soft-MTP` fallback
@@ -1092,5 +1197,251 @@ mod tests {
         assert_eq!(out2.accepted_drafts, 2);
         assert_eq!(out2.drafted, 2);
         assert_eq!(eng_full.commit_accepted.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn prompt_lookup_proposer_configurable_bounds_clamping_and_long_spans() {
+        // Clamping: min >= 1, max >= min
+        let clamped_zero = PromptLookupProposer::new(0, 0);
+        assert_eq!(clamped_zero.min_match_len, 1);
+        assert_eq!(clamped_zero.max_match_len, 1);
+
+        let clamped_inv = PromptLookupProposer::new(6, 3);
+        assert_eq!(clamped_inv.min_match_len, 6);
+        assert_eq!(clamped_inv.max_match_len, 6);
+
+        // Default bounds match recommended 2..=8
+        let def = PromptLookupProposer::default();
+        assert_eq!(def.min_match_len, DEFAULT_PROMPT_LOOKUP_MIN);
+        assert_eq!(def.max_match_len, DEFAULT_PROMPT_LOOKUP_MAX);
+
+        // 2..=5 vs 4..=8 sensitivity:
+        // History has a 2-token repeat [10, 20] followed by [30, 31, 32, 33, 34, 35, 36, 37]
+        // and no 4-token repeat at the tail.
+        let history_short_match = vec![10, 20, 30, 31, 32, 33, 34, 35, 36, 37, 99, 10, 20];
+        let pld_2_5 = PromptLookupProposer::new(2, 5);
+        assert_eq!(pld_2_5.draft(&history_short_match, 4), vec![30, 31, 32, 33]);
+        let pld_4_8 = PromptLookupProposer::new(4, 8);
+        assert!(pld_4_8.draft(&history_short_match, 4).is_empty());
+
+        // Longer standalone PLD spans (max_k in 4..=16)
+        let mut long_history = vec![1, 2, 3, 4];
+        let expected_span: Vec<u32> = (100..116).collect();
+        long_history.extend_from_slice(&expected_span);
+        long_history.extend_from_slice(&[77, 1, 2, 3, 4]);
+        for k in [4usize, 8, 12, 16] {
+            let drafts = pld_4_8.draft(&long_history, k);
+            assert_eq!(drafts.len(), k);
+            assert_eq!(drafts, expected_span[..k]);
+        }
+    }
+
+    #[test]
+    fn speculative_modes_dispatch_correctly_and_respect_mtp_max_ctx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ModeProbeEngine {
+            cfg: ModelConfig,
+            mtp_calls: AtomicUsize,
+        }
+
+        impl Engine for ModeProbeEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState::empty())
+            }
+            fn prefill(
+                &mut self,
+                _tokens: &[u32],
+            ) -> Result<(crate::engine::EngineLogits, EngineState)> {
+                unreachable!()
+            }
+            fn prefill_with_state(
+                &mut self,
+                _tokens: &[u32],
+                _state: &mut EngineState,
+            ) -> Result<crate::engine::EngineLogits> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _token: u32,
+                _state: &mut EngineState,
+            ) -> Result<crate::engine::EngineLogits> {
+                unreachable!()
+            }
+            fn verify_block(
+                &mut self,
+                _tokens: &[u32],
+                _state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<crate::engine::VerifyBlockOutput> {
+                unreachable!()
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &crate::engine::ReplayBuffer,
+                _accepted: usize,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                k: usize,
+            ) -> Result<Vec<u32>> {
+                self.mtp_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![88; k])
+            }
+            fn snapshot(&self, _state: &EngineState) -> crate::engine::StateSnapshot {
+                unreachable!()
+            }
+            fn restore(&self, _snap: &crate::engine::StateSnapshot) -> EngineState {
+                unreachable!()
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+        }
+
+        let engine = ModeProbeEngine {
+            cfg: test_config(),
+            mtp_calls: AtomicUsize::new(0),
+        };
+        let state = engine.init_state().unwrap();
+        let repeating = vec![10, 20, 30, 40, 50, 60, 10, 20];
+        let unique_short = vec![1, 2, 3, 4, 5, 6];
+        let unique_long: Vec<u32> = (1..=12).collect();
+
+        // 1. Off: current_k == 0, empty drafts, never calls draft_mtp.
+        let dec_off = SpeculativeDecoder::new(SpeculativeConfig {
+            mode: SpeculativeMode::Off,
+            max_k: 8,
+            mtp_max_ctx: 128,
+            ..Default::default()
+        });
+        assert_eq!(dec_off.mode(), SpeculativeMode::Off);
+        assert_eq!(dec_off.current_k(), 0);
+        assert_eq!(
+            dec_off
+                .propose_with_source(&engine, &state, 20, &repeating)
+                .unwrap(),
+            (Vec::new(), DraftSource::None)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Pld: drafts from suffix when matched; returns empty and NEVER calls draft_mtp on miss,
+        // even when history.len() <= mtp_max_ctx.
+        let dec_pld = SpeculativeDecoder::new(SpeculativeConfig {
+            mode: SpeculativeMode::Pld,
+            prompt_lookup_min: 2,
+            prompt_lookup_max: 6,
+            max_k: 4,
+            mtp_max_ctx: 128,
+            ..Default::default()
+        });
+        assert_eq!(
+            dec_pld
+                .propose_with_source(&engine, &state, 20, &repeating)
+                .unwrap(),
+            (vec![30, 40, 50, 60], DraftSource::Suffix)
+        );
+        assert_eq!(
+            dec_pld
+                .propose_with_source(&engine, &state, 6, &unique_short)
+                .unwrap(),
+            (Vec::new(), DraftSource::None)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 0);
+
+        // 3. PldThenMtp: prefers suffix, falls back to MTP when history.len() <= mtp_max_ctx,
+        // and skips MTP above mtp_max_ctx.
+        let dec_hybrid = SpeculativeDecoder::new(SpeculativeConfig {
+            mode: SpeculativeMode::PldThenMtp,
+            max_k: 3,
+            mtp_max_ctx: 8,
+            ..Default::default()
+        });
+        assert_eq!(
+            dec_hybrid
+                .propose_with_source(&engine, &state, 20, &repeating)
+                .unwrap(),
+            (vec![30, 40, 50], DraftSource::Suffix)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            dec_hybrid
+                .propose_with_source(&engine, &state, 6, &unique_short)
+                .unwrap(),
+            (vec![88, 88, 88], DraftSource::SoftMtp)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dec_hybrid
+                .propose_with_source(&engine, &state, 12, &unique_long)
+                .unwrap(),
+            (Vec::new(), DraftSource::None)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 1);
+
+        // 4. MtpOnly: bypasses suffix lookup even on repeating history, respects mtp_max_ctx.
+        let dec_mtp = SpeculativeDecoder::new(SpeculativeConfig {
+            mode: SpeculativeMode::MtpOnly,
+            max_k: 2,
+            mtp_max_ctx: 8,
+            ..Default::default()
+        });
+        assert_eq!(
+            dec_mtp
+                .propose_with_source(&engine, &state, 20, &repeating)
+                .unwrap(),
+            (vec![88, 88], DraftSource::SoftMtp)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            dec_mtp
+                .propose_with_source(&engine, &state, 12, &unique_long)
+                .unwrap(),
+            (Vec::new(), DraftSource::None)
+        );
+        assert_eq!(engine.mtp_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn speculative_stats_acceptance_rate_edge_cases() {
+        let empty = SpeculativeStats::default();
+        assert_eq!(empty.tau(), 1.0);
+        assert_eq!(empty.suffix_acceptance_rate(), 0.0);
+        assert_eq!(empty.mtp_acceptance_rate(), 0.0);
+        assert_eq!(empty.overall_acceptance_rate(), 0.0);
+
+        let partial = SpeculativeStats {
+            rounds: 4,
+            total_emitted: 10,
+            suffix_drafted: 8,
+            suffix_accepted: 6,
+            mtp_drafted: 4,
+            mtp_accepted: 0,
+        };
+        assert!((partial.tau() - 2.5).abs() < 1e-9);
+        assert!((partial.suffix_acceptance_rate() - 0.75).abs() < 1e-9);
+        assert_eq!(partial.mtp_acceptance_rate(), 0.0);
+        assert!((partial.overall_acceptance_rate() - 0.5).abs() < 1e-9);
+
+        let full = SpeculativeStats {
+            rounds: 2,
+            total_emitted: 10,
+            suffix_drafted: 8,
+            suffix_accepted: 8,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        };
+        assert!((full.suffix_acceptance_rate() - 1.0).abs() < 1e-9);
+        assert_eq!(full.mtp_acceptance_rate(), 0.0);
+        assert!((full.overall_acceptance_rate() - 1.0).abs() < 1e-9);
     }
 }
