@@ -26,7 +26,7 @@ mx = pytest.importorskip("mlx.core")
 # `scripts/export_parity_fixture.py`); the confinement is checkable with
 # `git grep set_cache_limit -- src scripts tests`, which must show no CALL site outside
 # that file (the remaining hits here are prose and the fail-loud test's monkeypatch stubs).
-from scripts.export_parity_fixture import disable_buffer_cache_for_process  # noqa: E402
+from src.model.mlx_backend import disable_buffer_cache_for_process  # noqa: E402
 
 disable_buffer_cache_for_process()
 
@@ -146,7 +146,7 @@ def test_disable_buffer_cache_fails_loudly_if_the_limit_does_not_take(monkeypatc
     `set_cache_limit(0)` (which returns the limit then in force) plus `get_cache_memory()`;
     both observations are falsified here.
     """
-    from scripts.export_parity_fixture import disable_buffer_cache
+    from src.model.mlx_backend import disable_buffer_cache
 
     # (a) the limit never takes: every set_cache_limit reports a non-zero prior limit.
     monkeypatch.setattr(mx, "set_cache_limit", lambda n: 1 << 20)
@@ -172,7 +172,7 @@ def test_disable_buffer_cache_restores_the_previous_limit(monkeypatch):
     changed for whatever runs next in the same interpreter (a pytest session runs ~19 other
     MLX modules after this one). Checked against a recording stub rather than the live
     allocator, because this module disables the cache process-wide at import."""
-    from scripts.export_parity_fixture import disable_buffer_cache
+    from src.model.mlx_backend import disable_buffer_cache
 
     calls = []
     state = {"limit": 1 << 24}

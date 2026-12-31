@@ -1,0 +1,33 @@
+{
+  "platform": "linux_cuda",
+  "gpu": "NVIDIA H100 NVL 94GB",
+  "weights": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+  "weights_gib": 3.137,
+  "spec_on_k3": {
+    "load_s": 27.53,
+    "vram_loaded_mib": 915,
+    "vram_peak_mib": 1781,
+    "completion_tokens": 16,
+    "total_latency_ms": 130668.2,
+    "effective_tok_s": 0.122,
+    "prefix_cache_turn2_ms": 35766.1,
+    "prefix_cache_turn2_usage": {
+      "completion_tokens": 8,
+      "prompt_tokens": 59,
+      "total_tokens": 67
+    },
+    "protocols": {
+      "openai_models": 200,
+      "openai_chat": 200,
+      "anthropic_messages": {
+        "status": 200,
+        "latency_ms": 50151.0
+      },
+      "google_genai_v1beta": {
+        "status": 200,
+        "latency_ms": 50618.6
+      }
+    },
+    "note": "Baseline unoptimized AffineQuant CPU-dequant + dense-32-expert MoE path (optimization tracked in #578 / #645)."
+  }
+}

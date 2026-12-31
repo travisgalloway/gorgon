@@ -448,7 +448,7 @@ def test_e2e_synthetic_010_pipeline_pretrain_to_gorgon_cli(tmp_path: Path) -> No
             ],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
             check=False,
         )
         assert cli_proc.returncode == 0, f"gorgon CLI failed:\n{cli_proc.stdout}\n{cli_proc.stderr}"

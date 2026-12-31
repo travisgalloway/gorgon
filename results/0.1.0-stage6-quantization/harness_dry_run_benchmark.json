@@ -1,0 +1,105 @@
+{
+  "stage": "all",
+  "backend": "scripted",
+  "poc_checks": [
+    {
+      "name": "anti_spin_circuit_breaker",
+      "passed": true,
+      "detail": "status=CircuitBreakerTerminated, turns=6, redirections=2",
+      "wall_s": 0.001179208
+    },
+    {
+      "name": "staged_context_compaction",
+      "passed": true,
+      "detail": "initial_tokens=551, final_tokens=331, elided_obs=2, summarized_turns=2",
+      "wall_s": 0.000742542
+    },
+    {
+      "name": "read_before_write_safety_gate",
+      "passed": true,
+      "detail": "first_blind_edit_rejected=true, final_status=Completed",
+      "wall_s": 0.007737167
+    },
+    {
+      "name": "capability_adaptive_planning",
+      "passed": true,
+      "detail": "completed=2/2, exit_gate_ready=true",
+      "wall_s": 0.000220125
+    },
+    {
+      "name": "zero_live_lsp_boundary",
+      "passed": true,
+      "detail": "registered_tools=6",
+      "wall_s": 0.000016667
+    }
+  ],
+  "poc_passed": true,
+  "tasks": [
+    {
+      "task_id": "swe-lite-001",
+      "suite": "swe-bench-lite",
+      "name": "fix_off_by_one_pagination",
+      "success": true,
+      "status": "completed",
+      "reward": 1.0,
+      "turns": 3,
+      "prompt_tokens": 2753,
+      "completion_tokens": 76,
+      "total_tokens": 2829,
+      "generation_wall_s": 0.000020917,
+      "tool_wall_s": 0.004761626000000001,
+      "total_wall_s": 0.005483667,
+      "failure_counts": {
+        "counts": {}
+      }
+    },
+    {
+      "task_id": "humaneval-001",
+      "suite": "humaneval",
+      "name": "implement_is_palindrome",
+      "success": true,
+      "status": "completed",
+      "reward": 1.0,
+      "turns": 3,
+      "prompt_tokens": 2714,
+      "completion_tokens": 61,
+      "total_tokens": 2775,
+      "generation_wall_s": 0.000019291000000000002,
+      "tool_wall_s": 0.005211375,
+      "total_wall_s": 0.005824417,
+      "failure_counts": {
+        "counts": {}
+      }
+    },
+    {
+      "task_id": "refactor-001",
+      "suite": "refactoring",
+      "name": "rename_legacy_helper",
+      "success": true,
+      "status": "completed",
+      "reward": 1.0,
+      "turns": 3,
+      "prompt_tokens": 2744,
+      "completion_tokens": 66,
+      "total_tokens": 2810,
+      "generation_wall_s": 0.000017166,
+      "tool_wall_s": 0.0048990430000000005,
+      "total_wall_s": 0.005187792,
+      "failure_counts": {
+        "counts": {}
+      }
+    }
+  ],
+  "total_tasks": 3,
+  "passed_tasks": 3,
+  "pass_at_1": 1.0,
+  "pass_at_k": 1.0,
+  "total_prompt_tokens": 8211,
+  "total_completion_tokens": 203,
+  "total_tokens": 8414,
+  "mean_turns": 3.0,
+  "total_wall_s": 0.02728125,
+  "failure_counts": {
+    "counts": {}
+  }
+}

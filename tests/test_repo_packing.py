@@ -63,7 +63,9 @@ def tokenizer_json(gorgon_tokenize, tmp_path_factory) -> Path:
 
 def test_tokenizer_contains_repo_metadata_tokens(tokenizer_json):
     data = json.loads(tokenizer_json.read_text())
-    specials = data.get("special_tokens", [])
+    specials = data.get("special_tokens") or [
+        t["content"] for t in data.get("added_tokens", [])
+    ]
     assert "<|repo_name|>" in specials
     assert "<|file_sep|>" in specials
     assert specials.index("<|repo_name|>") == 6

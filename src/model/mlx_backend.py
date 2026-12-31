@@ -3686,3 +3686,37 @@ class MLXMambaModel(ModelInterface, nn.Module):
                 q_list.append(q)
                 s_list.append(s)
             blk.load_int8_tables(q_list, s_list)
+
+
+def _apply_cache_disable() -> int:
+    """Drop MLX's buffer cache and pin its limit to 0; return the previous limit (#298)."""
+    prev = mx.set_cache_limit(0)
+    confirm = mx.set_cache_limit(0)
+    mx.clear_cache()
+    held = mx.get_cache_memory()
+    if confirm != 0 or held != 0:
+        mx.set_cache_limit(prev)
+        raise RuntimeError(
+            f"mx.set_cache_limit(0) did not take effect on mlx {mx.__version__}: a second "
+            f"set_cache_limit(0) reported a prior limit of {confirm!r} and the buffer pool "
+            f"still holds {held!r} bytes."
+        )
+    return prev
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def disable_buffer_cache():
+    """Scoped form: disable MLX's buffer cache, restoring the previous limit on exit."""
+    prev = _apply_cache_disable()
+    try:
+        yield
+    finally:
+        mx.set_cache_limit(prev)
+
+
+def disable_buffer_cache_for_process() -> None:
+    """Unscoped form: disable MLX's buffer cache for the rest of this interpreter."""
+    _apply_cache_disable()

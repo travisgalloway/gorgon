@@ -1,0 +1,99 @@
+{
+  "config": {
+    "batch_size": 1,
+    "blocklist": "/workspace/gorgon/eval_sets/decontam/blocklist.txt",
+    "blocklist_sha256": "81991c0d2c5aef8defb8cdd2c9efa4cd06831b298108ad1685f4b19bf7a01cde",
+    "domains_json": null,
+    "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+    "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+    "limit": null,
+    "max_batches": null,
+    "model": {
+      "checkpoint": "/workspace/ckpt/0.1.0/weights.safetensors",
+      "config": "/workspace/config_010_long.yaml",
+      "kind": "cuda",
+      "vocab_size": 49152
+    },
+    "seed": 0,
+    "seq_len": 256,
+    "shard_dir": null,
+    "suites": [
+      "needle"
+    ],
+    "temperature": 0.0,
+    "tokenizer": {
+      "binary": "gorgon-tokenize",
+      "kind": "swift",
+      "tokenizer_json": "/workspace/gorgon/data/tokenizer/tokenizer.json"
+    }
+  },
+  "n_records": 3,
+  "sources": {
+    "needle": {
+      "context_lens": [
+        32768
+      ],
+      "depths": [
+        0.0,
+        0.5,
+        1.0
+      ],
+      "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+      "n_instances": 3,
+      "variants": [
+        "single"
+      ]
+    }
+  },
+  "suites_skipped": {},
+  "summaries": {
+    "needle": {
+      "by_bucket": {
+        "ctx32768_d0.00": {
+          "ce": 0.4124561548233032,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 9,
+          "perplexity": 1.510523311694231,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx32768_d0.50": {
+          "ce": 0.30830898880958557,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 7,
+          "perplexity": 1.361121495278455,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx32768_d1.00": {
+          "ce": 0.14365649223327637,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 8,
+          "perplexity": 1.1544874649929369,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        }
+      },
+      "overall": {
+        "ce": 0.2924800105392933,
+        "exact_match_rate": 1.0,
+        "mrr": null,
+        "n_instances": 3,
+        "n_tokens": 24,
+        "perplexity": 1.339745955497089,
+        "rank_top1_rate": null,
+        "token_accuracy": 1.0
+      }
+    }
+  },
+  "timing": {
+    "needle": 7.421270448947325,
+    "total_s": 7.421718836063519
+  }
+}

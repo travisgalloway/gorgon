@@ -347,7 +347,7 @@ def main() -> None:
 
     import mlx.core as mx
 
-    from scripts.export_parity_fixture import disable_buffer_cache_for_process
+    from src.model.mlx_backend import disable_buffer_cache_for_process
     from src.model.blocks import load_config
 
     if args.cache_limit == "zero":

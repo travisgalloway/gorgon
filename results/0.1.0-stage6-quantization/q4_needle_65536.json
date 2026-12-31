@@ -1,0 +1,99 @@
+{
+  "config": {
+    "batch_size": 1,
+    "blocklist": "/workspace/gorgon/eval_sets/decontam/blocklist.txt",
+    "blocklist_sha256": "81991c0d2c5aef8defb8cdd2c9efa4cd06831b298108ad1685f4b19bf7a01cde",
+    "domains_json": null,
+    "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+    "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+    "limit": null,
+    "max_batches": null,
+    "model": {
+      "checkpoint": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+      "config": "/workspace/config_010_long.yaml",
+      "kind": "cuda",
+      "vocab_size": 49152
+    },
+    "seed": 0,
+    "seq_len": 256,
+    "shard_dir": null,
+    "suites": [
+      "needle"
+    ],
+    "temperature": 0.0,
+    "tokenizer": {
+      "binary": "gorgon-tokenize",
+      "kind": "swift",
+      "tokenizer_json": "/workspace/gorgon/data/tokenizer/tokenizer.json"
+    }
+  },
+  "n_records": 3,
+  "sources": {
+    "needle": {
+      "context_lens": [
+        65536
+      ],
+      "depths": [
+        0.0,
+        0.5,
+        1.0
+      ],
+      "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+      "n_instances": 3,
+      "variants": [
+        "single"
+      ]
+    }
+  },
+  "suites_skipped": {},
+  "summaries": {
+    "needle": {
+      "by_bucket": {
+        "ctx65536_d0.00": {
+          "ce": 0.5301405191421509,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 9,
+          "perplexity": 1.6991710579031596,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.8888888888888888
+        },
+        "ctx65536_d0.50": {
+          "ce": 0.5294193029403687,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 7,
+          "perplexity": 1.697946030014681,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.8571428571428571
+        },
+        "ctx65536_d1.00": {
+          "ce": 0.20635674893856049,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 8,
+          "perplexity": 1.2291916385974797,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        }
+      },
+      "overall": {
+        "ce": 0.42200224101543427,
+        "exact_match_rate": 0.3333333333333333,
+        "mrr": null,
+        "n_instances": 3,
+        "n_tokens": 24,
+        "perplexity": 1.5250119422547501,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.9166666666666666
+      }
+    }
+  },
+  "timing": {
+    "needle": 13.227092911023647,
+    "total_s": 13.227537597995251
+  }
+}
