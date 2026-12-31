@@ -529,7 +529,7 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
         if world_size > 1 {
             sl = sl.with_dp_sharding(rank, world_size)?;
         }
-        DataSource::Streaming(sl)
+        DataSource::Streaming(Box::new(sl))
     } else if let Some(ref shard) = args.shard {
         let mut pl = PackedLoader::open(shard, cfg.vocab_size, init_seq, init_bs)?;
         if world_size > 1 {

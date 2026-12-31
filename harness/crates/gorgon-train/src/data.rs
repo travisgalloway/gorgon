@@ -591,7 +591,7 @@ impl Drop for R2StreamingLoader {
 /// R2 / multi-shard streaming source.
 pub enum DataSource {
     Local(PackedLoader),
-    Streaming(R2StreamingLoader),
+    Streaming(Box<R2StreamingLoader>),
 }
 
 impl DataSource {
