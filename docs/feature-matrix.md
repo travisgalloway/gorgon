@@ -86,6 +86,8 @@ real hardware checkpoints and eval artifacts are recorded.
 
 ## Training
 
+> **Deprecation notice (2026-12-31):** The Rust Burn/CubeCL training harness (`TRAIN-20`, `harness/crates/gorgon-train`) is now the primary training harness for all further training, debugging, and optimization. The legacy Python training harness (`TRAIN-1`–`TRAIN-19`, `src/train/`, `scripts/train*.py`) is **deprecated** and retained strictly for benchmarking and numerical parity validation.
+
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
 | TRAIN-1 | A person can run a real training run from a config | done | done | done | done | Shipped | — | design/05 |
@@ -95,7 +97,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-5 | A person can use a WSD learning-rate schedule | done | done | done | n/a | Shipped | #238 | design/05 |
 | TRAIN-6 | A person can train with the Muon/AdamW hybrid (Mamba `out_proj` + attn + MoE experts + Engram `w_k`/`w_v` on Muon; Mamba `in_proj`/`x_proj` on AdamW) | n/a | n/a | done | n/a | Shipped | #237, #487 | design/13, design/24 |
 | TRAIN-7 | A person can shard a run across GPUs (FSDP2 + expert-parallel) | done | n/a | done | n/a | Shipped | #271, #480 | design/13, design/23 |
-| TRAIN-8 | A person can train with 8-bit moments and fp8 expert GEMMs (Hopper FP8 speed parity vs BF16 tracked in `#619`) | n/a | n/a | done | n/a | Shipped | #240, #619 | design/13 |
+| TRAIN-8 | A person can train with 8-bit moments and fp8 expert GEMMs (Python/PyTorch path deprecated; `#619` parked in favor of Rust `gorgon-train`) | n/a | n/a | done | n/a | Deprecated | #240, #619 | design/13 |
 | TRAIN-9 | A person can read structured progress from a run (JSONL + local-first Trackio SQLite/Parquet with preemption-safe online backup snapshots) | done | n/a | n/a | n/a | Shipped | #534 | design/05, design/25 |
 | TRAIN-10 | A person can run a frozen-backbone training and calibration pipeline for the decision critic | done | n/a | n/a | n/a | Shipped | #387 | design/13 |
 | TRAIN-11 | A person can run a WSD decay-phase general-knowledge replay buffer alongside the code corpus | done | n/a | n/a | n/a | Shipped | #364 | design/05 |
@@ -107,6 +109,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | TRAIN-17 | A person can configure a 3-stage WSD curriculum (`stable_core`/`mid_train_long_ctx`/`anneal_decay`) with linear decay to `0.0`, attention `rope_base` (`10k -> 1M`), and portable annealing checkpoint souping | done | done | done | n/a | Shipped | #490 | design/24 |
 | TRAIN-18 | A person can enable config-gated portable selective token loss weighting (`off` default byte-identical, `rho1` reference-scored, and online reference-free `eslm`) with exact checkpoint resume, fp32 MLX/CUDA gradient parity, zero Mamba-2 token skipping, and Stage 2 stability gate tooling | done | done | done | n/a | Shipped | #549 | design/27 |
 | TRAIN-19 | A person gets an auto-detected standalone Rust/PyO3 Cloudflare R2 I/O accelerator (`extensions/gorgon-io/`, `abi3-py310` via `maturin`, isolated outside `harness/` to preserve `unsafe_code = "forbid"`) behind `src/data/r2_sync.py` (concurrent multipart payload uploads, strict `#440` `LATEST`-last pointer ordering, `active_slot_only=True`, split `R2_*` vs `AWS_*` credential isolation) and `src/data/r2_shard_stream.py` (parallel HTTP range-GET shard prefetching, single-pass SHA-256 verification, `memmap2` zero-copy NumPy batching, bit-identical elastic cursor resume), gated by `GORGON_DISABLE_RUST_IO=1` with transparent `fsspec` fallback | done | n/a | n/a | n/a | Shipped | #609 | design/08, design/25 |
+| TRAIN-20 | A person can train, benchmark, smoke-gate, post-train, and soup checkpoints natively in Rust via `harness/crates/gorgon-train` (Burn `0.21` + CubeCL `0.10`, primary training harness replacing deprecated Python `src/train/`) | done | n/a | done | n/a | Shipped | #655 | design/26, design/27 |
 
 ## Post-training
 
@@ -138,7 +141,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | SERVE-5 | A person can decode speculatively | done | done | n/a | done | Shipped | #172 | design/14 |
 | SERVE-6 | A person can filter speculative-decode drafts and Best-of-N candidates with the critic before an LSP oracle call | done | done | done | n/a | Shipped | #388 | design/13 |
 | SERVE-7 | A person can generate under an adaptive dual-mode gate that suppresses reasoning during inline FIM | done | done | done | n/a | Shipped | #362 | design/11 |
-| SERVE-8 | A person can constrain decoding to a Tree-sitter grammar for TypeScript and Python | done | done | done | n/a | Shipped | #360 | design/12 |
+| SERVE-8 | A person can constrain decoding to a Tree-sitter grammar for TypeScript and Python (`src/serve/grammar.py`; Python serving path deprecated and unwired) | done | done | done | n/a | Deprecated | #360 | design/12 |
 
 ## Evaluation
 
@@ -160,6 +163,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | EVAL-14 | A person can measure a local-hardware headline metric, Mamba-2 hybrid vs a same-size transformer | done | done | n/a | n/a | Shipped | #104 | benchmarks |
 | EVAL-15 | A person can measure MoE expert specialization and routing overlap for non-code domains ‡ | done | n/a | n/a | n/a | In progress | #365, #423 | design/13 |
 | EVAL-16 | A person can run the decontaminated agentic eval suite (MCP-Atlas, MCP-Universe, SkillsBench paired eval, Firecrawl `scrape-content-dataset-v1`) with enforced eval-only isolation and default-on canary decontamination across pretrain, mid-train, and SFT builders | done | n/a | n/a | n/a | Shipped | #498 | design/20 |
+| EVAL-17 | A person can evaluate Multi-Token Prediction (MTP) code-completion draft acceptance rates via `src/eval/mtp_code_bench.py` and `scripts/eval_mtp_code_bench.py` | done | done | done | n/a | Shipped | #446, #595 | design/21 |
 
 ## LSP / structural-signal integration
 
@@ -178,31 +182,22 @@ real hardware checkpoints and eval artifacts are recorded.
 | LSP-11 | A person can compare a discrete-diffusion generation path against the autoregressive path | done | n/a | n/a | n/a | Shipped | #204 | design/12 |
 | LSP-12 | A person can score multi-step coding RLVR rollouts with content-hashed diagnostic-delta process rewards, anti-reward-hacking edit-safety guards, and `execute_bash` CLI compiler diagnostic alignment (strictly RLVR-only) | done | n/a | n/a | n/a | Shipped | #497 | design/12 |
 
-## Swift engine (`swift/engine/`)
+## Swift engine (`swift/engine/` — deprecated & removed; superseded by Rust `gorgon-serve`)
 
 | ID | Capability | Portable | MLX | CUDA | Swift | Status | Issue | Design |
 |----|-----------|----------|-----|------|-------|--------|-------|--------|
-| ENGINE-1 | A person gets Swift logits provably identical to Python/MLX † | n/a | done | n/a | done | Shipped | #166 | design/14 |
-| ENGINE-2 | A person can benchmark prefill/decode/memory natively | n/a | n/a | n/a | done | Shipped | #170 | benchmarks |
-| ENGINE-3 | A person can run an MoE model in the Swift engine | n/a | n/a | n/a | done | Shipped | #265 | design/14 |
-| ENGINE-4 | A person gets a stated fp16/bf16 parity contract shared between Python and Swift (`config/parity_tolerances.json`) | n/a | n/a | n/a | done | Shipped | #266, #482 | design/14, design/23 |
-| ENGINE-5 | A person can read mixing matrices and hidden states in Swift | n/a | n/a | n/a | done | Shipped | — | design/14 |
-| ENGINE-6 | A person gets Swift/MLX parity gated at real poc scale † | n/a | done | n/a | done | Shipped | #267 | design/14 |
-| ENGINE-7 | A person can round-trip a checkpoint Swift to Python | done | done | n/a | done | Shipped | #196 | design/14 |
-| ENGINE-8 | A person gets a fused Metal SSD-scan/conv kernel in the Swift engine (`swift/engine/`) | n/a | n/a | n/a | none | Planned | #171 | design/14 |
-| ENGINE-9 | A person can decode speculatively in the Swift engine | n/a | n/a | n/a | done | Shipped | #172 | design/14 |
-| ENGINE-10 | A person can trust a checked-in parity oracle was not silently corrupted † | done | done | n/a | n/a | Shipped | #298 | design/14 |
+| ENGINE-1 | A person gets Swift logits provably identical to Python/MLX (retired; `swift/engine/` removed) | n/a | done | n/a | n/a | Deprecated | #166, #468 | design/14 |
+| ENGINE-2 | A person can benchmark prefill/decode/memory natively in Swift (retired; superseded by Rust `gorgon-serve`) | n/a | n/a | n/a | n/a | Deprecated | #170, #552 | benchmarks |
+| ENGINE-3 | A person can run an MoE model in the Swift engine (retired) | n/a | n/a | n/a | n/a | Deprecated | #265, #552 | design/14 |
+| ENGINE-4 | A person gets a stated fp16/bf16 parity contract shared between Python and Swift (`config/parity_tolerances.json`; Swift half retired) | n/a | n/a | n/a | n/a | Deprecated | #266, #482 | design/14, design/23 |
+| ENGINE-5 | A person can read mixing matrices and hidden states in Swift (retired) | n/a | n/a | n/a | n/a | Deprecated | — | design/14 |
+| ENGINE-6 | A person gets Swift/MLX parity gated at real poc scale (retired) | n/a | done | n/a | n/a | Deprecated | #267, #552 | design/14 |
+| ENGINE-7 | A person can round-trip a checkpoint Swift to Python (retired) | done | done | n/a | n/a | Deprecated | #196, #552 | design/14 |
+| ENGINE-8 | A person gets a fused Metal SSD-scan/conv kernel in the Swift engine (retired; superseded by Rust `gorgon-kernels` Burn/CubeCL) | n/a | n/a | n/a | n/a | Deprecated | #171, #658 | design/14 |
+| ENGINE-9 | A person can decode speculatively in the Swift engine (retired; superseded by Rust `gorgon-serve`) | n/a | n/a | n/a | n/a | Deprecated | #172, #552 | design/14 |
+| ENGINE-10 | A person can trust a checked-in parity oracle was not silently corrupted (`#298` closed; Swift track retired) | done | done | n/a | n/a | Deprecated | #298 | design/14 |
 
-**† The Swift/MLX model-parity gate is nondeterministically unreliable on macOS while
-[#298](https://github.com/travisgalloway/gorgon/issues/298) is open.** An unfixed MLX buffer-reuse
-defect can silently corrupt a computation inside a long-lived process — correct shapes, no
-exception, catastrophically wrong numbers — and it is deterministic per process, so a rerun makes
-it disappear. **A green parity run therefore proves the corruption did not fire that time; it does
-not prove parity holds.** Status stays *Shipped* because the capability exists and the gates run;
-the caveat is about how much a single green run is worth. ENGINE-10's double-export guard covers
-what gets *committed* as an oracle and does nothing for a test process that corrupts mid-run.
-Measured rates, the mitigation's limits, and the rerun policy (never regenerate an oracle to make a
-red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
+**Note (2026-12-31):** The Swift engine track (`swift/engine/`, `ENGINE-1`–`ENGINE-10`) is deprecated and removed from the repository; `#298` is closed. Native serving and training are consolidated in the Rust workspace (`harness/crates/gorgon-serve`, `gorgon-train`, `gorgon-kernels`).
 
 ## Agent harness (Python `src/agent/` retired in `#467` → superseded by `HARNESS-2`/`HARNESS-3`; `AGENT-5` retained for RLVR)
 
@@ -226,9 +221,10 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | HARNESS-4 | A person can run cross-platform Rust BPE tokenization (standard HF `tokenizer.json` + `tokenizer_config.json`, Option A pretokenizer, 16 reserved special tokens, parallel heap-backed / Picky BPE trainer), pure-Rust Parquet reading, and SplitMix64 FIM/SPM/repo-DAG packing (`harness/crates/gorgon-tok`, `gorgon-tokenize`) with 3-OS & Rust ↔ Python bit-identity | done | n/a | n/a | n/a | Shipped | #468, #543 | design/20 |
 | HARNESS-5 | A person can run a zero-Python headless Rust/Candle local model server (`harness/crates/gorgon-serve`) exposing Google GenAI (`v1beta`), Anthropic Messages (`/v1/messages`), OpenAI Chat Completions (`/v1/chat/completions`, `/v1/models`, `/healthz`), and Stage 4 RLVR grouped rollout + admin lifecycle routes (`/v1/rlvr/rollout_group`, `/v1/admin/{reload_weights,sleep,wake}` over HTTP/UDS) with turn-boundary SSM/KV prefix caching, on-device MoE routing + `u16` R3 capture, `EngramBlock` (SplitMix64 + safe INT8 tables), W4A16 affine MoE, ReplaySSM, cascaded `SuffixDecoding`→`Soft-MTP` (`--mtp-max-ctx` default `32768`, keeping `SuffixDecoding` active above threshold) + `MoE-Spec`, Tier 1 token-quantum multi-session interleaving, cross-protocol `reasoning_effort` / `thinking_budget` (`none=0` `<think>` masking, deterministic `</think>\n` wrap-up on budget exhaustion), and streaming `ThinkLoopGuard` circuit breaking with telemetry | done | n/a | n/a | n/a | Shipped | #552, #593, #608 | design/26 |
 | HARNESS-6 | A person can run end-to-end autonomous coding sessions across both `gorgon-serve` (structured OpenAI `delta.tool_calls` + `PrefixStateCache`) and stateful 5-endpoint servers using workspace-contained atomic `write`, sandboxed `run_command` (`CommandExecutor`), `read`/`edit`/`glob`/`grep`/`update_plan`, safety gates, compaction, rewind (`--serve-url`), and `--effort` / REPL `/effort` reasoning-effort control | done | n/a | n/a | n/a | Shipped | #427, #593 | design/20, design/26 |
-| HARNESS-7 | A person can serve Gorgon `0.1.0` via `gorgon-serve --engine burn` powered by Burn `0.21` + CubeCL `0.10` and shared zero-`unsafe` `gorgon-kernels` (on-device W4A16/W8A16 `g64` GEMV with packed `f16` `(scale, bias)`, GPU-indexed batched top-k MoE, fused Mamba-2 `M=1` step, GPU-resident Block AttnRes / Gated GQA KV cache / Engram with 1 host sync/token, `<= 1e-4` rel `fp32` Python & Candle parity, `39.17 tok/s` measured on Apple M1 Pro Metal) | done | n/a | n/a | n/a | Shipped | #578, #437 | design/26 |
 | HARNESS-7 | A person can observe structured harness failure-mode telemetry (`FailureMode`/`FailureCounters`), recover from periodic 2/3-step oscillation loops, identical `(tool, args, result)` spin loops (`3` warn / `5` forced final-answer wrap-up turn without further tool calls), and schema/edit mismatches with diagnostic hints, enforce bounded connect/request/stream-idle/turn/tool/run timeouts (`--turn-timeout-secs`, `--run-timeout-secs`, `--stream-idle-timeout-secs`), and run 100 consecutive crash-free chaos trials with zero leaked sessions or workers | done | n/a | n/a | n/a | Shipped | #429, #593 | design/20 |
 | HARNESS-8 | A person can enable `S*` execution-grounded test-time scaling (`--tts-candidates N`, default `1` single-shot; `--tts-debug-rounds`, `--tts-timeout-secs`, `--tts-test-cmd`, `--tts-critic-url`) with isolated parallel workspace cloning, prefix-cache/`snapshot` reuse, bounded `2–3` round test-guided debugging, pairwise distinguishing test matrices, `MODEL-11` critic (`SERVE-6`) tie-breaking with graceful fallback, strict caps, and JSONL telemetry | done | n/a | n/a | n/a | Shipped | #553 | design/26, design/27 |
+| HARNESS-9 | A person can serve Gorgon `0.1.0` locally via `gorgon-serve --engine burn` powered by Burn `0.21` + CubeCL `0.10`, shared `gorgon-config`, and zero-`unsafe` `gorgon-kernels` (on-device W4A16/W8A16 `g64` GEMV with packed `f16` `(scale, bias)`, GPU-indexed batched top-k MoE, fused Mamba-2 `M=1` step, GPU-resident Block AttnRes / Gated GQA KV cache / Engram with 1 host sync/token, `<= 1e-4` rel `fp32` Python & Candle parity, `78.1 tok/s` measured on Apple M1 Pro Metal) | done | n/a | done | n/a | Shipped | #658 | design/26 |
+| HARNESS-10 | A person can run `gorgon-serve --engine burn` with GPU Soft-MTP speculative decoding, `M=16` prefill tiling, and opt-in `f16` SSM/KV state on Burn/CubeCL (`gorgon-serve` is strictly local/pod-only, not remote serving) | done | n/a | done | n/a | Shipped | #658 | design/26 |
 
 ## Conformance
 
@@ -255,6 +251,6 @@ red gate green) are in `docs/design/14-inference-engine.md` §§D1–D6.
 | OPS-4 | A person can provision and manage single- and multi-GPU cloud pods over RunPod REST API v2 (`https://api.runpod.io/v2` default: `POST /v2/pods` with `args` & server-side `--max-runtime-hours` `stopAt`, cursor-paginated `GET /v2/pods`, `POST /v2/pods/{id}/action`, `DELETE /v2/pods/{id}`, `GET /v2/catalog/gpus` pricing/stock, templates, `--network-volume-id`, NCCL env, remote R2 `--heartbeat-uri` watch), portable multi-provider `src/ops/cloud/` adapters (`RunPodProvider`, `ShadeformProvider`, `VastProvider`, `SkyPilotProvider`, `ColabProvider`), cross-provider `prices --provider all`, `--fallback-providers`, provider-agnostic self-termination & tracker migration, `colab-bootstrap` guardrails, and `mvp_pretrain.py --provider` validation | done | n/a | done | n/a | Shipped | #354, #430, #431, #587, #614 | design/16, infrastructure |
 | OPS-5 | A person can run optional SkyPilot Managed Jobs spot-GPU failover (`deploy/skypilot/gorgon-spot-pretrain.yaml`) statelessly against Cloudflare R2 alongside `scripts/cloud_pod.py` | done | n/a | done | n/a | Shipped | #534 | infrastructure, design/25 |
 | OPS-6 | A person can launch pre-cloud `0.1.0` spot runs with `config/gorgon-0.1.0.yaml` (`30B` WSD + `2k->4k->8k` warmup + `0.1.0-stable-27B` snapshot), pre-baked CUDA Docker image (`deploy/docker/Dockerfile.gorgon-cuda`), in-pod `EXIT` trap + idle watchdog self-termination, 15–20m wall-clock + `SIGTERM` R2 flush, elastic `8x <-> 4x` cursor resume over `/tmp/gorgon-cache`, incremental `--only-sources` atomic R2 delta merges, Fused Linear CE + regional `torch.compile`, RLVR `GRESO`/`AR3PO`/`Dr. GRPO` + `2k->16k` curriculum, and AST/`tsc` pre-filter + `OverlayFSContainerPool` | done | n/a | done | n/a | Shipped | #576 | infrastructure, design/27 |
-| OPS-7 | A person can benchmark CUDA MoE kernels (`grouped-gather` vs `torch._grouped_mm` vs `SonicMoE`), `torchao` SM90 FP8 dense & grouped-GEMM backward vs Transformer Engine, Fused Linear CE (`Liger-Kernel`/`Cut Cross-Entropy` + `Soft-MTP`), and Wave 2 Go/No-Go gates (`scripts/bench_cuda_moe_fp8.py`, `src/train/cuda_bench_gates.py`) with resident-EP FSDP2 sharding (`wrap_backbone(..., resident_ep_experts=True)`), `l40s` SFT/DPO cloud profile, `cuda-torchao` extra, and Spot H100 SXM SkyPilot launcher (`deploy/skypilot/gorgon-cuda-moe-fp8-bench.yaml`) | done | n/a | done | n/a | Shipped (GPU run hardware-pending) | #532 | benchmarks, design/25 |
+| OPS-7 | A person can benchmark CUDA MoE kernels (`grouped-gather` vs `torch._grouped_mm` vs `SonicMoE`), `torchao` SM90 FP8 dense & grouped-GEMM backward vs Transformer Engine, Fused Linear CE (`Liger-Kernel`/`Cut Cross-Entropy` + `Soft-MTP`), and Wave 2 Go/No-Go gates (`scripts/bench_cuda_moe_fp8.py`, `src/train/cuda_bench_gates.py`; live GPU run hardware-pending, Python training deprecated) | done | n/a | done | n/a | Shipped | #532 | benchmarks, design/25 |
 | OPS-8 | A person can validate freshly provisioned cloud GPU hosts in ~15 seconds before dependency install via `scripts/preflight_gpu.py` and portable `src/ops/fleet/preflight.py` (`gcc` `-devel` check, `nvidia-smi` + isolated CUDA/fabricmanager Error 802 probe + GPU count check, per-GPU `power.limit` & `clocks.max.sm` check, `df -BG` NVMe free space check, and multi-GPU `torchrun` 128 MB NCCL AllReduce busbw check with single-GPU/`--skip-nccl` skip, deterministic exit codes `0`/`10`–`14`, and stable `--json` verdict schema) | done | n/a | done | n/a | Shipped | #622 | infrastructure |
 | OPS-9 | A person can run a crash-safe, deterministic preemptible multi-provider GPU fleet controller via `scripts/fleet_runner.py` and portable `src/ops/fleet/{state,scheduler,advisor,runner}.py` (atomic R2 `fleet_state.json` state machine with `SIGKILL` live-provider & orphan reconciliation, `R2FencingLease` zombie rejection, deterministic `$/B tok` ranking with EMA throughput priors and 72h `(provider, machine_id)` pre-flight quarantine, hard `max_budget_usd` cap including failed pre-flight spend, `> 20 min` stale R2 heartbeat stall recovery, and optional lazy `google-genai` escalation advisor with secret redaction, `global_tokens_per_step` invariant validation, call/cooldown caps, and fail-safe `HALT_AND_ALERT`) | done | n/a | done | n/a | Shipped | #623 | infrastructure |

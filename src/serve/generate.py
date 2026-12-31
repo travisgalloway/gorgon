@@ -394,12 +394,12 @@ def enforce_chat_eos_consistency(
     *,
     where: str = "serving",
 ) -> set[int]:
-    """Enforce that expected_chat_eos matches CHAT_EOS across SFT, RLVR, and serving (docs/design/11-post-training.md)."""
+    """Enforce that expected_chat_eos matches CHAT_EOS across SFT, RLVR, and serving (docs/design/05-data-and-rlvr.md)."""
     if expected_chat_eos != CHAT_EOS:
         raise ValueError(
             f"{where}: chat_eos mismatch — expected {CHAT_EOS!r} (chat_template.CHAT_EOS), "
             f"found {expected_chat_eos!r}. SFT, RL and serving must share one chat EOS "
-            f"(docs/design/11-post-training.md)."
+            f"(docs/design/05-data-and-rlvr.md)."
         )
     return resolve_eos_ids(tokenizer, chat_eos=expected_chat_eos, include_chat_eos=True)
 

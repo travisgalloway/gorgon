@@ -1,6 +1,6 @@
 """Chat EOS consistency tests across SFT, RLVR, and serving (#101).
 
-Guarantees the cross-cutting invariant (docs/design/11-post-training.md):
+Guarantees the cross-cutting invariant (docs/design/05-data-and-rlvr.md):
 `<|im_end|>` is the single source of truth for chat EOS across SFT (manifest verification
 and response masking), RLVR (rollout termination and verifier scoring), and serving
 (generation loop termination and CLI REPLs).
@@ -39,7 +39,7 @@ def test_enforce_chat_eos_consistency_rejects_mismatch():
     assert "test_stage" in msg
     assert CHAT_EOS in msg
     assert "</s>" in msg
-    assert "docs/design/11-post-training.md" in msg
+    assert "docs/design/05-data-and-rlvr.md" in msg
 
 
 def test_resolve_eos_ids_combines_standard_and_chat_eos():
