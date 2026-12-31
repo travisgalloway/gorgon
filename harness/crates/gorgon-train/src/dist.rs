@@ -465,7 +465,7 @@ pub fn all_reduce_grads_bucketed<B: AutodiffBackend>(
     };
 
     let t_unpack = Instant::now();
-    for (bucket, reduced) in plan.buckets.iter().zip(reduced_buckets.into_iter()) {
+    for (bucket, reduced) in plan.buckets.iter().zip(reduced_buckets) {
         for entry in &bucket.entries {
             let slice = reduced
                 .clone()

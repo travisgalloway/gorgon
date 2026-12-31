@@ -551,8 +551,10 @@ fn decode_tensor_f64(view: &safetensors::tensor::TensorView<'_>, name: &str) -> 
                 )));
             }
             Ok(raw
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b) as f64)
                 .collect())
         }
         safetensors::Dtype::F64 => {
@@ -563,8 +565,10 @@ fn decode_tensor_f64(view: &safetensors::tensor::TensorView<'_>, name: &str) -> 
                 )));
             }
             Ok(raw
-                .chunks_exact(8)
-                .map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| f64::from_le_bytes(*b))
                 .collect())
         }
         safetensors::Dtype::BF16 => {
@@ -575,8 +579,10 @@ fn decode_tensor_f64(view: &safetensors::tensor::TensorView<'_>, name: &str) -> 
                 )));
             }
             Ok(raw
-                .chunks_exact(2)
-                .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f64())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| half::bf16::from_le_bytes(*b).to_f64())
                 .collect())
         }
         safetensors::Dtype::F16 => {
@@ -587,8 +593,10 @@ fn decode_tensor_f64(view: &safetensors::tensor::TensorView<'_>, name: &str) -> 
                 )));
             }
             Ok(raw
-                .chunks_exact(2)
-                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f64())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| half::f16::from_le_bytes(*b).to_f64())
                 .collect())
         }
         other => Err(TrainError::Invalid(format!(
@@ -686,7 +694,7 @@ pub fn soup_safetensors(
                     )));
                 }
                 let vals = decode_tensor_f64(&view, name)?;
-                for (a, v) in sum_vals.iter_mut().zip(vals.into_iter()) {
+                for (a, v) in sum_vals.iter_mut().zip(vals) {
                     *a += v * w;
                 }
             }

@@ -42,7 +42,7 @@ pub fn mean_moe_load_cv(balancers: Option<&[MoEBalancer]>) -> Option<f64> {
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 /// Append-only JSONL telemetry writer for `<out_dir>/metrics.jsonl`.
