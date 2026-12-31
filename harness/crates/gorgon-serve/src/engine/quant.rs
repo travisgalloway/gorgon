@@ -380,7 +380,10 @@ impl LinearLayer {
         };
 
         let out_features = w_f32.dim(0)?;
-        let y2d = x2d.to_dtype(DType::F32)?.matmul(&w_f32.t()?)?;
+        let y2d = x2d
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .matmul(&w_f32.t()?.contiguous()?)?;
         let y2d = if let Some(b) = bias_opt {
             y2d.broadcast_add(b)?
         } else {

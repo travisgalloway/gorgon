@@ -195,8 +195,8 @@ impl MambaBlock {
             let len = (l - start).min(q_sz);
             let x_c = x_seq.narrow(0, start, len)?; // (len, H, P)
             let dt_c = delta_lh.narrow(0, start, len)?; // (len, H)
-            let b_c = b_ln.narrow(0, start, len)?; // (len, N)
-            let c_c = c_ln.narrow(0, start, len)?; // (len, N)
+            let b_c = b_ln.narrow(0, start, len)?.contiguous()?; // (len, N)
+            let c_c = c_ln.narrow(0, start, len)?.contiguous()?; // (len, N)
 
             let g_c = dt_c.broadcast_mul(&a.unsqueeze(0)?)?.t()?.contiguous()?; // (H, len)
             let x_in = x_c
@@ -206,7 +206,7 @@ impl MambaBlock {
 
             // 1) Intra-chunk diagonal block: (Lmask * (C @ B^T)) @ X_in
             let lmask = Self::exp_segsum_chunk(&g_c)?; // (H, len, len)
-            let cb = c_c.matmul(&b_c.t()?)?; // (len, len)
+            let cb = c_c.matmul(&b_c.t()?.contiguous()?)?; // (len, len)
             let m_intra = lmask.broadcast_mul(&cb.unsqueeze(0)?)?; // (H, len, len)
             let y_diag = m_intra.matmul(&x_in)?; // (H, len, P)
 

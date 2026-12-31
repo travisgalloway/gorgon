@@ -755,6 +755,17 @@ def make_dpo_train_step(policy_model, ref_model, optimizer, *, beta: float = 0.1
     `load_reduce` (#271) as in `make_train_step`.
     """
     params = list(policy_model.parameters())
+    ref_model.requires_grad_(False)
+    ref_model.eval()
+    if (
+        getattr(getattr(policy_model, "config", None), "precision", None) == "bf16"
+        and getattr(ref_model, "_device", None) is not None
+        and ref_model._device.type == "cuda"
+    ):
+        for _layer in getattr(ref_model, "layers", ()):
+            _layer.to(dtype=torch.bfloat16)
+        for _eng in getattr(ref_model, "engram_modules", {}).values():
+            _eng.to(dtype=torch.bfloat16)
 
     def _loss(mb) -> torch.Tensor:
         c_in, c_tgt, c_mask, r_in, r_tgt, r_mask = mb
@@ -1031,6 +1042,17 @@ def make_sdpo_train_step(student_model, teacher_model, optimizer, *,
             "self-teacher parameters are never mutated by student optimizer steps"
         )
     params = list(student_model.parameters())
+    teacher_model.requires_grad_(False)
+    teacher_model.eval()
+    if (
+        getattr(getattr(student_model, "config", None), "precision", None) == "bf16"
+        and getattr(teacher_model, "_device", None) is not None
+        and teacher_model._device.type == "cuda"
+    ):
+        for _layer in getattr(teacher_model, "layers", ()):
+            _layer.to(dtype=torch.bfloat16)
+        for _eng in getattr(teacher_model, "engram_modules", {}).values():
+            _eng.to(dtype=torch.bfloat16)
     inv_t = 1.0 / float(temperature)
     t_sq = float(temperature) ** 2
     beta = float(jsd_beta)
