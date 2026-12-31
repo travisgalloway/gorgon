@@ -734,8 +734,8 @@ fn deterministic_multiturn_file_edit_pld_benchmark() {
         ) -> gorgon_serve::Result<VerifyBlockGreedyOutput> {
             let start_pos = state.position();
             let mut out = self.inner.verify_block_greedy(tokens, state, moe_budget)?;
-            for i in 0..tokens.len() {
-                out.argmax_tokens[i] = self.expected_next(start_pos + i + 1);
+            for (i, slot) in out.argmax_tokens.iter_mut().enumerate().take(tokens.len()) {
+                *slot = self.expected_next(start_pos + i + 1);
             }
             Ok(out)
         }
