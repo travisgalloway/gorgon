@@ -38,4 +38,6 @@ Copy this structure for every new training run record:
 
 | Date | Version / Stage | Issue | Final R2 Artifact | Record |
 |---|---|---|---|---|
+| 2026-12-30 | `0.1.0` Stage 3 Pretraining (`30B` WSD: `8k` → `32k` → `64k`) | `#573` (`#665`) | `s3://gorgon-training/checkpoints/0.1.0-base/` | [`2026-12-30-0.1.0-stage3-pretrain.md`](2026-12-30-0.1.0-stage3-pretrain.md) |
 | 2026-12-30 | `0.1.0` Stage 4 Post-Training (SFT → DPO → 3-Tier RLVR) | `#574` | `s3://gorgon-training/checkpoints/0.1.0/` | [`2026-12-30-0.1.0-stage4-post-train.md`](2026-12-30-0.1.0-stage4-post-train.md) |
+| 2026-12-31 | `0.1.0` Stage 6 Quantization, Candle Profiling & Release Gate | `#438`, `#575` | `s3://gorgon-training/releases/0.1.0/` | [`2026-12-30-0.1.0-stage6-quantization.md`](2026-12-30-0.1.0-stage6-quantization.md) |

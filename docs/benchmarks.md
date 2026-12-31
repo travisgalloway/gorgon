@@ -437,9 +437,19 @@ Reproducible Stage 6 distillation + verification command:
     --output runs/mtp_stage6/gorgon-0.1.0-mtp.safetensors
 ```
 
-### Gorgon `0.1.0-base` Pretraining Validation Gate (`#573` / `#426`)
+### Gorgon `0.1.0-base` Pretraining Validation Gate (`#573` / `#426` / `#665`)
 
-Measured on **`1× NVIDIA H100 80GB HBM3`** (RunPod Secure Cloud, `torch 2.6.0+cu124`, `bf16` inference, non-preemptible pod `ukqvzif0srtay4`, terminated immediately post-eval to `$0/hr`) against the frozen `30B`-token WSD checkpoints published on Cloudflare R2 (`s3://gorgon-training/checkpoints/`). Raw JSON artifacts are saved under `results/0.1.0-base-validation/`.
+Measured on **`1× NVIDIA H100 80GB HBM3`** (RunPod Secure Cloud, `torch 2.6.0+cu124`, `bf16` inference, non-preemptible pod `ukqvzif0srtay4`, terminated immediately post-eval to `$0/hr`) against the frozen `30B`-token WSD checkpoints published on Cloudflare R2 (`s3://gorgon-training/checkpoints/`). Raw JSON artifacts are saved under `results/0.1.0-base-validation/`; full hardware, R2 lineage, corpus, incident, and `$0/hr` teardown details are recorded in [`docs/training-runs/2026-12-30-0.1.0-stage3-pretrain.md`](training-runs/2026-12-30-0.1.0-stage3-pretrain.md).
+
+#### 0. Stage 3 Pretraining Progression & Trackio Curve Ledger (`0.1.0-stage1-run1` → `0.1.0-stable-27B` → `0.1.0-base`)
+
+| Stage / Checkpoint | Steps (Cum. Tokens) | Context / RoPE | Host & Throughput | Held-Out `val_bpb` / `val_loss` / `PPL` | Wall Time / Est. Cost | Step-Level Trackio (`train_loss`, `grad_norm`, `moe_max_vio`) |
+|---|---:|---|---|---:|---:|---|
+| **Stage 1 (`0.1.0-stage1-run1`)** | `44,631` (`23.40B`) | `8k` / `10k` | Shadeform `8× H200` (`~245k–248k tok/s` to step `15,212`) → Vast.ai `mach=150663` `8× A100` (`~89k–94k tok/s`); `137.9k tok/s` net | `0.6754` / `1.6183` / `5.04` | `47.15 hr` / `$532.75` | *Not uploaded to R2* (`s3://gorgon-training/checkpoints/0.1.0-stage1-run1/`) |
+| **Stage 2 (`0.1.0-stable-27B`)** | `6,866` (`27.00B`) | `32k` / `1M` | `8× H200 SXM5` (`189.7k tok/s` net) | `0.6761` / `1.6199` / `5.05` | `5.27 hr` / `$170.00` | *Not uploaded to R2* (`s3://gorgon-training/checkpoints/0.1.0-stable-27B/`) |
+| **Stage 3 (`0.1.0-base`)** | `5,722` (`30.00B`) | `64k` / `1M` | `8× H200 SXM5` (`125.7k tok/s` net) | **`0.5272` / `1.2633` / `3.54`** (`-22.0%` BPB) | `6.63 hr` / `$213.80` | *Not uploaded to R2* (`s3://gorgon-training/checkpoints/0.1.0-base/`) |
+
+*Trackio Provenance Note:* Read-only inspection of `s3://gorgon-training/checkpoints/{0.1.0-stage1-run1,0.1.0-stable-27B,0.1.0-base}/` and `s3://gorgon-training/runs/` confirmed that step-level `metrics.jsonl` and `trackio_metrics.{sqlite,parquet}` snapshots were not uploaded to R2 during `#573` (only `heartbeat.json`, `dcp_meta.json`, `commit_manifest.json`, `data_cursor.json`, `weights.safetensors`, and DCP shards exist on R2). All figures above are verified directly from `results/0.1.0-base-validation/*.json`, R2 `heartbeat.json`/`dcp_meta.json`, and `docs/infrastructure.md` with zero interpolated step-level values.
 
 #### 1. Held-Out 12-Domain Val BPB (`s3://gorgon-training/data/val/`, `5,330,944` tokens / `18,427,458` bytes)
 
