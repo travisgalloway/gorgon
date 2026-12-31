@@ -559,8 +559,8 @@ mod tests {
         let mut moe = make_test_moe(Some(vec![10.0, 9.0, -50.0, -50.0, -50.0, -50.0]), None);
         let nan_w = Tensor::full(f32::NAN, (32, 16), &candle_core::Device::Cpu).unwrap();
         let nan_d = Tensor::full(f32::NAN, (16, 32), &candle_core::Device::Cpu).unwrap();
-        for eid in 2..6 {
-            moe.experts[eid] = Expert {
+        for expert in moe.experts.iter_mut().take(6).skip(2) {
+            *expert = Expert {
                 gate: LinearLayer::dense(nan_w.clone(), None),
                 up: LinearLayer::dense(nan_w.clone(), None),
                 down: LinearLayer::dense(nan_d.clone(), None),

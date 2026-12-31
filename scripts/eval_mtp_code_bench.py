@@ -260,7 +260,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise SystemExit(str(exc)) from exc
         if preloaded_cfg.mtp_depth < 1:
             raise SystemExit(
-                f"Config has mtp_depth={preloaded_cfg.mtp_depth}; MTP benchmark requires mtp_depth >= 1"
+                f"MTP code benchmark requires mtp_depth >= 1, got mtp_depth={preloaded_cfg.mtp_depth} "
+                f"in {args.config or args.checkpoint}. Refusing to fall back to prompt-lookup drafting."
+            )
+        if args.checkpoint is None:
+            raise SystemExit(
+                "--checkpoint is required when evaluating with --config "
+                "(refusing untrained_init benchmark; pass --checkpoint or --train-local-steps > 0)"
             )
 
     backend_obj = get_backend(args.backend)

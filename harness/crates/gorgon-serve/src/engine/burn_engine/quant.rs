@@ -695,7 +695,7 @@ impl BurnWeightStore {
                 let mut down_packed = Vec::with_capacity(n_total * d_out * (d_ff / 8));
                 let mut down_sb = Vec::with_capacity(n_total * d_out * (d_ff / 64));
 
-                for exp in experts.into_iter().chain(shared_experts.into_iter()) {
+                for exp in experts.into_iter().chain(shared_experts) {
                     if let (
                         CpuLinear::W4G64 {
                             packed: gp,
