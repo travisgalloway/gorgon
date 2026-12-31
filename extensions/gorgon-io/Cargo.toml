@@ -15,19 +15,11 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-bytes = "1"
-futures-util = "0.3"
-hex = "0.4"
-memmap2 = "0.9"
+gorgon-io-core = { path = "../gorgon-io-core" }
 numpy = "0.23"
 object_store = { version = "0.11", features = ["aws"] }
 pyo3 = { version = "0.23", features = ["abi3-py310"] }
-sha2 = "0.10"
-thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros"] }
-url = "2"
-uuid = { version = "1", features = ["v4"] }
-walkdir = "2"
 
 [dev-dependencies]
 async-trait = "0.1"

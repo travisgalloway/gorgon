@@ -359,6 +359,7 @@ def test_allow_missing_mtp_attaches_fresh_head_and_rejects_trunk_mismatch(
         load_weights(mtp_model, str(bad_extra_path), allow_missing_mtp=True)
 
 
+@pytest.mark.skipif(not AVAILABLE_BACKENDS, reason="requires mlx or torch backend")
 def test_collector_in_process_respects_token_budget_and_mask(tmp_path: Path):
     backend = get_backend(AVAILABLE_BACKENDS[0])
     backend.seed(12)
@@ -547,6 +548,7 @@ def test_cli_e2e_detached_attachment_and_pretrain_continuation(backend_name: str
     assert set(list_weight_keys(str(distilled_v2))) == set(v2_keys.keys())
 
 
+@pytest.mark.skipif(not AVAILABLE_BACKENDS, reason="requires mlx or torch backend")
 def test_stage6_code_bench_cascade_telemetry_and_sampled_lossless():
     backend = get_backend(AVAILABLE_BACKENDS[0])
     backend.seed(15)
@@ -776,6 +778,7 @@ def test_collector_rollout_client_mixed_empty_lanes_and_error_handling(tmp_path:
         thread.join(timeout=2.0)
 
 
+@pytest.mark.skipif(not AVAILABLE_BACKENDS, reason="requires mlx or torch backend")
 def test_cli_collect_mode_and_invalid_flag_combinations(tmp_path: Path):
     """CLI validates invalid flag combinations upfront and supports --mode collect cleanly."""
     from scripts.train_mtp_draft import run_cli

@@ -1591,6 +1591,84 @@ provenance to `results/mtp_code_benchmark.json` (override with `--output`).
 
 ---
 
+## Local Rust training harness (`gorgon-train`)
+
+`harness/crates/gorgon-train` is a zero-Python Rust/Burn training and benchmarking CLI supporting
+CPU (`default`), Apple Silicon Metal (`--features metal`), and NVIDIA CUDA (`--features cuda`).
+During training, `gorgon-train` uses 3D-packed MoE weights with fused CubeCL permute/unpermute
+kernels, while exporting legacy per-expert `experts.{e}.{gate,up,down}.weight` safetensors
+checkpoints compatible with `gorgon-serve`.
+
+### Single-GPU and multi-GPU DDP benchmarking (`gorgon-train bench`)
+
+`gorgon-train bench` measures cold-start latency, steady-state throughput, per-stage DDP timing,
+and optional single-rank loss parity:
+
+```bash
+# Single-device or multi-rank CPU / Apple Silicon Metal benchmark (LocalHostBackend):
+(cd harness && cargo run --release -p gorgon-train -- bench \
+    --config ../config/toy.yaml --shard ../data/split/train.bin \
+    --backend cpu --world-size 2 --grad-accum 2 --comm-backend host \
+    --bucket-mb 64 --warmup-steps 2 --bench-steps 10 --batch-size 4 \
+    --verify-parity --json-out ../runs/bench_cpu_ddp.json)
+
+# Apple Silicon Metal host-backend benchmark:
+(cd harness && cargo run --release -p gorgon-train --features metal -- bench \
+    --config ../config/toy.yaml --shard ../data/split/train.bin \
+    --backend metal --world-size 2 --comm-backend auto \
+    --json-out ../runs/bench_metal_ddp.json)
+
+# CUDA 2xGPU BF16 DDP benchmark via safe CubeNcclBackend (--comm-backend auto -> nccl):
+(cd harness && cargo run --release -p gorgon-train --features cuda -- bench \
+    --config ../config/code-small-moe.yaml --shard ../data/split/train.bin \
+    --backend cuda --precision bf16 --cuda-device 0 \
+    --world-size 2 --grad-accum 1 --comm-backend auto --bucket-mb 64 \
+    --warmup-steps 2 --bench-steps 10 --batch-size 4 \
+    --verify-parity --json-out ../runs/bench_cuda_2gpu.json)
+```
+
+- **CLI flags (`harness/crates/gorgon-train/src/main.rs`):** `--config`, `--shard`,
+  `--backend <cpu|metal|cuda>` (default `cpu`), `--precision <fp32|bf16>` (default `fp32`; `bf16`
+  requires `--backend cuda`), `--cuda-device` (default `0`; ranks bind `cuda_device + r`),
+  `--world-size` (default `1`; `>1` enables multi-rank DDP), `--grad-accum` (default `1`),
+  `--comm-backend <auto|nccl|host>` (default `auto` -> `cube-nccl` via `CubeNcclBackend` on CUDA,
+  `local-host` via `LocalHostBackend` on CPU/Metal; `nccl` fails fast on non-CUDA backends),
+  `--bucket-mb` (default `64`; contiguous all-reduce bucket target), `--warmup-steps` (`2`),
+  `--bench-steps` (`10`), `--batch-size` (`4`), `--seed` (`0`), `--verify-parity` (compares
+  multi-rank DDP loss against a 1-rank `grad_accum * world_size` reference; tolerance `1e-3` in
+  `fp32`, `5e-2` in `bf16`), and `--json-out <path>`.
+- **`DdpBenchReport` fields (`--json-out`):**
+  - **Latency:** `first_step_ms`, `mean_step_ms`, `p50_step_ms`, `p95_step_ms`.
+  - **Per-stage breakdown (mean ms):** `fwd_bwd_ms` (forward/backward), `pack_ms` (gradient bucket
+    packing), `comm_ms` (collective all-reduce), `unpack_ms` (gradient unpacking), `opt_ms`
+    (optimizer step), and `comm_overhead_pct` (`(pack_ms + comm_ms + unpack_ms) / mean_step_ms * 100`).
+  - **Throughput & bus bandwidth:** `global_tokens_per_sec`, `per_gpu_tokens_per_sec`, `grad_bytes`,
+    `algbw_gbps` (`grad_bytes / comm_s / 1e9`), and `busbw_gbps` (`algbw_gbps * 2 * (world_size - 1) / world_size`).
+  - **Convergence & parity:** `first_loss`, `last_loss`, `parity_max_loss_diff`, and `parity_passed`
+    (`null` when `--verify-parity` is unset or `--world-size 1`).
+
+### Multi-GPU DDP training (`gorgon-train train`) & checkpoint souping (`gorgon-train soup`)
+
+`gorgon-train train` shares the same zero-`unsafe` `CubeNcclBackend` + hoisted static `BucketPlan`
+pipeline when `--world-size > 1` (`--comm-backend auto` selects `cube-nccl` on CUDA and
+`local-host` on CPU/Metal), and `gorgon-train soup` averages multiple portable `weights.safetensors`
+checkpoints in `f64` (copying `<inputs[0]>.config.json` automatically for `gorgon-serve`):
+
+```bash
+# Multi-GPU CUDA BF16 training with CubeNcclBackend + 64 MB gradient buckets:
+(cd harness && cargo run --release -p gorgon-train --features cuda -- train \
+    --config ../config/poc.yaml --shard ../data/split/train.bin \
+    --backend cuda --precision bf16 --world-size 2 --grad-accum 2 \
+    --comm-backend auto --bucket-mb 64 --out-dir ../runs/rust-ddp)
+
+# Uniform or weighted checkpoint soup (writes atomic F32 safetensors + .config.json sidecar):
+(cd harness && cargo run --release -p gorgon-train -- soup \
+    --inputs ../runs/decay-1/weights.safetensors ../runs/decay-2/weights.safetensors \
+    --weights 0.4 0.6 --output ../runs/soup/weights.safetensors)
+```
+
+---
+
 ## Local Candle model server (`gorgon-serve`, `#552`)
 
 `harness/crates/gorgon-serve` is a zero-Python, single-binary Rust/Candle inference server for

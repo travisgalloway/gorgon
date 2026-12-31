@@ -143,13 +143,7 @@ def test_empty_files_still_count_as_files(tmp_path):
 
 
 # ── The #298 regeneration policy (DoD-6) ──────────────────────────────────────
-# Portable, and deliberately so: the two modules that *use* REGEN_ADVICE are MLX-gated and
-# skip on the Linux `portable` job, so without these cases the policy's content would be
-# unenforced everywhere the fixtures cannot be built. These read the two modules as TEXT
-# rather than importing them, for exactly that reason.
-
-_TESTS_DIR = Path(__file__).resolve().parent
-_ADVICE_CONSUMERS = ("test_parity_fixture_export.py", "test_train_parity_fixture_export.py")
+# Portable check pinning the three load-bearing instructions in REGEN_ADVICE.
 
 
 def test_regen_advice_states_the_policy():

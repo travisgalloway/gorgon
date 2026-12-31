@@ -211,8 +211,14 @@ pub fn collect_upload_plan(
         return Err(IoError::NotADirectory(local_dir.display().to_string()));
     }
 
-    let inactive_slot = if active_slot_only {
-        read_inactive_slot(local_dir)
+    let active_slot = if active_slot_only {
+        read_inactive_slot(local_dir).map(|inactive| {
+            if inactive == "slot-a" {
+                "slot-b"
+            } else {
+                "slot-a"
+            }
+        })
     } else {
         None
     };
@@ -244,8 +250,9 @@ pub fn collect_upload_plan(
             continue;
         }
 
-        if let Some(inactive) = inactive_slot {
-            if parts[0] == inactive {
+        if let Some(active) = active_slot {
+            let is_top_pointer = parts.len() == 1 && pointer_rank(&parts[0]).is_some();
+            if parts[0] != active && !is_top_pointer {
                 continue;
             }
         }
@@ -480,15 +487,23 @@ pub async fn download_dir_from_store(
             loc_str.trim_start_matches('/')
         } else if let Some(stripped) = loc_str.strip_prefix(&format!("{norm_prefix}/")) {
             stripped
-        } else if loc_str == norm_prefix {
-            continue;
         } else {
-            loc_str
+            // Skip exact prefix markers and sibling keys outside `{norm_prefix}/`.
+            continue;
         };
         if rel.is_empty() {
             continue;
         }
-        let dst = local_dir.join(rel);
+        let rel_path = Path::new(rel);
+        if !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(IoError::Validation(format!(
+                "refusing unsafe remote object key with non-normal path component: '{loc_str}'"
+            )));
+        }
+        let dst = local_dir.join(rel_path);
         tasks.push((loc, dst));
     }
 
@@ -887,6 +902,26 @@ mod tests {
             cfg_override.endpoint_url.as_deref(),
             Some("https://explicit.r2.cloudflarestorage.com")
         );
+
+        // active_slot_only with valid LATEST restricts uploads strictly to active slot + LATEST
+        // (excluding inactive slot, r2_cache/, and live telemetry files).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("slot-a")).unwrap();
+        std::fs::create_dir_all(root.join("slot-b")).unwrap();
+        std::fs::create_dir_all(root.join("r2_cache")).unwrap();
+        std::fs::write(root.join("slot-a/weights.safetensors"), b"a").unwrap();
+        std::fs::write(root.join("slot-b/weights.safetensors"), b"b").unwrap();
+        std::fs::write(root.join("r2_cache/shard_000000.bin"), b"shard").unwrap();
+        std::fs::write(root.join("metrics.jsonl"), b"{}\n").unwrap();
+        std::fs::write(root.join("LATEST"), b"slot-a\n").unwrap();
+        let (payloads, pointers) = collect_upload_plan(root, true).unwrap();
+        let rels: Vec<&str> = payloads
+            .iter()
+            .chain(pointers.iter())
+            .map(|e| e.rel_posix.as_str())
+            .collect();
+        assert_eq!(rels, vec!["slot-a/weights.safetensors", "LATEST"]);
 
         // active_slot_only with missing LATEST or invalid LATEST uploads both slots
         let tmp = tempfile::tempdir().unwrap();

@@ -248,6 +248,57 @@ pub async fn download_shard_from_store(
     result
 }
 
+/// Convenience wrapper to fetch a small S3/R2 object (e.g. `manifest.json`) by `s3://` URI.
+pub async fn read_s3_uri_bytes(
+    uri: &str,
+    cfg: Option<crate::r2::R2Config>,
+    max_retries: usize,
+    retry_base_ms: u64,
+) -> Result<Vec<u8>, IoError> {
+    let (bucket, key) = crate::r2::parse_s3_uri(uri)?;
+    let r2_cfg = match cfg {
+        Some(c) => c,
+        None => crate::r2::R2Config::from_env(None),
+    };
+    let store = crate::r2::build_s3_store(&bucket, &r2_cfg)?;
+    let obj_path = ObjectPath::from(key);
+    read_object_bytes_from_store(store, &obj_path, max_retries, retry_base_ms).await
+}
+
+/// Convenience wrapper to stream-download an S3/R2 shard by `s3://` URI into `dst_path`.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_s3_uri_to_file(
+    uri: &str,
+    dst_path: &Path,
+    cfg: Option<crate::r2::R2Config>,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    range_chunk_bytes: usize,
+    concurrency: usize,
+    max_retries: usize,
+    retry_base_ms: u64,
+) -> Result<(u64, String), IoError> {
+    let (bucket, key) = crate::r2::parse_s3_uri(uri)?;
+    let r2_cfg = match cfg {
+        Some(c) => c,
+        None => crate::r2::R2Config::from_env(None),
+    };
+    let store = crate::r2::build_s3_store(&bucket, &r2_cfg)?;
+    let obj_path = ObjectPath::from(key);
+    download_shard_from_store(
+        store,
+        &obj_path,
+        dst_path,
+        expected_size,
+        expected_sha256,
+        range_chunk_bytes,
+        concurrency,
+        max_retries,
+        retry_base_ms,
+    )
+    .await
+}
+
 /// Memory-mapped read-only token shard for zero-copy batch extraction.
 pub struct MmapShard {
     mmap: Option<Mmap>,

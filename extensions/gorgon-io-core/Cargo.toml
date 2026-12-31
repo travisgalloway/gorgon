@@ -1,0 +1,24 @@
+[package]
+name = "gorgon-io-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure-Rust object_store Cloudflare R2 checkpoint & MmapShard I/O core for Gorgon"
+repository = "https://github.com/travisgalloway/gorgon"
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+hex = "0.4"
+memmap2 = "0.9"
+object_store = { version = "0.11", features = ["aws"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[dev-dependencies]
+async-trait = "0.1"
+tempfile = "3"

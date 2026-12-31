@@ -900,7 +900,10 @@ def test_mtp_code_bench_loaders_and_fail_fast_without_mtp_heads(tmp_path):
     with pytest.raises(ValueError, match="mtp_depth >= 1"):
         validate_mtp_model(no_mtp)
 
-    # CLI must also fail fast when config has mtp_depth == 0
+    # CLI subprocess checks invoke scripts/eval_mtp_code_bench.py, which requires a model backend.
+    if not (HAVE_MLX or HAVE_TORCH):
+        return
+
     res = subprocess.run(
         [
             sys.executable,
