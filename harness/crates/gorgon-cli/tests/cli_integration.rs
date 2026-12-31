@@ -830,3 +830,171 @@ async fn cli_run_and_repl_forward_effort_and_handle_slash_effort() {
         vec![Some("low".to_string()), Some("high".to_string())]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_run_with_step_file_and_json_result_emits_structured_envelope() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let turn_counter = Arc::new(AtomicUsize::new(0));
+    let counter_srv = Arc::clone(&turn_counter);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ctr = Arc::clone(&counter_srv);
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let ctr = Arc::clone(&ctr);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                let n = ctr.fetch_add(1, Ordering::SeqCst);
+                                let content = match n % 3 {
+                                    0 => r#"<tool_call>{"name":"read","arguments":{"path":"hello.txt"}}</tool_call>"#,
+                                    1 => r#"<tool_call>{"name":"edit","arguments":{"path":"hello.txt","old_text":"world","new_text":"gorgon"}}</tool_call>"#,
+                                    _ => r#"<tool_call>{"name":"update_plan","arguments":{"step":1,"completed":true}}</tool_call>"#,
+                                };
+                                let chunk = json!({
+                                    "choices": [{
+                                        "delta": {"content": content},
+                                        "finish_reason": null
+                                    }]
+                                });
+                                let done = json!({
+                                    "choices": [{
+                                        "delta": {},
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+                                });
+                                let sse = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                                Ok::<_, Infallible>(sse_resp(sse))
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_gorgon");
+    let ws = TempDir::new().unwrap();
+    fs::write(ws.path().join("hello.txt"), "hello world\n").unwrap();
+    let step_dir = TempDir::new().unwrap();
+    let step_path = step_dir.path().join("step.json");
+    let pass_cmd: Vec<&str> = if cfg!(windows) {
+        vec!["cmd", "/C", "exit 0"]
+    } else {
+        vec!["sh", "-c", "exit 0"]
+    };
+    fs::write(
+        &step_path,
+        json!({
+            "goal": "Update hello.txt",
+            "steps": ["Replace world with gorgon"],
+            "target_files": ["hello.txt"],
+            "readonly_files": [],
+            "invariants": ["Keep trailing newline"],
+            "verify_cmd": pass_cmd,
+            "max_turns": 6,
+            "allow_test_modification": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ws_arg = ws.path().to_str().unwrap().to_string();
+    let step_arg = step_path.to_str().unwrap().to_string();
+    let url = format!("http://{addr}");
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--step-file",
+                &step_arg,
+                "--json-result",
+                "--workspace",
+                &ws_arg,
+                "--serve-url",
+                &url,
+            ])
+            .output()
+            .expect("spawn gorgon run --step-file")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env: Value = serde_json::from_slice(&out.stdout).expect("valid JSON envelope");
+    assert_eq!(env["status"], "DONE");
+    assert_eq!(env["plan_progress"]["completed"], 1);
+    assert_eq!(env["plan_progress"]["total"], 1);
+    assert_eq!(env["touched_files"], json!(["hello.txt"]));
+    assert_eq!(env["verify_exit_code"], 0);
+    assert_eq!(
+        fs::read_to_string(ws.path().join("hello.txt")).unwrap(),
+        "hello gorgon\n"
+    );
+
+    // Case 2: Failing verify_cmd maps to BLOCKED_TEST_FAIL and exit code 2.
+    let ws2 = TempDir::new().unwrap();
+    fs::write(ws2.path().join("hello.txt"), "hello world\n").unwrap();
+    let fail_step = step_dir.path().join("step_fail.json");
+    let fail_cmd: Vec<&str> = if cfg!(windows) {
+        vec!["cmd", "/C", "echo boom 1>&2 && exit 1"]
+    } else {
+        vec!["sh", "-c", "echo boom >&2; exit 1"]
+    };
+    fs::write(
+        &fail_step,
+        json!({
+            "goal": "Update hello.txt",
+            "steps": ["Replace world with gorgon"],
+            "target_files": ["hello.txt"],
+            "verify_cmd": fail_cmd,
+            "max_turns": 6
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ws2_arg = ws2.path().to_str().unwrap().to_string();
+    let fail_arg = fail_step.to_str().unwrap().to_string();
+    let url2 = format!("http://{addr}");
+    let out2 = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--step-file",
+                &fail_arg,
+                "--json-result",
+                "--workspace",
+                &ws2_arg,
+                "--serve-url",
+                &url2,
+            ])
+            .output()
+            .expect("spawn gorgon run --step-file fail")
+    })
+    .await
+    .unwrap();
+    handle.abort();
+
+    assert_eq!(out2.status.code(), Some(2));
+    let env2: Value = serde_json::from_slice(&out2.stdout).expect("valid JSON envelope");
+    assert_eq!(env2["status"], "BLOCKED_TEST_FAIL");
+    assert_eq!(env2["verify_exit_code"], 1);
+    assert!(env2["verify_stderr_tail"]
+        .as_str()
+        .unwrap()
+        .contains("boom"));
+}

@@ -717,17 +717,7 @@ fn apply_text_fallback(
     })
 }
 
-/// Atomically edits an existing UTF-8 file in `workspace`.
-///
-/// Supports either:
-/// - **Hashline batch edits** (`edits: Some(...)`): validates all `(line_number, hash)` anchors
-///   and rejects overlapping ranges up front, then applies edits bottom-up in a single atomic write.
-/// - **`old_text`/`new_text` fallback**: cascades through Exact, LineEndingNormalized,
-///   LineTrimmed (unique), and IndentationFlexible (unique) tiers.
-///
-/// Preserves the file's line endings (LF vs CRLF) and Unix permissions, returns a compact
-/// anchored window around the modified region, and leaves the file untouched on any error.
-pub fn edit_file(workspace: &WorkspaceRoot, req: &EditRequest) -> Result<EditResult, ToolError> {
+fn validate_edit_request(req: &EditRequest) -> Result<(), ToolError> {
     let has_edits = req.edits.is_some();
     let has_text = req.old_text.is_some() || req.new_text.is_some();
     if has_edits && has_text {
@@ -740,27 +730,14 @@ pub fn edit_file(workspace: &WorkspaceRoot, req: &EditRequest) -> Result<EditRes
             "must specify either `edits` or both `old_text` and `new_text`".to_string(),
         ));
     }
+    Ok(())
+}
 
-    let resolved = workspace.resolve_existing(&req.path)?;
-    if !resolved.is_file() {
-        return Err(ToolError::InvalidPath {
-            path: req.path.clone(),
-            reason: "target is not a regular file".to_string(),
-        });
-    }
-
-    let raw_bytes = fs::read(&resolved)?;
-    if raw_bytes.contains(&0) {
-        return Err(ToolError::InvalidUtf8 {
-            path: req.path.clone(),
-        });
-    }
-    let content = std::str::from_utf8(&raw_bytes).map_err(|_| ToolError::InvalidUtf8 {
-        path: req.path.clone(),
-    })?;
-
+fn compute_edit_outcome(
+    req: &EditRequest,
+    content: &str,
+) -> Result<(String, usize, EditMatchTier, LineEnding, usize, usize), ToolError> {
     let line_ending = detect_line_ending(content);
-
     let (updated, replacements, match_tier, center_start, center_end) =
         if let Some(edits) = &req.edits {
             let (updated, count, c_start, c_end) =
@@ -786,6 +763,75 @@ pub fn edit_file(workspace: &WorkspaceRoot, req: &EditRequest) -> Result<EditRes
                 line_ending,
             )?
         };
+    Ok((
+        updated,
+        replacements,
+        match_tier,
+        line_ending,
+        center_start,
+        center_end,
+    ))
+}
+
+/// Computes the proposed post-edit UTF-8 file content in memory without modifying disk.
+///
+/// Uses the exact same Hashline batch and 4-tier text fallback matching logic as [`edit_file`],
+/// enabling pre-disk safety validation (such as non-destructive test diff ratchets).
+pub fn preview_edit(workspace: &WorkspaceRoot, req: &EditRequest) -> Result<String, ToolError> {
+    validate_edit_request(req)?;
+    let resolved = workspace.resolve_existing(&req.path)?;
+    if !resolved.is_file() {
+        return Err(ToolError::InvalidPath {
+            path: req.path.clone(),
+            reason: "target is not a regular file".to_string(),
+        });
+    }
+    let raw_bytes = fs::read(&resolved)?;
+    if raw_bytes.contains(&0) {
+        return Err(ToolError::InvalidUtf8 {
+            path: req.path.clone(),
+        });
+    }
+    let content = std::str::from_utf8(&raw_bytes).map_err(|_| ToolError::InvalidUtf8 {
+        path: req.path.clone(),
+    })?;
+    let (updated, _, _, _, _, _) = compute_edit_outcome(req, content)?;
+    Ok(updated)
+}
+
+/// Atomically edits an existing UTF-8 file in `workspace`.
+///
+/// Supports either:
+/// - **Hashline batch edits** (`edits: Some(...)`): validates all `(line_number, hash)` anchors
+///   and rejects overlapping ranges up front, then applies edits bottom-up in a single atomic write.
+/// - **`old_text`/`new_text` fallback**: cascades through Exact, LineEndingNormalized,
+///   LineTrimmed (unique), and IndentationFlexible (unique) tiers.
+///
+/// Preserves the file's line endings (LF vs CRLF) and Unix permissions, returns a compact
+/// anchored window around the modified region, and leaves the file untouched on any error.
+pub fn edit_file(workspace: &WorkspaceRoot, req: &EditRequest) -> Result<EditResult, ToolError> {
+    validate_edit_request(req)?;
+
+    let resolved = workspace.resolve_existing(&req.path)?;
+    if !resolved.is_file() {
+        return Err(ToolError::InvalidPath {
+            path: req.path.clone(),
+            reason: "target is not a regular file".to_string(),
+        });
+    }
+
+    let raw_bytes = fs::read(&resolved)?;
+    if raw_bytes.contains(&0) {
+        return Err(ToolError::InvalidUtf8 {
+            path: req.path.clone(),
+        });
+    }
+    let content = std::str::from_utf8(&raw_bytes).map_err(|_| ToolError::InvalidUtf8 {
+        path: req.path.clone(),
+    })?;
+
+    let (updated, replacements, match_tier, line_ending, center_start, center_end) =
+        compute_edit_outcome(req, content)?;
 
     let perms = fs::metadata(&resolved)?.permissions();
     let parent = resolved.parent().ok_or_else(|| ToolError::InvalidPath {
@@ -1445,5 +1491,52 @@ mod tests {
         let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         assert_eq!(fs::read_to_string(&file).unwrap(), "#!/bin/sh\necho new\n");
+    }
+
+    #[test]
+    fn preview_edit_computes_exact_fuzzy_and_hashline_without_mutating_disk() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("sample.rs");
+        let original = "fn alpha() {\n    let x = 1;\n}\n";
+        fs::write(&file, original).unwrap();
+        let ws = WorkspaceRoot::new(dir.path()).unwrap();
+
+        // Exact preview
+        let exact = preview_edit(
+            &ws,
+            &text_req("sample.rs", "let x = 1;", "let x = 2;", false),
+        )
+        .unwrap();
+        assert_eq!(exact, "fn alpha() {\n    let x = 2;\n}\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+        // Fuzzy (trimmed) preview
+        let fuzzy = preview_edit(
+            &ws,
+            &text_req("sample.rs", "let x = 1;", "let x = 3;", false),
+        )
+        .unwrap();
+        assert_eq!(fuzzy, "fn alpha() {\n    let x = 3;\n}\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+        // Hashline preview
+        let h2 = line_hash("    let x = 1;", false);
+        let hashed = preview_edit(
+            &ws,
+            &batch_req(
+                "sample.rs",
+                vec![LineEdit::ReplaceRange {
+                    start: LineAnchor {
+                        line_number: 2,
+                        hash: h2,
+                    },
+                    end: None,
+                    new_lines: vec!["    let x = 4;".to_string()],
+                }],
+            ),
+        )
+        .unwrap();
+        assert_eq!(hashed, "fn alpha() {\n    let x = 4;\n}\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 }

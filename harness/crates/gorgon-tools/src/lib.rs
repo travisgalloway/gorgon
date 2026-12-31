@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub use edit::{
-    edit_file, EditMatchTier, EditRequest, EditResult, LineAnchor, LineEdit, LineEnding,
+    edit_file, preview_edit, EditMatchTier, EditRequest, EditResult, LineAnchor, LineEdit,
+    LineEnding,
 };
 pub use error::ToolError;
 pub use firecrawl::{

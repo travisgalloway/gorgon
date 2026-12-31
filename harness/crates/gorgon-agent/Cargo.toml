@@ -8,6 +8,7 @@ description = "Cross-platform Rust coding-agent runtime (ReAct loop, compaction,
 
 [dependencies]
 futures-util.workspace = true
+globset.workspace = true
 gorgon-client = { path = "../gorgon-client" }
 gorgon-tools = { path = "../gorgon-tools" }
 regex.workspace = true

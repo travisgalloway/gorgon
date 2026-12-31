@@ -46,8 +46,9 @@ pub use runtime::{
     DEFAULT_REDIRECTION_THRESHOLD, DEFAULT_SYSTEM_PROMPT, DEFAULT_TERMINATION_THRESHOLD,
 };
 pub use safety::{
-    resolve_contained_existing, resolve_contained_for_write, sha256_hex, FileReadRecord,
-    FileReadRegistry,
+    check_test_ratchet, is_test_file_path, resolve_contained_existing, resolve_contained_for_write,
+    sha256_hex, FileReadRecord, FileReadRegistry, ScopeViolation, WriteScopeGuard,
+    WriteScopePolicy, BLOCKED_SCOPE_DENIED_CODE,
 };
 pub use telemetry::{FailureCounters, FailureEvent, FailureMode};
 pub use tts::{

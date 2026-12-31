@@ -1808,6 +1808,26 @@ Cross-language Python → Rust fp32 parity verification (`<= 1e-4` rel across de
 .venv/bin/python -m pytest tests/test_e2e_synthetic_010_seam.py -q
 ```
 
+### Bounded External Plan Delegation & Adaptive `S*` TTS (`gorgon run`, `#600`, `#601`)
+
+External orchestrators can delegate bounded steps to `gorgon run` with `--step-file <step.json>`
+(or `--plan-file <plan.md>`) and `--json-result`, locking checklist structure under
+`PlanningPolicy::ExternalLocked`, enforcing 3-tier write-scope & non-destructive test-ratchet
+guards, and emitting a machine-readable JSON terminal envelope (`status`, `plan_progress`,
+`touched_files`, `git_diff`, `verify_exit_code`, `verify_stderr_tail`). Adding `--tts-adaptive`
+with `--tts-candidates N` runs Candidate 0 first and escalates to the remaining `N - 1`
+candidates only if verification fails:
+
+```bash
+./harness/target/release/gorgon run \
+    --step-file step.json \
+    --json-result \
+    --workspace . \
+    --serve-url http://127.0.0.1:8080 \
+    --tts-candidates 4 \
+    --tts-adaptive
+```
+
 ---
 
 ## Troubleshooting
