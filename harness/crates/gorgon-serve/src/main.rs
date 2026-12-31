@@ -1,8 +1,9 @@
 //! `gorgon-serve` CLI binary — pure-Rust Candle local inference server for Gorgon 0.1.0.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use candle_core::Device;
 use clap::{Parser, ValueEnum};
@@ -15,11 +16,32 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DeviceArg {
     Cpu,
     Metal,
     Cuda,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LogLevelArg {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevelArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -29,6 +51,11 @@ enum DeviceArg {
     about = "Pure-Rust Candle local inference server for Gorgon 0.1.0"
 )]
 struct Cli {
+    /// Path to a release bundle directory containing `weights.q4.safetensors` (or
+    /// `weights.safetensors`) and `tokenizer.json`. Overridden by explicit `--weights` / `--tokenizer`.
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+
     /// Path to portable `.safetensors` weights file.
     #[arg(long)]
     weights: Option<PathBuf>,
@@ -45,7 +72,7 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
 
-    /// Bind TCP port.
+    /// Bind TCP port (`0` selects an available OS-assigned ephemeral port).
     #[arg(long, default_value_t = 8080)]
     port: u16,
 
@@ -63,8 +90,16 @@ struct Cli {
     device: DeviceArg,
 
     /// Public model identifier returned by `/v1/models` and `/v1beta/models`.
-    #[arg(long, default_value = "gorgon-v2")]
+    #[arg(long, default_value = "gorgon-0.1.0")]
     model_id: String,
+
+    /// Log verbosity (`trace`, `debug`, `info`, `warn`, `error`). Defaults to `info` when `RUST_LOG` is unset.
+    #[arg(long, value_enum)]
+    log_level: Option<LogLevelArg>,
+
+    /// Suppress non-error log output (shorthand for `--log-level error`).
+    #[arg(short = 'q', long, default_value_t = false)]
+    quiet: bool,
 
     /// Maximum turn-boundary snapshots kept in the LRU prefix state cache.
     #[arg(long, default_value_t = 64)]
@@ -121,13 +156,107 @@ fn resolve_device(arg: DeviceArg) -> Result<Device, Box<dyn std::error::Error>> 
     }
 }
 
+fn build_env_filter(log_level: Option<LogLevelArg>, quiet: bool) -> EnvFilter {
+    if quiet {
+        return EnvFilter::new("error");
+    }
+    if let Some(level) = log_level {
+        let lvl = level.as_str();
+        return EnvFilter::new(format!("gorgon_serve={lvl},tower_http={lvl}"));
+    }
+    EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("gorgon_serve=info,tower_http=info"))
+}
+
+fn resolve_bundle_paths(
+    bundle: Option<&Path>,
+    weights: Option<PathBuf>,
+    tokenizer: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(dir) = bundle else {
+        return (weights, tokenizer);
+    };
+    let resolved_weights = weights.or_else(|| {
+        let q4 = dir.join("weights.q4.safetensors");
+        if q4.is_file() {
+            return Some(q4);
+        }
+        let plain = dir.join("weights.safetensors");
+        if plain.is_file() {
+            return Some(plain);
+        }
+        Some(q4)
+    });
+    let resolved_tok = tokenizer.or_else(|| Some(dir.join("tokenizer.json")));
+    (resolved_weights, resolved_tok)
+}
+
+enum BoundListener {
+    Tcp {
+        listener: tokio::net::TcpListener,
+        addr: SocketAddr,
+    },
+    #[cfg(unix)]
+    Unix {
+        listener: tokio::net::UnixListener,
+        path: PathBuf,
+    },
+}
+
+async fn bind_listener_early(
+    host: &str,
+    port: u16,
+    unix_socket: Option<&Path>,
+) -> Result<BoundListener, Box<dyn std::error::Error>> {
+    if let Some(sock_path) = unix_socket {
+        #[cfg(unix)]
+        {
+            if sock_path.exists() {
+                let _ = std::fs::remove_file(sock_path);
+            }
+            if let Some(parent) = sock_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let listener = tokio::net::UnixListener::bind(sock_path)
+                .map_err(|e| format!("failed to bind unix://{}: {e}", sock_path.display()))?;
+            return Ok(BoundListener::Unix {
+                listener,
+                path: sock_path.to_path_buf(),
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_path;
+            return Err("--unix-socket is only supported on Unix platforms".into());
+        }
+    }
+
+    let req_addr: SocketAddr = format!("{host}:{port}").parse()?;
+    let listener = tokio::net::TcpListener::bind(req_addr).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!(
+                "failed to bind http://{req_addr}: address already in use — pass `--port <port>` (or `--port 0` for an available ephemeral port)"
+            )
+        } else {
+            format!("failed to bind http://{req_addr}: {e}")
+        }
+    })?;
+    let actual_addr = listener.local_addr()?;
+    Ok(BoundListener::Tcp {
+        listener,
+        addr: actual_addr,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(build_env_filter(cli.log_level, cli.quiet))
+        .init();
 
     if let Some(dir) = cli.parity_fixture {
         let report = run_parity_fixture(&dir)?;
@@ -141,39 +270,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let (weights_opt, tokenizer_opt) =
+        resolve_bundle_paths(cli.bundle.as_deref(), cli.weights, cli.tokenizer);
+
+    // Fail fast on port/socket bind errors BEFORE spending 15-30s loading weights.
+    let bound = bind_listener_early(&cli.host, cli.port, cli.unix_socket.as_deref()).await?;
     let device = resolve_device(cli.device)?;
+    let t_load = Instant::now();
+
     let app = if cli.rlvr_only {
-        let engine = match cli.weights.as_ref() {
-            Some(wp) => Some(Arc::new(CandleGorgonEngine::load_from_files(
-                wp,
-                cli.config.as_deref(),
-                device.clone(),
-            )?)),
+        let engine = match weights_opt.as_ref() {
+            Some(wp) => {
+                tracing::info!(
+                    "loading RLVR weights from {} on {:?}...",
+                    wp.display(),
+                    cli.device
+                );
+                let eng =
+                    CandleGorgonEngine::load_from_files(wp, cli.config.as_deref(), device.clone())?;
+                tracing::info!("loaded weights in {:.2}s", t_load.elapsed().as_secs_f64());
+                Some(Arc::new(eng))
+            }
             None => None,
         };
         let rlvr_state = Arc::new(RlvrState::new(
             engine,
             cli.cache_entries,
             device,
-            cli.weights.clone(),
+            weights_opt,
             cli.config.clone(),
         ));
         build_rlvr_router(rlvr_state)
             .layer(CorsLayer::permissive())
             .layer(TraceLayer::new_for_http())
     } else {
-        let weights_path = cli
-            .weights
-            .ok_or("--weights <path.safetensors> is required unless --parity-fixture or --rlvr-only is set")?;
-        let tokenizer_path = cli
-            .tokenizer
-            .ok_or("--tokenizer <tokenizer.json> is required unless --parity-fixture or --rlvr-only is set")?;
+        let weights_path = weights_opt.ok_or(
+            "--weights <path.safetensors> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
+        )?;
+        let tokenizer_path = tokenizer_opt.ok_or(
+            "--tokenizer <tokenizer.json> (or --bundle <dir>) is required unless --parity-fixture or --rlvr-only is set",
+        )?;
 
+        tracing::info!(
+            "starting gorgon-serve (model={}, device={:?}, weights={})",
+            cli.model_id,
+            cli.device,
+            weights_path.display()
+        );
         let engine = CandleGorgonEngine::load_from_files(
             &weights_path,
             cli.config.as_deref(),
             device.clone(),
         )?;
+        let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
+        tracing::info!(
+            "loaded weights and tokenizer in {:.2}s",
+            t_load.elapsed().as_secs_f64()
+        );
         let rlvr_state = Arc::new(
             RlvrState::new(
                 Some(Arc::new(engine.clone())),
@@ -184,7 +337,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .with_admin_lifecycle(false),
         );
-        let tokenizer = ServeTokenizer::from_file(&tokenizer_path)?;
 
         let sched_cfg = SchedulerConfig {
             model_id: cli.model_id.clone(),
@@ -203,32 +355,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .layer(TraceLayer::new_for_http())
     };
 
-    if let Some(sock_path) = cli.unix_socket {
+    match bound {
         #[cfg(unix)]
-        {
-            if sock_path.exists() {
-                let _ = std::fs::remove_file(&sock_path);
-            }
-            if let Some(parent) = sock_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-            tracing::info!("gorgon-serve listening on unix://{}", sock_path.display());
-            let listener = tokio::net::UnixListener::bind(&sock_path)?;
+        BoundListener::Unix { listener, path } => {
+            tracing::info!("gorgon-serve listening on unix://{}", path.display());
             axum::serve(listener, app).await?;
-            return Ok(());
         }
-        #[cfg(not(unix))]
-        {
-            let _ = sock_path;
-            return Err("--unix-socket is only supported on Unix platforms".into());
+        BoundListener::Tcp { listener, addr } => {
+            tracing::info!("gorgon-serve listening on http://{addr}");
+            axum::serve(listener, app).await?;
         }
     }
-
-    let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
-    tracing::info!("gorgon-serve listening on http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_resolves_q4_or_plain_weights_and_respects_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let q4 = dir.path().join("weights.q4.safetensors");
+        let plain = dir.path().join("weights.safetensors");
+        let tok = dir.path().join("tokenizer.json");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::write(&tok, b"").unwrap();
+
+        let (w, t) = resolve_bundle_paths(Some(dir.path()), None, None);
+        assert_eq!(w.as_deref(), Some(plain.as_path()));
+        assert_eq!(t.as_deref(), Some(tok.as_path()));
+
+        std::fs::write(&q4, b"").unwrap();
+        let (w2, _) = resolve_bundle_paths(Some(dir.path()), None, None);
+        assert_eq!(w2.as_deref(), Some(q4.as_path()));
+
+        let custom_w = PathBuf::from("/tmp/custom.safetensors");
+        let (w3, _) = resolve_bundle_paths(Some(dir.path()), Some(custom_w.clone()), None);
+        assert_eq!(w3, Some(custom_w));
+    }
+
+    #[test]
+    fn log_filter_respects_quiet_and_explicit_level() {
+        assert_eq!(build_env_filter(None, true).to_string(), "error");
+        assert_eq!(
+            build_env_filter(Some(LogLevelArg::Debug), false).to_string(),
+            "gorgon_serve=debug,tower_http=debug"
+        );
+    }
+
+    #[tokio::test]
+    async fn bind_listener_early_fails_fast_on_addr_in_use_and_supports_ephemeral_port() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let err = bind_listener_early("127.0.0.1", port, None)
+            .await
+            .err()
+            .expect("expected AddrInUse error");
+        assert!(err.to_string().contains("address already in use"));
+        assert!(err.to_string().contains("--port"));
+
+        let ephemeral = bind_listener_early("127.0.0.1", 0, None).await.unwrap();
+        match ephemeral {
+            BoundListener::Tcp { addr, .. } => assert_ne!(addr.port(), 0),
+            #[cfg(unix)]
+            BoundListener::Unix { .. } => panic!("expected TCP listener"),
+        }
+    }
 }
