@@ -8,7 +8,9 @@
 use burn::prelude::*;
 use burn::tensor::activation::silu;
 use burn::tensor::ops::{FloatTensor, IntTensor};
-use burn::tensor::{TensorData, TensorPrimitive};
+#[cfg(feature = "cpu")]
+use burn::tensor::TensorData;
+use burn::tensor::TensorPrimitive;
 use burn_autodiff::checkpoint::base::Checkpointer;
 use burn_autodiff::checkpoint::strategy::CheckpointStrategy;
 use burn_autodiff::grads::Gradients;

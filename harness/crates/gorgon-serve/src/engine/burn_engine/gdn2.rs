@@ -255,3 +255,135 @@ impl CpuGdn2Block {
         st
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{safe_l2_norm_heads, BurnGdn2Replay, CpuGdn2Block};
+    use crate::engine::burn_engine::build_random_safetensors_for_test;
+    use crate::engine::burn_engine::quant::BurnWeightStore;
+    use crate::engine::config::ModelConfig;
+
+    fn max_rel_err(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let scale = a
+            .iter()
+            .chain(b.iter())
+            .map(|v| v.abs())
+            .fold(1e-6_f32, f32::max);
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs() / scale)
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn toy_gdn2_config(use_rope: bool, use_trapezoidal: bool) -> ModelConfig {
+        serde_json::from_str(&format!(
+            r#"{{
+                "d_model": 64,
+                "n_layers": 1,
+                "d_state": 8,
+                "expand": 2,
+                "d_conv": 4,
+                "head_dim": 16,
+                "vocab_size": 64,
+                "chunk_size": 4,
+                "block_mode": "paired",
+                "recurrent_mixer": "gdn2",
+                "gdn_n_heads": 4,
+                "gdn_head_dim": 16,
+                "gdn_conv_width": 4,
+                "gdn_use_rope_phase": {use_rope},
+                "gdn_use_trapezoidal": {use_trapezoidal},
+                "n_experts": 2,
+                "top_k": 1,
+                "n_shared_experts": 0,
+                "moe_d_ff": 64
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cpu_gdn2_rope_trapezoidal_rollback_and_return_delta_parity() {
+        for (use_rope, use_trapezoidal) in [(true, true), (false, false)] {
+            let mut cfg = toy_gdn2_config(use_rope, use_trapezoidal);
+            let bytes = build_random_safetensors_for_test(&mut cfg, false, 5151);
+            let store = BurnWeightStore::from_bytes(bytes, cfg.quant.clone()).unwrap();
+            let block = CpuGdn2Block::load(&store, "layers.0.mixer", &cfg).unwrap();
+
+            let make_x = |t: usize| -> Vec<f32> {
+                (0..cfg.d_model)
+                    .map(|i| (((t * 19 + i * 5 + 2) as f32) * 0.06).cos() * 0.4)
+                    .collect()
+            };
+
+            let mut base_state = block.init_state();
+            for t in 0..2 {
+                let _ = block.step(&make_x(t), &mut base_state, false);
+            }
+            assert_eq!(base_state.pos_offset, 2);
+
+            // return_delta parity
+            let x_probe = make_x(77);
+            let mut st_full = base_state.clone();
+            let mut st_delta = base_state.clone();
+            let y_full = block.step(&x_probe, &mut st_full, false);
+            let delta = block.step(&x_probe, &mut st_delta, true);
+            let y_reconstructed: Vec<f32> = delta
+                .iter()
+                .zip(x_probe.iter())
+                .map(|(d, x)| d + x)
+                .collect();
+            assert!(
+                max_rel_err(&y_reconstructed, &y_full) <= 1e-5,
+                "gdn2 return_delta mismatch (rope={use_rope}, trap={use_trapezoidal})"
+            );
+
+            // Rollback across accepted = 0, 2, M=4
+            let seq_xs: Vec<Vec<f32>> = (2..6).map(make_x).collect();
+            let replay = BurnGdn2Replay {
+                pre_state: base_state.clone(),
+                x_seq: seq_xs.clone(),
+            };
+            let follow_x = make_x(30);
+
+            for accepted in [0usize, 2, seq_xs.len()] {
+                let mut rolled = block.rollback_state(&replay, accepted);
+                let mut seq_ref = base_state.clone();
+                for x in seq_xs.iter().take(accepted) {
+                    let _ = block.step(x, &mut seq_ref, false);
+                }
+
+                assert_eq!(rolled.pos_offset, seq_ref.pos_offset);
+                assert!(max_rel_err(&rolled.conv_state, &seq_ref.conv_state) <= 1e-5);
+                assert!(max_rel_err(&rolled.s_state, &seq_ref.s_state) <= 1e-5);
+                assert!(max_rel_err(&rolled.prev_v, &seq_ref.prev_v) <= 1e-5);
+
+                let y_rolled = block.step(&follow_x, &mut rolled, false);
+                let y_ref = block.step(&follow_x, &mut seq_ref, false);
+                assert!(
+                    max_rel_err(&y_rolled, &y_ref) <= 1e-5,
+                    "gdn2 post-rollback mismatch at accepted={accepted} (rope={use_rope}, trap={use_trapezoidal})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn safe_l2_norm_heads_handles_zero_and_large_vectors() {
+        let mut zeros = vec![0.0_f32; 8];
+        safe_l2_norm_heads(&mut zeros, 2, 4, 1e-6);
+        assert!(zeros.iter().all(|v| v.is_finite() && *v == 0.0));
+
+        let mut large = vec![1e15_f32, -1e15_f32, 0.0, 0.0, 3e14_f32, 4e14_f32, 0.0, 0.0];
+        safe_l2_norm_heads(&mut large, 2, 4, 1e-6);
+        assert!(large.iter().all(|v| v.is_finite()));
+        for h in 0..2 {
+            let norm_sq: f32 = large[h * 4..(h + 1) * 4].iter().map(|v| v * v).sum();
+            assert!(
+                (norm_sq - 1.0).abs() <= 1e-4,
+                "head {h} expected unit norm, got norm_sq={norm_sq}"
+            );
+        }
+    }
+}
