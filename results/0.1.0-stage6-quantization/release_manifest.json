@@ -1,0 +1,26 @@
+{
+  "version": "0.1.0",
+  "policy": "w4a16_kv8_smooth_klt_engram_int8",
+  "weights_file": "weights.q4.safetensors",
+  "weights_sha256": "965e6622fde7fa99ee4ebde97d83fa3054e5b4ad2ec7008d3f5670b850187a65",
+  "weights_bytes": 3368322496,
+  "val_bpb_bf16": 0.5244,
+  "val_bpb_q4": 0.5308,
+  "val_bpb_rel_deg_pct": 1.21,
+  "quant_audit": {
+    "weights_path": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+    "weights_bytes": 3368322496,
+    "weights_gib": 3.137,
+    "orig_bytes": 20431528912,
+    "orig_gib": 19.028,
+    "compression_ratio": 6.066,
+    "target_count": 2861,
+    "bit_histogram": {
+      "8": 25,
+      "4": 2836
+    },
+    "engram_int8_tables": 32,
+    "sensitive_param_violations": [],
+    "sensitive_params_verified_fp": true
+  }
+}

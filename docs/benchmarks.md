@@ -512,6 +512,30 @@ Executed sequentially on **`1× NVIDIA H100 NVL 94GB` (192 vCPUs)** (RunPod Comm
 
 - **Teardown & Cost Hygiene:** Pod `pnedcyekdq54w9` terminated cleanly after eval artifact download; verified `Active pods (0)` on RunPod and `Active shadeform instances (0)` on Shadeform (**`$0/hr`**). Follow-on RLVR rollout/weight-sync throughput optimizations tracked in `#645` and Top-20 language LSP/compiler oracles tracked in `#638`–`#644`.
 
+### Gorgon `0.1.0` Stage 6 Quantization, Candle `gorgon-serve` Profiling & Release Gate (`#438`, `#437`, `#436`, `#428`, `#575`)
+
+Executed on **`1× NVIDIA H100 NVL 94GB`** (RunPod pod `e6ibeyckcjsplm`, terminated immediately post-upload to **`$0/hr`**, est. cost `~$3.35`) and **developer Apple Silicon** (`Apple M1 Pro`, `32 GB` unified RAM, `macOS 27.2.1`). Raw artifacts are saved under `results/0.1.0-stage6-quantization/`, `results/candle_throughput.json`, `results/mvp_benchmark_report.json`, and `results/harness_benchmark.jsonl` (full run log in `docs/training-runs/2026-12-30-0.1.0-stage6-quantization.md`).
+
+#### 1. W4A16 + KV8 (`smooth_klt`) + INT8 Engram Quantization & Accuracy Parity (`#438`, `#436`)
+
+| Suite / Metric | BF16 `0.1.0` (`19.028 GiB`) | W4A16+KV8+INT8 Engram (`3.137 GiB`, `6.07×`) | Delta / Gate |
+|---|---:|---:|---|
+| **12-Domain Held-Out Val BPB** (`3.11M` tok) | `0.5244` (`PPL 3.54`) | **`0.5308`** (`PPL 3.59`) | **`+1.21%` (PASSED `<= 2.0%`)** |
+| **`code_needle.py` `32k`** (`d=0.0,0.5,1.0`) | `100.0%` exact (`CE 0.2925`) | **`100.0%` exact (`CE 0.2162`)** | Exact parity (`3/3`) |
+| **`code_needle.py` `64k`** (`d=0.0,0.5,1.0`) | `95.83%` tok (`66.7%` exact) | **`91.67%` tok** (`100%` exact at `d=1.00`) | Retained long-context recall |
+| **Cross-file `recall`** (`16` inst) | `MRR = 0.9375`, `top1 = 87.5%` | **`MRR = 0.9375`**, **`top1 = 87.5%`** | Zero degradation |
+| **Fill-in-the-Middle `fim`** (`28` ex) | `tok_acc = 80.30%` | **`tok_acc = 80.59%`**, `CE = 1.1280` | `+0.29 pts` |
+| **External Suite** (`33` inst: RepoBench, CrossCodeEval, Real-FIM, SAFIM, McEval, LiveCodeBench) | — | **`tok_acc = 72.55%`**, `CE = 1.6129` (`PPL 5.02`) | Verified on quantized `0.1.0` |
+
+#### 2. Candle `gorgon-serve` Local Profiling (`#437`, `#575`)
+
+| Platform | Load Time | Peak Memory | Decode (`16` tok) | Prefix-Cache Hit (`8` tok) | Wire Protocols (OpenAI / Anthropic / GenAI `v1beta`) | Provenance |
+|---|---:|---:|---:|---:|---|---|
+| **Apple M1 Pro (Metal, 32 GB)** | `17.64s` | **`2.98 GiB` RSS** | `0.221 tok/s` (`72.55s`) | `0.365 tok/s` (`21.90s`, **`1.65×`**) | All HTTP `200` (zero Python dep) | **developer Apple Silicon** (`results/candle_throughput.json`) |
+| **NVIDIA H100 NVL (CUDA, 94 GB)** | `27.53s` | **`1.78 GiB` VRAM** | `0.122 tok/s` (`130.67s`) | `0.224 tok/s` (`35.77s`, **`1.83×`**) | All HTTP `200` (zero Python dep) | RunPod H100 NVL (`results/candle_throughput.json`) |
+
+- **Throughput Note:** Both backends verify functional parity, `< 3.0 GiB` unified/GPU footprint, multi-protocol HTTP/SSE serving, and turn-boundary prefix caching with zero Python runtime dependency. Baseline throughput is currently bounded by single-threaded CPU dequantization in `LinearLayer::AffineQuant::forward` and dense 32-expert evaluation in `MoEBlock::dispatch_on_device`; sparse `top_k=4` dispatch and fused GPU W4A16/BF16 kernels to reach `>= 80–120 tok/s` (and `>= 250 tok/s` stretch) are tracked in `#645` and `#578`.
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row

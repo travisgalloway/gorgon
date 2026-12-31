@@ -1,0 +1,392 @@
+{
+  "version": "0.1.0",
+  "date_utc": "2026-12-31",
+  "release_manifest": {
+    "version": "0.1.0",
+    "policy": "w4a16_kv8_smooth_klt_engram_int8",
+    "weights_file": "weights.q4.safetensors",
+    "weights_sha256": "965e6622fde7fa99ee4ebde97d83fa3054e5b4ad2ec7008d3f5670b850187a65",
+    "weights_bytes": 3368322496,
+    "val_bpb_bf16": 0.5244,
+    "val_bpb_q4": 0.5308,
+    "val_bpb_rel_deg_pct": 1.21,
+    "quant_audit": {
+      "weights_path": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+      "weights_bytes": 3368322496,
+      "weights_gib": 3.137,
+      "orig_bytes": 20431528912,
+      "orig_gib": 19.028,
+      "compression_ratio": 6.066,
+      "target_count": 2861,
+      "bit_histogram": {
+        "8": 25,
+        "4": 2836
+      },
+      "engram_int8_tables": 32,
+      "sensitive_param_violations": [],
+      "sensitive_params_verified_fp": true
+    }
+  },
+  "quantization_val_bpb": {
+    "bf16_overall_bpb": 0.5244300679030084,
+    "q4_overall_bpb": 0.5307726303732937,
+    "rel_degradation_pct": 1.21,
+    "gate_le_2pct_passed": true
+  },
+  "needle_parity": {
+    "32k_bf16": {
+      "ce": 0.2924800105392933,
+      "exact_match_rate": 1.0,
+      "mrr": null,
+      "n_instances": 3,
+      "n_tokens": 24,
+      "perplexity": 1.339745955497089,
+      "rank_top1_rate": null,
+      "token_accuracy": 1.0
+    },
+    "32k_q4": {
+      "ce": 0.21621097748478255,
+      "exact_match_rate": 1.0,
+      "mrr": null,
+      "n_instances": 3,
+      "n_tokens": 24,
+      "perplexity": 1.2413642512825573,
+      "rank_top1_rate": null,
+      "token_accuracy": 1.0
+    },
+    "64k_bf16": {
+      "ce": 0.3155318188170592,
+      "exact_match_rate": 0.6666666666666666,
+      "mrr": null,
+      "n_instances": 3,
+      "n_tokens": 24,
+      "perplexity": 1.3709882344532496,
+      "rank_top1_rate": null,
+      "token_accuracy": 0.9583333333333334
+    },
+    "64k_q4": {
+      "ce": 0.42200224101543427,
+      "exact_match_rate": 0.3333333333333333,
+      "mrr": null,
+      "n_instances": 3,
+      "n_tokens": 24,
+      "perplexity": 1.5250119422547501,
+      "rank_top1_rate": null,
+      "token_accuracy": 0.9166666666666666
+    },
+    "128k_status": "full-sequence forward() OOM on 93.1 GiB VRAM (24.00 GiB single-shot logits tensor); chunked prefill in gorgon-serve handles long contexts without full-seq logits materialization."
+  },
+  "code_suite_q4": {
+    "external": {
+      "by_bucket": {
+        "long": null,
+        "medium": null,
+        "short": {
+          "ce": 1.6128608596091176,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 33,
+          "n_tokens": 357,
+          "perplexity": 5.017144060743106,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.7254901960784313
+        }
+      },
+      "by_set": {
+        "crosscodeeval": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "livecodebench": {
+          "n_rows": 3,
+          "n_scored": 3
+        },
+        "mceval": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "multi-swe-bench": {
+          "n_rows": 3,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "multipl-e-humaneval-ts": {
+          "n_rows": 6,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "multipl-e-mbpp-ts": {
+          "n_rows": 6,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "real-fim-eval": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "repobench": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "safim": {
+          "n_rows": 6,
+          "n_scored": 6
+        }
+      },
+      "overall": {
+        "ce": 1.6128608596091176,
+        "exact_match_rate": 0.0,
+        "mrr": null,
+        "n_instances": 33,
+        "n_tokens": 357,
+        "perplexity": 5.017144060743106,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.7254901960784313
+      }
+    },
+    "fim": {
+      "advisory": null,
+      "by_key": {
+        "prefix_len": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 1.1280406910603622,
+            "exact_match_rate": 0.03571428571428571,
+            "n_examples": 28,
+            "n_tokens": 675,
+            "perplexity": 3.0895970907359125,
+            "token_accuracy": 0.8059259259259259
+          }
+        },
+        "recall_distance": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 1.1280406910603622,
+            "exact_match_rate": 0.03571428571428571,
+            "n_examples": 28,
+            "n_tokens": 675,
+            "perplexity": 3.0895970907359125,
+            "token_accuracy": 0.8059259259259259
+          }
+        }
+      },
+      "overall": {
+        "ce": 1.1280406910603622,
+        "exact_match_rate": 0.03571428571428571,
+        "n_examples": 28,
+        "n_tokens": 675,
+        "perplexity": 3.0895970907359125,
+        "token_accuracy": 0.8059259259259259
+      }
+    },
+    "recall": {
+      "by_bucket": {
+        "long": null,
+        "medium": {
+          "ce": 4.128309363904207,
+          "exact_match_rate": 0.0,
+          "mrr": 0.9375,
+          "n_instances": 8,
+          "n_tokens": 23,
+          "perplexity": 62.07289150386717,
+          "rank_top1_rate": 0.875,
+          "token_accuracy": 0.6086956521739131
+        },
+        "short": {
+          "ce": 4.250437166379846,
+          "exact_match_rate": 0.0,
+          "mrr": 0.9375,
+          "n_instances": 8,
+          "n_tokens": 23,
+          "perplexity": 70.1360667760658,
+          "rank_top1_rate": 0.875,
+          "token_accuracy": 0.6086956521739131
+        }
+      },
+      "overall": {
+        "ce": 4.189373265142026,
+        "exact_match_rate": 0.0,
+        "mrr": 0.9375,
+        "n_instances": 16,
+        "n_tokens": 46,
+        "perplexity": 65.98142513994917,
+        "rank_top1_rate": 0.875,
+        "token_accuracy": 0.6086956521739131
+      }
+    }
+  },
+  "post_train_functional_gates": {
+    "humaneval_ts_limit20": {
+      "checkpoint": "s3://gorgon-training/checkpoints/0.1.0/weights.safetensors",
+      "backend": "cuda",
+      "n_records": 20,
+      "diagnostic_clean_rate": 0.0,
+      "pass_at_1": 0.25,
+      "n_clean": 0,
+      "n_pass": 5,
+      "records": [
+        {
+          "id": "HumanEval_0_has_close_elements",
+          "clean": false,
+          "n_diags": 2,
+          "passed": true
+        },
+        {
+          "id": "HumanEval_1_separate_paren_groups",
+          "clean": false,
+          "n_diags": 7,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_2_truncate_number",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_3_below_zero",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_4_mean_absolute_deviation",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_5_intersperse",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_6_parse_nested_parens",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_7_filter_by_substring",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_8_sum_product",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_9_rolling_max",
+          "clean": false,
+          "n_diags": 2,
+          "passed": true
+        },
+        {
+          "id": "HumanEval_10_make_palindrome",
+          "clean": false,
+          "n_diags": 19,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_11_string_xor",
+          "clean": false,
+          "n_diags": 2,
+          "passed": true
+        },
+        {
+          "id": "HumanEval_12_longest",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_13_greatest_common_divisor",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_14_all_prefixes",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_15_string_sequence",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_16_count_distinct_characters",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_17_parse_music",
+          "clean": false,
+          "n_diags": 3,
+          "passed": true
+        },
+        {
+          "id": "HumanEval_18_how_many_times",
+          "clean": false,
+          "n_diags": 8,
+          "passed": false
+        },
+        {
+          "id": "HumanEval_19_sort_numbers",
+          "clean": false,
+          "n_diags": 2,
+          "passed": true
+        }
+      ]
+    },
+    "bfcl_fixture": {
+      "n_examples": 3,
+      "accuracy": 0.3333333333333333,
+      "per_category_accuracy": {
+        "simple": 0.0,
+        "parallel": 0.0,
+        "abstention": 1.0
+      },
+      "schema_valid_rate": 1.0,
+      "results": [
+        {
+          "correct": false,
+          "category": "simple",
+          "schema_valid": true
+        },
+        {
+          "correct": false,
+          "category": "parallel",
+          "schema_valid": true
+        },
+        {
+          "correct": true,
+          "category": "abstention",
+          "schema_valid": true
+        }
+      ]
+    }
+  },
+  "rust_harness_dry_run_gate": {
+    "poc_passed": true,
+    "passed_tasks": 3,
+    "total_tasks": 3,
+    "pass_at_1": 1.0
+  },
+  "candle_serve_live": {
+    "metal_tok_s": 0.221,
+    "metal_peak_rss_mib": 3051.0,
+    "cuda_tok_s": 0.122,
+    "cuda_peak_vram_mib": 1781
+  }
+}

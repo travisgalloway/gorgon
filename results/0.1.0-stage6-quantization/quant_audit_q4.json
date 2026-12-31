@@ -1,0 +1,16 @@
+{
+  "weights_path": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+  "weights_bytes": 3368322496,
+  "weights_gib": 3.137,
+  "orig_bytes": 20431528912,
+  "orig_gib": 19.028,
+  "compression_ratio": 6.066,
+  "target_count": 2861,
+  "bit_histogram": {
+    "8": 25,
+    "4": 2836
+  },
+  "engram_int8_tables": 32,
+  "sensitive_param_violations": [],
+  "sensitive_params_verified_fp": true
+}

@@ -1,0 +1,188 @@
+{
+  "bf16": {
+    "32768": {
+      "by_bucket": {
+        "ctx32768_d0.00": {
+          "ce": 0.4124561548233032,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 9,
+          "perplexity": 1.510523311694231,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx32768_d0.50": {
+          "ce": 0.30830898880958557,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 7,
+          "perplexity": 1.361121495278455,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx32768_d1.00": {
+          "ce": 0.14365649223327637,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 8,
+          "perplexity": 1.1544874649929369,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        }
+      },
+      "overall": {
+        "ce": 0.2924800105392933,
+        "exact_match_rate": 1.0,
+        "mrr": null,
+        "n_instances": 3,
+        "n_tokens": 24,
+        "perplexity": 1.339745955497089,
+        "rank_top1_rate": null,
+        "token_accuracy": 1.0
+      }
+    },
+    "65536": {
+      "by_bucket": {
+        "ctx65536_d0.00": {
+          "ce": 0.39138084650039673,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 9,
+          "perplexity": 1.4790216863983856,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx65536_d0.50": {
+          "ce": 0.39178380370140076,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 7,
+          "perplexity": 1.479617788931199,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.8571428571428571
+        },
+        "ctx65536_d1.00": {
+          "ce": 0.16348117589950562,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 8,
+          "perplexity": 1.177603187658034,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        }
+      },
+      "overall": {
+        "ce": 0.3155318188170592,
+        "exact_match_rate": 0.6666666666666666,
+        "mrr": null,
+        "n_instances": 3,
+        "n_tokens": 24,
+        "perplexity": 1.3709882344532496,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.9583333333333334
+      }
+    },
+    "131072": {
+      "error": "returncode=1"
+    }
+  },
+  "quantized": {
+    "32768": {
+      "by_bucket": {
+        "ctx32768_d0.00": {
+          "ce": 0.2820833921432495,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 9,
+          "perplexity": 1.3258892841257526,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx32768_d0.50": {
+          "ce": 0.2392841875553131,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 7,
+          "perplexity": 1.2703394999676698,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        },
+        "ctx32768_d1.00": {
+          "ce": 0.12191545218229294,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 8,
+          "perplexity": 1.1296585875742833,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        }
+      },
+      "overall": {
+        "ce": 0.21621097748478255,
+        "exact_match_rate": 1.0,
+        "mrr": null,
+        "n_instances": 3,
+        "n_tokens": 24,
+        "perplexity": 1.2413642512825573,
+        "rank_top1_rate": null,
+        "token_accuracy": 1.0
+      }
+    },
+    "65536": {
+      "by_bucket": {
+        "ctx65536_d0.00": {
+          "ce": 0.5301405191421509,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 9,
+          "perplexity": 1.6991710579031596,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.8888888888888888
+        },
+        "ctx65536_d0.50": {
+          "ce": 0.5294193029403687,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 7,
+          "perplexity": 1.697946030014681,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.8571428571428571
+        },
+        "ctx65536_d1.00": {
+          "ce": 0.20635674893856049,
+          "exact_match_rate": 1.0,
+          "mrr": null,
+          "n_instances": 1,
+          "n_tokens": 8,
+          "perplexity": 1.2291916385974797,
+          "rank_top1_rate": null,
+          "token_accuracy": 1.0
+        }
+      },
+      "overall": {
+        "ce": 0.42200224101543427,
+        "exact_match_rate": 0.3333333333333333,
+        "mrr": null,
+        "n_instances": 3,
+        "n_tokens": 24,
+        "perplexity": 1.5250119422547501,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.9166666666666666
+      }
+    },
+    "131072": {
+      "error": "returncode=1"
+    }
+  }
+}

@@ -1,0 +1,315 @@
+{
+  "config": {
+    "batch_size": 4,
+    "blocklist": "/workspace/gorgon/eval_sets/decontam/blocklist.txt",
+    "blocklist_sha256": "81991c0d2c5aef8defb8cdd2c9efa4cd06831b298108ad1685f4b19bf7a01cde",
+    "domains_json": null,
+    "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+    "haystack": "/workspace/gorgon/eval_sets/code_needle/haystack.jsonl",
+    "limit": null,
+    "max_batches": null,
+    "model": {
+      "checkpoint": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+      "config": "/workspace/config_010_long.yaml",
+      "kind": "cuda",
+      "vocab_size": 49152
+    },
+    "seed": 0,
+    "seq_len": 256,
+    "shard_dir": null,
+    "suites": [
+      "recall",
+      "fim",
+      "external"
+    ],
+    "temperature": 0.0,
+    "tokenizer": {
+      "binary": "gorgon-tokenize",
+      "kind": "swift",
+      "tokenizer_json": "/workspace/gorgon/data/tokenizer/tokenizer.json"
+    }
+  },
+  "n_records": 77,
+  "sources": {
+    "external": {
+      "sets": {
+        "crosscodeeval": {
+          "config": null,
+          "data_files": "crosscodeeval_data/typescript/line_completion_rg1_bm25.jsonl",
+          "fixture": "eval_sets/external/crosscodeeval/fixture.jsonl",
+          "hf_repo": "Vincentvmt/CrossCodeEval",
+          "kind": "cross_file",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20. REPO CORRECTED #304: Salesforce/CrossCodeEval is HTTP 401 and no official HF dataset exists. third-party mirror: CrossCodeEval has no official HF dataset (upstream amazon-science/cceval ships via GitHub/Drive) and Salesforce/CrossCodeEval is 401. Mirror checked 2026-08-20 by (a) file-tree match against the official crosscodeeval_data/ release layout (LICENSES/, README, {python,java,csharp,typescript}/line_completion*.jsonl) and (b) row count of the pinned TypeScript file = 3356, the published CCEval TypeScript instance count. The repo declares no configs, so the TypeScript file is named explicitly via data_files and lands in the default `train` split. The RG-1/BM25 variant is pinned rather than plain line_completion.jsonl because only it carries the retrieved `crossfile_context` this suite exists to measure; both files hold the same 3356 instances.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "41f916e35cc48bcca5dc369664f931afd9ffa22f",
+          "split": "train"
+        },
+        "livecodebench": {
+          "config": null,
+          "data_files": null,
+          "fixture": "eval_sets/external/livecodebench/fixture.jsonl",
+          "hf_repo": "livecodebench/code_generation_lite",
+          "kind": "completion",
+          "n_fixture_rows": 3,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-12-05. Added in #469 so LiveCodeBench coding tasks are included in the decontamination blocklist and held-out evaluation suite.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+          "split": "test"
+        },
+        "mceval": {
+          "config": "generation",
+          "data_files": null,
+          "fixture": "eval_sets/external/mceval/fixture.jsonl",
+          "hf_repo": "Multilingual-Multimodal-NLP/McEval",
+          "kind": "completion",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20. CONFIG CORRECTED #304: was None, which is invalid \u2014 McEval declares generation/explanation/completion with no default. `generation` is the completion-from-docstring config; `completion` is a separate FIM-style config with a different schema. Adapter rewritten: there is no `language` column, so it is derived from task_id.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "c4767fec950de7decd487a40a4dab2795df4a094",
+          "split": "test"
+        },
+        "multi-swe-bench": {
+          "config": null,
+          "data_files": null,
+          "fixture": "eval_sets/external/multi-swe-bench/fixture.jsonl",
+          "hf_repo": "ByteDance-Seed/Multi-SWE-bench",
+          "kind": "cross_file",
+          "n_fixture_rows": 3,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-12-05. Added in #469; kept strictly held out in the decontamination blocklist and eval suite (never used for RLVR training).",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "56ff018c04a38e27ada1e9d0a6d5839a51f88f0d",
+          "split": "test"
+        },
+        "multipl-e-humaneval-ts": {
+          "config": "humaneval-ts",
+          "data_files": null,
+          "fixture": "eval_sets/external/multipl-e-humaneval-ts/fixture.jsonl",
+          "hf_repo": "nuprl/MultiPL-E",
+          "kind": "completion",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20; also already built into eval_sets/humaneval_ts/ by scripts/build_humaneval_ts_set.py. Identifier unchanged since #221.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
+          "split": "test"
+        },
+        "multipl-e-mbpp-ts": {
+          "config": "mbpp-ts",
+          "data_files": null,
+          "fixture": "eval_sets/external/multipl-e-mbpp-ts/fixture.jsonl",
+          "hf_repo": "nuprl/MultiPL-E",
+          "kind": "completion",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20; same repo/commit as multipl-e-humaneval-ts, different config. Identifier unchanged since #221.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
+          "split": "test"
+        },
+        "real-fim-eval": {
+          "config": "add",
+          "data_files": null,
+          "fixture": "eval_sets/external/real-fim-eval/fixture.jsonl",
+          "hf_repo": "gonglinyuan/real_fim_eval",
+          "kind": "infill",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20. REPO CORRECTED #304: JetBrains-Research/real-fim-eval is HTTP 401 (does not exist); the dataset that exists is gonglinyuan/real_fim_eval. Config `add` (pure insertion) chosen over `edit`, whose `to_remove` column makes it a replacement task that does not map onto (prefix, suffix, middle).",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "a36062544c7ed6c4e5ffb8dad8536fc7777e1f36",
+          "split": "test"
+        },
+        "repobench": {
+          "config": "default",
+          "data_files": null,
+          "fixture": "eval_sets/external/repobench/fixture.jsonl",
+          "hf_repo": "tianyang/repobench_python_v1.1",
+          "kind": "cross_file",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20. REPO+SPLIT CORRECTED #304: tianyang/repobench-c exists but is a loading-script dataset, and datasets>=4 removed script execution, so it cannot be loaded at all. This is the maintained parquet re-release; it has no `test` split (cross_file_first/cross_file_random/in_file). CAVEAT: RepoBench v1.1 is Python/Java only \u2014 no TypeScript \u2014 so this row measures cross-file recall in Python, not in M12's target language.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "8a7cf0c8942cc1aa066bf261839650ac55a2ff79",
+          "split": "cross_file_first"
+        },
+        "safim": {
+          "config": "block",
+          "data_files": null,
+          "fixture": "eval_sets/external/safim/fixture.jsonl",
+          "hf_repo": "gonglinyuan/safim",
+          "kind": "infill",
+          "n_fixture_rows": 6,
+          "note": "confirmed live on huggingface.co/api/datasets (unauthenticated) 2026-08-20. CONFIG CORRECTED #304: was None, which is invalid \u2014 SAFIM declares block/control/api/block_v2/control_fixed with no default, so a live pull would have failed. `block` is the headline block-completion config. Adapter rewritten: there is no `suffix` column.",
+          "pinned": true,
+          "repo_verified": true,
+          "revision": "be132cc15372e90b6f03a608e77f2d940e384edb",
+          "split": "test"
+        }
+      }
+    },
+    "fim": {
+      "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+      "n_examples": 28,
+      "n_per_doc": 2,
+      "note": "no --shard-dir; FIM examples built from the fixture repo"
+    },
+    "recall": {
+      "fixture_repo": "/workspace/gorgon/eval_sets/code_recall/fixture_repo.jsonl",
+      "n_files": 14,
+      "n_instances": 16
+    }
+  },
+  "suites_skipped": {},
+  "summaries": {
+    "external": {
+      "by_bucket": {
+        "long": null,
+        "medium": null,
+        "short": {
+          "ce": 1.6128608596091176,
+          "exact_match_rate": 0.0,
+          "mrr": null,
+          "n_instances": 33,
+          "n_tokens": 357,
+          "perplexity": 5.017144060743106,
+          "rank_top1_rate": null,
+          "token_accuracy": 0.7254901960784313
+        }
+      },
+      "by_set": {
+        "crosscodeeval": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "livecodebench": {
+          "n_rows": 3,
+          "n_scored": 3
+        },
+        "mceval": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "multi-swe-bench": {
+          "n_rows": 3,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "multipl-e-humaneval-ts": {
+          "n_rows": 6,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "multipl-e-mbpp-ts": {
+          "n_rows": 6,
+          "n_scored": 0,
+          "reason": "no gold `answer` field \u2014 loaded and adapted, unscored"
+        },
+        "real-fim-eval": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "repobench": {
+          "n_rows": 6,
+          "n_scored": 6
+        },
+        "safim": {
+          "n_rows": 6,
+          "n_scored": 6
+        }
+      },
+      "overall": {
+        "ce": 1.6128608596091176,
+        "exact_match_rate": 0.0,
+        "mrr": null,
+        "n_instances": 33,
+        "n_tokens": 357,
+        "perplexity": 5.017144060743106,
+        "rank_top1_rate": null,
+        "token_accuracy": 0.7254901960784313
+      }
+    },
+    "fim": {
+      "advisory": null,
+      "by_key": {
+        "prefix_len": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 1.1280406910603622,
+            "exact_match_rate": 0.03571428571428571,
+            "n_examples": 28,
+            "n_tokens": 675,
+            "perplexity": 3.0895970907359125,
+            "token_accuracy": 0.8059259259259259
+          }
+        },
+        "recall_distance": {
+          "long": null,
+          "medium": null,
+          "short": {
+            "ce": 1.1280406910603622,
+            "exact_match_rate": 0.03571428571428571,
+            "n_examples": 28,
+            "n_tokens": 675,
+            "perplexity": 3.0895970907359125,
+            "token_accuracy": 0.8059259259259259
+          }
+        }
+      },
+      "overall": {
+        "ce": 1.1280406910603622,
+        "exact_match_rate": 0.03571428571428571,
+        "n_examples": 28,
+        "n_tokens": 675,
+        "perplexity": 3.0895970907359125,
+        "token_accuracy": 0.8059259259259259
+      }
+    },
+    "recall": {
+      "by_bucket": {
+        "long": null,
+        "medium": {
+          "ce": 4.128309363904207,
+          "exact_match_rate": 0.0,
+          "mrr": 0.9375,
+          "n_instances": 8,
+          "n_tokens": 23,
+          "perplexity": 62.07289150386717,
+          "rank_top1_rate": 0.875,
+          "token_accuracy": 0.6086956521739131
+        },
+        "short": {
+          "ce": 4.250437166379846,
+          "exact_match_rate": 0.0,
+          "mrr": 0.9375,
+          "n_instances": 8,
+          "n_tokens": 23,
+          "perplexity": 70.1360667760658,
+          "rank_top1_rate": 0.875,
+          "token_accuracy": 0.6086956521739131
+        }
+      },
+      "overall": {
+        "ce": 4.189373265142026,
+        "exact_match_rate": 0.0,
+        "mrr": 0.9375,
+        "n_instances": 16,
+        "n_tokens": 46,
+        "perplexity": 65.98142513994917,
+        "rank_top1_rate": 0.875,
+        "token_accuracy": 0.6086956521739131
+      }
+    }
+  },
+  "timing": {
+    "external": 11.075851937988773,
+    "fim": 3.160681647947058,
+    "recall": 22.23627124191262,
+    "total_s": 36.47318597394042
+  }
+}

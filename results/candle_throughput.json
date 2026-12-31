@@ -1,0 +1,96 @@
+{
+  "version": "0.1.0",
+  "date_utc": "2026-12-31",
+  "release_bundle_r2": "s3://gorgon-training/releases/0.1.0/",
+  "weights_sha256": "965e6622fde7fa99ee4ebde97d83fa3054e5b4ad2ec7008d3f5670b850187a65",
+  "weights_gib": 3.137,
+  "policy": "w4a16_kv8_smooth_klt_engram_int8",
+  "zero_python_runtime_dep": true,
+  "targets": {
+    "apple_silicon_metal_baseline_tok_s": "80-120 (stretch >=250 tracked in #578)",
+    "measured_status": "Functional parity, multi-protocol HTTP/SSE, prefix caching, and <3.0 GiB RAM verified; throughput optimization (GPU W4A16 kernels + sparse top_k=4 MoE dispatch) tracked in #578 and #645."
+  },
+  "apple_silicon_metal": {
+    "platform": "macos_apple_silicon_metal",
+    "chip": "Apple M1 Pro",
+    "unified_ram_gb": 32.0,
+    "os": "macOS-27.2.1-arm64-arm-64bit",
+    "weights": "runs/releases/0.1.0/weights.q4.safetensors",
+    "weights_gib": 3.137,
+    "zero_python_runtime_dep": true,
+    "spec_on_k3": {
+      "load_s": 17.64,
+      "rss_loaded_mib": 2463.6,
+      "rss_peak_mib": 3051.0,
+      "stream": {
+        "ttft_ms": 1.4,
+        "total_ms": 70630.2,
+        "sse_chunks": 10,
+        "stream_tok_s": 0.127
+      },
+      "completion_tokens": 16,
+      "total_latency_ms": 72550.2,
+      "effective_tok_s": 0.221,
+      "prefix_cache_turn2_ms": 21900.9,
+      "prefix_cache_turn2_usage": {
+        "completion_tokens": 8,
+        "prompt_tokens": 59,
+        "total_tokens": 67
+      },
+      "protocols": {
+        "openai_models": 200,
+        "openai_chat": 200,
+        "anthropic_messages": {
+          "status": 200,
+          "latency_ms": 27930.6
+        },
+        "google_genai_v1beta": {
+          "status": 200,
+          "latency_ms": 27667.7
+        }
+      },
+      "e2e_harness": {
+        "gorgon_run_live_metal": {
+          "returncode": 2,
+          "wall_s": 240.3,
+          "stdout_preview": "",
+          "stderr_preview": "run did not complete: turn 1 generation exceeded timeout of 240s"
+        }
+      },
+      "note": "Baseline unoptimized AffineQuant CPU-dequant + dense-32-expert MoE path (optimization tracked in #578 / #645)."
+    }
+  },
+  "linux_cuda": {
+    "platform": "linux_cuda",
+    "gpu": "NVIDIA H100 NVL 94GB",
+    "weights": "/workspace/ckpt/0.1.0-q4/weights.q4.safetensors",
+    "weights_gib": 3.137,
+    "spec_on_k3": {
+      "load_s": 27.53,
+      "vram_loaded_mib": 915,
+      "vram_peak_mib": 1781,
+      "completion_tokens": 16,
+      "total_latency_ms": 130668.2,
+      "effective_tok_s": 0.122,
+      "prefix_cache_turn2_ms": 35766.1,
+      "prefix_cache_turn2_usage": {
+        "completion_tokens": 8,
+        "prompt_tokens": 59,
+        "total_tokens": 67
+      },
+      "protocols": {
+        "openai_models": 200,
+        "openai_chat": 200,
+        "anthropic_messages": {
+          "status": 200,
+          "latency_ms": 50151.0
+        },
+        "google_genai_v1beta": {
+          "status": 200,
+          "latency_ms": 50618.6
+        }
+      },
+      "note": "Baseline unoptimized AffineQuant CPU-dequant + dense-32-expert MoE path (optimization tracked in #578 / #645)."
+    }
+  }
+}
