@@ -510,7 +510,7 @@ fn run_worker(
                 continue;
             }
             let min_cap =
-                (quantum.max(sess.spec.current_k() + 1) + 2).min(sess.tx.max_capacity().max(1));
+                (quantum.max(sess.spec.current_k() + 1) + 5).min(sess.tx.max_capacity().max(1));
             if sess.tx.capacity() < min_cap {
                 queue.push_back(sess);
                 continue;
@@ -580,13 +580,13 @@ fn execute_quantum(
         }
 
         let next_tok = sess.sample_logits(logits.last_row());
-        return emit_and_advance(engine, cache, tokenizer, sess, next_tok);
+        return emit_and_advance(engine, cache, tokenizer, sess, next_tok, 0);
     }
 
     // Phase B: Incremental decode for up to `quantum` tokens (or 1 speculative round).
     let mut produced = 0usize;
     while produced < quantum {
-        if sess.tx.capacity() < 2 {
+        if sess.tx.capacity() < 5 {
             break;
         }
         let Some(last_tok) = sess.pending_token else {
@@ -649,9 +649,15 @@ fn execute_quantum(
         };
 
         sess.state = Some(state);
-        for tok in emitted_tokens {
+        let round_len = emitted_tokens.len();
+        for (idx, tok) in emitted_tokens.into_iter().enumerate() {
             produced += 1;
-            if emit_and_advance(engine, cache, tokenizer, sess, tok) {
+            let discarded_tail = if use_spec {
+                round_len.saturating_sub(idx + 1)
+            } else {
+                0
+            };
+            if emit_and_advance(engine, cache, tokenizer, sess, tok, discarded_tail) {
                 return true;
             }
             if use_spec {
@@ -672,12 +678,36 @@ fn cache_turn_snapshot(engine: &dyn Engine, cache: &mut PrefixStateCache, sess: 
     }
 }
 
+fn emit_speculative_summary(sess: &ActiveSession) {
+    let stats = sess.spec.stats();
+    if stats.rounds > 0 {
+        tracing::debug!(
+            event = "speculative_summary",
+            rounds = stats.rounds,
+            total_emitted = stats.total_emitted,
+            tau = stats.tau(),
+            suffix_drafted = stats.suffix_drafted,
+            suffix_accepted = stats.suffix_accepted,
+            suffix_acceptance_rate = stats.suffix_acceptance_rate(),
+            mtp_drafted = stats.mtp_drafted,
+            mtp_accepted = stats.mtp_accepted,
+            mtp_acceptance_rate = stats.mtp_acceptance_rate(),
+            overall_acceptance_rate = stats.overall_acceptance_rate(),
+            "gorgon-serve session speculative decoding summary"
+        );
+        let _ = sess.tx.try_send(GenerationEvent::Telemetry(
+            ServeTelemetryEvent::SpeculativeSummary(stats.clone()),
+        ));
+    }
+}
+
 fn emit_and_advance(
     engine: &mut dyn Engine,
     cache: &mut PrefixStateCache,
     tokenizer: &ServeTokenizer,
     sess: &mut ActiveSession,
     tok: u32,
+    discarded_tail: usize,
 ) -> bool {
     let is_eos = sess.is_stop_token(tok, tokenizer);
     if is_eos {
@@ -689,7 +719,11 @@ fn emit_and_advance(
                 text: flushed,
             });
         }
+        if discarded_tail > 0 {
+            sess.spec.record_discarded_tokens(discarded_tail);
+        }
         cache_turn_snapshot(engine, cache, sess);
+        emit_speculative_summary(sess);
         let _ = sess.tx.try_send(GenerationEvent::Finished {
             finish_reason: FinishReason::Stop,
             prompt_tokens: sess.prompt_tokens.len(),
@@ -833,7 +867,11 @@ fn emit_and_advance(
                 text: flushed,
             });
         }
+        if discarded_tail > 0 {
+            sess.spec.record_discarded_tokens(discarded_tail);
+        }
         cache_turn_snapshot(engine, cache, sess);
+        emit_speculative_summary(sess);
         let _ = sess.tx.try_send(GenerationEvent::Finished {
             finish_reason: FinishReason::Stop,
             prompt_tokens: sess.prompt_tokens.len(),
@@ -843,7 +881,11 @@ fn emit_and_advance(
     }
 
     if hit_max_tokens {
+        if discarded_tail > 0 {
+            sess.spec.record_discarded_tokens(discarded_tail);
+        }
         cache_turn_snapshot(engine, cache, sess);
+        emit_speculative_summary(sess);
         let _ = sess.tx.try_send(GenerationEvent::Finished {
             finish_reason: FinishReason::Length,
             prompt_tokens: sess.prompt_tokens.len(),
@@ -2277,5 +2319,349 @@ mod tests {
             },
         });
         assert!(matches!(res, Err(ServeError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn scheduler_emits_speculative_summary_on_eos_and_max_tokens_and_omits_when_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::engine::{EngineLogits, ReplayBuffer, StateSnapshot, VerifyBlockOutput};
+        use crate::speculative::SpeculativeMode;
+
+        struct ScriptedEosEngine {
+            cfg: ModelConfig,
+            eos_after: usize,
+            eos_token: u32,
+            repeat_token: u32,
+            pos: AtomicUsize,
+            block_start: AtomicUsize,
+        }
+
+        impl Engine for ScriptedEosEngine {
+            fn init_state(&self) -> Result<EngineState> {
+                Ok(EngineState::empty())
+            }
+            fn prefill(&mut self, _tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
+                self.pos.store(0, Ordering::SeqCst);
+                let mut row = vec![-10.0_f32; self.cfg.vocab_size];
+                row[self.repeat_token as usize] = 10.0;
+                Ok((
+                    EngineLogits::new(row, 1, self.cfg.vocab_size),
+                    EngineState::empty(),
+                ))
+            }
+            fn prefill_with_state(
+                &mut self,
+                tokens: &[u32],
+                _state: &mut EngineState,
+            ) -> Result<EngineLogits> {
+                let mut logits = vec![-10.0_f32; tokens.len() * self.cfg.vocab_size];
+                for r in 0..tokens.len() {
+                    logits[r * self.cfg.vocab_size + self.repeat_token as usize] = 10.0;
+                }
+                Ok(EngineLogits::new(logits, tokens.len(), self.cfg.vocab_size))
+            }
+            fn step(&mut self, _token: u32, _state: &mut EngineState) -> Result<EngineLogits> {
+                let pos = self.pos.fetch_add(1, Ordering::SeqCst);
+                let mut row = vec![-10.0_f32; self.cfg.vocab_size];
+                let tok = if pos >= self.eos_after {
+                    self.eos_token
+                } else {
+                    self.repeat_token
+                };
+                row[tok as usize] = 10.0;
+                Ok(EngineLogits::new(row, 1, self.cfg.vocab_size))
+            }
+            fn verify_block(
+                &mut self,
+                tokens: &[u32],
+                _state: &mut EngineState,
+                _moe_budget: Option<usize>,
+            ) -> Result<VerifyBlockOutput> {
+                let start_pos = self.pos.load(Ordering::SeqCst);
+                self.block_start.store(start_pos, Ordering::SeqCst);
+                let mut logits = vec![-10.0_f32; tokens.len() * self.cfg.vocab_size];
+                for r in 0..tokens.len() {
+                    let tok = if start_pos + r >= self.eos_after {
+                        self.eos_token
+                    } else {
+                        self.repeat_token
+                    };
+                    logits[r * self.cfg.vocab_size + tok as usize] = 10.0;
+                }
+                self.pos.store(start_pos + tokens.len(), Ordering::SeqCst);
+                Ok(VerifyBlockOutput {
+                    logits: EngineLogits::new(logits, tokens.len(), self.cfg.vocab_size),
+                    replay: ReplayBuffer::empty(start_pos, tokens.to_vec()),
+                    max_active_experts: 0,
+                })
+            }
+            fn commit_verify_block(
+                &self,
+                _state: &mut EngineState,
+                _replay: &ReplayBuffer,
+                accepted: usize,
+            ) -> Result<()> {
+                let start_pos = self.block_start.load(Ordering::SeqCst);
+                self.pos.store(start_pos + accepted, Ordering::SeqCst);
+                Ok(())
+            }
+            fn draft_mtp(
+                &self,
+                _state: &EngineState,
+                _last_token: u32,
+                _max_k: usize,
+            ) -> Result<Vec<u32>> {
+                Ok(Vec::new())
+            }
+            fn snapshot(&self, state: &EngineState) -> StateSnapshot {
+                StateSnapshot {
+                    state: state.clone(),
+                }
+            }
+            fn restore(&self, snap: &StateSnapshot) -> EngineState {
+                snap.state.clone()
+            }
+            fn vocab_size(&self) -> usize {
+                self.cfg.vocab_size
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+        }
+
+        let tok = ServeTokenizer::byte_fallback(256);
+        let eos = tok.eos_token_id();
+        let cfg = test_config();
+
+        // 1. max_tokens (FinishReason::Length) with SpeculativeMode::Pld emits SpeculativeSummary
+        //    before Finished and trims discarded tail tokens from total_emitted / tau().
+        let handle_len = SchedulerHandle::spawn(
+            Box::new(ScriptedEosEngine {
+                cfg: cfg.clone(),
+                eos_after: 100,
+                eos_token: eos,
+                repeat_token: 65,
+                pos: AtomicUsize::new(0),
+                block_start: AtomicUsize::new(0),
+            }),
+            tok.clone(),
+            SchedulerConfig {
+                speculative: SpeculativeConfig {
+                    mode: SpeculativeMode::Pld,
+                    prompt_lookup_min: 2,
+                    prompt_lookup_max: 4,
+                    max_k: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut rx_len = handle_len
+            .submit(GenerationRequest {
+                prompt_tokens: vec![65, 65, 65, 65, 65, 65],
+                sampling: SamplingParams {
+                    max_tokens: 4,
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let mut summary_len = None;
+        let mut finished_len = None;
+        while let Some(ev) = rx_len.recv().await {
+            match ev {
+                GenerationEvent::Telemetry(ServeTelemetryEvent::SpeculativeSummary(st)) => {
+                    assert!(
+                        finished_len.is_none(),
+                        "SpeculativeSummary must arrive before Finished"
+                    );
+                    summary_len = Some(st);
+                }
+                GenerationEvent::Finished {
+                    finish_reason,
+                    completion_tokens,
+                    ..
+                } => {
+                    finished_len = Some((finish_reason, completion_tokens));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finished_len, Some((FinishReason::Length, 4)));
+        let st_len = summary_len.expect("expected SpeculativeSummary on max_tokens finish");
+        // Rightmost suffix match in `[65; N]` drafts 1 token/round (2 emitted/round):
+        // prefill emits 1 token, round 1 emits 2 (total 3), round 2 emits 2 and discards 1 tail token.
+        assert_eq!(st_len.rounds, 2);
+        assert_eq!(st_len.total_emitted, 3);
+        assert!((st_len.tau() - 1.5).abs() < 1e-9);
+        assert!(st_len.suffix_drafted > 0);
+        assert!(st_len.suffix_acceptance_rate() > 0.0);
+
+        // 2. Stop sequence (FinishReason::Stop) with SpeculativeMode::Pld emits SpeculativeSummary
+        //    before Finished and trims discarded tail tokens from total_emitted / tau().
+        let handle_stop = SchedulerHandle::spawn(
+            Box::new(ScriptedEosEngine {
+                cfg: cfg.clone(),
+                eos_after: 100,
+                eos_token: eos,
+                repeat_token: 65,
+                pos: AtomicUsize::new(0),
+                block_start: AtomicUsize::new(0),
+            }),
+            tok.clone(),
+            SchedulerConfig {
+                speculative: SpeculativeConfig {
+                    mode: SpeculativeMode::Pld,
+                    prompt_lookup_min: 2,
+                    prompt_lookup_max: 4,
+                    max_k: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut rx_stop = handle_stop
+            .submit(GenerationRequest {
+                prompt_tokens: vec![65, 65, 65, 65, 65, 65],
+                sampling: SamplingParams {
+                    max_tokens: 16,
+                    temperature: 0.0,
+                    stop_sequences: vec!["AA".to_string()],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let mut summary_stop = None;
+        let mut finished_stop = None;
+        while let Some(ev) = rx_stop.recv().await {
+            match ev {
+                GenerationEvent::Telemetry(ServeTelemetryEvent::SpeculativeSummary(st)) => {
+                    assert!(
+                        finished_stop.is_none(),
+                        "SpeculativeSummary must arrive before Finished"
+                    );
+                    summary_stop = Some(st);
+                }
+                GenerationEvent::Finished {
+                    finish_reason,
+                    completion_tokens,
+                    ..
+                } => {
+                    finished_stop = Some((finish_reason, completion_tokens));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finished_stop, Some((FinishReason::Stop, 2)));
+        let st_stop = summary_stop.expect("expected SpeculativeSummary on stop-sequence finish");
+        assert_eq!(st_stop.rounds, 1);
+        // 1 token ("A") from prefill + 1 token ("A") from round 1 (1 tail token discarded on stop).
+        assert_eq!(st_stop.total_emitted, 1);
+        assert!((st_stop.tau() - 1.0).abs() < 1e-9);
+        assert!(st_stop.suffix_drafted > 0);
+
+        // 3. EOS (FinishReason::Stop) with SpeculativeMode::Pld emits SpeculativeSummary before Finished
+        let handle_eos = SchedulerHandle::spawn(
+            Box::new(ScriptedEosEngine {
+                cfg: cfg.clone(),
+                eos_after: 3,
+                eos_token: eos,
+                repeat_token: 65,
+                pos: AtomicUsize::new(0),
+                block_start: AtomicUsize::new(0),
+            }),
+            tok.clone(),
+            SchedulerConfig {
+                speculative: SpeculativeConfig {
+                    mode: SpeculativeMode::Pld,
+                    prompt_lookup_min: 2,
+                    prompt_lookup_max: 4,
+                    max_k: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut rx_eos = handle_eos
+            .submit(GenerationRequest {
+                prompt_tokens: vec![65, 65, 65, 65, 65, 65],
+                sampling: SamplingParams {
+                    max_tokens: 16,
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let mut summary_eos = None;
+        let mut finished_reason_eos = None;
+        while let Some(ev) = rx_eos.recv().await {
+            match ev {
+                GenerationEvent::Telemetry(ServeTelemetryEvent::SpeculativeSummary(st)) => {
+                    assert!(
+                        finished_reason_eos.is_none(),
+                        "SpeculativeSummary must arrive before Finished"
+                    );
+                    summary_eos = Some(st);
+                }
+                GenerationEvent::Finished { finish_reason, .. } => {
+                    finished_reason_eos = Some(finish_reason);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finished_reason_eos, Some(FinishReason::Stop));
+        let st_eos = summary_eos.expect("expected SpeculativeSummary on EOS finish");
+        assert!(st_eos.rounds > 0);
+        assert!(st_eos.suffix_drafted > 0);
+
+        // 4. SpeculativeMode::Off emits no SpeculativeSummary
+        let handle_off = SchedulerHandle::spawn(
+            Box::new(ScriptedEosEngine {
+                cfg,
+                eos_after: 100,
+                eos_token: eos,
+                repeat_token: 65,
+                pos: AtomicUsize::new(0),
+                block_start: AtomicUsize::new(0),
+            }),
+            tok,
+            SchedulerConfig {
+                speculative: SpeculativeConfig {
+                    mode: SpeculativeMode::Off,
+                    max_k: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut rx_off = handle_off
+            .submit(GenerationRequest {
+                prompt_tokens: vec![65, 65, 65, 65],
+                sampling: SamplingParams {
+                    max_tokens: 4,
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let mut saw_summary_off = false;
+        let mut finished_off = false;
+        while let Some(ev) = rx_off.recv().await {
+            match ev {
+                GenerationEvent::Telemetry(ServeTelemetryEvent::SpeculativeSummary(_)) => {
+                    saw_summary_off = true;
+                }
+                GenerationEvent::Finished { .. } => {
+                    finished_off = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(finished_off);
+        assert!(
+            !saw_summary_off,
+            "SpeculativeMode::Off must not emit SpeculativeSummary"
+        );
     }
 }

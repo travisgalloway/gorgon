@@ -9,7 +9,9 @@ use clap::{Parser, ValueEnum};
 use gorgon_serve::engine::parity::run_parity_fixture_with_engine;
 use gorgon_serve::{
     build_rlvr_router, build_router_with_rlvr, BurnDevice, BurnGorgonEngine, RlvrState,
-    SchedulerConfig, SchedulerHandle, ServeTokenizer, SpeculativeConfig, WeightPrecision,
+    SchedulerConfig, SchedulerHandle, ServeTokenizer, SpeculativeConfig, SpeculativeMode,
+    WeightPrecision, DEFAULT_MTP_MAX_CTX, DEFAULT_PROMPT_LOOKUP_MAX, DEFAULT_PROMPT_LOOKUP_MIN,
+    MAX_SPECULATIVE_TOKENS,
 };
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -71,6 +73,32 @@ impl LogLevelArg {
             Self::Info => "info",
             Self::Warn => "warn",
             Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SpecModeArg {
+    Off,
+    Pld,
+    #[value(
+        name = "pld-then-mtp",
+        alias = "pld_then_mtp",
+        alias = "mtp-fallback",
+        alias = "mtp_fallback"
+    )]
+    PldThenMtp,
+    #[value(name = "mtp-only", alias = "mtp_only")]
+    MtpOnly,
+}
+
+impl From<SpecModeArg> for SpeculativeMode {
+    fn from(value: SpecModeArg) -> Self {
+        match value {
+            SpecModeArg::Off => SpeculativeMode::Off,
+            SpecModeArg::Pld => SpeculativeMode::Pld,
+            SpecModeArg::PldThenMtp => SpeculativeMode::PldThenMtp,
+            SpecModeArg::MtpOnly => SpeculativeMode::MtpOnly,
         }
     }
 }
@@ -154,22 +182,63 @@ struct Cli {
     #[arg(long, default_value_t = 6)]
     quantum_tokens: usize,
 
-    /// Maximum speculative draft length K (0 disables speculative decoding).
-    #[arg(long, default_value_t = 3)]
+    /// Speculative decoding proposer mode (`off`, `pld`, `pld-then-mtp`, `mtp-only`).
+    #[arg(long, value_enum, ignore_case = true, default_value_t = SpecModeArg::PldThenMtp)]
+    spec_mode: SpecModeArg,
+
+    /// Minimum n-gram suffix length for Prompt Lookup Decoding.
+    #[arg(long, default_value_t = DEFAULT_PROMPT_LOOKUP_MIN)]
+    prompt_lookup_min: usize,
+
+    /// Maximum n-gram suffix length for Prompt Lookup Decoding.
+    #[arg(long, default_value_t = DEFAULT_PROMPT_LOOKUP_MAX)]
+    prompt_lookup_max: usize,
+
+    /// Maximum speculative draft length K (0 disables speculative decoding; up to 16 supported).
+    #[arg(long, alias = "num-speculative-tokens", default_value_t = 3)]
     spec_max_k: usize,
 
-    /// MoE-Spec unique routed-expert union budget B applied when K >= 3.
+    /// MoE-Spec unique routed-expert union budget B applied when K >= 3 (0 disables budgeting).
     #[arg(long, default_value_t = 8)]
     moe_spec_budget: usize,
 
     /// Maximum prompt+context length (in tokens) where Soft-MTP drafting remains active
     /// (zero-weight SuffixDecoding remains active above this threshold).
-    #[arg(long, default_value_t = 32768)]
+    #[arg(long, default_value_t = DEFAULT_MTP_MAX_CTX)]
     mtp_max_ctx: usize,
 
     /// Run cross-language Python -> Rust fp32 parity verification against a fixture directory and exit.
     #[arg(long)]
     parity_fixture: Option<PathBuf>,
+}
+
+fn build_speculative_config(cli: &Cli) -> Result<SpeculativeConfig, String> {
+    if cli.prompt_lookup_min == 0 {
+        return Err(
+            "invalid --prompt-lookup-min 0: must be >= 1 (recommended range 2..=5)".to_string(),
+        );
+    }
+    if cli.prompt_lookup_min > cli.prompt_lookup_max {
+        return Err(format!(
+            "invalid prompt lookup bounds: --prompt-lookup-min ({}) must be <= --prompt-lookup-max ({})",
+            cli.prompt_lookup_min, cli.prompt_lookup_max
+        ));
+    }
+    if cli.spec_max_k > MAX_SPECULATIVE_TOKENS {
+        return Err(format!(
+            "invalid --spec-max-k / --num-speculative-tokens {}: must be <= {MAX_SPECULATIVE_TOKENS}",
+            cli.spec_max_k
+        ));
+    }
+    Ok(SpeculativeConfig {
+        mode: SpeculativeMode::from(cli.spec_mode),
+        prompt_lookup_min: cli.prompt_lookup_min,
+        prompt_lookup_max: cli.prompt_lookup_max,
+        max_k: cli.spec_max_k,
+        moe_spec_budget: (cli.moe_spec_budget > 0).then_some(cli.moe_spec_budget),
+        mtp_max_ctx: cli.mtp_max_ctx,
+        ..Default::default()
+    })
 }
 
 fn build_env_filter(log_level: Option<LogLevelArg>, quiet: bool) -> EnvFilter {
@@ -296,6 +365,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(build_env_filter(cli.log_level, cli.quiet))
         .init();
+
+    // Validate speculative decoding flags BEFORE binding ports or loading weights.
+    let spec_cfg = build_speculative_config(&cli)?;
 
     let burn_dev = BurnDevice::from(cli.device);
 
@@ -426,12 +498,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             model_id: cli.model_id.clone(),
             cache_entries: cli.cache_entries,
             quantum_tokens: cli.quantum_tokens,
-            speculative: SpeculativeConfig {
-                max_k: cli.spec_max_k,
-                moe_spec_budget: Some(cli.moe_spec_budget),
-                mtp_max_ctx: cli.mtp_max_ctx,
-                ..Default::default()
-            },
+            speculative: spec_cfg,
         };
         let handle = SchedulerHandle::spawn(Box::new(engine), tokenizer, sched_cfg);
         build_router_with_rlvr(handle, Some(rlvr_state))
@@ -600,5 +667,94 @@ mod tests {
                 "unexpected error message: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn cli_speculative_flags_parse_aliases_and_validate_bounds() {
+        let def = Cli::try_parse_from(["gorgon-serve"]).unwrap();
+        let def_cfg = build_speculative_config(&def).unwrap();
+        assert_eq!(def_cfg.mode, SpeculativeMode::PldThenMtp);
+        assert_eq!(def_cfg.prompt_lookup_min, DEFAULT_PROMPT_LOOKUP_MIN);
+        assert_eq!(def_cfg.prompt_lookup_max, DEFAULT_PROMPT_LOOKUP_MAX);
+        assert_eq!(def_cfg.max_k, 3);
+        assert_eq!(def_cfg.moe_spec_budget, Some(8));
+        assert_eq!(def_cfg.mtp_max_ctx, DEFAULT_MTP_MAX_CTX);
+
+        let budget_zero = Cli::try_parse_from(["gorgon-serve", "--moe-spec-budget", "0"]).unwrap();
+        assert_eq!(
+            build_speculative_config(&budget_zero)
+                .unwrap()
+                .moe_spec_budget,
+            None
+        );
+
+        let budget_custom =
+            Cli::try_parse_from(["gorgon-serve", "--moe-spec-budget", "12"]).unwrap();
+        assert_eq!(
+            build_speculative_config(&budget_custom)
+                .unwrap()
+                .moe_spec_budget,
+            Some(12)
+        );
+
+        for (raw, expected) in [
+            ("off", SpeculativeMode::Off),
+            ("pld", SpeculativeMode::Pld),
+            ("pld-then-mtp", SpeculativeMode::PldThenMtp),
+            ("pld_then_mtp", SpeculativeMode::PldThenMtp),
+            ("mtp-fallback", SpeculativeMode::PldThenMtp),
+            ("mtp_fallback", SpeculativeMode::PldThenMtp),
+            ("mtp-only", SpeculativeMode::MtpOnly),
+            ("mtp_only", SpeculativeMode::MtpOnly),
+        ] {
+            let parsed = Cli::try_parse_from(["gorgon-serve", "--spec-mode", raw]).unwrap();
+            let cfg = build_speculative_config(&parsed).unwrap();
+            assert_eq!(cfg.mode, expected, "spec-mode alias `{raw}`");
+        }
+
+        let pld_custom = Cli::try_parse_from([
+            "gorgon-serve",
+            "--spec-mode",
+            "pld",
+            "--prompt-lookup-min",
+            "3",
+            "--prompt-lookup-max",
+            "6",
+            "--num-speculative-tokens",
+            "16",
+            "--mtp-max-ctx",
+            "4096",
+        ])
+        .unwrap();
+        let cfg = build_speculative_config(&pld_custom).unwrap();
+        assert_eq!(cfg.mode, SpeculativeMode::Pld);
+        assert_eq!(cfg.prompt_lookup_min, 3);
+        assert_eq!(cfg.prompt_lookup_max, 6);
+        assert_eq!(cfg.max_k, 16);
+        assert_eq!(cfg.mtp_max_ctx, 4096);
+
+        // Invalid: prompt_lookup_min == 0
+        let bad_min = Cli::try_parse_from(["gorgon-serve", "--prompt-lookup-min", "0"]).unwrap();
+        assert!(build_speculative_config(&bad_min)
+            .unwrap_err()
+            .contains("--prompt-lookup-min"));
+
+        // Invalid: prompt_lookup_min > prompt_lookup_max
+        let bad_order = Cli::try_parse_from([
+            "gorgon-serve",
+            "--prompt-lookup-min",
+            "9",
+            "--prompt-lookup-max",
+            "4",
+        ])
+        .unwrap();
+        assert!(build_speculative_config(&bad_order)
+            .unwrap_err()
+            .contains("--prompt-lookup-min"));
+
+        // Invalid: spec_max_k / num-speculative-tokens > 16
+        let bad_k =
+            Cli::try_parse_from(["gorgon-serve", "--num-speculative-tokens", "17"]).unwrap();
+        assert!(build_speculative_config(&bad_k).unwrap_err().contains("16"));
     }
 }
