@@ -19,6 +19,9 @@ use crate::speculative::{SpeculativeConfig, SpeculativeDecoder};
 use crate::think_guard::{ReasoningEffort, ServeTelemetryEvent, ThinkLoopGuard};
 use crate::tokenizer::{ServeTokenizer, ThinkMaskTable};
 
+/// Maximum allowed generation length per request (`max_tokens` / `maxOutputTokens`).
+pub const MAX_GENERATION_TOKENS: usize = 32_768;
+
 /// Sampling parameters for a generation request.
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -50,6 +53,29 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    /// Validate sampling bounds before enqueueing work on the inference worker.
+    pub fn validate(&self) -> Result<()> {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err(ServeError::BadRequest(format!(
+                "temperature must be finite and >= 0.0, got {}",
+                self.temperature
+            )));
+        }
+        if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
+            return Err(ServeError::BadRequest(format!(
+                "top_p must be finite and in (0.0, 1.0], got {}",
+                self.top_p
+            )));
+        }
+        if self.max_tokens == 0 || self.max_tokens > MAX_GENERATION_TOKENS {
+            return Err(ServeError::BadRequest(format!(
+                "max_tokens must be in 1..={MAX_GENERATION_TOKENS}, got {}",
+                self.max_tokens
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve the active thinking token budget (`Some(0)` disables `<think>`,
     /// `Some(n)` enforces deterministic `</think>` wrap-up after `n` thought tokens,
     /// `None` leaves thinking unbounded while still running the loop circuit breaker).
@@ -103,7 +129,7 @@ pub struct SchedulerConfig {
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
-            model_id: "gorgon-v2".to_string(),
+            model_id: "gorgon-0.1.0".to_string(),
             cache_entries: 64,
             quantum_tokens: 6,
             speculative: SpeculativeConfig::default(),
@@ -146,6 +172,17 @@ impl SchedulerHandle {
         }
     }
 
+    #[doc(hidden)]
+    pub fn closed_for_test(tokenizer: ServeTokenizer, model_id: impl Into<String>) -> Self {
+        let (tx, rx) = std_mpsc::channel::<SubmittedJob>();
+        drop(rx);
+        Self {
+            tx,
+            tokenizer: Arc::new(tokenizer),
+            model_id: Arc::new(model_id.into()),
+        }
+    }
+
     pub fn tokenizer(&self) -> &ServeTokenizer {
         &self.tokenizer
     }
@@ -161,6 +198,7 @@ impl SchedulerHandle {
                 "prompt tokenized to 0 tokens".to_string(),
             ));
         }
+        req.sampling.validate()?;
         let (ev_tx, ev_rx) = tokio_mpsc::channel(64);
         self.tx
             .send(SubmittedJob { req, tx: ev_tx })
@@ -2170,5 +2208,74 @@ mod tests {
             sg > 0 && vbg == 0 && vb == 0 && st == 0,
             "no spec greedy: ({vbg},{vb},{sg},{st})"
         );
+    }
+
+    #[test]
+    fn sampling_params_validate_enforces_bounds_and_default_model_id_is_semver() {
+        assert_eq!(SchedulerConfig::default().model_id, "gorgon-0.1.0");
+
+        // Valid boundaries
+        assert!(SamplingParams::default().validate().is_ok());
+        assert!(SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            max_tokens: 1,
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(SamplingParams {
+            temperature: 1.5,
+            top_p: 0.01,
+            max_tokens: MAX_GENERATION_TOKENS,
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+
+        // Invalid temperature: negative, NaN, +Inf, -Inf
+        for bad_temp in [-0.01, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = SamplingParams {
+                temperature: bad_temp,
+                ..Default::default()
+            }
+            .validate()
+            .expect_err("expected invalid temperature error");
+            assert!(matches!(err, ServeError::BadRequest(_)));
+        }
+
+        // Invalid top_p: <= 0.0, > 1.0, NaN, Inf
+        for bad_top_p in [0.0, -0.1, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = SamplingParams {
+                top_p: bad_top_p,
+                ..Default::default()
+            }
+            .validate()
+            .expect_err("expected invalid top_p error");
+            assert!(matches!(err, ServeError::BadRequest(_)));
+        }
+
+        // Invalid max_tokens: 0 or > MAX_GENERATION_TOKENS
+        for bad_max in [0, MAX_GENERATION_TOKENS + 1, usize::MAX] {
+            let err = SamplingParams {
+                max_tokens: bad_max,
+                ..Default::default()
+            }
+            .validate()
+            .expect_err("expected invalid max_tokens error");
+            assert!(matches!(err, ServeError::BadRequest(_)));
+        }
+
+        // SchedulerHandle::submit rejects invalid sampling with BadRequest before checking closed channel.
+        let closed =
+            SchedulerHandle::closed_for_test(ServeTokenizer::byte_fallback(64), "gorgon-0.1.0");
+        let res = closed.submit(GenerationRequest {
+            prompt_tokens: vec![1, 2],
+            sampling: SamplingParams {
+                temperature: f32::NAN,
+                ..Default::default()
+            },
+        });
+        assert!(matches!(res, Err(ServeError::BadRequest(_))));
     }
 }

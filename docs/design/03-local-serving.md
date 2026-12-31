@@ -34,7 +34,7 @@ flowchart LR
 | **Google GenAI (`v1beta`)** | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` | `responseMimeType`/`responseSchema` JSON logit masking, `thoughtSignature` echo |
 | **Colocated RLVR Admin** | `POST /v1/rlvr/rollout_group`, `POST /v1/admin/{reload_weights,sleep,wake}` | Grouped `B = G` decode from single `B = 1` prefill, `u16` R3 routing capture, atomic `.safetensors` reload + `PrefixStateCache` eviction, `503` sleep/wake lifecycle |
 
-*(API boundary hardening, including a path allowlist for `reload_weights`, sampling bounds validation, `503` on `SchedulerClosed`, uniform JSON error envelopes, and removing legacy `'gorgon-v2'` defaults, is tracked in `#659`, `#660`, and `#661`.)*
+- **API boundary hardening (`#659`, `#660`, `#661`).** `--rlvr-weights-root` confines `/v1/admin/{reload_weights,wake}` `weights_path`/`config_path` via canonical path resolution (`400 invalid_path` on traversal, symlink escape, or missing root); `/v1/admin/reload_weights` enforces monotonic/idempotent `policy_version` (`200 idempotent` or `409 stale_policy_version`); all RLVR routes deserialize raw bytes and return structured JSON error envelopes; standalone RLVR `GET /healthz` matches the canonical `status`/`model` schema (`gorgon-0.1.0` default); `SchedulerHandle::submit` and `rollout_group` validate sampling bounds (`temperature >= 0`, `top_p in (0, 1]`, `max_tokens in 1..=32768`); `:streamGenerateContent` rejects non-`sse` `?alt=` values with `400 INVALID_ARGUMENT`; and `SchedulerClosed` maps to `503 Service Unavailable` across OpenAI, Anthropic, and Google GenAI endpoints.
 
 ## 3. Caching, Speculative Decoding and Safety Controls
 

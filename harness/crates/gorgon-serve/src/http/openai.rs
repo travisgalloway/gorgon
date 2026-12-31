@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, ToolSpec};
+use crate::error::ServeError;
 use crate::http::AppState;
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
@@ -265,7 +266,23 @@ pub async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Res
         sampling,
     }) {
         Ok(rx) => rx,
-        Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request", e.to_string()),
+        Err(ServeError::SchedulerClosed) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "inference scheduler is unavailable",
+            );
+        }
+        Err(ServeError::BadRequest(msg)) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request", msg);
+        }
+        Err(e) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                e.to_string(),
+            );
+        }
     };
 
     let comp_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());

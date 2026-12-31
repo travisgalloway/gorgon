@@ -3,7 +3,7 @@
 //! Supports:
 //! - `GET /v1beta/models`
 //! - `POST /v1beta/models/{model}:generateContent`
-//! - `POST /v1beta/models/{model}:streamGenerateContent` (`?alt=sse` or JSON stream)
+//! - `POST /v1beta/models/{model}:streamGenerateContent` (`?alt=sse` or omitted `alt`)
 //! - `POST /v1beta/models/{model}:countTokens`
 //! - Model-name aliasing (`gemini-*` -> loaded checkpoint)
 //! - Opaque `thoughtSignature` preservation/echo
@@ -23,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::chat_template::{render_chatml, ChatRole, ChatTurn, ToolCallTurn, ToolSpec};
+use crate::error::ServeError;
 use crate::http::AppState;
 use crate::scheduler::{FinishReason, GenerationEvent, GenerationRequest, SamplingParams};
 use crate::stream_fsm::{StreamFsmEvent, StreamTagFsm};
@@ -193,14 +194,14 @@ pub async fn model_action(
     match action {
         "countTokens" => handle_count_tokens(&state, req),
         "generateContent" => handle_generate_content(&state, req).await,
-        "streamGenerateContent" => {
-            let sse_mode = query.alt.as_deref() == Some("sse") || query.alt.is_none();
-            if sse_mode {
-                handle_stream_generate_content(&state, req).await
-            } else {
-                handle_generate_content(&state, req).await
-            }
-        }
+        "streamGenerateContent" => match query.alt.as_deref() {
+            None | Some("sse") => handle_stream_generate_content(&state, req).await,
+            Some(other) => genai_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ARGUMENT",
+                format!("unsupported alt='{other}' for streamGenerateContent; expected 'sse'"),
+            ),
+        },
         other => genai_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -410,7 +411,19 @@ async fn handle_generate_content(state: &AppState, req: GenAiRequest) -> Respons
         sampling,
     }) {
         Ok(rx) => rx,
-        Err(e) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", e.to_string()),
+        Err(ServeError::SchedulerClosed) => {
+            return genai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "inference scheduler is unavailable",
+            );
+        }
+        Err(ServeError::BadRequest(msg)) => {
+            return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg);
+        }
+        Err(e) => {
+            return genai_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string());
+        }
     };
 
     let mut fsm = StreamTagFsm::new();
@@ -527,7 +540,19 @@ async fn handle_stream_generate_content(state: &AppState, req: GenAiRequest) -> 
         sampling,
     }) {
         Ok(rx) => rx,
-        Err(e) => return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", e.to_string()),
+        Err(ServeError::SchedulerClosed) => {
+            return genai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "inference scheduler is unavailable",
+            );
+        }
+        Err(ServeError::BadRequest(msg)) => {
+            return genai_error(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg);
+        }
+        Err(e) => {
+            return genai_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string());
+        }
     };
 
     let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);

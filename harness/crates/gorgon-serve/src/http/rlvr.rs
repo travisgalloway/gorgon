@@ -10,9 +10,10 @@
 //!   HTTP `503 Service Unavailable` until `/v1/admin/wake`.
 //! - `POST /v1/admin/wake` — reload weights from disk/tmpfs and resume serving.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -21,18 +22,22 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::engine::config::ModelConfig;
 use crate::engine::{
     BurnDevice, BurnGorgonEngine, RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture,
     WeightPrecision,
 };
 use crate::prefix_cache::PrefixStateCache;
 
-/// Active rollout policy state guarded by a single `RwLock` so `(engine, policy_version, epoch)`
-/// transitions are observed atomically by concurrent rollouts and admin lifecycle calls.
+/// Active rollout policy state guarded by a single `RwLock` so
+/// `(engine, policy_version, epoch, weights_path, config_path)` transitions are observed
+/// atomically by concurrent rollouts and admin lifecycle calls.
 pub struct ActivePolicy {
     pub engine: Option<Arc<BurnGorgonEngine>>,
     pub policy_version: u64,
     pub epoch: u64,
+    pub weights_path: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
 }
 
 /// Shared RLVR rollout state with a single fixed lock order: ALWAYS acquire `policy` before `cache`,
@@ -43,11 +48,15 @@ pub struct RlvrState {
     pub cache: Mutex<(u64, PrefixStateCache)>,
     pub device: BurnDevice,
     pub precision: WeightPrecision,
-    pub last_weights_path: Mutex<Option<PathBuf>>,
-    pub last_config_path: Mutex<Option<PathBuf>>,
+    pub model_id: String,
+    pub weights_allowlist_root: Option<PathBuf>,
     /// When `false` (dual-mode alongside `SchedulerHandle`), `/v1/admin/{sleep,wake,reload_weights}`
     /// return HTTP `409 Conflict` so `SchedulerHandle` never leaks VRAM or serves stale weights.
     pub admin_lifecycle_enabled: bool,
+}
+
+fn canonicalize_if_exists(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.map(|p| std::fs::canonicalize(&p).unwrap_or(p))
 }
 
 impl RlvrState {
@@ -58,17 +67,21 @@ impl RlvrState {
         weights_path: Option<PathBuf>,
         config_path: Option<PathBuf>,
     ) -> Self {
+        let canon_weights = canonicalize_if_exists(weights_path);
+        let canon_config = canonicalize_if_exists(config_path);
         Self {
             policy: RwLock::new(ActivePolicy {
                 engine,
                 policy_version: 0,
                 epoch: 0,
+                weights_path: canon_weights,
+                config_path: canon_config,
             }),
             cache: Mutex::new((0, PrefixStateCache::new(cache_entries))),
             device,
             precision: WeightPrecision::F32,
-            last_weights_path: Mutex::new(weights_path),
-            last_config_path: Mutex::new(config_path),
+            model_id: "gorgon-0.1.0".to_string(),
+            weights_allowlist_root: None,
             admin_lifecycle_enabled: true,
         }
     }
@@ -82,6 +95,18 @@ impl RlvrState {
     /// Configure weight/cache precision used by `/v1/admin/{reload_weights,wake}`.
     pub fn with_precision(mut self, precision: WeightPrecision) -> Self {
         self.precision = precision;
+        self
+    }
+
+    /// Configure the allowlisted root directory for `/v1/admin/{reload_weights,wake}` paths.
+    pub fn with_weights_root(mut self, root: PathBuf) -> Self {
+        self.weights_allowlist_root = Some(root);
+        self
+    }
+
+    /// Configure the public model identifier reported by `GET /healthz`.
+    pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = model_id.into();
         self
     }
 
@@ -131,17 +156,99 @@ pub struct WakeRequest {
     pub policy_version: Option<u64>,
 }
 
-fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
+fn json_error(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": msg.into(),
+            }
+        })),
+    )
+        .into_response()
 }
 
 fn admin_lifecycle_disabled_response() -> Response {
     json_error(
         StatusCode::CONFLICT,
+        "admin_lifecycle_disabled",
         "admin lifecycle routes (/v1/admin/sleep, /v1/admin/wake, /v1/admin/reload_weights) \
          are disabled in dual-mode because SchedulerHandle retains its own engine instance; \
          launch `gorgon-serve --rlvr-only` for colocated sleep/wake and hot weight reload",
     )
+}
+
+fn resolve_allowlisted_path_ref(
+    candidate: &Path,
+    root: Option<&Path>,
+) -> std::result::Result<PathBuf, Response> {
+    let Some(root_dir) = root else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "RLVR weights allowlist root is not configured; launch `gorgon-serve` with --rlvr-weights-root <DIR>",
+        ));
+    };
+    let canonical_root = std::fs::canonicalize(root_dir).map_err(|e| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!(
+                "weights allowlist root '{}' is invalid or inaccessible: {e}",
+                root_dir.display()
+            ),
+        )
+    })?;
+    if !canonical_root.is_dir() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!(
+                "weights allowlist root '{}' is not a directory",
+                root_dir.display()
+            ),
+        ));
+    }
+    let canonical_path = std::fs::canonicalize(candidate).map_err(|e| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!("path '{}' cannot be resolved: {e}", candidate.display()),
+        )
+    })?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!(
+                "path '{}' resolves outside the configured weights allowlist root",
+                candidate.display()
+            ),
+        ));
+    }
+    if !canonical_path.is_file() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!("path '{}' must be a regular file", candidate.display()),
+        ));
+    }
+    Ok(canonical_path)
+}
+
+fn resolve_allowlisted_path(
+    raw: &str,
+    root: Option<&Path>,
+) -> std::result::Result<PathBuf, Response> {
+    if raw.trim().is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "path must be non-empty",
+        ));
+    }
+    resolve_allowlisted_path_ref(Path::new(raw), root)
 }
 
 /// Build a standalone RLVR + admin `axum` router (also mounted onto the main server router).
@@ -163,6 +270,7 @@ async fn rlvr_healthz(State(state): State<Arc<RlvrState>>) -> Json<Value> {
         .unwrap_or((true, 0));
     Json(json!({
         "status": if sleeping { "sleeping" } else { "ok" },
+        "model": state.model_id,
         "policy_version": policy_version,
         "sleeping": sleeping,
         "cache_entries": state.cache_len(),
@@ -170,16 +278,25 @@ async fn rlvr_healthz(State(state): State<Arc<RlvrState>>) -> Json<Value> {
 }
 
 /// `POST /v1/rlvr/rollout_group`
-pub async fn rollout_group(
-    State(state): State<Arc<RlvrState>>,
-    Json(req): Json<RolloutGroupRequest>,
-) -> Response {
+pub async fn rollout_group(State(state): State<Arc<RlvrState>>, body: Bytes) -> Response {
+    let req: RolloutGroupRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("malformed JSON payload: {e}"),
+            );
+        }
+    };
+
     let (engine, version, epoch) = {
         let guard = match state.policy.read() {
             Ok(g) => g,
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "rlvr policy lock poisoned",
                 );
             }
@@ -188,7 +305,10 @@ pub async fn rollout_group(
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
-                    "error": "rollout engine is sleeping; call /v1/admin/wake first",
+                    "error": {
+                        "code": "engine_sleeping",
+                        "message": "rollout engine is sleeping; call /v1/admin/wake first",
+                    },
                     "sleeping": true,
                     "policy_version": guard.policy_version,
                 })),
@@ -226,36 +346,111 @@ pub async fn rollout_group(
         )
             .into_response(),
         Ok(Err(crate::error::ServeError::BadRequest(msg))) => {
-            json_error(StatusCode::BAD_REQUEST, msg)
+            json_error(StatusCode::BAD_REQUEST, "invalid_request", msg)
         }
-        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Ok(Err(err)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            err.to_string(),
+        ),
         Err(join_err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
             format!("rollout worker panicked: {join_err}"),
         ),
     }
 }
 
 /// `POST /v1/admin/reload_weights`
-pub async fn reload_weights(
-    State(state): State<Arc<RlvrState>>,
-    Json(req): Json<ReloadWeightsRequest>,
-) -> Response {
+pub async fn reload_weights(State(state): State<Arc<RlvrState>>, body: Bytes) -> Response {
     if !state.admin_lifecycle_enabled {
         return admin_lifecycle_disabled_response();
     }
-    let weights_path = PathBuf::from(&req.weights_path);
-    if !weights_path.exists() {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            format!("weights_path does not exist: {}", req.weights_path),
-        );
+    let req: ReloadWeightsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("malformed JSON payload: {e}"),
+            );
+        }
+    };
+    let weights_path = match resolve_allowlisted_path(
+        &req.weights_path,
+        state.weights_allowlist_root.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (config_path, load_config_path) = match req.config_path.as_deref() {
+        Some(cp) => match resolve_allowlisted_path(cp, state.weights_allowlist_root.as_deref()) {
+            Ok(p) => (Some(p.clone()), Some(p)),
+            Err(resp) => return resp,
+        },
+        None => {
+            let sidecar = ModelConfig::sidecar_path_for(&weights_path);
+            match resolve_allowlisted_path_ref(&sidecar, state.weights_allowlist_root.as_deref()) {
+                Ok(p) => (None, Some(p)),
+                Err(resp) => return resp,
+            }
+        }
+    };
+
+    // Read pre-check: fast-path idempotent 200 or stale/conflicting 409 before disk/GPU load.
+    {
+        let guard = match state.policy.read() {
+            Ok(g) => g,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "rlvr policy lock poisoned",
+                );
+            }
+        };
+        if req.policy_version < guard.policy_version {
+            return json_error(
+                StatusCode::CONFLICT,
+                "stale_policy_version",
+                format!(
+                    "policy_version {} is older than active policy_version {}",
+                    req.policy_version, guard.policy_version
+                ),
+            );
+        }
+        if req.policy_version == guard.policy_version {
+            if guard.engine.is_some()
+                && guard.weights_path.as_ref() == Some(&weights_path)
+                && guard.config_path == config_path
+            {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "ok",
+                        "policy_version": req.policy_version,
+                        "idempotent": true,
+                        "cache_evicted": false,
+                        "evicted_entries": 0,
+                    })),
+                )
+                    .into_response();
+            }
+            return json_error(
+                StatusCode::CONFLICT,
+                "stale_policy_version",
+                format!(
+                    "policy_version {} conflicts with active policy state (different paths or sleeping engine)",
+                    req.policy_version
+                ),
+            );
+        }
     }
-    let config_path = req.config_path.as_ref().map(PathBuf::from);
+
     let device = state.device;
     let precision = state.precision;
     let wp_load = weights_path.clone();
-    let cp_load = config_path.clone();
+    let cp_load = load_config_path;
 
     let loaded = tokio::task::spawn_blocking(move || {
         BurnGorgonEngine::load_from_files_with_precision(
@@ -270,31 +465,71 @@ pub async fn reload_weights(
 
     let new_engine = match loaded {
         Ok(Ok(eng)) => eng,
-        Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, "load_failed", err.to_string()),
         Err(join_err) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
                 format!("reload worker panicked: {join_err}"),
             )
         }
     };
 
     // Fixed lock order: policy.write() -> cache.lock().
+    // Re-check policy_version under write lock to eliminate TOCTOU races between concurrent reloads.
     let evicted = {
         let mut policy_guard = match state.policy.write() {
             Ok(g) => g,
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "rlvr policy lock poisoned",
                 )
             }
         };
+        if req.policy_version < policy_guard.policy_version {
+            return json_error(
+                StatusCode::CONFLICT,
+                "stale_policy_version",
+                format!(
+                    "policy_version {} is older than active policy_version {}",
+                    req.policy_version, policy_guard.policy_version
+                ),
+            );
+        }
+        if req.policy_version == policy_guard.policy_version {
+            if policy_guard.engine.is_some()
+                && policy_guard.weights_path.as_ref() == Some(&weights_path)
+                && policy_guard.config_path == config_path
+            {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "ok",
+                        "policy_version": req.policy_version,
+                        "idempotent": true,
+                        "cache_evicted": false,
+                        "evicted_entries": 0,
+                    })),
+                )
+                    .into_response();
+            }
+            return json_error(
+                StatusCode::CONFLICT,
+                "stale_policy_version",
+                format!(
+                    "policy_version {} conflicts with active policy state (different paths or sleeping engine)",
+                    req.policy_version
+                ),
+            );
+        }
         let mut cache_guard = match state.cache.lock() {
             Ok(g) => g,
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "prefix cache lock poisoned",
                 )
             }
@@ -303,17 +538,13 @@ pub async fn reload_weights(
         policy_guard.engine = Some(new_engine);
         policy_guard.policy_version = req.policy_version;
         policy_guard.epoch = new_epoch;
+        policy_guard.weights_path = Some(weights_path);
+        policy_guard.config_path = config_path;
         let prev = cache_guard.1.len();
         cache_guard.1.clear();
         cache_guard.0 = new_epoch;
         prev
     };
-    if let Ok(mut lp) = state.last_weights_path.lock() {
-        *lp = Some(weights_path);
-    }
-    if let Ok(mut lc) = state.last_config_path.lock() {
-        *lc = config_path;
-    }
 
     (
         StatusCode::OK,
@@ -339,6 +570,7 @@ pub async fn sleep_engine(State(state): State<Arc<RlvrState>>) -> Response {
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "rlvr policy lock poisoned",
                 )
             }
@@ -348,6 +580,7 @@ pub async fn sleep_engine(State(state): State<Arc<RlvrState>>) -> Response {
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "prefix cache lock poisoned",
                 )
             }
@@ -374,40 +607,101 @@ pub async fn sleep_engine(State(state): State<Arc<RlvrState>>) -> Response {
 }
 
 /// `POST /v1/admin/wake`
-pub async fn wake_engine(
-    State(state): State<Arc<RlvrState>>,
-    req: Option<Json<WakeRequest>>,
-) -> Response {
+pub async fn wake_engine(State(state): State<Arc<RlvrState>>, body: Bytes) -> Response {
     if !state.admin_lifecycle_enabled {
         return admin_lifecycle_disabled_response();
     }
-    let wake_req = req.map(|Json(r)| r).unwrap_or_default();
-    let weights_path = match wake_req.weights_path {
-        Some(p) => PathBuf::from(p),
-        None => match state.last_weights_path.lock().ok().and_then(|g| g.clone()) {
-            Some(p) => p,
+    let wake_req: WakeRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        WakeRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("malformed JSON payload: {e}"),
+                );
+            }
+        }
+    };
+    let (fallback_weights, fallback_config, active_version) = {
+        let guard = match state.policy.read() {
+            Ok(g) => g,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "rlvr policy lock poisoned",
+                );
+            }
+        };
+        (
+            guard.weights_path.clone(),
+            guard.config_path.clone(),
+            guard.policy_version,
+        )
+    };
+    let weights_path = match wake_req.weights_path.as_deref() {
+        Some(raw) => match resolve_allowlisted_path(raw, state.weights_allowlist_root.as_deref()) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        },
+        None => match fallback_weights {
+            Some(p) => {
+                match resolve_allowlisted_path_ref(&p, state.weights_allowlist_root.as_deref()) {
+                    Ok(canon) => canon,
+                    Err(resp) => return resp,
+                }
+            }
             None => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
+                    "invalid_path",
                     "wake requires weights_path when no previous weights_path is known",
                 );
             }
         },
     };
-    if !weights_path.exists() {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            format!("weights_path does not exist: {}", weights_path.display()),
-        );
+    let (config_path, load_config_path) = match wake_req.config_path.as_deref() {
+        Some(raw) => match resolve_allowlisted_path(raw, state.weights_allowlist_root.as_deref()) {
+            Ok(p) => (Some(p.clone()), Some(p)),
+            Err(resp) => return resp,
+        },
+        None => match fallback_config {
+            Some(p) => {
+                match resolve_allowlisted_path_ref(&p, state.weights_allowlist_root.as_deref()) {
+                    Ok(canon) => (Some(canon.clone()), Some(canon)),
+                    Err(resp) => return resp,
+                }
+            }
+            None => {
+                let sidecar = ModelConfig::sidecar_path_for(&weights_path);
+                match resolve_allowlisted_path_ref(
+                    &sidecar,
+                    state.weights_allowlist_root.as_deref(),
+                ) {
+                    Ok(canon) => (None, Some(canon)),
+                    Err(resp) => return resp,
+                }
+            }
+        },
+    };
+    if let Some(ver) = wake_req.policy_version {
+        if ver < active_version {
+            return json_error(
+                StatusCode::CONFLICT,
+                "stale_policy_version",
+                format!(
+                    "policy_version {ver} is older than active policy_version {active_version}"
+                ),
+            );
+        }
     }
-    let config_path = wake_req
-        .config_path
-        .map(PathBuf::from)
-        .or_else(|| state.last_config_path.lock().ok().and_then(|g| g.clone()));
     let device = state.device;
     let precision = state.precision;
     let wp_load = weights_path.clone();
-    let cp_load = config_path.clone();
+    let cp_load = load_config_path;
 
     let loaded = tokio::task::spawn_blocking(move || {
         BurnGorgonEngine::load_from_files_with_precision(
@@ -422,31 +716,46 @@ pub async fn wake_engine(
 
     let new_engine = match loaded {
         Ok(Ok(eng)) => eng,
-        Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, "load_failed", err.to_string()),
         Err(join_err) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
                 format!("wake worker panicked: {join_err}"),
             )
         }
     };
 
     // Fixed lock order: policy.write() -> cache.lock().
+    // Re-check policy_version under write lock to prevent concurrent version regression.
     let policy_version = {
         let mut policy_guard = match state.policy.write() {
             Ok(g) => g,
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "rlvr policy lock poisoned",
                 )
             }
         };
+        let target_version = wake_req.policy_version.unwrap_or(active_version);
+        if target_version < policy_guard.policy_version {
+            return json_error(
+                StatusCode::CONFLICT,
+                "stale_policy_version",
+                format!(
+                    "policy_version {target_version} is older than active policy_version {}",
+                    policy_guard.policy_version
+                ),
+            );
+        }
         let mut cache_guard = match state.cache.lock() {
             Ok(g) => g,
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "prefix cache lock poisoned",
                 )
             }
@@ -457,16 +766,12 @@ pub async fn wake_engine(
             policy_guard.policy_version = ver;
         }
         policy_guard.epoch = new_epoch;
+        policy_guard.weights_path = Some(weights_path);
+        policy_guard.config_path = config_path;
         cache_guard.1.clear();
         cache_guard.0 = new_epoch;
         policy_guard.policy_version
     };
-    if let Ok(mut lp) = state.last_weights_path.lock() {
-        *lp = Some(weights_path);
-    }
-    if let Ok(mut lc) = state.last_config_path.lock() {
-        *lc = config_path;
-    }
 
     (
         StatusCode::OK,
@@ -489,7 +794,6 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::engine::burn_engine::build_random_safetensors_for_test;
-    use crate::engine::config::ModelConfig;
 
     fn tiny_rlvr_config() -> ModelConfig {
         serde_json::from_str(
@@ -554,13 +858,16 @@ mod tests {
             write_random_policy_to_disk(cfg.clone(), 11, tmp.path(), "policy_v0");
         let (_eng_v1, path_v1) = write_random_policy_to_disk(cfg, 22, tmp.path(), "policy_v1");
 
-        let state = Arc::new(RlvrState::new(
-            Some(Arc::new(eng_v0)),
-            8,
-            BurnDevice::Cpu,
-            Some(path_v0),
-            None,
-        ));
+        let state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(eng_v0)),
+                8,
+                BurnDevice::Cpu,
+                Some(path_v0),
+                None,
+            )
+            .with_weights_root(tmp.path().to_path_buf()),
+        );
         let app = build_rlvr_router(Arc::clone(&state));
 
         // 1. Rollout group at policy_version = 0 populates prefix cache and returns routing + logps.
@@ -639,6 +946,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(err_body["sleeping"], true);
+        assert_eq!(err_body["error"]["code"], "engine_sleeping");
+        assert!(err_body["error"]["message"].is_string());
 
         // 5. Wake restores weights and resumes rollouts with updated policy_version.
         let (status, wake_body) = post_json(
@@ -676,13 +985,16 @@ mod tests {
         let cfg = tiny_rlvr_config(); // vocab_size = 64
         let (eng, valid_path) = write_random_policy_to_disk(cfg, 33, tmp.path(), "valid");
 
-        let state = Arc::new(RlvrState::new(
-            Some(Arc::new(eng)),
-            8,
-            BurnDevice::Cpu,
-            Some(valid_path),
-            None,
-        ));
+        let state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(eng)),
+                8,
+                BurnDevice::Cpu,
+                Some(valid_path),
+                None,
+            )
+            .with_weights_root(tmp.path().to_path_buf()),
+        );
         let app = build_rlvr_router(Arc::clone(&state));
 
         // 1. Empty prompt_ids -> 400
@@ -702,7 +1014,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(err["error"].as_str().unwrap().contains("out of range"));
+        assert_eq!(err["error"]["code"], "invalid_request");
+        assert!(err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("out of range"));
 
         // 3. group_size == 0 -> 400
         let (status, _) = post_json(
@@ -712,6 +1028,18 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // 3b. Invalid sampling parameters (temperature < 0, top_p out of (0, 1], max_new_tokens > MAX_GENERATION_TOKENS) -> 400
+        for payload in [
+            json!({ "prompt_ids": [1, 2], "group_size": 1, "max_new_tokens": 2, "temperature": -0.5 }),
+            json!({ "prompt_ids": [1, 2], "group_size": 1, "max_new_tokens": 2, "top_p": 0.0 }),
+            json!({ "prompt_ids": [1, 2], "group_size": 1, "max_new_tokens": 2, "top_p": 1.5 }),
+            json!({ "prompt_ids": [1, 2], "group_size": 1, "max_new_tokens": 32769 }),
+        ] {
+            let (status, err) = post_json(&app, "/v1/rlvr/rollout_group", payload.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "payload={payload}");
+            assert_eq!(err["error"]["code"], "invalid_request", "payload={payload}");
+        }
 
         // 4. max_new_tokens == 0 -> 200 with empty completions and seq_logp == 0.0
         let (status, zero_body) = post_json(
@@ -776,13 +1104,16 @@ mod tests {
         let cfg = tiny_rlvr_config();
         let (eng, path_v0) = write_random_policy_to_disk(cfg, 44, tmp.path(), "epoch_v0");
 
-        let state = Arc::new(RlvrState::new(
-            Some(Arc::new(eng)),
-            8,
-            BurnDevice::Cpu,
-            Some(path_v0.clone()),
-            None,
-        ));
+        let state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(eng)),
+                8,
+                BurnDevice::Cpu,
+                Some(path_v0.clone()),
+                None,
+            )
+            .with_weights_root(tmp.path().to_path_buf()),
+        );
         let app = build_rlvr_router(Arc::clone(&state));
 
         assert_eq!(state.epoch(), 0);
@@ -798,11 +1129,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(state.cache_len(), 1);
 
-        // 2. Reload with the SAME policy_version=0 still advances monotonic epoch and clears cache.
+        // 2. Reload with monotonic policy_version=1 advances epoch and clears cache.
         let (status, _) = post_json(
             &app,
             "/v1/admin/reload_weights",
-            json!({ "weights_path": path_v0.to_string_lossy(), "policy_version": 0 }),
+            json!({ "weights_path": path_v0.to_string_lossy(), "policy_version": 1 }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -890,8 +1221,12 @@ mod tests {
         ] {
             let (status, err) = post_json(&app, uri, payload).await;
             assert_eq!(status, StatusCode::CONFLICT, "expected 409 on {uri}");
+            assert_eq!(err["error"]["code"], "admin_lifecycle_disabled");
             assert!(
-                err["error"].as_str().unwrap().contains("--rlvr-only"),
+                err["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--rlvr-only"),
                 "expected --rlvr-only guidance in 409 response for {uri}"
             );
         }
@@ -901,5 +1236,408 @@ mod tests {
         assert_eq!(state.policy_version(), 0);
         assert_eq!(state.epoch(), 0);
         assert_eq!(state.cache_len(), 1);
+    }
+
+    async fn post_raw(app: &Router, uri: &str, body: &str) -> (StatusCode, String, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json_val: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, content_type, json_val)
+    }
+
+    #[tokio::test]
+    async fn rlvr_path_allowlist_rejects_traversal_symlinks_and_unconfigured_root() {
+        let base = tempfile::tempdir().unwrap();
+        let allowed_dir = base.path().join("allowed");
+        let sibling_dir = base.path().join("allowed_escape");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+
+        let cfg = tiny_rlvr_config();
+        let (eng, in_root_weights) =
+            write_random_policy_to_disk(cfg.clone(), 61, &allowed_dir, "in_root");
+        let (_, outside_weights) = write_random_policy_to_disk(cfg, 62, &sibling_dir, "outside");
+
+        // 1. Unconfigured allowlist root fails closed with 400 invalid_path.
+        let unconfigured_state = Arc::new(RlvrState::new(
+            Some(Arc::new(eng)),
+            4,
+            BurnDevice::Cpu,
+            Some(in_root_weights.clone()),
+            None,
+        ));
+        let unconfigured_app = build_rlvr_router(Arc::clone(&unconfigured_state));
+        let (st, err) = post_json(
+            &unconfigured_app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": in_root_weights.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_path");
+        assert_eq!(unconfigured_state.policy_version(), 0);
+
+        // 2. Configured allowlist root rejects `..` traversal, prefix-collision sibling dir, and symlink escape.
+        let eng2 =
+            BurnGorgonEngine::load_from_files(&in_root_weights, None, BurnDevice::Cpu).unwrap();
+        let state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(eng2)),
+                4,
+                BurnDevice::Cpu,
+                Some(in_root_weights.clone()),
+                None,
+            )
+            .with_weights_root(allowed_dir.clone()),
+        );
+        let app = build_rlvr_router(Arc::clone(&state));
+
+        // Direct sibling path with shared string prefix (`allowed_escape` vs `allowed`)
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": outside_weights.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_path");
+
+        // `..` traversal from allowed_dir -> sibling_dir
+        let traversal = allowed_dir
+            .join("..")
+            .join("allowed_escape")
+            .join("outside.safetensors");
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": traversal.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_path");
+
+        // Escape via config_path on wake_engine
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/wake",
+            json!({
+                "weights_path": in_root_weights.to_string_lossy(),
+                "config_path": ModelConfig::sidecar_path_for(&outside_weights).to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_path");
+
+        // Symlink inside allowed_dir pointing outside allowed_dir
+        #[cfg(unix)]
+        {
+            let link_path = allowed_dir.join("escape_link.safetensors");
+            std::os::unix::fs::symlink(&outside_weights, &link_path).unwrap();
+            let (st, err) = post_json(
+                &app,
+                "/v1/admin/reload_weights",
+                json!({
+                    "weights_path": link_path.to_string_lossy(),
+                    "policy_version": 1
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(err["error"]["code"], "invalid_path");
+
+            let (st, err) = post_json(
+                &app,
+                "/v1/admin/wake",
+                json!({
+                    "weights_path": link_path.to_string_lossy(),
+                    "policy_version": 1
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(err["error"]["code"], "invalid_path");
+
+            // Symlinked implicit sidecar `<weights>.config.json` escaping allowed_dir must be rejected
+            // even when `config_path` is omitted.
+            let sidecar_escape_weights = allowed_dir.join("sidecar_escape.safetensors");
+            std::fs::copy(&in_root_weights, &sidecar_escape_weights).unwrap();
+            let sidecar_link = ModelConfig::sidecar_path_for(&sidecar_escape_weights);
+            std::os::unix::fs::symlink(
+                ModelConfig::sidecar_path_for(&outside_weights),
+                &sidecar_link,
+            )
+            .unwrap();
+            for uri in ["/v1/admin/reload_weights", "/v1/admin/wake"] {
+                let (st, err) = post_json(
+                    &app,
+                    uri,
+                    json!({
+                        "weights_path": sidecar_escape_weights.to_string_lossy(),
+                        "policy_version": 1
+                    }),
+                )
+                .await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri}");
+                assert_eq!(err["error"]["code"], "invalid_path", "uri={uri}");
+            }
+        }
+
+        // Non-existent path inside allowed_dir -> 400 invalid_path
+        let missing = allowed_dir.join("does_not_exist.safetensors");
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": missing.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_path");
+
+        // Directory path inside allowed_dir (not a regular file) -> 400 invalid_path
+        let subdir = allowed_dir.join("nested_dir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/wake",
+            json!({
+                "weights_path": subdir.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_path");
+
+        // Active policy version remained untouched by all rejected attempts.
+        assert_eq!(state.policy_version(), 0);
+    }
+
+    #[tokio::test]
+    async fn rlvr_reload_weights_enforces_monotonic_and_idempotent_policy_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_rlvr_config();
+        let (eng_v0, path_v0) = write_random_policy_to_disk(cfg.clone(), 71, tmp.path(), "mono_v0");
+        let (_, path_v1) = write_random_policy_to_disk(cfg, 72, tmp.path(), "mono_v1");
+
+        let state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(eng_v0)),
+                8,
+                BurnDevice::Cpu,
+                Some(path_v0.clone()),
+                None,
+            )
+            .with_weights_root(tmp.path().to_path_buf()),
+        );
+        let app = build_rlvr_router(Arc::clone(&state));
+
+        // Populate prefix cache at policy_version=0.
+        let (st, _) = post_json(
+            &app,
+            "/v1/rlvr/rollout_group",
+            json!({ "prompt_ids": [1, 2, 3], "group_size": 1, "max_new_tokens": 2, "temperature": 0.0 }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state.cache_len(), 1);
+        let epoch_before = state.epoch();
+
+        // 1. Exact duplicate reload (same version=0, same canonical path, active engine) -> idempotent 200.
+        let (st, body) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": path_v0.to_string_lossy(),
+                "policy_version": 0
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["idempotent"], true);
+        assert_eq!(body["cache_evicted"], false);
+        assert_eq!(body["evicted_entries"], 0);
+        assert_eq!(state.cache_len(), 1);
+        assert_eq!(state.epoch(), epoch_before);
+
+        // 2. Conflicting duplicate (same version=0, different weights path) -> 409 stale_policy_version.
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": path_v1.to_string_lossy(),
+                "policy_version": 0
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["error"]["code"], "stale_policy_version");
+        assert_eq!(state.cache_len(), 1);
+
+        // 3. Monotonic bump (version=2 > 0) -> 200, evicts cache.
+        let (st, body) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": path_v1.to_string_lossy(),
+                "policy_version": 2
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["policy_version"], 2);
+        assert_eq!(body["cache_evicted"], true);
+        assert_eq!(body["evicted_entries"], 1);
+        assert_eq!(state.cache_len(), 0);
+
+        // 4. Stale version (version=1 < 2) -> 409 stale_policy_version.
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": path_v0.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["error"]["code"], "stale_policy_version");
+        assert_eq!(state.policy_version(), 2);
+
+        // 5. Same version=2 while sleeping -> 409 stale_policy_version (cannot idempotently no-op while sleeping).
+        let (st, _) = post_json(&app, "/v1/admin/sleep", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/reload_weights",
+            json!({
+                "weights_path": path_v1.to_string_lossy(),
+                "policy_version": 2
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["error"]["code"], "stale_policy_version");
+
+        // 6. Wake with regressed policy_version (1 < 2) -> 409 stale_policy_version, engine stays sleeping.
+        let (st, err) = post_json(
+            &app,
+            "/v1/admin/wake",
+            json!({
+                "weights_path": path_v1.to_string_lossy(),
+                "policy_version": 1
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["error"]["code"], "stale_policy_version");
+        assert!(state.is_sleeping());
+        assert_eq!(state.policy_version(), 2);
+
+        // 7. Wake with same policy_version (2 >= 2) -> 200 OK, engine wakes at version 2.
+        let (st, wake_body) = post_json(
+            &app,
+            "/v1/admin/wake",
+            json!({
+                "weights_path": path_v1.to_string_lossy(),
+                "policy_version": 2
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(wake_body["sleeping"], false);
+        assert_eq!(wake_body["policy_version"], 2);
+        assert!(!state.is_sleeping());
+    }
+
+    #[tokio::test]
+    async fn rlvr_malformed_json_envelopes_and_healthz_schema_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_rlvr_config();
+        let (eng, path) = write_random_policy_to_disk(cfg, 81, tmp.path(), "env_v0");
+
+        let state = Arc::new(
+            RlvrState::new(
+                Some(Arc::new(eng)),
+                4,
+                BurnDevice::Cpu,
+                Some(path.clone()),
+                None,
+            )
+            .with_weights_root(tmp.path().to_path_buf()),
+        );
+        let app = build_rlvr_router(Arc::clone(&state));
+
+        // 1. Standalone RLVR /healthz includes canonical `status` and default `model: "gorgon-0.1.0"`.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let health: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["model"], "gorgon-0.1.0");
+        assert_eq!(health["policy_version"], 0);
+        assert_eq!(health["sleeping"], false);
+        assert_eq!(health["cache_entries"], 0);
+
+        // 2. Malformed JSON and missing required fields return 400 application/json with `invalid_json`.
+        for (uri, raw_body) in [
+            ("/v1/rlvr/rollout_group", "{not-json"),
+            ("/v1/rlvr/rollout_group", "{}"),
+            ("/v1/admin/reload_weights", "{not-json"),
+            ("/v1/admin/reload_weights", "{}"),
+            ("/v1/admin/wake", "{not-json"),
+        ] {
+            let (st, ct, body) = post_raw(&app, uri, raw_body).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri} body={raw_body}");
+            assert!(
+                ct.starts_with("application/json"),
+                "expected application/json for {uri}, got {ct:?}"
+            );
+            assert_eq!(body["error"]["code"], "invalid_json", "uri={uri}");
+            assert!(body["error"]["message"].is_string(), "uri={uri}");
+        }
+
+        // 3. Empty body on /v1/admin/wake is accepted as WakeRequest::default() and reloads policy weights_path.
+        let (st, _) = post_json(&app, "/v1/admin/sleep", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, wake_body) = post_raw(&app, "/v1/admin/wake", "").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(wake_body["status"], "ok");
+        assert_eq!(wake_body["sleeping"], false);
     }
 }

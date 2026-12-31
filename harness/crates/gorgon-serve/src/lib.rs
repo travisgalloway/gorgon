@@ -30,7 +30,7 @@ pub use json_mask::JsonLogitMask;
 pub use prefix_cache::PrefixStateCache;
 pub use scheduler::{
     FinishReason, GenerationEvent, GenerationRequest, SamplingParams, SchedulerConfig,
-    SchedulerHandle,
+    SchedulerHandle, MAX_GENERATION_TOKENS,
 };
 pub use speculative::{
     DraftSource, SpecRoundOutcome, SpeculativeConfig, SpeculativeDecoder, SpeculativeStats,
