@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use candle_core::{Device, Tensor};
 use gorgon_serve::engine::config::ModelConfig;
 use gorgon_serve::engine::{
-    CandleGorgonEngine, Engine, EngineState, ReplayBuffer, StateSnapshot, VerifyBlockOutput,
+    CandleGorgonEngine, CandleReplayBuffer, Engine, EngineLogits, EngineState, ReplayBuffer,
+    StateSnapshot, VerifyBlockOutput,
 };
 use gorgon_serve::error::Result;
 use gorgon_serve::{
@@ -71,46 +71,47 @@ impl ScriptedEngine {
         self.default_script.clone()
     }
 
-    fn one_hot_logits(&self, tok: u32) -> Result<Tensor> {
+    fn one_hot_logits(&self, tok: u32) -> EngineLogits {
         let mut v = vec![-10.0f32; self.cfg.vocab_size];
         v[(tok as usize) % self.cfg.vocab_size] = 10.0;
-        Ok(Tensor::from_vec(v, (1, self.cfg.vocab_size), &Device::Cpu)?)
+        EngineLogits::from_step_vec(v)
     }
 }
 
 impl Engine for ScriptedEngine {
     fn init_state(&self) -> Result<EngineState> {
-        Ok(EngineState {
-            layer_states: Vec::new(),
-            engram_states: Vec::new(),
-            engram_token_history: Vec::new(),
-            position: 0,
-            last_trunk_hidden: None,
-        })
+        Ok(EngineState::empty_candle())
     }
 
-    fn prefill(&mut self, tokens: &[u32]) -> Result<(Tensor, EngineState)> {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
         let seq = self.select_script(tokens);
         let first = seq[0];
         let mut state = self.init_state()?;
         // Store scripted sequence in `engram_token_history` and cursor in `position`.
-        state.engram_token_history = seq;
-        state.position = 1;
-        let logits = self.one_hot_logits(first)?.unsqueeze(1)?;
-        Ok((logits, state))
+        {
+            let cst = state.as_candle_mut()?;
+            cst.engram_token_history = seq;
+            cst.position = 1;
+        }
+        Ok((self.one_hot_logits(first), state))
     }
 
-    fn prefill_with_state(&mut self, tokens: &[u32], state: &mut EngineState) -> Result<Tensor> {
+    fn prefill_with_state(
+        &mut self,
+        tokens: &[u32],
+        state: &mut EngineState,
+    ) -> Result<EngineLogits> {
         let (logits, new_st) = self.prefill(tokens)?;
         *state = new_st;
         Ok(logits)
     }
 
-    fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<Tensor> {
-        let idx = state.position;
-        let tok = state.engram_token_history.get(idx).copied().unwrap_or(0);
-        state.position += 1;
-        self.one_hot_logits(tok)
+    fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<EngineLogits> {
+        let st = state.as_candle_mut()?;
+        let idx = st.position;
+        let tok = st.engram_token_history.get(idx).copied().unwrap_or(0);
+        st.position += 1;
+        Ok(self.one_hot_logits(tok))
     }
 
     fn verify_block(
@@ -119,23 +120,24 @@ impl Engine for ScriptedEngine {
         state: &mut EngineState,
         _moe_budget: Option<usize>,
     ) -> Result<VerifyBlockOutput> {
-        let mut rows = Vec::with_capacity(tokens.len());
+        let mut data = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
         for &t in tokens {
-            rows.push(self.step(t, state)?.unsqueeze(1)?);
+            let l = self.step(t, state)?;
+            data.extend_from_slice(l.as_slice());
         }
-        let refs: Vec<&Tensor> = rows.iter().collect();
-        let logits = Tensor::cat(&refs, 1)?;
+        let logits = EngineLogits::new(data, tokens.len(), self.cfg.vocab_size);
+        let st = state.as_candle()?;
         Ok(VerifyBlockOutput {
             logits,
-            replay: ReplayBuffer {
-                pre_position: state.position.saturating_sub(tokens.len()),
+            replay: ReplayBuffer::Candle(CandleReplayBuffer {
+                pre_position: st.position.saturating_sub(tokens.len()),
                 tokens: tokens.to_vec(),
-                pre_engram_history: state.engram_token_history.clone(),
+                pre_engram_history: st.engram_token_history.clone(),
                 layer_replays: Vec::new(),
                 engram_replays: Vec::new(),
                 pre_last_trunk_hidden: None,
                 trunk_hiddens: None,
-            },
+            }),
             max_active_experts: 0,
         })
     }
@@ -146,7 +148,7 @@ impl Engine for ScriptedEngine {
         replay: &ReplayBuffer,
         accepted: usize,
     ) -> Result<()> {
-        state.position = replay.pre_position + accepted;
+        state.as_candle_mut()?.position = replay.as_candle()?.pre_position + accepted;
         Ok(())
     }
 

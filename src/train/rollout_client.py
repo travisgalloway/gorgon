@@ -11,15 +11,139 @@ import json
 import os
 import shutil
 import socket
+import struct
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 import numpy as np
 
 DEFAULT_MIN_SHM_FREE_BYTES = 25 * (1024**3)
+VALID_SYNC_DTYPES = ("fp32", "bf16", "fp16")
+
+
+_NP_TO_ST_DTYPE: Dict[str, str] = {
+    "bool": "BOOL",
+    "int8": "I8",
+    "uint8": "U8",
+    "int16": "I16",
+    "uint16": "U16",
+    "float16": "F16",
+    "int32": "I32",
+    "uint32": "U32",
+    "float32": "F32",
+    "int64": "I64",
+    "uint64": "U64",
+    "float64": "F64",
+}
+
+
+def _f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
+    """Pure-NumPy IEEE round-to-nearest-even float32 -> bfloat16 little-endian bytes."""
+    f32 = np.ascontiguousarray(arr, dtype="<f4")
+    u32 = f32.view("<u4")
+    # Preserve NaNs cleanly; round-to-nearest-even for finite/inf values.
+    is_nan = np.isnan(f32)
+    rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    bf16_u16 = ((u32 + rounding) >> np.uint32(16)).astype("<u2")
+    if np.any(is_nan):
+        bf16_u16 = np.where(is_nan, np.uint16(0x7FC0), bf16_u16).astype("<u2")
+    return bf16_u16.tobytes()
+
+
+_ST_FLOAT_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
+_ST_ITEMSIZE: Dict[str, int] = {
+    "BOOL": 1,
+    "I8": 1,
+    "U8": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+
+def convert_safetensors_dtype(
+    src_path: Path | str,
+    dst_path: Path | str,
+    sync_dtype: str = "fp32",
+) -> Path:
+    """Stream-convert floating-point tensors in `src_path` safetensors to `fp32`, `bf16`, or `fp16`.
+
+    Pure portable NumPy + stdlib safetensors writer (zero `torch`/`mlx` imports). Computes output
+    header offsets from the source header first, then streams one tensor at a time directly to
+    `dst_path` so peak RAM is bounded to a single tensor rather than the full model.
+    """
+    norm = str(sync_dtype).strip().lower()
+    if norm not in VALID_SYNC_DTYPES:
+        raise ValueError(
+            f"unsupported sync_dtype {sync_dtype!r}; expected one of {VALID_SYNC_DTYPES}"
+        )
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if norm == "fp32":
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        return dst
+
+    from safetensors import safe_open  # lazy portable import
+
+    with open(src, "rb") as in_f:
+        src_hdr_len = struct.unpack("<Q", in_f.read(8))[0]
+        src_header = json.loads(in_f.read(src_hdr_len).decode("utf-8"))
+
+    target_st_dtype = "BF16" if norm == "bf16" else "F16"
+    out_header: Dict[str, Any] = {}
+    tensor_keys: List[str] = []
+    if "__metadata__" in src_header:
+        out_header["__metadata__"] = dict(src_header["__metadata__"])
+
+    offset = 0
+    for key, info in src_header.items():
+        if key == "__metadata__":
+            continue
+        orig_dtype = str(info["dtype"])
+        shape = [int(d) for d in info["shape"]]
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        out_dtype = target_st_dtype if orig_dtype in _ST_FLOAT_DTYPES else orig_dtype
+        itemsize = _ST_ITEMSIZE.get(out_dtype)
+        if itemsize is None:
+            raise ValueError(f"unsupported safetensors dtype {out_dtype!r} for key {key!r}")
+        nbytes = n_elems * itemsize
+        out_header[key] = {
+            "dtype": out_dtype,
+            "shape": shape,
+            "data_offsets": [offset, offset + nbytes],
+        }
+        tensor_keys.append(key)
+        offset += nbytes
+
+    header_bytes = json.dumps(out_header, separators=(",", ":")).encode("utf-8")
+    with open(dst, "wb") as out_f, safe_open(str(src), framework="numpy") as sf:
+        out_f.write(struct.pack("<Q", len(header_bytes)))
+        out_f.write(header_bytes)
+        for key in tensor_keys:
+            arr = sf.get_tensor(key)
+            if np.issubdtype(arr.dtype, np.floating):
+                if norm == "bf16":
+                    out_f.write(_f32_to_bf16_bytes(arr))
+                else:
+                    out_f.write(np.ascontiguousarray(arr, dtype="<f2").tobytes())
+            else:
+                out_f.write(np.ascontiguousarray(arr).tobytes())
+        out_f.flush()
+    return dst
 
 
 class RolloutServerError(RuntimeError):
@@ -144,6 +268,10 @@ class RolloutClient:
         self._port: Optional[int] = None
         self._https: bool = False
         self._base_path: str = ""
+        self.last_sync_timing: Dict[str, float] = {
+            "weight_export_s": 0.0,
+            "weight_reload_s": 0.0,
+        }
 
         if self.endpoint.startswith("unix://"):
             self._unix_socket = self.endpoint[len("unix://") :]
@@ -290,35 +418,54 @@ class RolloutClient:
         *,
         policy_version: int,
         colocated_sleep: bool = False,
+        sync_dtype: str = "fp32",
     ) -> Path:
         """Atomically export policy weights via `save_fn` and trigger reload/wake.
 
-        Writes to a temporary staging file in `weight_dir`, renames atomically to
+        Writes to a temporary staging file in `weight_dir`, optionally converts floating-point
+        tensors to `bf16`/`fp16` via `convert_safetensors_dtype`, renames atomically to
         `policy_v{policy_version}.safetensors` (along with its `.config.json` sidecar if
         emitted by `save_fn`), invokes `/v1/admin/wake` (when `colocated_sleep=True`) or
-        `/v1/admin/reload_weights`, and cleans up older snapshots in `weight_dir`.
+        `/v1/admin/reload_weights`, records `self.last_sync_timing`, and cleans up older
+        snapshots in `weight_dir`.
         """
+        norm_dtype = str(sync_dtype).strip().lower()
+        if norm_dtype not in VALID_SYNC_DTYPES:
+            raise ValueError(
+                f"unsupported sync_dtype {sync_dtype!r}; expected one of {VALID_SYNC_DTYPES}"
+            )
         weight_dir = Path(weight_dir)
         weight_dir.mkdir(parents=True, exist_ok=True)
         tmp_weights = weight_dir / f".policy_v{policy_version}.tmp.safetensors"
+        tmp_cast = weight_dir / f".policy_v{policy_version}.{norm_dtype}.tmp.safetensors"
         final_weights = weight_dir / f"policy_v{policy_version}.safetensors"
         tmp_cfg = Path(f"{tmp_weights}.config.json")
         final_cfg = Path(f"{final_weights}.config.json")
 
+        t_exp0 = time.monotonic()
         try:
             save_fn(str(tmp_weights))
-            if tmp_cfg.exists():
-                os.replace(tmp_cfg, final_cfg)
-            os.replace(tmp_weights, final_weights)
+            if norm_dtype != "fp32":
+                convert_safetensors_dtype(tmp_weights, tmp_cast, sync_dtype=norm_dtype)
+                tmp_weights.unlink(missing_ok=True)
+                if tmp_cfg.exists():
+                    os.replace(tmp_cfg, final_cfg)
+                os.replace(tmp_cast, final_weights)
+            else:
+                if tmp_cfg.exists():
+                    os.replace(tmp_cfg, final_cfg)
+                os.replace(tmp_weights, final_weights)
         except BaseException:
-            for orphan in (tmp_weights, tmp_cfg):
+            for orphan in (tmp_weights, tmp_cast, tmp_cfg):
                 try:
                     orphan.unlink(missing_ok=True)
                 except OSError:
                     pass
             raise
+        export_s = time.monotonic() - t_exp0
 
         cfg_arg = final_cfg if final_cfg.exists() else None
+        t_rel0 = time.monotonic()
         if colocated_sleep:
             self.wake(
                 weights_path=final_weights,
@@ -331,6 +478,11 @@ class RolloutClient:
                 policy_version=policy_version,
                 config_path=cfg_arg,
             )
+        reload_s = time.monotonic() - t_rel0
+        self.last_sync_timing = {
+            "weight_export_s": float(export_s),
+            "weight_reload_s": float(reload_s),
+        }
 
         # Prune older policy_v*.safetensors snapshots in weight_dir to bound /dev/shm usage.
         for old in weight_dir.glob("policy_v*.safetensors*"):

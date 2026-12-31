@@ -6,6 +6,7 @@ members = [
     "crates/gorgon-agent",
     "crates/gorgon-cli",
     "crates/gorgon-tok",
+    "crates/gorgon-kernels",
     "crates/gorgon-serve",
 ]
 
@@ -24,10 +25,14 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 axum = "0.8"
+burn = { version = "0.21", default-features = false, features = ["std"] }
+burn-cubecl = { version = "0.21.0", default-features = false }
+burn-fusion = { version = "0.21.0", default-features = false }
 bytes = "1"
 candle-core = { version = "0.8", default-features = false }
 candle-nn = { version = "0.8", default-features = false }
 clap = { version = "4", features = ["derive"] }
+cubecl = { version = "0.10.0", default-features = false }
 futures-util = "0.3"
 globset = "0.4"
 half = "2"

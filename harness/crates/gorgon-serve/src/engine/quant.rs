@@ -7,11 +7,41 @@ use std::path::Path;
 
 use candle_core::{DType, Device, Tensor};
 use half::{bf16, f16};
+use rayon::prelude::*;
 use safetensors::tensor::{Dtype as StDtype, TensorView};
 use safetensors::SafeTensors;
 
 use crate::engine::config::QuantConfig;
 use crate::error::{Result, ServeError};
+
+/// Compute / storage precision for linear layer weights in `gorgon-serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeightPrecision {
+    #[default]
+    F32,
+    F16,
+    BF16,
+}
+
+impl WeightPrecision {
+    /// Convert to the corresponding Candle `DType`.
+    pub fn to_candle_dtype(self) -> DType {
+        match self {
+            Self::F32 => DType::F32,
+            Self::F16 => DType::F16,
+            Self::BF16 => DType::BF16,
+        }
+    }
+
+    /// Select the fastest safe default precision for `device` (`f16` on Metal, `bf16` on CUDA, `f32` on CPU).
+    pub fn default_for_device(device: &Device) -> Self {
+        match device {
+            Device::Metal(_) => Self::F16,
+            Device::Cuda(_) => Self::BF16,
+            Device::Cpu => Self::F32,
+        }
+    }
+}
 
 /// Safely extract a `safetensors::TensorView` into a Candle `f32` `Tensor` on `device`.
 pub fn view_to_f32_tensor(name: &str, view: &TensorView<'_>, device: &Device) -> Result<Tensor> {
@@ -157,22 +187,24 @@ pub fn dequantize_mlx_affine(
         });
     }
 
+    if rows == 0 || cols == 0 {
+        return Ok(Vec::new());
+    }
     let mask: u32 = (1u32 << bits) - 1;
     let mut out = vec![0.0f32; rows * cols];
-    for r in 0..rows {
+    out.par_chunks_mut(cols).enumerate().for_each(|(r, o_row)| {
         let p_row = &packed[r * n_words..(r + 1) * n_words];
         let s_row = &scales[r * n_groups..(r + 1) * n_groups];
         let b_row = &biases[r * n_groups..(r + 1) * n_groups];
-        let o_row = &mut out[r * cols..(r + 1) * cols];
-        for c in 0..cols {
+        for (c, slot) in o_row.iter_mut().enumerate() {
             let word = p_row[c / per_word];
             let shift = (c % per_word) * (bits as usize);
             let code = ((word >> shift) & mask) as f64;
             let g = c / group_size;
             let val = code * (s_row[g] as f64) + (b_row[g] as f64);
-            o_row[c] = val as f32;
+            *slot = val as f32;
         }
-    }
+    });
     Ok(out)
 }
 
@@ -263,12 +295,15 @@ pub fn mlx_affine_quantize(
     Ok((packed, scales, biases))
 }
 
-/// Linear layer supporting both full-precision dense weights and compact group-affine
-/// quantized weights (`W4A16` / `W8A16` / `W2A16`).
+/// Linear layer supporting both full-precision/low-precision pre-transposed dense weights
+/// and compact group-affine quantized weights (`W4A16` / `W8A16` / `W2A16`).
 #[derive(Debug, Clone)]
 pub enum LinearLayer {
     Dense {
-        weight: Tensor,
+        /// Pre-transposed contiguous weight matrix `(in_features, out_features)` in `weight_dtype`.
+        weight_t: Tensor,
+        out_features: usize,
+        weight_dtype: DType,
         bias: Option<Tensor>,
     },
     AffineQuant {
@@ -279,6 +314,7 @@ pub enum LinearLayer {
         in_features: usize,
         bits: u8,
         group_size: usize,
+        weight_dtype: DType,
         bias: Option<Tensor>,
         device: Device,
     },
@@ -287,10 +323,43 @@ pub enum LinearLayer {
 impl LinearLayer {
     /// Construct a dense linear layer from `weight` `(out_features, in_features)` and optional `bias`.
     pub fn dense(weight: Tensor, bias: Option<Tensor>) -> Self {
-        Self::Dense { weight, bias }
+        let out_features = weight.dim(0).unwrap_or(0);
+        let weight_dtype = weight.dtype();
+        let weight_t = weight
+            .t()
+            .and_then(|t| t.contiguous())
+            .expect("LinearLayer::dense weight transpose failed");
+        Self::Dense {
+            weight_t,
+            out_features,
+            weight_dtype,
+            bias,
+        }
     }
 
-    /// Construct a compact affine-quantized linear layer.
+    /// Construct a dense linear layer cast to `precision` and pre-transposed on `weight.device()`.
+    pub fn dense_with_precision(
+        weight: Tensor,
+        bias: Option<Tensor>,
+        precision: WeightPrecision,
+    ) -> Result<Self> {
+        let target_dtype = precision.to_candle_dtype();
+        let out_features = weight.dim(0)?;
+        let w_cast = if weight.dtype() == target_dtype {
+            weight
+        } else {
+            weight.to_dtype(target_dtype)?
+        };
+        let weight_t = w_cast.t()?.contiguous()?;
+        Ok(Self::Dense {
+            weight_t,
+            out_features,
+            weight_dtype: target_dtype,
+            bias,
+        })
+    }
+
+    /// Construct a compact affine-quantized linear layer (default `F32` compute dtype).
     #[allow(clippy::too_many_arguments)]
     pub fn affine_quant(
         packed: Vec<u32>,
@@ -302,6 +371,34 @@ impl LinearLayer {
         group_size: usize,
         bias: Option<Tensor>,
         device: Device,
+    ) -> Result<Self> {
+        Self::affine_quant_with_precision(
+            packed,
+            scales,
+            biases,
+            out_features,
+            in_features,
+            bits,
+            group_size,
+            bias,
+            device,
+            WeightPrecision::F32,
+        )
+    }
+
+    /// Construct a compact affine-quantized linear layer with an explicit compute `WeightPrecision`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine_quant_with_precision(
+        packed: Vec<u32>,
+        scales: Vec<f32>,
+        biases: Vec<f32>,
+        out_features: usize,
+        in_features: usize,
+        bits: u8,
+        group_size: usize,
+        bias: Option<Tensor>,
+        device: Device,
+        precision: WeightPrecision,
     ) -> Result<Self> {
         // Validate quant parameters and dimensions eagerly on load.
         if !matches!(bits, 2 | 4 | 8) {
@@ -338,12 +435,13 @@ impl LinearLayer {
             in_features,
             bits,
             group_size,
+            weight_dtype: precision.to_candle_dtype(),
             bias,
             device,
         })
     }
 
-    /// Compute `x @ W^T + bias` for arbitrary leading dimensions `(..., in_features)`.
+    /// Compute `x @ W^T + bias` for arbitrary leading dimensions `(..., in_features)`, returning `F32`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let orig_dims = x.dims().to_vec();
         let last_dim = *orig_dims
@@ -352,8 +450,33 @@ impl LinearLayer {
         let batch_rows: usize = orig_dims[..orig_dims.len() - 1].iter().product();
         let x2d = x.reshape((batch_rows, last_dim))?;
 
-        let (w_f32, bias_opt) = match self {
-            Self::Dense { weight, bias } => (weight.clone(), bias.as_ref()),
+        let (y2d_raw, out_features, bias_opt) = match self {
+            Self::Dense {
+                weight_t,
+                out_features,
+                weight_dtype,
+                bias,
+            } => {
+                // Candle's CPU backend does not implement native BF16 matmul; promote to F32 on CPU
+                // while keeping compact BF16 storage in RAM.
+                let compute_dtype =
+                    if matches!(weight_t.device(), Device::Cpu) && *weight_dtype == DType::BF16 {
+                        DType::F32
+                    } else {
+                        *weight_dtype
+                    };
+                let x_in = if x2d.dtype() == compute_dtype {
+                    x2d.contiguous()?
+                } else {
+                    x2d.to_dtype(compute_dtype)?.contiguous()?
+                };
+                let y = if compute_dtype == *weight_dtype {
+                    x_in.matmul(weight_t)?
+                } else {
+                    x_in.matmul(&weight_t.to_dtype(compute_dtype)?)?
+                };
+                (y, *out_features, bias.as_ref())
+            }
             Self::AffineQuant {
                 packed,
                 scales,
@@ -362,6 +485,7 @@ impl LinearLayer {
                 in_features,
                 bits,
                 group_size,
+                weight_dtype,
                 bias,
                 device,
             } => {
@@ -375,15 +499,32 @@ impl LinearLayer {
                     *group_size,
                 )?;
                 let w = Tensor::from_vec(deq, (*out_features, *in_features), device)?;
-                (w, bias.as_ref())
+                let compute_dtype = if matches!(device, Device::Cpu) && *weight_dtype == DType::BF16
+                {
+                    DType::F32
+                } else {
+                    *weight_dtype
+                };
+                let w_cast = if compute_dtype == DType::F32 {
+                    w
+                } else {
+                    w.to_dtype(compute_dtype)?
+                };
+                let x_in = if x2d.dtype() == compute_dtype {
+                    x2d.contiguous()?
+                } else {
+                    x2d.to_dtype(compute_dtype)?.contiguous()?
+                };
+                let y = x_in.matmul(&w_cast.t()?.contiguous()?)?;
+                (y, *out_features, bias.as_ref())
             }
         };
 
-        let out_features = w_f32.dim(0)?;
-        let y2d = x2d
-            .to_dtype(DType::F32)?
-            .contiguous()?
-            .matmul(&w_f32.t()?.contiguous()?)?;
+        let y2d = if y2d_raw.dtype() == DType::F32 {
+            y2d_raw
+        } else {
+            y2d_raw.to_dtype(DType::F32)?
+        };
         let y2d = if let Some(b) = bias_opt {
             y2d.broadcast_add(b)?
         } else {
@@ -397,7 +538,7 @@ impl LinearLayer {
     /// Materialize the full fp32 weight matrix `(out_features, in_features)` (e.g. for tied `lm_head`).
     pub fn to_dense_weight(&self) -> Result<Tensor> {
         match self {
-            Self::Dense { weight, .. } => Ok(weight.clone()),
+            Self::Dense { weight_t, .. } => Ok(weight_t.t()?.contiguous()?.to_dtype(DType::F32)?),
             Self::AffineQuant {
                 packed,
                 scales,
@@ -545,6 +686,8 @@ pub struct WeightStore {
     bytes: Vec<u8>,
     quant: Option<QuantConfig>,
     device: Device,
+    precision: WeightPrecision,
+    materialize_quant: bool,
 }
 
 impl WeightStore {
@@ -556,6 +699,8 @@ impl WeightStore {
             bytes,
             quant,
             device,
+            precision: WeightPrecision::F32,
+            materialize_quant: false,
         })
     }
 
@@ -565,7 +710,24 @@ impl WeightStore {
             bytes,
             quant,
             device,
+            precision: WeightPrecision::F32,
+            materialize_quant: false,
         })
+    }
+
+    /// Configure linear weight precision and on-load quantized weight materialization.
+    pub fn with_options(mut self, precision: WeightPrecision, materialize_quant: bool) -> Self {
+        self.precision = precision;
+        self.materialize_quant = materialize_quant;
+        self
+    }
+
+    pub fn precision(&self) -> WeightPrecision {
+        self.precision
+    }
+
+    pub fn materialize_quant(&self) -> bool {
+        self.materialize_quant
     }
 
     pub fn device(&self) -> &Device {
@@ -631,7 +793,20 @@ impl WeightStore {
             }
             let out_features = w_shape[0];
             let in_features = s_shape[1] * group_size;
-            return LinearLayer::affine_quant(
+            if self.materialize_quant {
+                let deq = dequantize_mlx_affine(
+                    &packed,
+                    &scales,
+                    &biases,
+                    out_features,
+                    in_features,
+                    bits,
+                    group_size,
+                )?;
+                let w = Tensor::from_vec(deq, (out_features, in_features), &self.device)?;
+                return LinearLayer::dense_with_precision(w, bias, self.precision);
+            }
+            return LinearLayer::affine_quant_with_precision(
                 packed,
                 scales,
                 biases,
@@ -641,17 +816,63 @@ impl WeightStore {
                 group_size,
                 bias,
                 self.device.clone(),
+                self.precision,
             );
         }
 
         let w = self.get_f32(&w_key)?;
-        Ok(LinearLayer::dense(w, bias))
+        LinearLayer::dense_with_precision(w, bias, self.precision)
     }
 
-    /// Load an embedding weight matrix `(vocab_size, d_model)` (supports quantized embedding).
+    /// Load an embedding weight matrix `(vocab_size, d_model)` directly in `F32` without
+    /// transposing or downcasting through `self.precision`.
     pub fn get_embedding_weight(&self, module_path: &str) -> Result<Tensor> {
-        let lin = self.get_linear(module_path, false)?;
-        lin.to_dense_weight()
+        let st = self.tensors()?;
+        let w_key = format!("{module_path}.weight");
+        let quant_bits = self
+            .quant
+            .as_ref()
+            .and_then(|q| q.targets.get(module_path).copied());
+        if let Some(bits) = quant_bits {
+            let group_size = self.quant.as_ref().map(|q| q.group_size).unwrap_or(64);
+            let s_key = format!("{module_path}.scales");
+            let bi_key = format!("{module_path}.biases");
+            let w_view = st
+                .tensor(&w_key)
+                .map_err(|_| ServeError::MissingWeight(w_key.clone()))?;
+            let s_view = st
+                .tensor(&s_key)
+                .map_err(|_| ServeError::MissingWeight(s_key.clone()))?;
+            let bi_view = st
+                .tensor(&bi_key)
+                .map_err(|_| ServeError::MissingWeight(bi_key.clone()))?;
+            let (packed, w_shape) = view_to_u32_vec(&w_key, &w_view)?;
+            let (scales, s_shape) = view_to_f32_vec(&s_key, &s_view)?;
+            let (biases, _) = view_to_f32_vec(&bi_key, &bi_view)?;
+            if w_shape.len() != 2 || s_shape.len() != 2 {
+                return Err(ServeError::InvalidWeight {
+                    name: w_key,
+                    detail: "quantized embedding weights/scales must be 2D".to_string(),
+                });
+            }
+            let out_features = w_shape[0];
+            let in_features = s_shape[1] * group_size;
+            let deq = dequantize_mlx_affine(
+                &packed,
+                &scales,
+                &biases,
+                out_features,
+                in_features,
+                bits,
+                group_size,
+            )?;
+            return Ok(Tensor::from_vec(
+                deq,
+                (out_features, in_features),
+                &self.device,
+            )?);
+        }
+        self.get_f32(&w_key)
     }
 
     /// Load an Engram table at `module_path` (e.g. `"engram_blocks.0.engram_tables.0"`),
@@ -839,5 +1060,81 @@ mod tests {
         .is_err());
         // in_features not divisible by 32/bits (for bits=4, per_word=8; in_features=12).
         assert!(LinearLayer::affine_quant(vec![], vec![], vec![], 4, 12, 4, 4, None, dev).is_err());
+    }
+
+    #[test]
+    fn dense_with_precision_f16_bf16_matches_f32_within_tolerance() {
+        let dev = Device::Cpu;
+        let rows = 16;
+        let cols = 64;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.03).sin() * 0.5)
+            .collect();
+        let x_vec: Vec<f32> = (0..2 * cols).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let w_t = Tensor::from_vec(w, (rows, cols), &dev).unwrap();
+        let x = Tensor::from_vec(x_vec, (2, cols), &dev).unwrap();
+
+        let l_f32 =
+            LinearLayer::dense_with_precision(w_t.clone(), None, WeightPrecision::F32).unwrap();
+        let y_f32 = l_f32
+            .forward(&x)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        let ref_scale = y_f32.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        for (prec, rel_tol) in [(WeightPrecision::F16, 5e-3), (WeightPrecision::BF16, 2e-2)] {
+            let l_low = LinearLayer::dense_with_precision(w_t.clone(), None, prec).unwrap();
+            let y_low = l_low
+                .forward(&x)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let max_rel = y_f32
+                .iter()
+                .zip(y_low.iter())
+                .map(|(a, b)| (a - b).abs() / ref_scale)
+                .fold(0.0f32, f32::max);
+            assert!(max_rel < rel_tol, "{prec:?} max_rel={max_rel} >= {rel_tol}");
+        }
+    }
+
+    #[test]
+    fn affine_quant_cpu_bf16_and_zero_cols_are_safe() {
+        let dev = Device::Cpu;
+        // Zero cols / rows must return empty without panicking in rayon par_chunks_mut.
+        assert!(dequantize_mlx_affine(&[], &[], &[], 4, 0, 4, 64)
+            .unwrap()
+            .is_empty());
+
+        let rows = 8;
+        let cols = 64;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.04).sin() * 0.3)
+            .collect();
+        let (packed, scales, biases) = mlx_affine_quantize(&w, rows, cols, 4, 64).unwrap();
+        let x = Tensor::from_vec(vec![0.25f32; cols], (1, cols), &dev).unwrap();
+
+        let q_bf16 = LinearLayer::affine_quant_with_precision(
+            packed,
+            scales,
+            biases,
+            rows,
+            cols,
+            4,
+            64,
+            None,
+            dev,
+            WeightPrecision::BF16,
+        )
+        .unwrap();
+        let y = q_bf16.forward(&x).unwrap();
+        assert_eq!(y.dims(), &[1, rows]);
+        let vals = y.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()));
     }
 }

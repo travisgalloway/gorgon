@@ -19,8 +19,10 @@ pub mod tokenizer;
 
 pub use chat_template::{render_chatml, CanonicalRequest, ChatRole, ChatTurn, ToolSpec};
 pub use engine::{
-    BatchedEngineState, CandleGorgonEngine, Engine, EngineState, RolloutGroupOutput,
-    RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture, StateSnapshot,
+    BatchedEngineState, BurnDevice, BurnEngineState, BurnGorgonEngine, BurnReplayBuffer,
+    CandleEngineState, CandleGorgonEngine, CandleReplayBuffer, Engine, EngineLogits, EngineState,
+    ReplayBuffer, RolloutGroupOutput, RolloutGroupRequest, RolloutLaneOutput,
+    RolloutRoutingCapture, StateSnapshot, VerifyBlockOutput, WeightPrecision,
 };
 pub use error::{Result, ServeError};
 pub use http::rlvr::{build_rlvr_router, RlvrState};

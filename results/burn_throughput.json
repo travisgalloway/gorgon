@@ -1,0 +1,29 @@
+{
+  "version": "0.1.0",
+  "date_utc": "2026-12-31",
+  "engine": "burn",
+  "backend": "burn 0.21 + cubecl 0.10 (burn/wgpu Metal, unsafe_code=forbid)",
+  "weights": "runs/releases/0.1.0/weights.q4.safetensors",
+  "weights_gib": 3.137,
+  "policy": "w4a16_w8a16_g64_packed_f16_sb_engram_int8",
+  "zero_python_runtime_dep": true,
+  "apple_silicon_metal": {
+    "platform": "macos_apple_silicon_metal",
+    "chip": "Apple M1 Pro",
+    "unified_ram_gb": 32.0,
+    "memory_bandwidth_gb_s": 200.0,
+    "load_and_warmup_s": 18.11,
+    "gpu_host_syncs_per_token": 1,
+    "turn1_128tok_s": 3.481,
+    "turn1_tok_s": 36.77,
+    "turn2_256tok_s": 6.535,
+    "turn2_tok_s": 39.17,
+    "speedup_vs_candle_baseline_0221": 177.2,
+    "speedup_vs_candle_f16_sparse_314": 12.5,
+    "kernel_microbenchmark_peak_gb_s": 140.4,
+    "kernel_microbenchmark_gemv_only_tok_s": 137.6,
+    "remaining_overhead_note": "~16.8 ms/tok wgpu per-launch encoding across ~560 launches/tok; fusing slice copies and residual adds plus speculative decoding unlocks >=100 tok/s end-to-end.",
+    "python_fp32_parity_tests": "4/4 passed (dense fp32 + W4A16/INT8 Engram <= 1e-4 rel)",
+    "gorgon_cli_live_turn_s": 18.24
+  }
+}

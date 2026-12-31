@@ -58,14 +58,21 @@ fn max_rel_err(got: &[f32], expected: &[f32]) -> Result<f32> {
     Ok(max_diff / max_ref)
 }
 
-/// Run the full fp32 Python-vs-Rust parity suite against an exported fixture directory.
+/// Run the full fp32 Python-vs-Rust parity suite against an exported fixture directory
+/// using the default `CandleGorgonEngine`.
 pub fn run_parity_fixture(dir: &Path) -> Result<ParityReport> {
     let weights_path = dir.join("model.safetensors");
+    let mut engine = CandleGorgonEngine::load_from_files(&weights_path, None, Device::Cpu)?;
+    run_parity_fixture_with_engine(dir, &mut engine)
+}
+
+/// Run the full fp32 Python-vs-Rust parity suite against an exported fixture directory
+/// using any backend implementing the `Engine` trait.
+pub fn run_parity_fixture_with_engine(dir: &Path, engine: &mut dyn Engine) -> Result<ParityReport> {
     let spec_path = dir.join("fixture.json");
     let ref_path = dir.join("ref_logits.safetensors");
 
     let spec: ParityFixtureSpec = serde_json::from_str(&std::fs::read_to_string(&spec_path)?)?;
-    let mut engine = CandleGorgonEngine::load_from_files(&weights_path, None, Device::Cpu)?;
 
     let ref_bytes = std::fs::read(&ref_path)?;
     let ref_st = safetensors::SafeTensors::deserialize(&ref_bytes)?;
@@ -76,15 +83,14 @@ pub fn run_parity_fixture(dir: &Path) -> Result<ParityReport> {
 
     // 1. Full prefill
     let (prefill_logits, _) = engine.prefill(&spec.tokens)?;
-    let prefill_vec = prefill_logits.flatten_all()?.to_vec1::<f32>()?;
-    let prefill_rel_err = max_rel_err(&prefill_vec, &ref_prefill)?;
+    let prefill_rel_err = max_rel_err(prefill_logits.as_slice(), &ref_prefill)?;
 
     // 2. Step-by-step decode
     let mut step_state = engine.init_state()?;
     let mut step_vec = Vec::with_capacity(ref_step.len());
     for &tok in &spec.tokens {
         let l = engine.step(tok, &mut step_state)?;
-        step_vec.extend_from_slice(&l.flatten_all()?.to_vec1::<f32>()?);
+        step_vec.extend_from_slice(l.as_slice());
     }
     let step_rel_err = max_rel_err(&step_vec, &ref_step)?;
 
@@ -95,8 +101,7 @@ pub fn run_parity_fixture(dir: &Path) -> Result<ParityReport> {
     let snap = engine.snapshot(&pre_st);
     let mut restored = engine.restore(&snap);
     let suffix_logits = engine.prefill_with_state(suffix, &mut restored)?;
-    let suffix_vec = suffix_logits.flatten_all()?.to_vec1::<f32>()?;
-    let suffix_prefill_rel_err = max_rel_err(&suffix_vec, &ref_suffix)?;
+    let suffix_prefill_rel_err = max_rel_err(suffix_logits.as_slice(), &ref_suffix)?;
 
     // 4. ReplaySSM verify_block + partial rollback + next step
     let (_, mut rb_state) = engine.prefill(&spec.tokens)?;
@@ -104,8 +109,7 @@ pub fn run_parity_fixture(dir: &Path) -> Result<ParityReport> {
     engine.commit_verify_block(&mut rb_state, &vout.replay, spec.accept_count)?;
     let probe_tok = spec.tokens[0];
     let next_logits = engine.step(probe_tok, &mut rb_state)?;
-    let next_vec = next_logits.flatten_all()?.to_vec1::<f32>()?;
-    let rollback_rel_err = max_rel_err(&next_vec, &ref_rollback)?;
+    let rollback_rel_err = max_rel_err(next_logits.as_slice(), &ref_rollback)?;
 
     let report = ParityReport {
         prefill_rel_err,
@@ -224,8 +228,7 @@ mod tests {
                     let single_logits = engine
                         .step(step_toks[lane], &mut lane_states[lane])
                         .unwrap();
-                    let single_row = single_logits.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
-                    let err = max_rel_err(&batch_rows[lane], &single_row).unwrap();
+                    let err = max_rel_err(&batch_rows[lane], single_logits.as_slice()).unwrap();
                     assert!(
                         err <= 1e-4,
                         "B={g} vs B=1 fp32 logit parity failed on lane {lane}: rel_err={err}"

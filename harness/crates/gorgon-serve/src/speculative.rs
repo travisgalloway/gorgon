@@ -7,8 +7,6 @@
 
 use std::collections::VecDeque;
 
-use candle_core::IndexOp;
-
 use crate::engine::{Engine, EngineState};
 use crate::error::Result;
 
@@ -249,8 +247,7 @@ impl SpeculativeDecoder {
             self.propose_with_source(engine, state, last_token, history)?;
         if drafts.is_empty() {
             let logits = engine.step(last_token, state)?;
-            let logits_vec = logits.squeeze(0)?.to_vec1::<f32>()?;
-            let next_tok = sampler(&logits_vec);
+            let next_tok = sampler(logits.as_slice());
             self.stats.rounds += 1;
             self.stats.total_emitted += 1;
             return Ok(SpecRoundOutcome {
@@ -277,8 +274,7 @@ impl SpeculativeDecoder {
         let mut emitted = Vec::with_capacity(k + 1);
         let mut accepted = 0usize;
         for (i, &draft_tok) in drafts.iter().enumerate() {
-            let row = vout.logits.i((0, i, ..))?.to_vec1::<f32>()?;
-            let sampled = sampler(&row);
+            let sampled = sampler(vout.logits.row(i));
             if sampled == draft_tok {
                 emitted.push(draft_tok);
                 accepted += 1;
@@ -288,8 +284,7 @@ impl SpeculativeDecoder {
             }
         }
         if accepted == k {
-            let bonus_row = vout.logits.i((0, k, ..))?.to_vec1::<f32>()?;
-            let bonus = sampler(&bonus_row);
+            let bonus = sampler(vout.logits.row(k));
             emitted.push(bonus);
         }
 
@@ -406,13 +401,7 @@ mod tests {
         let prompt = [3u32, 11, 29, 7, 15];
 
         let (prefill_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
-        let first_tok = argmax(
-            &prefill_logits
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap(),
-        );
+        let first_tok = argmax(prefill_logits.last_row());
 
         // Force a 4-token verify_block where drafts are intentionally wrong after the first token.
         let block = [first_tok, 127, 126, 125];
@@ -422,34 +411,24 @@ mod tests {
             .commit_verify_block(&mut spec_state, &vout.replay, 2)
             .unwrap();
         let probe_tok = 42u32;
-        let after_rb = engine
-            .step(probe_tok, &mut spec_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let after_rb = engine.step(probe_tok, &mut spec_state).unwrap();
 
         // Oracle: exact unspeculated sequential decode of prompt + [first_tok, 127, probe_tok].
         let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
         let _ = engine.step(first_tok, &mut seq_state).unwrap();
         let _ = engine.step(127, &mut seq_state).unwrap();
-        let oracle = engine
-            .step(probe_tok, &mut seq_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let oracle = engine.step(probe_tok, &mut seq_state).unwrap();
 
         let max_diff = after_rb
+            .as_slice()
             .iter()
-            .zip(oracle.iter())
+            .zip(oracle.as_slice().iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         let max_ref = after_rb
+            .as_slice()
             .iter()
-            .zip(oracle.iter())
+            .zip(oracle.as_slice().iter())
             .map(|(a, b)| a.abs().max(b.abs()))
             .fold(1e-6f32, f32::max);
         assert!(
@@ -533,35 +512,25 @@ mod tests {
                     );
                 }
 
-                let after_rb = engine
-                    .step(probe_tok, &mut spec_state)
-                    .unwrap()
-                    .flatten_all()
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap();
+                let after_rb = engine.step(probe_tok, &mut spec_state).unwrap();
 
                 // Oracle: fresh prefill + sequential steps for block[..accepted] + probe_tok
                 let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
                 for &tok in &block[..accepted] {
                     let _ = engine.step(tok, &mut seq_state).unwrap();
                 }
-                let oracle = engine
-                    .step(probe_tok, &mut seq_state)
-                    .unwrap()
-                    .flatten_all()
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap();
+                let oracle = engine.step(probe_tok, &mut seq_state).unwrap();
 
                 let max_diff = after_rb
+                    .as_slice()
                     .iter()
-                    .zip(oracle.iter())
+                    .zip(oracle.as_slice().iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
                 let max_ref = after_rb
+                    .as_slice()
                     .iter()
-                    .zip(oracle.iter())
+                    .zip(oracle.as_slice().iter())
                     .map(|(a, b)| a.abs().max(b.abs()))
                     .fold(1e-6f32, f32::max);
                 assert!(
@@ -618,29 +587,26 @@ mod tests {
 
         impl Engine for CountingMtpEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState {
-                    layer_states: Vec::new(),
-                    engram_states: Vec::new(),
-                    engram_token_history: Vec::new(),
-                    position: 0,
-                    last_trunk_hidden: None,
-                })
+                Ok(EngineState::empty_candle())
             }
-            fn prefill(&mut self, _tokens: &[u32]) -> Result<(candle_core::Tensor, EngineState)> {
+            fn prefill(
+                &mut self,
+                _tokens: &[u32],
+            ) -> Result<(crate::engine::EngineLogits, EngineState)> {
                 unreachable!()
             }
             fn prefill_with_state(
                 &mut self,
                 _tokens: &[u32],
                 _state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 unreachable!()
             }
             fn step(
                 &mut self,
                 _token: u32,
                 _state: &mut EngineState,
-            ) -> Result<candle_core::Tensor> {
+            ) -> Result<crate::engine::EngineLogits> {
                 unreachable!()
             }
             fn verify_block(
@@ -782,15 +748,11 @@ mod tests {
             let mut rng_base = 0x9E37_79B9_7F4A_7C15u64;
 
             let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
-            let first_row = pf_logits
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap();
+            let first_row = pf_logits.last_row();
             let first_tok = if sampled_mode {
-                deterministic_sampled(&first_row, 0.8, &mut rng_spec)
+                deterministic_sampled(first_row, 0.8, &mut rng_spec)
             } else {
-                argmax(&first_row)
+                argmax(first_row)
             };
 
             let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
@@ -829,30 +791,20 @@ mod tests {
 
             // Unspeculated baseline with identical sampler stream.
             let (base_pf, mut base_state) = engine.prefill(&prompt).unwrap();
-            let base_first_row = base_pf
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap();
+            let base_first_row = base_pf.last_row();
             let base_first = if sampled_mode {
-                deterministic_sampled(&base_first_row, 0.8, &mut rng_base)
+                deterministic_sampled(base_first_row, 0.8, &mut rng_base)
             } else {
-                argmax(&base_first_row)
+                argmax(base_first_row)
             };
             let mut base_emitted = vec![base_first];
             let mut prev = base_first;
             while base_emitted.len() < target_new {
-                let logits = engine
-                    .step(prev, &mut base_state)
-                    .unwrap()
-                    .squeeze(0)
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap();
+                let logits = engine.step(prev, &mut base_state).unwrap();
                 let next_tok = if sampled_mode {
-                    deterministic_sampled(&logits, 0.8, &mut rng_base)
+                    deterministic_sampled(logits.as_slice(), 0.8, &mut rng_base)
                 } else {
-                    argmax(&logits)
+                    argmax(logits.as_slice())
                 };
                 base_emitted.push(next_tok);
                 prev = next_tok;
@@ -882,13 +834,7 @@ mod tests {
         let prompt = [5u32, 13, 21, 34, 55];
 
         let (pf_logits, mut spec_state) = engine.prefill(&prompt).unwrap();
-        let first_tok = argmax(
-            &pf_logits
-                .i((0, prompt.len() - 1, ..))
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap(),
-        );
+        let first_tok = argmax(pf_logits.last_row());
         let mtp_drafts = engine.draft_mtp(&spec_state, first_tok, 2).unwrap();
         assert_eq!(mtp_drafts.len(), 2);
 
@@ -899,27 +845,19 @@ mod tests {
             .commit_verify_block(&mut spec_state, &vout.replay, 2)
             .unwrap();
         let probe = 19u32;
-        let spec_after = engine
-            .step(probe, &mut spec_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let spec_after = engine.step(probe, &mut spec_state).unwrap();
 
         let (_, mut seq_state) = engine.prefill(&prompt).unwrap();
         let _ = engine.step(first_tok, &mut seq_state).unwrap();
         let _ = engine.step(mtp_drafts[0], &mut seq_state).unwrap();
-        let seq_after = engine
-            .step(probe, &mut seq_state)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let seq_after = engine.step(probe, &mut seq_state).unwrap();
 
         let mut max_rel = 0.0f32;
-        for (a, b) in spec_after.iter().zip(seq_after.iter()) {
+        for (a, b) in spec_after
+            .as_slice()
+            .iter()
+            .zip(seq_after.as_slice().iter())
+        {
             let denom = b.abs().max(1e-5);
             max_rel = max_rel.max((a - b).abs() / denom);
         }

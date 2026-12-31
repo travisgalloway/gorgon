@@ -23,14 +23,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::engine::{
-    CandleGorgonEngine, RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture,
+    BurnDevice, BurnGorgonEngine, CandleGorgonEngine, RolloutGroupOutput, RolloutGroupRequest,
+    RolloutLaneOutput, RolloutRoutingCapture, WeightPrecision,
 };
 use crate::prefix_cache::PrefixStateCache;
+
+/// Backend engine held by `RlvrState` (`Candle` or `Burn`).
+#[derive(Clone)]
+pub enum RlvrEngine {
+    Candle(Arc<CandleGorgonEngine>),
+    Burn(Arc<BurnGorgonEngine>),
+}
+
+impl RlvrEngine {
+    pub fn rollout_group(
+        &self,
+        req: &RolloutGroupRequest,
+        cache: Option<&mut PrefixStateCache>,
+    ) -> crate::error::Result<RolloutGroupOutput> {
+        match self {
+            Self::Candle(e) => e.rollout_group(req, cache),
+            Self::Burn(e) => e.rollout_group(req, cache),
+        }
+    }
+}
 
 /// Active rollout policy state guarded by a single `RwLock` so `(engine, policy_version, epoch)`
 /// transitions are observed atomically by concurrent rollouts and admin lifecycle calls.
 pub struct ActivePolicy {
-    pub engine: Option<Arc<CandleGorgonEngine>>,
+    pub engine: Option<RlvrEngine>,
     pub policy_version: u64,
     pub epoch: u64,
 }
@@ -42,6 +63,9 @@ pub struct RlvrState {
     /// Paired `(epoch, PrefixStateCache)`; only used by a rollout when `cache.epoch == rollout_epoch`.
     pub cache: Mutex<(u64, PrefixStateCache)>,
     pub device: Device,
+    pub burn_device: Option<BurnDevice>,
+    pub precision: WeightPrecision,
+    pub materialize_quant: bool,
     pub last_weights_path: Mutex<Option<PathBuf>>,
     pub last_config_path: Mutex<Option<PathBuf>>,
     /// When `false` (dual-mode alongside `SchedulerHandle`), `/v1/admin/{sleep,wake,reload_weights}`
@@ -59,12 +83,39 @@ impl RlvrState {
     ) -> Self {
         Self {
             policy: RwLock::new(ActivePolicy {
-                engine,
+                engine: engine.map(RlvrEngine::Candle),
                 policy_version: 0,
                 epoch: 0,
             }),
             cache: Mutex::new((0, PrefixStateCache::new(cache_entries))),
             device,
+            burn_device: None,
+            precision: WeightPrecision::F32,
+            materialize_quant: false,
+            last_weights_path: Mutex::new(weights_path),
+            last_config_path: Mutex::new(config_path),
+            admin_lifecycle_enabled: true,
+        }
+    }
+
+    pub fn new_burn(
+        engine: Option<Arc<BurnGorgonEngine>>,
+        cache_entries: usize,
+        burn_device: BurnDevice,
+        weights_path: Option<PathBuf>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            policy: RwLock::new(ActivePolicy {
+                engine: engine.map(RlvrEngine::Burn),
+                policy_version: 0,
+                epoch: 0,
+            }),
+            cache: Mutex::new((0, PrefixStateCache::new(cache_entries))),
+            device: Device::Cpu,
+            burn_device: Some(burn_device),
+            precision: WeightPrecision::F32,
+            materialize_quant: false,
             last_weights_path: Mutex::new(weights_path),
             last_config_path: Mutex::new(config_path),
             admin_lifecycle_enabled: true,
@@ -74,6 +125,17 @@ impl RlvrState {
     /// Enable or disable `/v1/admin/{sleep,wake,reload_weights}` lifecycle mutations.
     pub fn with_admin_lifecycle(mut self, enabled: bool) -> Self {
         self.admin_lifecycle_enabled = enabled;
+        self
+    }
+
+    /// Configure weight precision and quantized materialization used by `/v1/admin/{reload_weights,wake}`.
+    pub fn with_load_options(
+        mut self,
+        precision: WeightPrecision,
+        materialize_quant: bool,
+    ) -> Self {
+        self.precision = precision;
+        self.materialize_quant = materialize_quant;
         self
     }
 
@@ -187,7 +249,7 @@ pub async fn rollout_group(
             )
                 .into_response();
         };
-        (Arc::clone(eng), guard.policy_version, guard.epoch)
+        (eng.clone(), guard.policy_version, guard.epoch)
     };
 
     let state_bg = Arc::clone(&state);
@@ -245,16 +307,28 @@ pub async fn reload_weights(
     }
     let config_path = req.config_path.as_ref().map(PathBuf::from);
     let device = state.device.clone();
+    let burn_device = state.burn_device;
+    let precision = state.precision;
+    let materialize_quant = state.materialize_quant;
     let wp_load = weights_path.clone();
     let cp_load = config_path.clone();
 
-    let loaded = tokio::task::spawn_blocking(move || {
-        CandleGorgonEngine::load_from_files(&wp_load, cp_load.as_deref(), device)
+    let loaded = tokio::task::spawn_blocking(move || match burn_device {
+        Some(bdev) => BurnGorgonEngine::load_from_files(&wp_load, cp_load.as_deref(), bdev)
+            .map(|e| RlvrEngine::Burn(Arc::new(e))),
+        None => CandleGorgonEngine::load_from_files_with_options(
+            &wp_load,
+            cp_load.as_deref(),
+            device,
+            precision,
+            materialize_quant,
+        )
+        .map(|e| RlvrEngine::Candle(Arc::new(e))),
     })
     .await;
 
     let new_engine = match loaded {
-        Ok(Ok(eng)) => Arc::new(eng),
+        Ok(Ok(eng)) => eng,
         Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
         Err(join_err) => {
             return json_error(
@@ -390,16 +464,28 @@ pub async fn wake_engine(
         .map(PathBuf::from)
         .or_else(|| state.last_config_path.lock().ok().and_then(|g| g.clone()));
     let device = state.device.clone();
+    let burn_device = state.burn_device;
+    let precision = state.precision;
+    let materialize_quant = state.materialize_quant;
     let wp_load = weights_path.clone();
     let cp_load = config_path.clone();
 
-    let loaded = tokio::task::spawn_blocking(move || {
-        CandleGorgonEngine::load_from_files(&wp_load, cp_load.as_deref(), device)
+    let loaded = tokio::task::spawn_blocking(move || match burn_device {
+        Some(bdev) => BurnGorgonEngine::load_from_files(&wp_load, cp_load.as_deref(), bdev)
+            .map(|e| RlvrEngine::Burn(Arc::new(e))),
+        None => CandleGorgonEngine::load_from_files_with_options(
+            &wp_load,
+            cp_load.as_deref(),
+            device,
+            precision,
+            materialize_quant,
+        )
+        .map(|e| RlvrEngine::Candle(Arc::new(e))),
     })
     .await;
 
     let new_engine = match loaded {
-        Ok(Ok(eng)) => Arc::new(eng),
+        Ok(Ok(eng)) => eng,
         Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
         Err(join_err) => {
             return json_error(

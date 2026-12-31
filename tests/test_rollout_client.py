@@ -31,6 +31,9 @@ class _SyntheticRlvrState:
         self.policy_version = 0
         self.last_weights_path: str | None = None
         self.cache_evictions = 0
+        self.sleep_calls = 0
+        self.wake_calls = 0
+        self.reload_calls = 0
 
 
 def _make_handler(state: _SyntheticRlvrState):
@@ -66,6 +69,7 @@ def _make_handler(state: _SyntheticRlvrState):
             if self.path == "/v1/admin/sleep":
                 state.sleeping = True
                 state.cache_evictions += 1
+                state.sleep_calls += 1
                 self._send(
                     200,
                     {
@@ -77,6 +81,7 @@ def _make_handler(state: _SyntheticRlvrState):
                 return
 
             if self.path == "/v1/admin/wake":
+                state.wake_calls += 1
                 if "weights_path" in body and body["weights_path"]:
                     state.last_weights_path = str(body["weights_path"])
                 if "policy_version" in body and body["policy_version"] is not None:
@@ -93,6 +98,7 @@ def _make_handler(state: _SyntheticRlvrState):
                 return
 
             if self.path == "/v1/admin/reload_weights":
+                state.reload_calls += 1
                 wp = body.get("weights_path")
                 if not wp or not Path(wp).exists():
                     self._send(400, {"error": f"missing weights_path: {wp}"})
@@ -328,6 +334,177 @@ def test_mvp_rlvr_plan_rollout_server_flags(tmp_path: Path):
             rollout_colocated_sleep=True,
             async_verifier_queue=True,
         ).validate()
+
+
+def test_convert_safetensors_dtype_bf16_fp16_halves_size_and_preserves_int_tensors(tmp_path: Path):
+    from safetensors import safe_open
+    from safetensors.numpy import save_file
+    from src.train.rollout_client import convert_safetensors_dtype
+
+    src = tmp_path / "src.safetensors"
+    w_f32 = np.linspace(-2.5, 2.5, 4096, dtype=np.float32).reshape(64, 64)
+    special = np.array([0.0, -0.0, 1.0, -1.5, float("inf"), float("-inf"), float("nan")], dtype=np.float32)
+    q_u32 = np.arange(128, dtype=np.uint32).reshape(16, 8)
+    save_file({"weight": w_f32, "special": special, "codes": q_u32}, str(src))
+    orig_size = src.stat().st_size
+
+    dst_bf16 = tmp_path / "dst_bf16.safetensors"
+    convert_safetensors_dtype(src, dst_bf16, sync_dtype="bf16")
+    assert dst_bf16.stat().st_size < orig_size * 0.65
+    raw_bytes = dst_bf16.read_bytes()
+    raw_hdr_len = int.from_bytes(raw_bytes[:8], "little")
+    hdr = json.loads(raw_bytes[8 : 8 + raw_hdr_len].decode("utf-8"))
+    payload = raw_bytes[8 + raw_hdr_len :]
+    assert hdr["weight"]["dtype"] == "BF16"
+    assert hdr["weight"]["shape"] == [64, 64]
+    assert hdr["codes"]["dtype"] == "U32"
+    # Decode BF16 bit patterns back to float32 to verify numerical accuracy & NaN/Inf handling.
+    s0, s1 = hdr["special"]["data_offsets"]
+    sp_u16 = np.frombuffer(payload[s0:s1], dtype="<u2")
+    sp_f32 = (sp_u16.astype(np.uint32) << np.uint32(16)).view("<f4")
+    assert sp_f32[0] == 0.0 and sp_f32[2] == 1.0 and sp_f32[3] == -1.5
+    assert np.isposinf(sp_f32[4]) and np.isneginf(sp_f32[5]) and np.isnan(sp_f32[6])
+    assert int(sp_u16[6]) == 0x7FC0
+
+    dst_fp16 = tmp_path / "dst_fp16.safetensors"
+    convert_safetensors_dtype(src, dst_fp16, sync_dtype="fp16")
+    assert dst_fp16.stat().st_size < orig_size * 0.65
+    with safe_open(str(dst_fp16), framework="numpy") as f:
+        got_w = f.get_tensor("weight")
+        got_c = f.get_tensor("codes")
+        assert got_w.dtype == np.float16
+        assert np.allclose(got_w.astype(np.float32), w_f32, atol=1e-2)
+        assert np.array_equal(got_c, q_u32)
+
+    with pytest.raises(ValueError, match="unsupported sync_dtype"):
+        convert_safetensors_dtype(src, tmp_path / "bad.safetensors", sync_dtype="int4")
+
+
+def test_export_and_sync_weights_records_timing_and_bf16_conversion(tmp_path: Path):
+    from safetensors.numpy import save_file
+
+    state = _SyntheticRlvrState()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = RolloutClient(f"http://127.0.0.1:{port}")
+        sync_dir = tmp_path / "sync_bf16"
+
+        def _save_real(path: str) -> None:
+            save_file({"w": np.ones((32, 32), dtype=np.float32)}, path)
+            Path(f"{path}.config.json").write_text("{}", encoding="utf-8")
+
+        out = client.export_and_sync_weights(
+            _save_real, sync_dir, policy_version=1, sync_dtype="bf16"
+        )
+        assert out.exists()
+        raw_hdr_len = int.from_bytes(out.read_bytes()[:8], "little")
+        hdr = json.loads(out.read_bytes()[8 : 8 + raw_hdr_len].decode("utf-8"))
+        assert hdr["w"]["dtype"] == "BF16"
+        assert client.last_sync_timing["weight_export_s"] >= 0.0
+        assert client.last_sync_timing["weight_reload_s"] >= 0.0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_rlvr_amortized_wave_and_step_timing_breakdown(tmp_path: Path):
+    """End-to-end scripts/rlvr.py wave amortization: 4 steps with M=2 performs 2 sleep/wake cycles
+    and records all 6 step_timing_breakdown keys in telemetry.json (#645)."""
+    import subprocess
+    import sys
+
+    from src.model.blocks import load_config
+    from src.model.cuda_backend import CUDAMambaModel
+
+    cfg = load_config("config/toy.yaml")
+    init_model = CUDAMambaModel(cfg, device="cpu")
+    init_ckpt = tmp_path / "init.safetensors"
+    init_model.save(str(init_ckpt))
+
+    problems = tmp_path / "problems.jsonl"
+    problems.write_text(
+        "\n".join(
+            json.dumps({"id": f"p{i}", "prompt": f"2 + {i} = ", "answer": str(2 + i)})
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "rlvr_out"
+    sync_dir = tmp_path / "sync_dir"
+    state = _SyntheticRlvrState()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "scripts/rlvr.py",
+                "--config",
+                "config/toy.yaml",
+                "--backend",
+                "cuda",
+                "--init",
+                str(init_ckpt),
+                "--byte-fallback",
+                "--problems",
+                str(problems),
+                "--reward",
+                "exact",
+                "--steps",
+                "4",
+                "--group-size",
+                "2",
+                "--max-new-tokens",
+                "4",
+                "--use-tis",
+                "--rollout-server",
+                f"http://127.0.0.1:{port}",
+                "--rollout-colocated-sleep",
+                "--rollout-weight-dir",
+                str(sync_dir),
+                "--rollout-prompts-per-sync",
+                "2",
+                "--reload-every",
+                "3",
+                "--rollout-sync-dtype",
+                "bf16",
+                "--out",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"rlvr.py failed:\n{proc.stdout}\n{proc.stderr}"
+        # 4 steps with M=2 => 2 waves => 2 sleep and 2 wake calls; with reload-every=3,
+        # wave 1 (policy_version=2 < 3) wakes without re-exporting, wave 2 (policy_version=4 >= 3) reloads.
+        assert state.sleep_calls == 2, f"expected 2 sleep calls, got {state.sleep_calls}"
+        assert state.wake_calls == 2, f"expected 2 wake calls, got {state.wake_calls}"
+        assert state.policy_version == 4, f"expected final policy_version=4, got {state.policy_version}"
+        telemetry = json.loads((out_dir / "telemetry.json").read_text(encoding="utf-8"))
+        breakdown = telemetry.get("step_timing_breakdown", {})
+        for key in (
+            "rollout_decode_s",
+            "sleep_s",
+            "verifier_wait_s",
+            "policy_update_s",
+            "weight_export_s",
+            "weight_reload_s",
+        ):
+            assert key in breakdown, f"missing {key} in step_timing_breakdown"
+            assert breakdown[key] >= 0.0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
 
 
 def test_export_and_sync_weights_cleans_tmp_on_save_failure(tmp_path: Path):

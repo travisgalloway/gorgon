@@ -1,0 +1,23 @@
+[package]
+name = "gorgon-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared zero-unsafe CubeCL 0.10 GPU kernels and portable CPU fallbacks for Gorgon inference and training"
+
+[lints]
+workspace = true
+
+[features]
+default = ["cpu"]
+cpu = ["burn/ndarray"]
+metal = ["burn/wgpu", "burn/fusion", "dep:burn-cubecl", "dep:cubecl"]
+cuda = ["burn/cuda", "burn/fusion", "dep:burn-cubecl", "dep:cubecl"]
+
+[dependencies]
+burn = { workspace = true }
+burn-cubecl = { workspace = true, optional = true }
+cubecl = { workspace = true, optional = true }
+half = { workspace = true }
+rayon = { workspace = true }

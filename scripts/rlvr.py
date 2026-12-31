@@ -269,6 +269,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="when --rollout-server shares a GPU with the trainer, call /v1/admin/sleep before policy updates and /v1/admin/wake after (#608)")
     ap.add_argument("--rollout-weight-dir", type=Path, default=None,
                     help="directory for atomic safetensors policy weight swaps with --rollout-server (default: auto /dev/shm when >=25 GiB free else tempdir, #608)")
+    ap.add_argument("--rollout-prompts-per-sync", type=int, default=1,
+                    help="amortize rollout generation over M prompts per sleep/weight-sync wave (default: 1, #645)")
+    ap.add_argument("--reload-every", type=int, default=1,
+                    help="reload rollout-server weights every N policy updates (default: 1; pair with --use-tis when N > 1, #645)")
+    ap.add_argument("--rollout-sync-dtype", choices=("fp32", "bf16", "fp16"), default="fp32",
+                    help="dtype for exported rollout-server safetensors sync files (bf16/fp16 halves sync bytes, #645)")
     args = ap.parse_args(argv)
 
     if args.use_gspo and args.use_sapo:
@@ -291,6 +297,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ap.error(
             "--rollout-colocated-sleep cannot be combined with --async-verifier-queue "
             "(colocated GPU sleep requires synchronous rollout -> sleep -> update -> wake)"
+        )
+    if args.rollout_prompts_per_sync < 1:
+        ap.error(f"--rollout-prompts-per-sync must be >= 1, got {args.rollout_prompts_per_sync}")
+    if args.reload_every < 1:
+        ap.error(f"--reload-every must be >= 1, got {args.reload_every}")
+    if (args.rollout_prompts_per_sync > 1 or args.reload_every > 1) and not args.use_tis:
+        print(
+            "[rlvr] warning: --rollout-prompts-per-sync > 1 or --reload-every > 1 introduces "
+            "off-policy staleness; enabling --use-tis is strongly recommended (#645)",
+            file=sys.stderr,
         )
     if args.rollout_server is not None:
         from src.train.rollout_client import validate_rollout_endpoint
@@ -804,7 +820,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 rollout_weight_dir,
                 policy_version=policy_version,
                 colocated_sleep=False,
+                sync_dtype=args.rollout_sync_dtype,
             )
+
+        last_synced_policy_version = policy_version
+        step_timing: dict[str, float] = {
+            "rollout_decode_s": 0.0,
+            "sleep_s": 0.0,
+            "verifier_wait_s": 0.0,
+            "policy_update_s": 0.0,
+            "weight_export_s": 0.0,
+            "weight_reload_s": 0.0,
+        }
 
         def write_telemetry() -> None:
             elapsed = time.monotonic() - run_start
@@ -896,6 +923,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             if ar3po_replay is not None:
                 grpo_t.update(ar3po_replay.telemetry())
             t["grpo"] = grpo_t
+            t["step_timing_breakdown"] = {k: round(float(v), 4) for k, v in step_timing.items()}
             if async_queue is not None:
                 t["async_queue"] = async_queue.telemetry()
             telemetry_path.write_text(json.dumps(t, indent=2), encoding="utf-8")
@@ -930,7 +958,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         ar3po_replay = VerifiedRolloutReplayBuffer() if args.use_ar3po else None
 
-        def _generate_rollout(step_idx: int) -> dict:
+        def _generate_rollout(step_idx: int, *, allow_colocated_sleep: bool = True) -> dict:
             prob = problems[step_idx % len(problems)]
             prompt_id = str(prob.get("id", step_idx % len(problems)))
             step_group_size = (
@@ -958,6 +986,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 if len_curriculum is not None
                 else args.max_new_tokens
             )
+            t_dec0 = time.monotonic()
             if rollout_client is not None:
                 lane_seeds = [int(rng.integers(1, 1 << 30)) for _ in range(step_group_size)]
                 eos_list = (
@@ -979,8 +1008,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 batched_gens = rg_out.completions
                 rollout_logp = rg_out.seq_logp
                 recorded_routing = rg_out.recorded_routing
-                if args.rollout_colocated_sleep:
+                step_timing["rollout_decode_s"] += time.monotonic() - t_dec0
+                if allow_colocated_sleep and args.rollout_colocated_sleep:
+                    t_slp0 = time.monotonic()
                     rollout_client.sleep()
+                    step_timing["sleep_s"] += time.monotonic() - t_slp0
             else:
                 p_np = np.repeat(
                     np.asarray([int(t) for t in prompt_ids], dtype=np.int64)[None, :],
@@ -1044,6 +1076,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     if record_rollout_routing:
                         model.set_moe_routing_record(False)
                         recorded_routing = model.pop_moe_recorded_routing()
+                    step_timing["rollout_decode_s"] += time.monotonic() - t_dec0
 
             rollouts = [(prompt_ids, g or [eos or 0]) for g in batched_gens]
             ans_str = str(
@@ -1062,6 +1095,33 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "task_id": str(prob.get("id", step_idx)),
             }
 
+        def _sync_rollout_server(
+            *,
+            updated: bool,
+            slept: bool,
+            force_reload: bool = False,
+        ) -> None:
+            nonlocal last_synced_policy_version
+            if rollout_client is None or rollout_weight_dir is None:
+                return
+            delta_versions = policy_version - last_synced_policy_version
+            should_reload = updated and (force_reload or (delta_versions >= args.reload_every))
+            if should_reload:
+                rollout_client.export_and_sync_weights(
+                    model.save,
+                    rollout_weight_dir,
+                    policy_version=policy_version,
+                    colocated_sleep=slept,
+                    sync_dtype=args.rollout_sync_dtype,
+                )
+                last_synced_policy_version = policy_version
+                step_timing["weight_export_s"] += rollout_client.last_sync_timing.get("weight_export_s", 0.0)
+                step_timing["weight_reload_s"] += rollout_client.last_sync_timing.get("weight_reload_s", 0.0)
+            elif slept:
+                t_wk0 = time.monotonic()
+                rollout_client.wake()
+                step_timing["weight_reload_s"] += time.monotonic() - t_wk0
+
         def _apply_policy_update(
             step_idx: int,
             rollouts,
@@ -1070,7 +1130,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             recorded_routing,
             *,
             prompt_id: Optional[str] = None,
-        ) -> None:
+            sync_weights: bool = True,
+        ) -> bool:
             nonlocal latest_step, policy_version, latest_stats, latest_adv_stat
             nonlocal latest_mean_kl, latest_metrics, n_skipped_zero_var
             latest_step = step_idx
@@ -1104,9 +1165,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 latest_stats = reward_stats(rewards)
                 if args.ckpt_every and step_idx > 0 and step_idx % args.ckpt_every == 0:
                     model.save(weights_path)
-                if rollout_client is not None and args.rollout_colocated_sleep:
+                if sync_weights and rollout_client is not None and args.rollout_colocated_sleep:
+                    t_wk0 = time.monotonic()
                     rollout_client.wake()
-                return
+                    step_timing["weight_reload_s"] += time.monotonic() - t_wk0
+                return False
 
             adv = group_advantages([rewards], normalize_std=args.normalize_std)[0]  # (K,)
             adv_stat = advantage_stats(adv)
@@ -1164,7 +1227,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 replay_routing=replay_routing,
                 rollout_routing_telemetry=rollout_routing_telemetry,
             )
+            t_upd0 = time.monotonic()
             metrics = grpo_step(model, [mb], args.lr)
+            step_timing["policy_update_s"] += time.monotonic() - t_upd0
             if kl_no_r3_val is not None:
                 kl_with_r3_val = float(metrics.get("train_rollout_kl", 0.0))
                 metrics["train_rollout_kl_with_r3"] = kl_with_r3_val
@@ -1172,12 +1237,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 metrics["r3_kl_delta"] = float(kl_no_r3_val - kl_with_r3_val)
             latest_metrics = metrics
             policy_version += 1
-            if rollout_client is not None and rollout_weight_dir is not None:
-                rollout_client.export_and_sync_weights(
-                    model.save,
-                    rollout_weight_dir,
-                    policy_version=policy_version,
-                    colocated_sleep=bool(args.rollout_colocated_sleep),
+            if sync_weights:
+                _sync_rollout_server(
+                    updated=True,
+                    slept=bool(args.rollout_colocated_sleep),
                 )
 
             if step_idx % args.log_every == 0:
@@ -1253,6 +1316,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 print(f"  [ckpt] step {step_idx} -> {weights_path}")
                 if verifier is not None or async_queue is not None:
                     write_telemetry()   # a crashed long run still leaves cost evidence
+            return True
 
         from src.train.preemption import PreemptionGuard
 
@@ -1353,42 +1417,88 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     if ready_batch is not None:
                         _consume_verified_batch(ready_batch)
         else:
-            for step in range(args.steps):
+            wave_size = max(int(args.rollout_prompts_per_sync), 1)
+            step = 0
+            while step < args.steps:
                 if rlvr_guard.should_stop():
                     preempted = True
                     _save_rlvr_checkpoint(step, reason=f"preempt:{rlvr_guard.stop_reason}")
                     rlvr_guard.heartbeat(step=step, tokens_seen=step, status="preempted")
                     break
-                prob = problems[step % len(problems)]
-                step_prompt_id = str(prob.get("id", step % len(problems)))
-                if greso_filter is not None and greso_filter.should_skip(step_prompt_id):
-                    latest_step = step
-                    if step % max(args.log_every, 1) == 0:
-                        rlvr_guard.heartbeat(step=step, tokens_seen=step, status="running")
+                wave_end = min(step + wave_size, args.steps)
+                wave_rollouts = []
+                for w_step in range(step, wave_end):
+                    prob = problems[w_step % len(problems)]
+                    step_prompt_id = str(prob.get("id", w_step % len(problems)))
+                    if greso_filter is not None and greso_filter.should_skip(step_prompt_id):
+                        latest_step = w_step
+                        if w_step % max(args.log_every, 1) == 0:
+                            rlvr_guard.heartbeat(step=w_step, tokens_seen=w_step, status="running")
+                        if rlvr_guard.should_checkpoint_now():
+                            _save_rlvr_checkpoint(w_step, reason="wall_clock")
+                            rlvr_guard.mark_checkpoint_committed()
+                        continue
+                    wave_rollouts.append(_generate_rollout(w_step, allow_colocated_sleep=False))
+
+                slept_in_wave = False
+                if wave_rollouts and rollout_client is not None and args.rollout_colocated_sleep:
+                    t_slp0 = time.monotonic()
+                    rollout_client.sleep()
+                    step_timing["sleep_s"] += time.monotonic() - t_slp0
+                    slept_in_wave = True
+
+                t_ver0 = time.monotonic()
+                if len(wave_rollouts) > 1 and executor is not None:
+                    # Verify each prompt group in the wave concurrently across worker threads.
+                    futs = [
+                        executor.submit(
+                            score_rollouts,
+                            rd["step_reward_fn"],
+                            rd["decoded_completions"],
+                            rd["ans_str"],
+                            executor=None,
+                        )
+                        for rd in wave_rollouts
+                    ]
+                    wave_rewards = [f.result() for f in futs]
+                else:
+                    wave_rewards = [
+                        score_rollouts(
+                            rd["step_reward_fn"],
+                            rd["decoded_completions"],
+                            rd["ans_str"],
+                            executor=executor,
+                        )
+                        for rd in wave_rollouts
+                    ]
+                step_timing["verifier_wait_s"] += time.monotonic() - t_ver0
+
+                updated_in_wave = False
+                for rd, rewards in zip(wave_rollouts, wave_rewards):
+                    w_step = rd["step_idx"]
+                    did_upd = _apply_policy_update(
+                        w_step,
+                        rd["rollouts"],
+                        rewards,
+                        rd["rollout_logp"],
+                        rd["recorded_routing"],
+                        prompt_id=rd["prompt_id"],
+                        sync_weights=False,
+                    )
+                    if did_upd:
+                        updated_in_wave = True
+                    if w_step % max(args.log_every, 1) == 0:
+                        rlvr_guard.heartbeat(step=w_step, tokens_seen=w_step, status="running")
                     if rlvr_guard.should_checkpoint_now():
-                        _save_rlvr_checkpoint(step, reason="wall_clock")
+                        _save_rlvr_checkpoint(w_step, reason="wall_clock")
                         rlvr_guard.mark_checkpoint_committed()
-                    continue
-                rollout_data = _generate_rollout(step)
-                rewards = score_rollouts(
-                    rollout_data["step_reward_fn"],
-                    rollout_data["decoded_completions"],
-                    rollout_data["ans_str"],
-                    executor=executor,
-                )
-                _apply_policy_update(
-                    step,
-                    rollout_data["rollouts"],
-                    rewards,
-                    rollout_data["rollout_logp"],
-                    rollout_data["recorded_routing"],
-                    prompt_id=rollout_data["prompt_id"],
-                )
-                if step % max(args.log_every, 1) == 0:
-                    rlvr_guard.heartbeat(step=step, tokens_seen=step, status="running")
-                if rlvr_guard.should_checkpoint_now():
-                    _save_rlvr_checkpoint(step, reason="wall_clock")
-                    rlvr_guard.mark_checkpoint_committed()
+
+                if wave_rollouts:
+                    _sync_rollout_server(
+                        updated=updated_in_wave,
+                        slept=slept_in_wave,
+                    )
+                step = wave_end
 
         if not preempted:
             _save_rlvr_checkpoint(latest_step, reason="final")
@@ -1396,6 +1506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if (
             verifier is not None
             or async_queue is not None
+            or rollout_client is not None
             or args.track_router_drift
             or args.use_tis
             or args.measure_r3_kl_delta

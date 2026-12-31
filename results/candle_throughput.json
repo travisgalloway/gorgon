@@ -8,7 +8,23 @@
   "zero_python_runtime_dep": true,
   "targets": {
     "apple_silicon_metal_baseline_tok_s": "80-120 (stretch >=250 tracked in #578)",
-    "measured_status": "Functional parity, multi-protocol HTTP/SSE, prefix caching, and <3.0 GiB RAM verified; throughput optimization (GPU W4A16 kernels + sparse top_k=4 MoE dispatch) tracked in #578 and #645."
+    "measured_status": "Functional parity, multi-protocol HTTP/SSE, prefix caching, and sparse top_k=4 MoE + pre-transposed f16 Metal acceleration verified (0.221 -> 2.78 tok/s Turn 1 / 3.14 tok/s Turn 2, 12.6x-14.2x speedup); fused Metal/CUDA kernels for >= 250 tok/s tracked in #578."
+  },
+  "apple_silicon_metal_fast_moe_f16": {
+    "platform": "macos_apple_silicon_metal",
+    "chip": "Apple M1 Pro",
+    "unified_ram_gb": 32.0,
+    "dtype": "f16",
+    "materialize_quant": true,
+    "sparse_moe_dispatch": true,
+    "load_s": 23.59,
+    "host_rss_mib": 671.8,
+    "turn1_32tok_ms": 11513.4,
+    "turn1_tok_s": 2.78,
+    "speedup_vs_010_baseline": 12.6,
+    "turn2_prefix_hit_17tok_ms": 5411.3,
+    "turn2_tok_s": 3.14,
+    "speedup_turn2_vs_010_baseline": 14.2
   },
   "apple_silicon_metal": {
     "platform": "macos_apple_silicon_metal",

@@ -22,11 +22,11 @@ use crate::engine::gdn2::Gdn2Block;
 use crate::engine::mamba2::{MambaBlock, MambaState};
 use crate::engine::moe::{routing_tensor_to_u16, Expert, LatentMoEProj, MoEBlock};
 use crate::engine::ops::RmsNorm;
-use crate::engine::quant::{EngramTable, LinearLayer, WeightStore};
+use crate::engine::quant::{EngramTable, LinearLayer, WeightPrecision, WeightStore};
 use crate::engine::{
-    BatchedEngineState, Engine, EngineState, LayerReplay, LayerState, ReplayBuffer,
-    RolloutGroupOutput, RolloutGroupRequest, RolloutLaneOutput, RolloutRoutingCapture,
-    StateSnapshot, VerifyBlockOutput,
+    BatchedEngineState, CandleEngineState, CandleReplayBuffer, Engine, EngineLogits, EngineState,
+    LayerReplay, LayerState, ReplayBuffer, RolloutGroupOutput, RolloutGroupRequest,
+    RolloutLaneOutput, RolloutRoutingCapture, StateSnapshot, VerifyBlockOutput,
 };
 use crate::error::{Result, ServeError};
 use crate::prefix_cache::PrefixStateCache;
@@ -259,18 +259,37 @@ pub struct CandleGorgonEngine {
 }
 
 impl CandleGorgonEngine {
-    /// Load a Gorgon 0.1.0 checkpoint from `<weights>.safetensors` and `<config>.json`.
+    /// Load a Gorgon 0.1.0 checkpoint from `<weights>.safetensors` and `<config>.json` in `f32`.
     pub fn load_from_files(
         weights_path: &Path,
         config_path: Option<&Path>,
         device: Device,
+    ) -> Result<Self> {
+        Self::load_from_files_with_options(
+            weights_path,
+            config_path,
+            device,
+            WeightPrecision::F32,
+            false,
+        )
+    }
+
+    /// Load a Gorgon 0.1.0 checkpoint with explicit weight precision (`f32`/`f16`/`bf16`)
+    /// and optional on-load materialization of quantized linears.
+    pub fn load_from_files_with_options(
+        weights_path: &Path,
+        config_path: Option<&Path>,
+        device: Device,
+        precision: WeightPrecision,
+        materialize_quant: bool,
     ) -> Result<Self> {
         let cfg_path = match config_path {
             Some(p) => p.to_path_buf(),
             None => ModelConfig::sidecar_path_for(weights_path),
         };
         let config = ModelConfig::from_file(&cfg_path)?;
-        let store = WeightStore::from_file(weights_path, config.quant.clone(), device.clone())?;
+        let store = WeightStore::from_file(weights_path, config.quant.clone(), device.clone())?
+            .with_options(precision, materialize_quant);
         Self::load_from_store(config, &store)
     }
 
@@ -516,10 +535,10 @@ impl CandleGorgonEngine {
     fn run_sequence(
         &self,
         tokens: &[u32],
-        state: &mut EngineState,
+        state: &mut CandleEngineState,
         moe_budget: Option<usize>,
         capture_replay: bool,
-    ) -> Result<(Tensor, Option<ReplayBuffer>, usize)> {
+    ) -> Result<(Tensor, Option<CandleReplayBuffer>, usize)> {
         let (logits, replay, max_active, _) =
             self.run_sequence_with_routing(tokens, state, moe_budget, capture_replay, false)?;
         Ok((logits, replay, max_active))
@@ -556,11 +575,11 @@ impl CandleGorgonEngine {
     pub fn run_sequence_with_routing(
         &self,
         tokens: &[u32],
-        state: &mut EngineState,
+        state: &mut CandleEngineState,
         moe_budget: Option<usize>,
         capture_replay: bool,
         capture_routing: bool,
-    ) -> Result<(Tensor, Option<ReplayBuffer>, usize, Vec<Tensor>)> {
+    ) -> Result<(Tensor, Option<CandleReplayBuffer>, usize, Vec<Tensor>)> {
         if tokens.is_empty() {
             return Err(ServeError::BadRequest(
                 "cannot run forward on empty token slice".to_string(),
@@ -832,7 +851,7 @@ impl CandleGorgonEngine {
 
         let logits = self.head_logits(&h_final)?; // (1, L, vocab_size)
         let replay = if capture_replay {
-            Some(ReplayBuffer {
+            Some(CandleReplayBuffer {
                 pre_position: state.position - l,
                 tokens: tokens.to_vec(),
                 pre_engram_history,
@@ -1005,7 +1024,7 @@ impl CandleGorgonEngine {
     }
 
     /// Single-token incremental step (`token`) advancing `state`. Returns `(1, vocab_size)` logits.
-    pub fn step_token(&self, token: u32, state: &mut EngineState) -> Result<Tensor> {
+    pub fn step_token(&self, token: u32, state: &mut CandleEngineState) -> Result<Tensor> {
         let h0 = self.embed_tokens(&[token])?.squeeze(1)?; // (1, d_model)
         let engram_indices = if self.config.use_engram && !self.engram_blocks.is_empty() {
             let (idx, new_hist) = compute_engram_indices(
@@ -1136,7 +1155,7 @@ impl CandleGorgonEngine {
                     let mut st = self.restore(&snap);
                     let (logits, _, _, _) = self.run_sequence_with_routing(
                         &prompt[matched..],
-                        &mut st,
+                        st.as_candle_mut()?,
                         None,
                         false,
                         false,
@@ -1145,22 +1164,32 @@ impl CandleGorgonEngine {
                     (logits, st, Vec::new())
                 } else {
                     let mut st = self.init_state()?;
-                    let (logits, _, _, _) =
-                        self.run_sequence_with_routing(prompt, &mut st, None, false, false)?;
+                    let (logits, _, _, _) = self.run_sequence_with_routing(
+                        prompt,
+                        st.as_candle_mut()?,
+                        None,
+                        false,
+                        false,
+                    )?;
                     pcache.insert(prompt.clone(), self.snapshot(&st));
                     (logits, st, Vec::new())
                 }
             } else {
                 let mut st = self.init_state()?;
                 let (logits, _, _, routing) =
-                    self.run_sequence_with_routing(prompt, &mut st, None, false, true)?;
+                    self.run_sequence_with_routing(prompt, st.as_candle_mut()?, None, false, true)?;
                 pcache.insert(prompt.clone(), self.snapshot(&st));
                 (logits, st, routing)
             }
         } else {
             let mut st = self.init_state()?;
-            let (logits, _, _, routing) =
-                self.run_sequence_with_routing(prompt, &mut st, None, false, req.return_routing)?;
+            let (logits, _, _, routing) = self.run_sequence_with_routing(
+                prompt,
+                st.as_candle_mut()?,
+                None,
+                false,
+                req.return_routing,
+            )?;
             (logits, st, routing)
         };
 
@@ -1408,28 +1437,33 @@ impl Engine for CandleGorgonEngine {
         } else {
             0
         };
-        Ok(EngineState {
+        Ok(EngineState::Candle(CandleEngineState {
             layer_states,
             engram_states,
             engram_token_history: vec![0u32; hist_len],
             position: 0,
             last_trunk_hidden: None,
-        })
+        }))
     }
 
-    fn prefill(&mut self, tokens: &[u32]) -> Result<(Tensor, EngineState)> {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
         let mut state = self.init_state()?;
-        let (logits, _, _) = self.run_sequence(tokens, &mut state, None, false)?;
-        Ok((logits, state))
+        let (logits, _, _) = self.run_sequence(tokens, state.as_candle_mut()?, None, false)?;
+        Ok((EngineLogits::from_candle_3d(&logits)?, state))
     }
 
-    fn prefill_with_state(&mut self, tokens: &[u32], state: &mut EngineState) -> Result<Tensor> {
-        let (logits, _, _) = self.run_sequence(tokens, state, None, false)?;
-        Ok(logits)
+    fn prefill_with_state(
+        &mut self,
+        tokens: &[u32],
+        state: &mut EngineState,
+    ) -> Result<EngineLogits> {
+        let (logits, _, _) = self.run_sequence(tokens, state.as_candle_mut()?, None, false)?;
+        EngineLogits::from_candle_3d(&logits)
     }
 
-    fn step(&mut self, token: u32, state: &mut EngineState) -> Result<Tensor> {
-        self.step_token(token, state)
+    fn step(&mut self, token: u32, state: &mut EngineState) -> Result<EngineLogits> {
+        let logits = self.step_token(token, state.as_candle_mut()?)?;
+        EngineLogits::from_candle_2d(&logits)
     }
 
     fn verify_block(
@@ -1439,10 +1473,12 @@ impl Engine for CandleGorgonEngine {
         moe_budget: Option<usize>,
     ) -> Result<VerifyBlockOutput> {
         let (logits, replay, max_active_experts) =
-            self.run_sequence(tokens, state, moe_budget, true)?;
+            self.run_sequence(tokens, state.as_candle_mut()?, moe_budget, true)?;
         Ok(VerifyBlockOutput {
-            logits,
-            replay: replay.expect("capture_replay=true always yields ReplayBuffer"),
+            logits: EngineLogits::from_candle_3d(&logits)?,
+            replay: ReplayBuffer::Candle(
+                replay.expect("capture_replay=true always yields CandleReplayBuffer"),
+            ),
             max_active_experts,
         })
     }
@@ -1453,6 +1489,8 @@ impl Engine for CandleGorgonEngine {
         replay: &ReplayBuffer,
         accepted: usize,
     ) -> Result<()> {
+        let state = state.as_candle_mut()?;
+        let replay = replay.as_candle()?;
         let m = replay.tokens.len();
         if accepted > m {
             return Err(ServeError::State(format!(
@@ -1510,6 +1548,7 @@ impl Engine for CandleGorgonEngine {
         if self.mtp_blocks.is_empty() || max_k == 0 {
             return Ok(Vec::new());
         }
+        let state = state.as_candle()?;
         let Some(ref h0) = state.last_trunk_hidden else {
             return Ok(Vec::new());
         };
@@ -1832,22 +1871,17 @@ mod tests {
         let tokens = [5u32, 12, 33, 7, 19, 44, 2, 18, 9];
 
         let (prefill_logits, _st) = engine.prefill(&tokens).unwrap();
-        let prefill_vec = prefill_logits
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let prefill_vec = prefill_logits.as_slice();
         assert!(prefill_vec.iter().all(|v| v.is_finite()));
 
         let mut step_state = engine.init_state().unwrap();
         let mut step_all = Vec::new();
         for &tok in &tokens {
             let l = engine.step(tok, &mut step_state).unwrap();
-            let v = l.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-            step_all.extend_from_slice(&v);
+            step_all.extend_from_slice(l.as_slice());
         }
 
-        let err = max_rel_err(&prefill_vec, &step_all);
+        let err = max_rel_err(prefill_vec, &step_all);
         assert!(
             err < 1e-4,
             "forward == step parity failed: max_rel_err={err}"
