@@ -168,11 +168,11 @@ impl MoEBlock {
         let device = x_routed.device();
 
         let mut y_2d = Tensor::zeros((n_tokens, d_routed), DType::F32, device)?;
-        for eid in 0..self.n_experts {
+        for (eid, expert) in self.experts.iter().enumerate() {
             let eid_t = Tensor::full(eid as u32, (n_tokens, k), device)?;
             let mask = topk_ids.eq(&eid_t)?.to_dtype(DType::F32)?; // (N, k)
             let w_e = (topk_weights * &mask)?.sum_keepdim(D::Minus1)?; // (N, 1)
-            let e_out = self.experts[eid].forward(x_routed)?; // (N, d_routed)
+            let e_out = expert.forward(x_routed)?; // (N, d_routed)
             y_2d = (y_2d + e_out.broadcast_mul(&w_e)?)?;
         }
         Ok(y_2d)

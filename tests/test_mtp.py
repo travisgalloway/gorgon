@@ -900,20 +900,22 @@ def test_mtp_code_bench_loaders_and_fail_fast_without_mtp_heads(tmp_path):
     with pytest.raises(ValueError, match="mtp_depth >= 1"):
         validate_mtp_model(no_mtp)
 
-    # CLI must also fail fast when config has mtp_depth == 0 (requires a model backend)
-    if HAVE_MLX or HAVE_TORCH:
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(repo_root / "scripts/eval_mtp_code_bench.py"),
-                "--config", str(repo_root / "config/toy.yaml"),
-                "--byte-tokenizer",
-                "--limit", "1",
-            ],
-            cwd=repo_root, capture_output=True, text=True,
-        )
-        assert res.returncode != 0
-        assert "mtp_depth >= 1" in (res.stderr + res.stdout)
+    # CLI subprocess checks invoke scripts/eval_mtp_code_bench.py, which requires a model backend.
+    if not (HAVE_MLX or HAVE_TORCH):
+        return
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/eval_mtp_code_bench.py"),
+            "--config", str(repo_root / "config/toy.yaml"),
+            "--byte-tokenizer",
+            "--limit", "1",
+        ],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert res.returncode != 0
+    assert "mtp_depth >= 1" in (res.stderr + res.stdout)
 
     # CLI must fail fast on negative --train-local-steps
     res_neg = subprocess.run(
