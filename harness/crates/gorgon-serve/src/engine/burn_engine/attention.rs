@@ -231,14 +231,17 @@ pub mod gpu {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
     use gorgon_kernels::attention_step::gpu::{
-        launch_gqa_decode_attn_gated, launch_gqa_qk_norm_rope_cache,
+        launch_gqa_decode_attn_gated, launch_gqa_decode_attn_gated_offset,
+        launch_gqa_qk_norm_rope_cache, launch_gqa_qk_norm_rope_cache_offset,
     };
     use gorgon_kernels::common::gpu::{
-        launch_rms_norm, launch_vec_add, launch_vec_copy_to_offset, launch_vec_slice_copy,
+        launch_rms_norm, launch_vec_copy_to_offset, launch_vec_slice_copy,
     };
 
     use super::{BurnAttentionState, CpuAttentionBlock};
-    use crate::engine::burn_engine::quant::gpu::{read_f32, upload_f32, zeros_f32, GpuLinear};
+    use crate::engine::burn_engine::quant::gpu::{
+        read_f32, upload_f32, zeros_f32, GemvEpilogue, GpuLinear,
+    };
     use crate::engine::burn_engine::quant::BurnWeightStore;
     use crate::engine::config::ModelConfig;
     use crate::error::Result;
@@ -389,7 +392,7 @@ pub mod gpu {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub fn step_gpu(
+        pub fn step_gpu_epilogue(
             &self,
             x: &CubeTensor<R>,
             state: &mut GpuAttentionState<R>,
@@ -398,12 +401,14 @@ pub mod gpu {
             q_buf: &CubeTensor<R>,
             g_buf: &CubeTensor<R>,
             attn_out_buf: &CubeTensor<R>,
-            out_buf: &CubeTensor<R>,
             dummy_bias: &CubeTensor<R>,
             out_dst: &CubeTensor<R>,
-            return_delta: bool,
+            pre_normed: bool,
+            epilogue: GemvEpilogue<'_, R>,
         ) -> Result<()> {
-            launch_rms_norm(x, &self.norm_w, norm_buf, 1, self.d_model, 1e-5);
+            if !pre_normed {
+                launch_rms_norm(x, &self.norm_w, norm_buf, 1, self.d_model, 1e-5);
+            }
             self.qkv_proj.gemv(norm_buf, qkv_buf, dummy_bias);
             let has_output_gate = if let Some(ref gp) = self.g_proj {
                 gp.gemv(norm_buf, g_buf, dummy_bias);
@@ -447,13 +452,151 @@ pub mod gpu {
                 has_output_gate,
             );
 
-            if return_delta {
-                self.o_proj.gemv(attn_out_buf, out_dst, dummy_bias);
-            } else {
-                self.o_proj.gemv(attn_out_buf, out_buf, dummy_bias);
-                launch_vec_add(x, out_buf, out_dst, self.d_model);
-            }
+            self.o_proj
+                .gemv_epilogue(attn_out_buf, out_dst, dummy_bias, epilogue);
             Ok(())
+        }
+
+        /// Batched `M`-token (`batch_m in 2..=4`) GQA attention step: reads `qkv_proj`, `g_proj`,
+        /// and `o_proj` weights ONCE across all `M` tokens.
+        #[allow(clippy::too_many_arguments)]
+        pub fn step_batch_m_gpu(
+            &self,
+            x: &CubeTensor<R>,
+            state: &mut GpuAttentionState<R>,
+            norm_buf: &CubeTensor<R>,
+            qkv_buf: &CubeTensor<R>,
+            q_buf: &CubeTensor<R>,
+            g_buf: &CubeTensor<R>,
+            attn_out_buf: &CubeTensor<R>,
+            dummy_bias: &CubeTensor<R>,
+            out_dst: &CubeTensor<R>,
+            batch_m: usize,
+            pre_normed: bool,
+            out_stride: usize,
+            accum_stride: usize,
+            epilogue: GemvEpilogue<'_, R>,
+        ) -> Result<()> {
+            if !pre_normed {
+                launch_rms_norm(x, &self.norm_w, norm_buf, batch_m, self.d_model, 1e-5);
+            }
+            let d_attn = self.n_heads * self.head_dim;
+            let d_kv = self.n_kv_heads * self.head_dim;
+            let qkv_stride = d_attn + 2 * d_kv;
+            self.qkv_proj.gemm_m_epilogue(
+                norm_buf,
+                qkv_buf,
+                dummy_bias,
+                self.d_model,
+                qkv_stride,
+                0,
+                batch_m,
+                GemvEpilogue::Store { out_offset: 0 },
+            );
+            let has_output_gate = if let Some(ref gp) = self.g_proj {
+                gp.gemm_m_epilogue(
+                    norm_buf,
+                    g_buf,
+                    dummy_bias,
+                    self.d_model,
+                    d_attn,
+                    0,
+                    batch_m,
+                    GemvEpilogue::Store { out_offset: 0 },
+                );
+                true
+            } else {
+                false
+            };
+
+            state.ensure_capacity(state.seq_len + batch_m);
+            let (q_norm_ref, k_norm_ref, has_qk_norm) = match (&self.q_norm_w, &self.k_norm_w) {
+                (Some(qw), Some(kw)) => (qw, kw, true),
+                _ => (dummy_bias, dummy_bias, false),
+            };
+            for t in 0..batch_m {
+                let pos = state.seq_len;
+                launch_gqa_qk_norm_rope_cache_offset(
+                    qkv_buf,
+                    q_norm_ref,
+                    k_norm_ref,
+                    q_buf,
+                    &state.k_cache,
+                    &state.v_cache,
+                    pos,
+                    t * qkv_stride,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    self.rope_base,
+                    has_qk_norm,
+                );
+                state.seq_len += 1;
+                launch_gqa_decode_attn_gated_offset(
+                    q_buf,
+                    &state.k_cache,
+                    &state.v_cache,
+                    g_buf,
+                    attn_out_buf,
+                    state.seq_len,
+                    t * d_attn,
+                    t * d_attn,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    has_output_gate,
+                );
+            }
+
+            self.o_proj.gemm_m_epilogue(
+                attn_out_buf,
+                out_dst,
+                dummy_bias,
+                d_attn,
+                out_stride,
+                accum_stride,
+                batch_m,
+                epilogue,
+            );
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn step_gpu(
+            &self,
+            x: &CubeTensor<R>,
+            state: &mut GpuAttentionState<R>,
+            norm_buf: &CubeTensor<R>,
+            qkv_buf: &CubeTensor<R>,
+            q_buf: &CubeTensor<R>,
+            g_buf: &CubeTensor<R>,
+            attn_out_buf: &CubeTensor<R>,
+            _out_buf: &CubeTensor<R>,
+            dummy_bias: &CubeTensor<R>,
+            out_dst: &CubeTensor<R>,
+            return_delta: bool,
+        ) -> Result<()> {
+            let epilogue = if return_delta {
+                GemvEpilogue::Store { out_offset: 0 }
+            } else {
+                GemvEpilogue::AddResidual {
+                    residual: x,
+                    out_offset: 0,
+                }
+            };
+            self.step_gpu_epilogue(
+                x,
+                state,
+                norm_buf,
+                qkv_buf,
+                q_buf,
+                g_buf,
+                attn_out_buf,
+                dummy_bias,
+                out_dst,
+                false,
+                epilogue,
+            )
         }
     }
 }

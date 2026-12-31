@@ -19,7 +19,7 @@ default = ["burn-cpu"]
 metal = ["candle-core/metal", "candle-nn/metal"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
 burn-cpu = ["dep:burn", "gorgon-kernels/cpu"]
-burn-metal = ["burn-cpu", "burn/wgpu", "gorgon-kernels/metal", "dep:burn-cubecl", "dep:cubecl"]
+burn-metal = ["burn-cpu", "burn/metal", "gorgon-kernels/metal", "dep:burn-cubecl", "dep:cubecl"]
 burn-cuda = ["burn-cpu", "burn/cuda", "gorgon-kernels/cuda", "dep:burn-cubecl", "dep:cubecl"]
 
 [dependencies]

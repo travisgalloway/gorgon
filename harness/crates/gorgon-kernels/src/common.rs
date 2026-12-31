@@ -59,6 +59,49 @@ pub mod gpu {
     use burn_cubecl::CubeRuntime;
     use cubecl::prelude::*;
 
+    /// Vectorized (`Vector<f32, Const<4>>`) `plane_sum`-reduced RMSNorm forward:
+    /// 1 cube (`CubeDim::new_2d(32, 8)`, 256 threads) per row, 1 `sync_cube()` total.
+    #[cube(launch)]
+    pub fn rms_norm_fwd_vec4_kernel(
+        x: &Tensor<Vector<f32, Const<4>>>,
+        weight: &Tensor<Vector<f32, Const<4>>>,
+        output: &mut Tensor<Vector<f32, Const<4>>>,
+        #[comptime] d_size: u32,
+        eps: f32,
+    ) {
+        let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let lane = UNIT_POS_X as usize;
+        let warp = UNIT_POS_Y as usize;
+        let tid = warp * 32usize + lane;
+        let d_v4 = (d_size / 4u32) as usize;
+        let base = row * d_v4;
+        if base >= x.len() {
+            terminate!();
+        }
+
+        let mut sum_sq = 0.0_f32;
+        let mut c = tid;
+        while c < d_v4 {
+            let v = x[base + c];
+            sum_sq += (v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]);
+            c += 256usize;
+        }
+        let w_sq = plane_sum(sum_sq);
+        let mut smem = SharedMemory::<f32>::new(8usize);
+        if lane == 0usize {
+            smem[warp] = w_sq;
+        }
+        sync_cube();
+
+        let tot_sq = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+        let inv_rms = Vector::new(1.0_f32 / f32::sqrt(tot_sq / (d_size as f32) + eps));
+        let mut c2 = tid;
+        while c2 < d_v4 {
+            output[base + c2] = x[base + c2] * inv_rms * weight[c2];
+            c2 += 256usize;
+        }
+    }
+
     /// Coalesced `f32`-accumulated RMSNorm forward: 1 cube (256 threads) per row.
     #[cube(launch)]
     pub fn rms_norm_fwd_kernel(
@@ -196,62 +239,102 @@ pub mod gpu {
         }
     }
 
-    /// Single-workgroup GPU Block AttnRes read (`m <= 32` bank entries, `eps = 1e-5`):
-    /// - `bank`: `[max_slots * d_model]` (`f32`, first `n_sources` slots active)
-    /// - `key_norm_w`: `[d_model]` (`f32`)
-    /// - `query`: `[d_model]` (`f32`)
-    /// - `out`: `[d_model]` (`f32`)
-    ///
-    /// Launch with `CubeCount::Static(1, 1, 1)` and `CubeDim::new_1d(256)` — zero host syncs.
+    /// Single-workgroup (or `batch_m`-workgroup along `CUBE_POS_Y`) GPU Block AttnRes read
+    /// (`m <= 32` bank entries, `eps = 1e-5`) with optional fused downstream RMSNorm
+    /// (`fuse_rms_norm`), using `plane_sum` across 8 warps (`CubeDim::new_2d(32, 8)`).
     #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
     pub fn block_attn_res_read_kernel(
         bank: &Tensor<f32>,
         key_norm_w: &Tensor<f32>,
         query: &Tensor<f32>,
+        norm_w: &Tensor<f32>,
         out: &mut Tensor<f32>,
+        norm_out: &mut Tensor<f32>,
         n_sources: u32,
+        bank_stride: u32,
         #[comptime] d_model: u32,
+        #[comptime] fuse_rms_norm: bool,
     ) {
-        let tid = UNIT_POS_X as usize;
+        let lane = UNIT_POS_X as usize; // 0..32
+        let warp = UNIT_POS_Y as usize; // 0..8
+        let tid = warp * 32usize + lane; // 0..256
+        let t_batch = CUBE_POS_Y as usize;
         let d_u = d_model as usize;
         let m_u = n_sources as usize;
+        let bank_off = t_batch * (bank_stride as usize);
+        let out_off = t_batch * d_u;
 
-        let mut smem_sq = SharedMemory::<f32>::new(256usize);
-        let mut smem_dot = SharedMemory::<f32>::new(256usize);
+        let mut smem_sq = SharedMemory::<f32>::new(8usize);
+        let mut smem_dot = SharedMemory::<f32>::new(8usize);
         let mut logits = SharedMemory::<f32>::new(32usize);
 
-        let mut s = 0usize;
-        while s < m_u {
-            let base = s * d_u;
-            let mut sq = 0.0_f32;
-            let mut dot = 0.0_f32;
-            let mut c = tid;
-            while c < d_u {
-                let v = bank[base + c];
-                sq += v * v;
-                dot += v * key_norm_w[c] * query[c];
-                c += 256usize;
+        if m_u <= 8usize {
+            // Fast path (covers all Gorgon 0.1.0 depths up to 32 layers / block_size=4):
+            // 1 warp per bank source `s` in parallel -> 1 sync_cube() instead of 2 * m_u!
+            if warp < m_u {
+                let base = bank_off + warp * d_u;
+                let mut sq = 0.0_f32;
+                let mut dot = 0.0_f32;
+                let mut c = lane;
+                while c < d_u {
+                    let v = bank[base + c];
+                    sq += v * v;
+                    dot += v * key_norm_w[c] * query[c];
+                    c += 32usize;
+                }
+                let tot_sq = plane_sum(sq);
+                let tot_dot = plane_sum(dot);
+                if lane == 0usize {
+                    let inv_rms = 1.0_f32 / f32::sqrt(tot_sq / (d_model as f32) + 1.0e-5_f32);
+                    logits[warp] = tot_dot * inv_rms;
+                }
             }
-            smem_sq[tid] = sq;
-            smem_dot[tid] = dot;
             sync_cube();
-
-            let mut stride = 128usize;
-            while stride > 0 {
-                if tid < stride {
-                    smem_sq[tid] += smem_sq[tid + stride];
-                    smem_dot[tid] += smem_dot[tid + stride];
+        } else {
+            let mut s = 0usize;
+            while s < m_u {
+                let base = bank_off + s * d_u;
+                let mut sq = 0.0_f32;
+                let mut dot = 0.0_f32;
+                let mut c = tid;
+                while c < d_u {
+                    let v = bank[base + c];
+                    sq += v * v;
+                    dot += v * key_norm_w[c] * query[c];
+                    c += 256usize;
+                }
+                let w_sq = plane_sum(sq);
+                let w_dot = plane_sum(dot);
+                if lane == 0usize {
+                    smem_sq[warp] = w_sq;
+                    smem_dot[warp] = w_dot;
                 }
                 sync_cube();
-                stride /= 2usize;
-            }
 
-            if tid == 0usize {
-                let inv_rms = 1.0_f32 / f32::sqrt(smem_sq[0] / (d_model as f32) + 1.0e-5_f32);
-                logits[s] = smem_dot[0] * inv_rms;
+                if tid == 0usize {
+                    let tot_sq = smem_sq[0]
+                        + smem_sq[1]
+                        + smem_sq[2]
+                        + smem_sq[3]
+                        + smem_sq[4]
+                        + smem_sq[5]
+                        + smem_sq[6]
+                        + smem_sq[7];
+                    let tot_dot = smem_dot[0]
+                        + smem_dot[1]
+                        + smem_dot[2]
+                        + smem_dot[3]
+                        + smem_dot[4]
+                        + smem_dot[5]
+                        + smem_dot[6]
+                        + smem_dot[7];
+                    let inv_rms = 1.0_f32 / f32::sqrt(tot_sq / (d_model as f32) + 1.0e-5_f32);
+                    logits[s] = tot_dot * inv_rms;
+                }
+                sync_cube();
+                s += 1usize;
             }
-            sync_cube();
-            s += 1usize;
         }
 
         // Thread 0 computes softmax over logits[0..m_u]
@@ -280,18 +363,320 @@ pub mod gpu {
         }
         sync_cube();
 
-        // Weighted sum across all `m_u` bank entries
+        // Weighted sum across all `m_u` bank entries (+ optional fused RMSNorm)
+        let mut sq_out = 0.0_f32;
         let mut c2 = tid;
         while c2 < d_u {
             let mut acc = 0.0_f32;
             let mut s2 = 0usize;
             while s2 < m_u {
-                acc += logits[s2] * bank[s2 * d_u + c2];
+                acc += logits[s2] * bank[bank_off + s2 * d_u + c2];
                 s2 += 1usize;
             }
-            out[c2] = acc;
+            out[out_off + c2] = acc;
+            if fuse_rms_norm {
+                sq_out += acc * acc;
+            }
             c2 += 256usize;
         }
+
+        if fuse_rms_norm {
+            let w_sq_out = plane_sum(sq_out);
+            if lane == 0usize {
+                smem_sq[warp] = w_sq_out;
+            }
+            sync_cube();
+            let tot_sq_out = smem_sq[0]
+                + smem_sq[1]
+                + smem_sq[2]
+                + smem_sq[3]
+                + smem_sq[4]
+                + smem_sq[5]
+                + smem_sq[6]
+                + smem_sq[7];
+            let inv_rms_out = 1.0_f32 / f32::sqrt(tot_sq_out / (d_model as f32) + 1.0e-5_f32);
+            let mut c3 = tid;
+            while c3 < d_u {
+                norm_out[out_off + c3] = out[out_off + c3] * inv_rms_out * norm_w[c3];
+                c3 += 256usize;
+            }
+        }
+    }
+
+    /// Vectorized (`Vector<f32, Const<4>>`) GPU Block AttnRes read (`d_model % 4 == 0`,
+    /// `bank_stride % 4 == 0`, `m <= 32`) with optional fused downstream RMSNorm.
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_attn_res_read_vec4_kernel(
+        bank: &Tensor<Vector<f32, Const<4>>>,
+        key_norm_w: &Tensor<Vector<f32, Const<4>>>,
+        query: &Tensor<Vector<f32, Const<4>>>,
+        norm_w: &Tensor<Vector<f32, Const<4>>>,
+        out: &mut Tensor<Vector<f32, Const<4>>>,
+        norm_out: &mut Tensor<Vector<f32, Const<4>>>,
+        n_sources: u32,
+        bank_stride: u32,
+        #[comptime] d_model: u32,
+        #[comptime] fuse_rms_norm: bool,
+    ) {
+        let lane = UNIT_POS_X as usize; // 0..32
+        let warp = UNIT_POS_Y as usize; // 0..8
+        let tid = warp * 32usize + lane; // 0..256
+        let t_batch = CUBE_POS_Y as usize;
+        let d_v4 = (d_model / 4u32) as usize;
+        let m_u = n_sources as usize;
+        let bank_off = t_batch * ((bank_stride / 4u32) as usize);
+        let out_off = t_batch * d_v4;
+
+        let mut smem_sq = SharedMemory::<f32>::new(8usize);
+        let mut smem_dot = SharedMemory::<f32>::new(8usize);
+        let mut logits = SharedMemory::<f32>::new(32usize);
+
+        if m_u <= 8usize {
+            if warp < m_u {
+                let base = bank_off + warp * d_v4;
+                let mut sq = 0.0_f32;
+                let mut dot = 0.0_f32;
+                let mut c = lane;
+                while c < d_v4 {
+                    let v = bank[base + c];
+                    let kw = key_norm_w[c];
+                    let q = query[c];
+                    sq += (v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]);
+                    dot += (v[0] * kw[0] * q[0] + v[1] * kw[1] * q[1])
+                        + (v[2] * kw[2] * q[2] + v[3] * kw[3] * q[3]);
+                    c += 32usize;
+                }
+                let tot_sq = plane_sum(sq);
+                let tot_dot = plane_sum(dot);
+                if lane == 0usize {
+                    let inv_rms = 1.0_f32 / f32::sqrt(tot_sq / (d_model as f32) + 1.0e-5_f32);
+                    logits[warp] = tot_dot * inv_rms;
+                }
+            }
+            sync_cube();
+        } else {
+            let mut s = 0usize;
+            while s < m_u {
+                let base = bank_off + s * d_v4;
+                let mut sq = 0.0_f32;
+                let mut dot = 0.0_f32;
+                let mut c = tid;
+                while c < d_v4 {
+                    let v = bank[base + c];
+                    let kw = key_norm_w[c];
+                    let q = query[c];
+                    sq += (v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]);
+                    dot += (v[0] * kw[0] * q[0] + v[1] * kw[1] * q[1])
+                        + (v[2] * kw[2] * q[2] + v[3] * kw[3] * q[3]);
+                    c += 256usize;
+                }
+                let w_sq = plane_sum(sq);
+                let w_dot = plane_sum(dot);
+                if lane == 0usize {
+                    smem_sq[warp] = w_sq;
+                    smem_dot[warp] = w_dot;
+                }
+                sync_cube();
+
+                if tid == 0usize {
+                    let tot_sq = smem_sq[0]
+                        + smem_sq[1]
+                        + smem_sq[2]
+                        + smem_sq[3]
+                        + smem_sq[4]
+                        + smem_sq[5]
+                        + smem_sq[6]
+                        + smem_sq[7];
+                    let tot_dot = smem_dot[0]
+                        + smem_dot[1]
+                        + smem_dot[2]
+                        + smem_dot[3]
+                        + smem_dot[4]
+                        + smem_dot[5]
+                        + smem_dot[6]
+                        + smem_dot[7];
+                    let inv_rms = 1.0_f32 / f32::sqrt(tot_sq / (d_model as f32) + 1.0e-5_f32);
+                    logits[s] = tot_dot * inv_rms;
+                }
+                sync_cube();
+                s += 1usize;
+            }
+        }
+
+        if tid == 0usize {
+            let mut max_l = logits[0];
+            let mut i = 1usize;
+            while i < m_u {
+                if logits[i] > max_l {
+                    max_l = logits[i];
+                }
+                i += 1usize;
+            }
+            let mut sum_e = 0.0_f32;
+            let mut j = 0usize;
+            while j < m_u {
+                let e = f32::exp(logits[j] - max_l);
+                logits[j] = e;
+                sum_e += e;
+                j += 1usize;
+            }
+            let mut k = 0usize;
+            while k < m_u {
+                logits[k] /= sum_e;
+                k += 1usize;
+            }
+        }
+        sync_cube();
+
+        let mut sq_out = 0.0_f32;
+        let mut c2 = tid;
+        while c2 < d_v4 {
+            let w0 = logits[0];
+            let mut acc = bank[bank_off + c2] * Vector::new(w0);
+            let mut s2 = 1usize;
+            while s2 < m_u {
+                let ws = logits[s2];
+                acc += bank[bank_off + s2 * d_v4 + c2] * Vector::new(ws);
+                s2 += 1usize;
+            }
+            out[out_off + c2] = acc;
+            if fuse_rms_norm {
+                sq_out += (acc[0] * acc[0] + acc[1] * acc[1]) + (acc[2] * acc[2] + acc[3] * acc[3]);
+            }
+            c2 += 256usize;
+        }
+
+        if fuse_rms_norm {
+            let w_sq_out = plane_sum(sq_out);
+            if lane == 0usize {
+                smem_sq[warp] = w_sq_out;
+            }
+            sync_cube();
+            let tot_sq_out = smem_sq[0]
+                + smem_sq[1]
+                + smem_sq[2]
+                + smem_sq[3]
+                + smem_sq[4]
+                + smem_sq[5]
+                + smem_sq[6]
+                + smem_sq[7];
+            let inv_rms_out = 1.0_f32 / f32::sqrt(tot_sq_out / (d_model as f32) + 1.0e-5_f32);
+            let inv_v = Vector::new(inv_rms_out);
+            let mut c3 = tid;
+            while c3 < d_v4 {
+                norm_out[out_off + c3] = out[out_off + c3] * inv_v * norm_w[c3];
+                c3 += 256usize;
+            }
+        }
+    }
+
+    /// Single-workgroup GPU argmax over `logits[0..vocab_size]` -> writes winning index to `out_idx[0]`.
+    /// Eliminates 197 KB logits readback during greedy decode (reads back 4 bytes instead).
+    /// Launch with `CubeCount::Static(1, 1, 1)` and `CubeDim::new_2d(32, 8)` (256 threads).
+    #[cube(launch)]
+    #[allow(clippy::collapsible_if, clippy::eq_op)]
+    pub fn argmax_f32_kernel(
+        logits: &Tensor<f32>,
+        out_idx: &mut Tensor<i32>,
+        #[comptime] vocab_size: u32,
+    ) {
+        let lane = UNIT_POS_X as usize;
+        let warp = UNIT_POS_Y as usize;
+        let tid = warp * 32usize + lane;
+        let n = vocab_size as usize;
+
+        let mut best_val = logits[0];
+        let mut best_idx = 0usize;
+        if best_val != best_val {
+            best_val = -3.4e38_f32;
+        }
+        if tid < n {
+            let v0 = logits[tid];
+            if v0 == v0 {
+                best_val = v0;
+                best_idx = tid;
+            }
+        }
+        let mut i = tid + 256usize;
+        while i < n {
+            let v = logits[i];
+            if v == v {
+                if v > best_val {
+                    best_val = v;
+                    best_idx = i;
+                }
+            }
+            i += 256usize;
+        }
+
+        // Reduce within each 32-lane warp (tie-break to smallest index via plane_min)
+        let w_max = plane_max(best_val);
+        let mut cand = 2_000_000_000i32;
+        if best_val == w_max {
+            cand = i32::cast_from(best_idx as u32);
+        }
+        let mut w_idx = plane_min(cand);
+        if w_idx >= 2_000_000_000i32 {
+            w_idx = 0i32;
+        }
+
+        let mut smem_val = SharedMemory::<f32>::new(8usize);
+        let mut smem_idx = SharedMemory::<i32>::new(8usize);
+        if lane == 0usize {
+            smem_val[warp] = w_max;
+            smem_idx[warp] = w_idx;
+        }
+        sync_cube();
+
+        if tid == 0usize {
+            let mut g_val = smem_val[0];
+            let mut g_idx = smem_idx[0];
+            if g_val != g_val {
+                g_val = -3.4e38_f32;
+                g_idx = 0i32;
+            }
+            let mut w = 1usize;
+            while w < 8usize {
+                let v = smem_val[w];
+                let idx = smem_idx[w];
+                if v == v {
+                    if v > g_val {
+                        g_val = v;
+                        g_idx = idx;
+                    } else if v == g_val {
+                        if idx < g_idx {
+                            g_idx = idx;
+                        }
+                    }
+                }
+                w += 1usize;
+            }
+            if g_idx < 0i32 {
+                g_idx = 0i32;
+            }
+            if g_idx >= i32::cast_from(vocab_size) {
+                g_idx = 0i32;
+            }
+            out_idx[0] = g_idx;
+        }
+    }
+
+    /// Launch `argmax_f32_kernel` on a CubeCL runtime.
+    pub fn launch_argmax_f32<R: CubeRuntime>(
+        logits: &CubeTensor<R>,
+        out_idx: &CubeTensor<R>,
+        vocab_size: usize,
+    ) {
+        assert!(vocab_size > 0, "argmax_f32_kernel requires vocab_size > 0");
+        argmax_f32_kernel::launch::<R>(
+            &logits.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_2d(32, 8),
+            logits.clone().into_tensor_arg(),
+            out_idx.clone().into_tensor_arg(),
+            vocab_size as u32,
+        );
     }
 
     /// Single-workgroup GPU Engram scalar gate (`eps = 1e-5`):
@@ -416,16 +801,125 @@ pub mod gpu {
             (1..=32).contains(&n_sources),
             "block_attn_res_read_kernel requires 1 <= n_sources <= 32, got {n_sources}"
         );
+        if d_model.is_multiple_of(4) {
+            block_attn_res_read_vec4_kernel::launch::<R>(
+                &bank.client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(32, 8),
+                bank.clone().into_tensor_arg(),
+                key_norm_w.clone().into_tensor_arg(),
+                query.clone().into_tensor_arg(),
+                key_norm_w.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                n_sources as u32,
+                0u32,
+                d_model as u32,
+                false,
+            );
+            return;
+        }
         block_attn_res_read_kernel::launch::<R>(
             &bank.client,
             CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(256),
+            CubeDim::new_2d(32, 8),
             bank.clone().into_tensor_arg(),
             key_norm_w.clone().into_tensor_arg(),
             query.clone().into_tensor_arg(),
+            key_norm_w.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
             out.clone().into_tensor_arg(),
             n_sources as u32,
+            0u32,
             d_model as u32,
+            false,
+        );
+    }
+
+    /// Launch `block_attn_res_read_kernel` with fused downstream RMSNorm (`out` + `norm_out`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_block_attn_res_read_rms_norm<R: CubeRuntime>(
+        bank: &CubeTensor<R>,
+        key_norm_w: &CubeTensor<R>,
+        query: &CubeTensor<R>,
+        norm_w: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        norm_out: &CubeTensor<R>,
+        n_sources: usize,
+        d_model: usize,
+    ) {
+        assert!(
+            (1..=32).contains(&n_sources),
+            "block_attn_res_read_kernel requires 1 <= n_sources <= 32, got {n_sources}"
+        );
+        if d_model.is_multiple_of(4) {
+            block_attn_res_read_vec4_kernel::launch::<R>(
+                &bank.client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(32, 8),
+                bank.clone().into_tensor_arg(),
+                key_norm_w.clone().into_tensor_arg(),
+                query.clone().into_tensor_arg(),
+                norm_w.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                norm_out.clone().into_tensor_arg(),
+                n_sources as u32,
+                0u32,
+                d_model as u32,
+                true,
+            );
+            return;
+        }
+        block_attn_res_read_kernel::launch::<R>(
+            &bank.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_2d(32, 8),
+            bank.clone().into_tensor_arg(),
+            key_norm_w.clone().into_tensor_arg(),
+            query.clone().into_tensor_arg(),
+            norm_w.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            norm_out.clone().into_tensor_arg(),
+            n_sources as u32,
+            0u32,
+            d_model as u32,
+            true,
+        );
+    }
+
+    /// Launch batched `block_attn_res_read_kernel` for `batch_m` tokens in parallel (`CUBE_POS_Y`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_block_attn_res_read_batch<R: CubeRuntime>(
+        bank: &CubeTensor<R>,
+        key_norm_w: &CubeTensor<R>,
+        query: &CubeTensor<R>,
+        norm_w: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        norm_out: &CubeTensor<R>,
+        n_sources: usize,
+        bank_stride: usize,
+        d_model: usize,
+        batch_m: usize,
+        fuse_rms_norm: bool,
+    ) {
+        assert!(
+            (1..=32).contains(&n_sources),
+            "block_attn_res_read_kernel requires 1 <= n_sources <= 32, got {n_sources}"
+        );
+        block_attn_res_read_kernel::launch::<R>(
+            &bank.client,
+            CubeCount::Static(1, batch_m as u32, 1),
+            CubeDim::new_2d(32, 8),
+            bank.clone().into_tensor_arg(),
+            key_norm_w.clone().into_tensor_arg(),
+            query.clone().into_tensor_arg(),
+            norm_w.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            norm_out.clone().into_tensor_arg(),
+            n_sources as u32,
+            bank_stride as u32,
+            d_model as u32,
+            fuse_rms_norm,
         );
     }
 
@@ -484,7 +978,7 @@ pub mod gpu {
         );
     }
 
-    /// Launch `rms_norm_fwd_kernel` on a CubeCL runtime.
+    /// Launch `rms_norm_fwd_kernel` (or `rms_norm_fwd_vec4_kernel` when `d_size % 4 == 0`) on a CubeCL runtime.
     pub fn launch_rms_norm<R: CubeRuntime>(
         x: &CubeTensor<R>,
         weight: &CubeTensor<R>,
@@ -495,6 +989,19 @@ pub mod gpu {
     ) {
         let grid_x = rows.min(65535) as u32;
         let grid_y = rows.div_ceil(65535) as u32;
+        if d_size.is_multiple_of(4) {
+            rms_norm_fwd_vec4_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(grid_x, grid_y, 1),
+                CubeDim::new_2d(32, 8),
+                x.clone().into_tensor_arg(),
+                weight.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                d_size as u32,
+                eps,
+            );
+            return;
+        }
         rms_norm_fwd_kernel::launch::<R>(
             &x.client,
             CubeCount::Static(grid_x, grid_y, 1),

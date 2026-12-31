@@ -106,44 +106,64 @@ pub mod gpu {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
     use cubecl::prelude::*;
+    use half::f16;
 
-    /// Pure-bitwise IEEE-754 binary16 (lower 16 bits of `bits`) -> `f32` via `f32::reinterpret`.
-    /// 1-cycle bitcast for normal numbers, exact for signed zero, subnormals, and Inf/NaN across Metal & CUDA.
+    /// Hardware 1-cycle IEEE-754 binary16 (lower 16 bits of `bits`) -> `f32` via native `f16` reinterpret.
     #[cube]
     pub fn unpack_f16_lo(bits: u32) -> f32 {
-        let sign = (bits >> 15u32) & 1u32;
-        let exp = (bits >> 10u32) & 0x1Fu32;
-        let mant = bits & 0x3FFu32;
-
-        if exp == 0u32 {
-            let mut val = f32::cast_from(mant) * 5.9604645e-8_f32;
-            if sign != 0u32 {
-                val = -val;
-            }
-            val
-        } else if exp == 31u32 {
-            f32::reinterpret((sign << 31u32) | (0xFFu32 << 23u32) | (mant << 13u32))
-        } else {
-            f32::reinterpret((sign << 31u32) | ((exp + 112u32) << 23u32) | (mant << 13u32))
-        }
+        f32::cast_from(f16::reinterpret(u16::cast_from(bits)))
     }
 
-    /// 4-row-reusing `plane_sum` W4A16 (`group_size=64`) GEMV kernel.
+    #[cube]
+    fn dot_w4_u32_vec4(w: u32, xa: Vector<f32, Const<4>>, xb: Vector<f32, Const<4>>) -> f32 {
+        let lo0 = xa[0] * f32::cast_from(w & 0xFu32) + xa[1] * f32::cast_from((w >> 4u32) & 0xFu32);
+        let lo1 = xa[2] * f32::cast_from((w >> 8u32) & 0xFu32)
+            + xa[3] * f32::cast_from((w >> 12u32) & 0xFu32);
+        let hi0 = xb[0] * f32::cast_from((w >> 16u32) & 0xFu32)
+            + xb[1] * f32::cast_from((w >> 20u32) & 0xFu32);
+        let hi1 = xb[2] * f32::cast_from((w >> 24u32) & 0xFu32)
+            + xb[3] * f32::cast_from((w >> 28u32) & 0xFu32);
+        (lo0 + lo1) + (hi0 + hi1)
+    }
+
+    #[cube]
+    fn dot_w8_u32_vec4(w: u32, xv: Vector<f32, Const<4>>) -> f32 {
+        xv[0] * f32::cast_from(w & 0xFFu32)
+            + xv[1] * f32::cast_from((w >> 8u32) & 0xFFu32)
+            + xv[2] * f32::cast_from((w >> 16u32) & 0xFFu32)
+            + xv[3] * f32::cast_from((w >> 24u32) & 0xFFu32)
+    }
+
+    #[cube]
+    fn sum_vec4(v: Vector<f32, Const<4>>) -> f32 {
+        v[0] + v[1] + v[2] + v[3]
+    }
+
+    /// 4-row-reusing `plane_sum` W4A16 (`group_size=64`) GEMV kernel with fused epilogue:
+    /// - `epilogue_mode == 0`: `out[out_offset + r] = t`
+    /// - `epilogue_mode == 1`: `out[out_offset + r] = residual[r] + t`
+    /// - `epilogue_mode == 2`: `out[out_offset + r] += t`
+    /// - `epilogue_mode == 3`: `out[out_offset + r] = residual[r] + t` and `accum_out[accum_offset + r] = t`
+    /// - `epilogue_mode == 4`: `out[out_offset + r] = residual[r] + t` and `accum_out[accum_offset + r] += t`
     ///
-    /// - `x`: `[cols]` (`f32`)
-    /// - `packed`: `[rows * (cols / 8)]` (`u32`, 8 4-bit codes per word)
-    /// - `sb_packed`: `[rows * (cols / 64)]` (`u32`, `lo16 = scale_f16`, `hi16 = bias_f16`)
-    /// - `out`: `[rows]` (`f32`)
+    /// Vectorized with `Vector<f32, Const<4>>` (`float4`) activation loads and
+    /// `Vector<u32, Const<2>>` (`uint2`, 16 weights = 1/4 group) weight loads (100% warp
+    /// efficiency on `cols = 1024, 1536, 3072`), accumulating in `f32`.
     ///
     /// Launch with `CubeDim::new_2d(32, 4)` (16 rows per workgroup, 4 rows per 32-thread plane).
     #[cube(launch)]
     pub fn w4_affine_g64_gemv_kernel(
-        x: &Tensor<f32>,
-        packed: &Tensor<u32>,
+        x: &Tensor<Vector<f32, Const<4>>>,
+        packed: &Tensor<Vector<u32, Const<2>>>,
         sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
         out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
         #[comptime] rows: u32,
         #[comptime] cols: u32,
+        #[comptime] epilogue_mode: u32,
     ) {
         let tid = UNIT_POS_X as usize; // 0..32 (1 simdgroup / warp)
         let local_q = UNIT_POS_Y as usize; // 0..4
@@ -152,7 +172,7 @@ pub mod gpu {
         let r2 = r0 + 2usize;
         let r3 = r0 + 3usize;
         let rows_u = rows as usize;
-        let n_words = (cols / 8u32) as usize;
+        let n_v2 = (cols / 16u32) as usize;
         let n_groups = (cols / 64u32) as usize;
 
         let has0 = r0 < rows_u;
@@ -166,92 +186,60 @@ pub mod gpu {
         let mut acc3 = 0.0_f32;
 
         if has0 {
-            let p0 = r0 * n_words;
-            let p1 = r1 * n_words;
-            let p2 = r2 * n_words;
-            let p3 = r3 * n_words;
+            let p0 = r0 * n_v2;
+            let p1 = r1 * n_v2;
+            let p2 = r2 * n_v2;
+            let p3 = r3 * n_v2;
             let g0 = r0 * n_groups;
             let g1 = r1 * n_groups;
             let g2 = r2 * n_groups;
             let g3 = r3 * n_groups;
 
-            let mut w_idx = tid;
-            while w_idx < n_words {
-                let g = w_idx / 8usize;
-                let c0 = w_idx * 8usize;
-                let x0 = x[c0];
-                let x1 = x[c0 + 1usize];
-                let x2 = x[c0 + 2usize];
-                let x3 = x[c0 + 3usize];
-                let x4 = x[c0 + 4usize];
-                let x5 = x[c0 + 5usize];
-                let x6 = x[c0 + 6usize];
-                let x7 = x[c0 + 7usize];
-                let sum_x = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+            let mut v_idx = tid;
+            while v_idx < n_v2 {
+                let g = v_idx / 4usize;
+                let cv = v_idx * 4usize;
+                let xv0 = x[cv];
+                let xv1 = x[cv + 1usize];
+                let xv2 = x[cv + 2usize];
+                let xv3 = x[cv + 3usize];
+                let sum_x = sum_vec4(xv0) + sum_vec4(xv1) + sum_vec4(xv2) + sum_vec4(xv3);
 
-                let w0 = packed[p0 + w_idx];
+                let w0 = packed[p0 + v_idx];
                 let sb0 = sb_packed[g0 + g];
                 let s0 = unpack_f16_lo(sb0 & 0xFFFFu32);
                 let b0 = unpack_f16_lo((sb0 >> 16u32) & 0xFFFFu32);
-                let dq0 = x0 * f32::cast_from(w0 & 0xFu32)
-                    + x1 * f32::cast_from((w0 >> 4u32) & 0xFu32)
-                    + x2 * f32::cast_from((w0 >> 8u32) & 0xFu32)
-                    + x3 * f32::cast_from((w0 >> 12u32) & 0xFu32)
-                    + x4 * f32::cast_from((w0 >> 16u32) & 0xFu32)
-                    + x5 * f32::cast_from((w0 >> 20u32) & 0xFu32)
-                    + x6 * f32::cast_from((w0 >> 24u32) & 0xFu32)
-                    + x7 * f32::cast_from((w0 >> 28u32) & 0xFu32);
+                let dq0 = dot_w4_u32_vec4(w0[0], xv0, xv1) + dot_w4_u32_vec4(w0[1], xv2, xv3);
                 acc0 += s0 * dq0 + b0 * sum_x;
 
                 if has1 {
-                    let w1 = packed[p1 + w_idx];
+                    let w1 = packed[p1 + v_idx];
                     let sb1 = sb_packed[g1 + g];
                     let s1 = unpack_f16_lo(sb1 & 0xFFFFu32);
                     let b1 = unpack_f16_lo((sb1 >> 16u32) & 0xFFFFu32);
-                    let dq1 = x0 * f32::cast_from(w1 & 0xFu32)
-                        + x1 * f32::cast_from((w1 >> 4u32) & 0xFu32)
-                        + x2 * f32::cast_from((w1 >> 8u32) & 0xFu32)
-                        + x3 * f32::cast_from((w1 >> 12u32) & 0xFu32)
-                        + x4 * f32::cast_from((w1 >> 16u32) & 0xFu32)
-                        + x5 * f32::cast_from((w1 >> 20u32) & 0xFu32)
-                        + x6 * f32::cast_from((w1 >> 24u32) & 0xFu32)
-                        + x7 * f32::cast_from((w1 >> 28u32) & 0xFu32);
+                    let dq1 = dot_w4_u32_vec4(w1[0], xv0, xv1) + dot_w4_u32_vec4(w1[1], xv2, xv3);
                     acc1 += s1 * dq1 + b1 * sum_x;
                 }
 
                 if has2 {
-                    let w2 = packed[p2 + w_idx];
+                    let w2 = packed[p2 + v_idx];
                     let sb2 = sb_packed[g2 + g];
                     let s2 = unpack_f16_lo(sb2 & 0xFFFFu32);
                     let b2 = unpack_f16_lo((sb2 >> 16u32) & 0xFFFFu32);
-                    let dq2 = x0 * f32::cast_from(w2 & 0xFu32)
-                        + x1 * f32::cast_from((w2 >> 4u32) & 0xFu32)
-                        + x2 * f32::cast_from((w2 >> 8u32) & 0xFu32)
-                        + x3 * f32::cast_from((w2 >> 12u32) & 0xFu32)
-                        + x4 * f32::cast_from((w2 >> 16u32) & 0xFu32)
-                        + x5 * f32::cast_from((w2 >> 20u32) & 0xFu32)
-                        + x6 * f32::cast_from((w2 >> 24u32) & 0xFu32)
-                        + x7 * f32::cast_from((w2 >> 28u32) & 0xFu32);
+                    let dq2 = dot_w4_u32_vec4(w2[0], xv0, xv1) + dot_w4_u32_vec4(w2[1], xv2, xv3);
                     acc2 += s2 * dq2 + b2 * sum_x;
                 }
 
                 if has3 {
-                    let w3 = packed[p3 + w_idx];
+                    let w3 = packed[p3 + v_idx];
                     let sb3 = sb_packed[g3 + g];
                     let s3 = unpack_f16_lo(sb3 & 0xFFFFu32);
                     let b3 = unpack_f16_lo((sb3 >> 16u32) & 0xFFFFu32);
-                    let dq3 = x0 * f32::cast_from(w3 & 0xFu32)
-                        + x1 * f32::cast_from((w3 >> 4u32) & 0xFu32)
-                        + x2 * f32::cast_from((w3 >> 8u32) & 0xFu32)
-                        + x3 * f32::cast_from((w3 >> 12u32) & 0xFu32)
-                        + x4 * f32::cast_from((w3 >> 16u32) & 0xFu32)
-                        + x5 * f32::cast_from((w3 >> 20u32) & 0xFu32)
-                        + x6 * f32::cast_from((w3 >> 24u32) & 0xFu32)
-                        + x7 * f32::cast_from((w3 >> 28u32) & 0xFu32);
+                    let dq3 = dot_w4_u32_vec4(w3[0], xv0, xv1) + dot_w4_u32_vec4(w3[1], xv2, xv3);
                     acc3 += s3 * dq3 + b3 * sum_x;
                 }
 
-                w_idx += 32usize;
+                v_idx += 32usize;
             }
         }
 
@@ -261,30 +249,90 @@ pub mod gpu {
         let t3 = plane_sum(acc3);
 
         if tid == 0usize {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
             if has0 {
-                out[r0] = t0;
+                if epilogue_mode == 0u32 {
+                    out[o_off + r0] = t0;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r0] = residual[r0] + t0;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r0] = out[o_off + r0] + t0;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r0] = residual[r0] + t0;
+                    accum_out[a_off + r0] = t0;
+                } else {
+                    out[o_off + r0] = residual[r0] + t0;
+                    accum_out[a_off + r0] = accum_out[a_off + r0] + t0;
+                }
             }
             if has1 {
-                out[r1] = t1;
+                if epilogue_mode == 0u32 {
+                    out[o_off + r1] = t1;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r1] = residual[r1] + t1;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r1] = out[o_off + r1] + t1;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r1] = residual[r1] + t1;
+                    accum_out[a_off + r1] = t1;
+                } else {
+                    out[o_off + r1] = residual[r1] + t1;
+                    accum_out[a_off + r1] = accum_out[a_off + r1] + t1;
+                }
             }
             if has2 {
-                out[r2] = t2;
+                if epilogue_mode == 0u32 {
+                    out[o_off + r2] = t2;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r2] = residual[r2] + t2;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r2] = out[o_off + r2] + t2;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r2] = residual[r2] + t2;
+                    accum_out[a_off + r2] = t2;
+                } else {
+                    out[o_off + r2] = residual[r2] + t2;
+                    accum_out[a_off + r2] = accum_out[a_off + r2] + t2;
+                }
             }
             if has3 {
-                out[r3] = t3;
+                if epilogue_mode == 0u32 {
+                    out[o_off + r3] = t3;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r3] = residual[r3] + t3;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r3] = out[o_off + r3] + t3;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r3] = residual[r3] + t3;
+                    accum_out[a_off + r3] = t3;
+                } else {
+                    out[o_off + r3] = residual[r3] + t3;
+                    accum_out[a_off + r3] = accum_out[a_off + r3] + t3;
+                }
             }
         }
     }
 
-    /// Launch `w4_affine_g64_gemv_kernel` on a CubeCL runtime.
-    pub fn launch_w4_affine_g64_gemv<R: CubeRuntime>(
+    /// Launch `w4_affine_g64_gemv_kernel` with fused residual/BlockAttnRes epilogue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_w4_affine_g64_gemv_epilogue<R: CubeRuntime>(
         x: &CubeTensor<R>,
         packed: &CubeTensor<R>,
         sb_packed: &CubeTensor<R>,
+        residual: &CubeTensor<R>,
         out: &CubeTensor<R>,
+        accum_out: &CubeTensor<R>,
+        out_offset: usize,
+        accum_offset: usize,
         rows: usize,
         cols: usize,
+        epilogue_mode: u32,
     ) {
+        assert!(
+            cols.is_multiple_of(64),
+            "w4_affine_g64_gemv_kernel requires cols ({cols}) to be a multiple of 64"
+        );
         let cubes = rows.div_ceil(16) as u32;
         w4_affine_g64_gemv_kernel::launch::<R>(
             &x.client,
@@ -293,21 +341,87 @@ pub mod gpu {
             x.clone().into_tensor_arg(),
             packed.clone().into_tensor_arg(),
             sb_packed.clone().into_tensor_arg(),
+            residual.clone().into_tensor_arg(),
             out.clone().into_tensor_arg(),
+            accum_out.clone().into_tensor_arg(),
+            out_offset as u32,
+            accum_offset as u32,
             rows as u32,
             cols as u32,
+            epilogue_mode,
         );
     }
 
-    /// 4-row-reusing `plane_sum` W8A16 (`group_size=64`, 4 8-bit codes per `u32`) GEMV kernel.
+    /// Launch `w4_affine_g64_gemv_kernel` on a CubeCL runtime (plain store mode).
+    pub fn launch_w4_affine_g64_gemv<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        packed: &CubeTensor<R>,
+        sb_packed: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        rows: usize,
+        cols: usize,
+    ) {
+        launch_w4_affine_g64_gemv_epilogue(x, packed, sb_packed, x, out, x, 0, 0, rows, cols, 0);
+    }
+
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_store_row(
+        r: usize,
+        val: f32,
+        conv_state: &Tensor<f32>,
+        conv_w: &Tensor<f32>,
+        conv_b: &Tensor<f32>,
+        xc_out: &mut Tensor<f32>,
+        next_conv_state: &mut Tensor<f32>,
+        z_out: &mut Tensor<f32>,
+        #[comptime] d_inner: u32,
+        #[comptime] d_conv: u32,
+    ) {
+        let d_u = d_inner as usize;
+        if r < d_u {
+            let k_u = d_conv as usize;
+            let hist = k_u - 1usize;
+            let mut acc = conv_b[r];
+            let w_base = r * k_u;
+            #[unroll]
+            for tap in 0..hist {
+                acc += conv_state[tap * d_u + r] * conv_w[w_base + tap];
+            }
+            acc += val * conv_w[w_base + hist];
+            let sig = 1.0_f32 / (1.0_f32 + f32::exp(-acc));
+            xc_out[r] = acc * sig;
+            #[unroll]
+            for tap in 0..hist {
+                if tap + 1usize < hist {
+                    next_conv_state[tap * d_u + r] = conv_state[(tap + 1usize) * d_u + r];
+                } else {
+                    next_conv_state[tap * d_u + r] = val;
+                }
+            }
+        } else {
+            z_out[r] = val;
+        }
+    }
+
+    /// Fused Mamba-2 `in_proj` W4A16 GEMV (`rows = 2 * d_inner`) + causal `conv1d_silu_step`
+    /// on the `x_main` half (`r < d_inner`), eliminating all 24 `conv1d_silu_step` launches/tok
+    /// and the intermediate `x_main` global write/read.
     #[cube(launch)]
-    pub fn w8_affine_g64_gemv_kernel(
-        x: &Tensor<f32>,
-        packed: &Tensor<u32>,
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4_in_proj_conv1d_silu_kernel(
+        x: &Tensor<Vector<f32, Const<4>>>,
+        packed: &Tensor<Vector<u32, Const<2>>>,
         sb_packed: &Tensor<u32>,
-        out: &mut Tensor<f32>,
-        #[comptime] rows: u32,
+        conv_state: &Tensor<f32>,
+        conv_w: &Tensor<f32>,
+        conv_b: &Tensor<f32>,
+        xc_out: &mut Tensor<f32>,
+        next_conv_state: &mut Tensor<f32>,
+        z_out: &mut Tensor<f32>,
+        #[comptime] d_inner: u32,
         #[comptime] cols: u32,
+        #[comptime] d_conv: u32,
     ) {
         let tid = UNIT_POS_X as usize;
         let local_q = UNIT_POS_Y as usize;
@@ -315,8 +429,8 @@ pub mod gpu {
         let r1 = r0 + 1usize;
         let r2 = r0 + 2usize;
         let r3 = r0 + 3usize;
-        let rows_u = rows as usize;
-        let n_words = (cols / 4u32) as usize;
+        let rows_u = (2u32 * d_inner) as usize;
+        let n_v2 = (cols / 16u32) as usize;
         let n_groups = (cols / 64u32) as usize;
 
         let has0 = r0 < rows_u;
@@ -330,72 +444,60 @@ pub mod gpu {
         let mut acc3 = 0.0_f32;
 
         if has0 {
-            let p0 = r0 * n_words;
-            let p1 = r1 * n_words;
-            let p2 = r2 * n_words;
-            let p3 = r3 * n_words;
+            let p0 = r0 * n_v2;
+            let p1 = r1 * n_v2;
+            let p2 = r2 * n_v2;
+            let p3 = r3 * n_v2;
             let g0 = r0 * n_groups;
             let g1 = r1 * n_groups;
             let g2 = r2 * n_groups;
             let g3 = r3 * n_groups;
 
-            let mut w_idx = tid;
-            while w_idx < n_words {
-                let g = w_idx / 16usize;
-                let c0 = w_idx * 4usize;
-                let x0 = x[c0];
-                let x1 = x[c0 + 1usize];
-                let x2 = x[c0 + 2usize];
-                let x3 = x[c0 + 3usize];
-                let sum_x = x0 + x1 + x2 + x3;
+            let mut v_idx = tid;
+            while v_idx < n_v2 {
+                let g = v_idx / 4usize;
+                let cv = v_idx * 4usize;
+                let xv0 = x[cv];
+                let xv1 = x[cv + 1usize];
+                let xv2 = x[cv + 2usize];
+                let xv3 = x[cv + 3usize];
+                let sum_x = sum_vec4(xv0) + sum_vec4(xv1) + sum_vec4(xv2) + sum_vec4(xv3);
 
-                let w0 = packed[p0 + w_idx];
+                let w0 = packed[p0 + v_idx];
                 let sb0 = sb_packed[g0 + g];
                 let s0 = unpack_f16_lo(sb0 & 0xFFFFu32);
                 let b0 = unpack_f16_lo((sb0 >> 16u32) & 0xFFFFu32);
-                let dq0 = x0 * f32::cast_from(w0 & 0xFFu32)
-                    + x1 * f32::cast_from((w0 >> 8u32) & 0xFFu32)
-                    + x2 * f32::cast_from((w0 >> 16u32) & 0xFFu32)
-                    + x3 * f32::cast_from((w0 >> 24u32) & 0xFFu32);
+                let dq0 = dot_w4_u32_vec4(w0[0], xv0, xv1) + dot_w4_u32_vec4(w0[1], xv2, xv3);
                 acc0 += s0 * dq0 + b0 * sum_x;
 
                 if has1 {
-                    let w1 = packed[p1 + w_idx];
+                    let w1 = packed[p1 + v_idx];
                     let sb1 = sb_packed[g1 + g];
                     let s1 = unpack_f16_lo(sb1 & 0xFFFFu32);
                     let b1 = unpack_f16_lo((sb1 >> 16u32) & 0xFFFFu32);
-                    let dq1 = x0 * f32::cast_from(w1 & 0xFFu32)
-                        + x1 * f32::cast_from((w1 >> 8u32) & 0xFFu32)
-                        + x2 * f32::cast_from((w1 >> 16u32) & 0xFFu32)
-                        + x3 * f32::cast_from((w1 >> 24u32) & 0xFFu32);
+                    let dq1 = dot_w4_u32_vec4(w1[0], xv0, xv1) + dot_w4_u32_vec4(w1[1], xv2, xv3);
                     acc1 += s1 * dq1 + b1 * sum_x;
                 }
 
                 if has2 {
-                    let w2 = packed[p2 + w_idx];
+                    let w2 = packed[p2 + v_idx];
                     let sb2 = sb_packed[g2 + g];
                     let s2 = unpack_f16_lo(sb2 & 0xFFFFu32);
                     let b2 = unpack_f16_lo((sb2 >> 16u32) & 0xFFFFu32);
-                    let dq2 = x0 * f32::cast_from(w2 & 0xFFu32)
-                        + x1 * f32::cast_from((w2 >> 8u32) & 0xFFu32)
-                        + x2 * f32::cast_from((w2 >> 16u32) & 0xFFu32)
-                        + x3 * f32::cast_from((w2 >> 24u32) & 0xFFu32);
+                    let dq2 = dot_w4_u32_vec4(w2[0], xv0, xv1) + dot_w4_u32_vec4(w2[1], xv2, xv3);
                     acc2 += s2 * dq2 + b2 * sum_x;
                 }
 
                 if has3 {
-                    let w3 = packed[p3 + w_idx];
+                    let w3 = packed[p3 + v_idx];
                     let sb3 = sb_packed[g3 + g];
                     let s3 = unpack_f16_lo(sb3 & 0xFFFFu32);
                     let b3 = unpack_f16_lo((sb3 >> 16u32) & 0xFFFFu32);
-                    let dq3 = x0 * f32::cast_from(w3 & 0xFFu32)
-                        + x1 * f32::cast_from((w3 >> 8u32) & 0xFFu32)
-                        + x2 * f32::cast_from((w3 >> 16u32) & 0xFFu32)
-                        + x3 * f32::cast_from((w3 >> 24u32) & 0xFFu32);
+                    let dq3 = dot_w4_u32_vec4(w3[0], xv0, xv1) + dot_w4_u32_vec4(w3[1], xv2, xv3);
                     acc3 += s3 * dq3 + b3 * sum_x;
                 }
 
-                w_idx += 32usize;
+                v_idx += 32usize;
             }
         }
 
@@ -406,30 +508,300 @@ pub mod gpu {
 
         if tid == 0usize {
             if has0 {
-                out[r0] = t0;
+                conv1d_silu_store_row(
+                    r0,
+                    t0,
+                    conv_state,
+                    conv_w,
+                    conv_b,
+                    xc_out,
+                    next_conv_state,
+                    z_out,
+                    d_inner,
+                    d_conv,
+                );
             }
             if has1 {
-                out[r1] = t1;
+                conv1d_silu_store_row(
+                    r1,
+                    t1,
+                    conv_state,
+                    conv_w,
+                    conv_b,
+                    xc_out,
+                    next_conv_state,
+                    z_out,
+                    d_inner,
+                    d_conv,
+                );
             }
             if has2 {
-                out[r2] = t2;
+                conv1d_silu_store_row(
+                    r2,
+                    t2,
+                    conv_state,
+                    conv_w,
+                    conv_b,
+                    xc_out,
+                    next_conv_state,
+                    z_out,
+                    d_inner,
+                    d_conv,
+                );
             }
             if has3 {
-                out[r3] = t3;
+                conv1d_silu_store_row(
+                    r3,
+                    t3,
+                    conv_state,
+                    conv_w,
+                    conv_b,
+                    xc_out,
+                    next_conv_state,
+                    z_out,
+                    d_inner,
+                    d_conv,
+                );
             }
         }
     }
 
-    /// 4-row-reusing `plane_sum` dense `f32` GEMV kernel with optional bias (`has_bias`).
+    /// Launch fused Mamba-2 `in_proj` W4A16 GEMV + `conv1d_silu_step`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_w4_in_proj_conv1d_silu<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        packed: &CubeTensor<R>,
+        sb_packed: &CubeTensor<R>,
+        conv_state: &CubeTensor<R>,
+        conv_w: &CubeTensor<R>,
+        conv_b: &CubeTensor<R>,
+        xc_out: &CubeTensor<R>,
+        next_conv_state: &CubeTensor<R>,
+        z_out: &CubeTensor<R>,
+        d_inner: usize,
+        cols: usize,
+        d_conv: usize,
+    ) {
+        assert!(
+            cols.is_multiple_of(64),
+            "w4_in_proj_conv1d_silu_kernel requires cols ({cols}) to be a multiple of 64"
+        );
+        let rows = 2 * d_inner;
+        let cubes = rows.div_ceil(16) as u32;
+        w4_in_proj_conv1d_silu_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_2d(32, 4),
+            x.clone().into_tensor_arg(),
+            packed.clone().into_tensor_arg(),
+            sb_packed.clone().into_tensor_arg(),
+            conv_state.clone().into_tensor_arg(),
+            conv_w.clone().into_tensor_arg(),
+            conv_b.clone().into_tensor_arg(),
+            xc_out.clone().into_tensor_arg(),
+            next_conv_state.clone().into_tensor_arg(),
+            z_out.clone().into_tensor_arg(),
+            d_inner as u32,
+            cols as u32,
+            d_conv as u32,
+        );
+    }
+
+    /// 4-row-reusing `plane_sum` W8A16 (`group_size=64`, 4 8-bit codes per `u32`) GEMV kernel
+    /// with fused residual/BlockAttnRes epilogue (`epilogue_mode` 0..=4).
+    /// Vectorized with `Vector<f32, Const<4>>` (`float4`) activation loads and
+    /// `Vector<u32, Const<4>>` (`uint4`, 16 weights = 1/4 group) weight loads.
+    #[cube(launch)]
+    pub fn w8_affine_g64_gemv_kernel(
+        x: &Tensor<Vector<f32, Const<4>>>,
+        packed: &Tensor<Vector<u32, Const<4>>>,
+        sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let local_q = UNIT_POS_Y as usize;
+        let r0 = ((CUBE_POS_X as usize) * 4usize + local_q) * 4usize;
+        let r1 = r0 + 1usize;
+        let r2 = r0 + 2usize;
+        let r3 = r0 + 3usize;
+        let rows_u = rows as usize;
+        let n_v4 = (cols / 16u32) as usize;
+        let n_groups = (cols / 64u32) as usize;
+
+        let has0 = r0 < rows_u;
+        let has1 = r1 < rows_u;
+        let has2 = r2 < rows_u;
+        let has3 = r3 < rows_u;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+
+        if has0 {
+            let p0 = r0 * n_v4;
+            let p1 = r1 * n_v4;
+            let p2 = r2 * n_v4;
+            let p3 = r3 * n_v4;
+            let g0 = r0 * n_groups;
+            let g1 = r1 * n_groups;
+            let g2 = r2 * n_groups;
+            let g3 = r3 * n_groups;
+
+            let mut v_idx = tid;
+            while v_idx < n_v4 {
+                let g = v_idx / 4usize;
+                let cv = v_idx * 4usize;
+                let xv0 = x[cv];
+                let xv1 = x[cv + 1usize];
+                let xv2 = x[cv + 2usize];
+                let xv3 = x[cv + 3usize];
+                let sum_x = sum_vec4(xv0) + sum_vec4(xv1) + sum_vec4(xv2) + sum_vec4(xv3);
+
+                let w0 = packed[p0 + v_idx];
+                let sb0 = sb_packed[g0 + g];
+                let s0 = unpack_f16_lo(sb0 & 0xFFFFu32);
+                let b0 = unpack_f16_lo((sb0 >> 16u32) & 0xFFFFu32);
+                let dq0 = dot_w8_u32_vec4(w0[0], xv0)
+                    + dot_w8_u32_vec4(w0[1], xv1)
+                    + dot_w8_u32_vec4(w0[2], xv2)
+                    + dot_w8_u32_vec4(w0[3], xv3);
+                acc0 += s0 * dq0 + b0 * sum_x;
+
+                if has1 {
+                    let w1 = packed[p1 + v_idx];
+                    let sb1 = sb_packed[g1 + g];
+                    let s1 = unpack_f16_lo(sb1 & 0xFFFFu32);
+                    let b1 = unpack_f16_lo((sb1 >> 16u32) & 0xFFFFu32);
+                    let dq1 = dot_w8_u32_vec4(w1[0], xv0)
+                        + dot_w8_u32_vec4(w1[1], xv1)
+                        + dot_w8_u32_vec4(w1[2], xv2)
+                        + dot_w8_u32_vec4(w1[3], xv3);
+                    acc1 += s1 * dq1 + b1 * sum_x;
+                }
+
+                if has2 {
+                    let w2 = packed[p2 + v_idx];
+                    let sb2 = sb_packed[g2 + g];
+                    let s2 = unpack_f16_lo(sb2 & 0xFFFFu32);
+                    let b2 = unpack_f16_lo((sb2 >> 16u32) & 0xFFFFu32);
+                    let dq2 = dot_w8_u32_vec4(w2[0], xv0)
+                        + dot_w8_u32_vec4(w2[1], xv1)
+                        + dot_w8_u32_vec4(w2[2], xv2)
+                        + dot_w8_u32_vec4(w2[3], xv3);
+                    acc2 += s2 * dq2 + b2 * sum_x;
+                }
+
+                if has3 {
+                    let w3 = packed[p3 + v_idx];
+                    let sb3 = sb_packed[g3 + g];
+                    let s3 = unpack_f16_lo(sb3 & 0xFFFFu32);
+                    let b3 = unpack_f16_lo((sb3 >> 16u32) & 0xFFFFu32);
+                    let dq3 = dot_w8_u32_vec4(w3[0], xv0)
+                        + dot_w8_u32_vec4(w3[1], xv1)
+                        + dot_w8_u32_vec4(w3[2], xv2)
+                        + dot_w8_u32_vec4(w3[3], xv3);
+                    acc3 += s3 * dq3 + b3 * sum_x;
+                }
+
+                v_idx += 32usize;
+            }
+        }
+
+        let t0 = plane_sum(acc0);
+        let t1 = plane_sum(acc1);
+        let t2 = plane_sum(acc2);
+        let t3 = plane_sum(acc3);
+
+        if tid == 0usize {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            if has0 {
+                if epilogue_mode == 0u32 {
+                    out[o_off + r0] = t0;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r0] = residual[r0] + t0;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r0] = out[o_off + r0] + t0;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r0] = residual[r0] + t0;
+                    accum_out[a_off + r0] = t0;
+                } else {
+                    out[o_off + r0] = residual[r0] + t0;
+                    accum_out[a_off + r0] = accum_out[a_off + r0] + t0;
+                }
+            }
+            if has1 {
+                if epilogue_mode == 0u32 {
+                    out[o_off + r1] = t1;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r1] = residual[r1] + t1;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r1] = out[o_off + r1] + t1;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r1] = residual[r1] + t1;
+                    accum_out[a_off + r1] = t1;
+                } else {
+                    out[o_off + r1] = residual[r1] + t1;
+                    accum_out[a_off + r1] = accum_out[a_off + r1] + t1;
+                }
+            }
+            if has2 {
+                if epilogue_mode == 0u32 {
+                    out[o_off + r2] = t2;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r2] = residual[r2] + t2;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r2] = out[o_off + r2] + t2;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r2] = residual[r2] + t2;
+                    accum_out[a_off + r2] = t2;
+                } else {
+                    out[o_off + r2] = residual[r2] + t2;
+                    accum_out[a_off + r2] = accum_out[a_off + r2] + t2;
+                }
+            }
+            if has3 {
+                if epilogue_mode == 0u32 {
+                    out[o_off + r3] = t3;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r3] = residual[r3] + t3;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r3] = out[o_off + r3] + t3;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r3] = residual[r3] + t3;
+                    accum_out[a_off + r3] = t3;
+                } else {
+                    out[o_off + r3] = residual[r3] + t3;
+                    accum_out[a_off + r3] = accum_out[a_off + r3] + t3;
+                }
+            }
+        }
+    }
+
+    /// 4-row-reusing `plane_sum` dense `f32` GEMV kernel with optional bias (`has_bias`)
+    /// and fused residual/BlockAttnRes epilogue (`epilogue_mode` 0..=4).
     #[cube(launch)]
     pub fn dense_f32_gemv_kernel(
         x: &Tensor<f32>,
         weight: &Tensor<f32>,
         bias: &Tensor<f32>,
+        residual: &Tensor<f32>,
         out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
         #[comptime] rows: u32,
         #[comptime] cols: u32,
         #[comptime] has_bias: bool,
+        #[comptime] epilogue_mode: u32,
     ) {
         let tid = UNIT_POS_X as usize;
         let local_q = UNIT_POS_Y as usize;
@@ -478,30 +850,183 @@ pub mod gpu {
         let t3 = plane_sum(acc3);
 
         if tid == 0usize {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
             if has0 {
-                out[r0] = if has_bias { t0 + bias[r0] } else { t0 };
+                let v0 = if has_bias { t0 + bias[r0] } else { t0 };
+                if epilogue_mode == 0u32 {
+                    out[o_off + r0] = v0;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r0] = residual[r0] + v0;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r0] = out[o_off + r0] + v0;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r0] = residual[r0] + v0;
+                    accum_out[a_off + r0] = v0;
+                } else {
+                    out[o_off + r0] = residual[r0] + v0;
+                    accum_out[a_off + r0] = accum_out[a_off + r0] + v0;
+                }
             }
             if has1 {
-                out[r1] = if has_bias { t1 + bias[r1] } else { t1 };
+                let v1 = if has_bias { t1 + bias[r1] } else { t1 };
+                if epilogue_mode == 0u32 {
+                    out[o_off + r1] = v1;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r1] = residual[r1] + v1;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r1] = out[o_off + r1] + v1;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r1] = residual[r1] + v1;
+                    accum_out[a_off + r1] = v1;
+                } else {
+                    out[o_off + r1] = residual[r1] + v1;
+                    accum_out[a_off + r1] = accum_out[a_off + r1] + v1;
+                }
             }
             if has2 {
-                out[r2] = if has_bias { t2 + bias[r2] } else { t2 };
+                let v2 = if has_bias { t2 + bias[r2] } else { t2 };
+                if epilogue_mode == 0u32 {
+                    out[o_off + r2] = v2;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r2] = residual[r2] + v2;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r2] = out[o_off + r2] + v2;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r2] = residual[r2] + v2;
+                    accum_out[a_off + r2] = v2;
+                } else {
+                    out[o_off + r2] = residual[r2] + v2;
+                    accum_out[a_off + r2] = accum_out[a_off + r2] + v2;
+                }
             }
             if has3 {
-                out[r3] = if has_bias { t3 + bias[r3] } else { t3 };
+                let v3 = if has_bias { t3 + bias[r3] } else { t3 };
+                if epilogue_mode == 0u32 {
+                    out[o_off + r3] = v3;
+                } else if epilogue_mode == 1u32 {
+                    out[o_off + r3] = residual[r3] + v3;
+                } else if epilogue_mode == 2u32 {
+                    out[o_off + r3] = out[o_off + r3] + v3;
+                } else if epilogue_mode == 3u32 {
+                    out[o_off + r3] = residual[r3] + v3;
+                    accum_out[a_off + r3] = v3;
+                } else {
+                    out[o_off + r3] = residual[r3] + v3;
+                    accum_out[a_off + r3] = accum_out[a_off + r3] + v3;
+                }
             }
         }
     }
 
-    /// Launch `w8_affine_g64_gemv_kernel` on a CubeCL runtime.
-    pub fn launch_w8_affine_g64_gemv<R: CubeRuntime>(
+    /// 1-row-per-warp (4 rows/cube) W8A16 (`group_size=64`) GEMV kernel for small-row projections
+    /// (`rows <= 512`, e.g. Mamba-2 `x_proj` `[352, 3072]`) to eliminate GPU core tail effects.
+    #[cube(launch)]
+    pub fn w8_affine_g64_gemv_small_rows_kernel(
+        x: &Tensor<Vector<f32, Const<4>>>,
+        packed: &Tensor<Vector<u32, Const<4>>>,
+        sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let rows_u = rows as usize;
+        let n_v4 = (cols / 16u32) as usize;
+        let n_groups = (cols / 64u32) as usize;
+
+        let mut acc = 0.0_f32;
+        if r < rows_u {
+            let p0 = r * n_v4;
+            let g0 = r * n_groups;
+            let mut v_idx = tid;
+            while v_idx < n_v4 {
+                let g = v_idx / 4usize;
+                let cv = v_idx * 4usize;
+                let xv0 = x[cv];
+                let xv1 = x[cv + 1usize];
+                let xv2 = x[cv + 2usize];
+                let xv3 = x[cv + 3usize];
+                let sum_x = sum_vec4(xv0) + sum_vec4(xv1) + sum_vec4(xv2) + sum_vec4(xv3);
+
+                let w0 = packed[p0 + v_idx];
+                let sb0 = sb_packed[g0 + g];
+                let s0 = unpack_f16_lo(sb0 & 0xFFFFu32);
+                let b0 = unpack_f16_lo((sb0 >> 16u32) & 0xFFFFu32);
+                let dq0 = dot_w8_u32_vec4(w0[0], xv0)
+                    + dot_w8_u32_vec4(w0[1], xv1)
+                    + dot_w8_u32_vec4(w0[2], xv2)
+                    + dot_w8_u32_vec4(w0[3], xv3);
+                acc += s0 * dq0 + b0 * sum_x;
+
+                v_idx += 32usize;
+            }
+        }
+        let t0 = plane_sum(acc);
+        if tid == 0usize && r < rows_u {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            if epilogue_mode == 0u32 {
+                out[o_off + r] = t0;
+            } else if epilogue_mode == 1u32 {
+                out[o_off + r] = residual[r] + t0;
+            } else if epilogue_mode == 2u32 {
+                out[o_off + r] = out[o_off + r] + t0;
+            } else if epilogue_mode == 3u32 {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = t0;
+            } else {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = accum_out[a_off + r] + t0;
+            }
+        }
+    }
+
+    /// Launch `w8_affine_g64_gemv_kernel` with fused residual/BlockAttnRes epilogue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_w8_affine_g64_gemv_epilogue<R: CubeRuntime>(
         x: &CubeTensor<R>,
         packed: &CubeTensor<R>,
         sb_packed: &CubeTensor<R>,
+        residual: &CubeTensor<R>,
         out: &CubeTensor<R>,
+        accum_out: &CubeTensor<R>,
+        out_offset: usize,
+        accum_offset: usize,
         rows: usize,
         cols: usize,
+        epilogue_mode: u32,
     ) {
+        assert!(
+            cols.is_multiple_of(64),
+            "w8_affine_g64_gemv_kernel requires cols ({cols}) to be a multiple of 64"
+        );
+        if rows <= 512 && cols >= 512 {
+            let cubes = rows.div_ceil(4) as u32;
+            w8_affine_g64_gemv_small_rows_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                packed.clone().into_tensor_arg(),
+                sb_packed.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                rows as u32,
+                cols as u32,
+                epilogue_mode,
+            );
+            return;
+        }
         let cubes = rows.div_ceil(16) as u32;
         w8_affine_g64_gemv_kernel::launch::<R>(
             &x.client,
@@ -510,13 +1035,150 @@ pub mod gpu {
             x.clone().into_tensor_arg(),
             packed.clone().into_tensor_arg(),
             sb_packed.clone().into_tensor_arg(),
+            residual.clone().into_tensor_arg(),
             out.clone().into_tensor_arg(),
+            accum_out.clone().into_tensor_arg(),
+            out_offset as u32,
+            accum_offset as u32,
             rows as u32,
             cols as u32,
+            epilogue_mode,
         );
     }
 
-    /// Launch `dense_f32_gemv_kernel` on a CubeCL runtime.
+    /// Launch `w8_affine_g64_gemv_kernel` on a CubeCL runtime (plain store mode).
+    pub fn launch_w8_affine_g64_gemv<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        packed: &CubeTensor<R>,
+        sb_packed: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        rows: usize,
+        cols: usize,
+    ) {
+        launch_w8_affine_g64_gemv_epilogue(x, packed, sb_packed, x, out, x, 0, 0, rows, cols, 0);
+    }
+
+    /// 1-row-per-cube (128-thread, 4-warp) vectorized dense `f32` GEMV kernel for small-row projections
+    /// (`rows <= 64`, `cols >= 256`, `cols % 4 == 0`, e.g. MoE router `[32, 1536]`) so all GPU cores participate.
+    #[cube(launch)]
+    pub fn dense_f32_gemv_small_rows_kernel(
+        x: &Tensor<Vector<f32, Const<4>>>,
+        weight: &Tensor<Vector<f32, Const<4>>>,
+        bias: &Tensor<f32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] has_bias: bool,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let lane = UNIT_POS_X as usize; // 0..32
+        let warp = UNIT_POS_Y as usize; // 0..4
+        let tid = warp * 32usize + lane; // 0..128
+        let r = CUBE_POS_X as usize;
+        let rows_u = rows as usize;
+        let cols_v4 = (cols / 4u32) as usize;
+        if r >= rows_u {
+            terminate!();
+        }
+
+        let base = r * cols_v4;
+        let mut acc = 0.0_f32;
+        let mut c = tid;
+        while c < cols_v4 {
+            let wv = weight[base + c];
+            let xv = x[c];
+            acc += (wv[0] * xv[0] + wv[1] * xv[1]) + (wv[2] * xv[2] + wv[3] * xv[3]);
+            c += 128usize;
+        }
+        let wsum = plane_sum(acc);
+        let mut smem = SharedMemory::<f32>::new(4usize);
+        if lane == 0usize {
+            smem[warp] = wsum;
+        }
+        sync_cube();
+
+        if tid == 0usize {
+            let t = smem[0] + smem[1] + smem[2] + smem[3];
+            let v = if has_bias { t + bias[r] } else { t };
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            if epilogue_mode == 0u32 {
+                out[o_off + r] = v;
+            } else if epilogue_mode == 1u32 {
+                out[o_off + r] = residual[r] + v;
+            } else if epilogue_mode == 2u32 {
+                out[o_off + r] = out[o_off + r] + v;
+            } else if epilogue_mode == 3u32 {
+                out[o_off + r] = residual[r] + v;
+                accum_out[a_off + r] = v;
+            } else {
+                out[o_off + r] = residual[r] + v;
+                accum_out[a_off + r] = accum_out[a_off + r] + v;
+            }
+        }
+    }
+
+    /// Launch `dense_f32_gemv_kernel` with fused residual/BlockAttnRes epilogue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dense_f32_gemv_epilogue<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        weight: &CubeTensor<R>,
+        bias: &CubeTensor<R>,
+        residual: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        accum_out: &CubeTensor<R>,
+        out_offset: usize,
+        accum_offset: usize,
+        rows: usize,
+        cols: usize,
+        has_bias: bool,
+        epilogue_mode: u32,
+    ) {
+        if rows <= 64 && cols >= 256 && cols.is_multiple_of(4) {
+            dense_f32_gemv_small_rows_kernel::launch::<R>(
+                &x.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_2d(32, 4),
+                x.clone().into_tensor_arg(),
+                weight.clone().into_tensor_arg(),
+                bias.clone().into_tensor_arg(),
+                residual.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                accum_out.clone().into_tensor_arg(),
+                out_offset as u32,
+                accum_offset as u32,
+                rows as u32,
+                cols as u32,
+                has_bias,
+                epilogue_mode,
+            );
+            return;
+        }
+        let cubes = rows.div_ceil(16) as u32;
+        dense_f32_gemv_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_2d(32, 4),
+            x.clone().into_tensor_arg(),
+            weight.clone().into_tensor_arg(),
+            bias.clone().into_tensor_arg(),
+            residual.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            accum_out.clone().into_tensor_arg(),
+            out_offset as u32,
+            accum_offset as u32,
+            rows as u32,
+            cols as u32,
+            has_bias,
+            epilogue_mode,
+        );
+    }
+
+    /// Launch `dense_f32_gemv_kernel` on a CubeCL runtime (plain store mode).
     pub fn launch_dense_f32_gemv<R: CubeRuntime>(
         x: &CubeTensor<R>,
         weight: &CubeTensor<R>,
@@ -526,18 +1188,672 @@ pub mod gpu {
         cols: usize,
         has_bias: bool,
     ) {
-        let cubes = rows.div_ceil(16) as u32;
-        dense_f32_gemv_kernel::launch::<R>(
+        launch_dense_f32_gemv_epilogue(x, weight, bias, x, out, x, 0, 0, rows, cols, has_bias, 0);
+    }
+
+    /// Batched `M`-token (`batch_m in 2..=4`) W4A16 (`group_size=64`) GEMM kernel.
+    ///
+    /// Reads each quantized weight word and `(scale, bias)` pair ONCE and multiplies against
+    /// `batch_m` activation vectors `x[t * x_stride + c]` in registers (`CubeDim::new_2d(32, 4)`,
+    /// 1 row per warp, 4 rows per workgroup). Supports fused residual/BlockAttnRes epilogue
+    /// (`epilogue_mode` 0..=4) with per-token strides (`out_stride`, `accum_stride`).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4_affine_g64_gemm_m_kernel(
+        x: &Tensor<f32>,
+        packed: &Tensor<u32>,
+        sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] x_stride: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] accum_stride: u32,
+        #[comptime] batch_m: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let rows_u = rows as usize;
+        let n_words = (cols / 8u32) as usize;
+        let n_groups = (cols / 64u32) as usize;
+        let xs = x_stride as usize;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+
+        if r < rows_u {
+            let p0 = r * n_words;
+            let g0 = r * n_groups;
+            let mut w_idx = tid;
+            while w_idx < n_words {
+                let g = w_idx / 8usize;
+                let c0 = w_idx * 8usize;
+                let w = packed[p0 + w_idx];
+                let sb = sb_packed[g0 + g];
+                let s = unpack_f16_lo(sb & 0xFFFFu32);
+                let b = unpack_f16_lo((sb >> 16u32) & 0xFFFFu32);
+
+                let q0 = f32::cast_from(w & 0xFu32);
+                let q1 = f32::cast_from((w >> 4u32) & 0xFu32);
+                let q2 = f32::cast_from((w >> 8u32) & 0xFu32);
+                let q3 = f32::cast_from((w >> 12u32) & 0xFu32);
+                let q4 = f32::cast_from((w >> 16u32) & 0xFu32);
+                let q5 = f32::cast_from((w >> 20u32) & 0xFu32);
+                let q6 = f32::cast_from((w >> 24u32) & 0xFu32);
+                let q7 = f32::cast_from((w >> 28u32) & 0xFu32);
+
+                // Token 0
+                let x00 = x[c0];
+                let x01 = x[c0 + 1usize];
+                let x02 = x[c0 + 2usize];
+                let x03 = x[c0 + 3usize];
+                let x04 = x[c0 + 4usize];
+                let x05 = x[c0 + 5usize];
+                let x06 = x[c0 + 6usize];
+                let x07 = x[c0 + 7usize];
+                acc0 += s
+                    * (x00 * q0
+                        + x01 * q1
+                        + x02 * q2
+                        + x03 * q3
+                        + x04 * q4
+                        + x05 * q5
+                        + x06 * q6
+                        + x07 * q7)
+                    + b * (x00 + x01 + x02 + x03 + x04 + x05 + x06 + x07);
+
+                if batch_m >= 2u32 {
+                    let b1 = xs + c0;
+                    let x10 = x[b1];
+                    let x11 = x[b1 + 1usize];
+                    let x12 = x[b1 + 2usize];
+                    let x13 = x[b1 + 3usize];
+                    let x14 = x[b1 + 4usize];
+                    let x15 = x[b1 + 5usize];
+                    let x16 = x[b1 + 6usize];
+                    let x17 = x[b1 + 7usize];
+                    acc1 += s
+                        * (x10 * q0
+                            + x11 * q1
+                            + x12 * q2
+                            + x13 * q3
+                            + x14 * q4
+                            + x15 * q5
+                            + x16 * q6
+                            + x17 * q7)
+                        + b * (x10 + x11 + x12 + x13 + x14 + x15 + x16 + x17);
+                }
+                if batch_m >= 3u32 {
+                    let b2 = 2usize * xs + c0;
+                    let x20 = x[b2];
+                    let x21 = x[b2 + 1usize];
+                    let x22 = x[b2 + 2usize];
+                    let x23 = x[b2 + 3usize];
+                    let x24 = x[b2 + 4usize];
+                    let x25 = x[b2 + 5usize];
+                    let x26 = x[b2 + 6usize];
+                    let x27 = x[b2 + 7usize];
+                    acc2 += s
+                        * (x20 * q0
+                            + x21 * q1
+                            + x22 * q2
+                            + x23 * q3
+                            + x24 * q4
+                            + x25 * q5
+                            + x26 * q6
+                            + x27 * q7)
+                        + b * (x20 + x21 + x22 + x23 + x24 + x25 + x26 + x27);
+                }
+                if batch_m >= 4u32 {
+                    let b3 = 3usize * xs + c0;
+                    let x30 = x[b3];
+                    let x31 = x[b3 + 1usize];
+                    let x32 = x[b3 + 2usize];
+                    let x33 = x[b3 + 3usize];
+                    let x34 = x[b3 + 4usize];
+                    let x35 = x[b3 + 5usize];
+                    let x36 = x[b3 + 6usize];
+                    let x37 = x[b3 + 7usize];
+                    acc3 += s
+                        * (x30 * q0
+                            + x31 * q1
+                            + x32 * q2
+                            + x33 * q3
+                            + x34 * q4
+                            + x35 * q5
+                            + x36 * q6
+                            + x37 * q7)
+                        + b * (x30 + x31 + x32 + x33 + x34 + x35 + x36 + x37);
+                }
+
+                w_idx += 32usize;
+            }
+        }
+
+        let t0 = plane_sum(acc0);
+        let t1 = plane_sum(acc1);
+        let t2 = plane_sum(acc2);
+        let t3 = plane_sum(acc3);
+
+        if tid == 0usize && r < rows_u {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            let os = out_stride as usize;
+            let as_ = accum_stride as usize;
+
+            if epilogue_mode == 0u32 {
+                out[o_off + r] = t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = t3;
+                }
+            } else if epilogue_mode == 1u32 {
+                out[o_off + r] = residual[r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                }
+            } else if epilogue_mode == 2u32 {
+                out[o_off + r] = out[o_off + r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = out[o_off + os + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = out[o_off + 2usize * os + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = out[o_off + 3usize * os + r] + t3;
+                }
+            } else if epilogue_mode == 3u32 {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                    accum_out[a_off + as_ + r] = t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                    accum_out[a_off + 2usize * as_ + r] = t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                    accum_out[a_off + 3usize * as_ + r] = t3;
+                }
+            } else {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = accum_out[a_off + r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                    accum_out[a_off + as_ + r] = accum_out[a_off + as_ + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                    accum_out[a_off + 2usize * as_ + r] = accum_out[a_off + 2usize * as_ + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                    accum_out[a_off + 3usize * as_ + r] = accum_out[a_off + 3usize * as_ + r] + t3;
+                }
+            }
+        }
+    }
+
+    /// Batched `M`-token (`batch_m in 2..=4`) W8A16 (`group_size=64`) GEMM kernel.
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn w8_affine_g64_gemm_m_kernel(
+        x: &Tensor<f32>,
+        packed: &Tensor<u32>,
+        sb_packed: &Tensor<u32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] x_stride: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] accum_stride: u32,
+        #[comptime] batch_m: u32,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let rows_u = rows as usize;
+        let n_words = (cols / 4u32) as usize;
+        let n_groups = (cols / 64u32) as usize;
+        let xs = x_stride as usize;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+
+        if r < rows_u {
+            let p0 = r * n_words;
+            let g0 = r * n_groups;
+            let mut w_idx = tid;
+            while w_idx < n_words {
+                let g = w_idx / 16usize;
+                let c0 = w_idx * 4usize;
+                let w = packed[p0 + w_idx];
+                let sb = sb_packed[g0 + g];
+                let s = unpack_f16_lo(sb & 0xFFFFu32);
+                let b = unpack_f16_lo((sb >> 16u32) & 0xFFFFu32);
+
+                let q0 = f32::cast_from(w & 0xFFu32);
+                let q1 = f32::cast_from((w >> 8u32) & 0xFFu32);
+                let q2 = f32::cast_from((w >> 16u32) & 0xFFu32);
+                let q3 = f32::cast_from((w >> 24u32) & 0xFFu32);
+
+                let x00 = x[c0];
+                let x01 = x[c0 + 1usize];
+                let x02 = x[c0 + 2usize];
+                let x03 = x[c0 + 3usize];
+                acc0 +=
+                    s * (x00 * q0 + x01 * q1 + x02 * q2 + x03 * q3) + b * (x00 + x01 + x02 + x03);
+
+                if batch_m >= 2u32 {
+                    let b1 = xs + c0;
+                    let x10 = x[b1];
+                    let x11 = x[b1 + 1usize];
+                    let x12 = x[b1 + 2usize];
+                    let x13 = x[b1 + 3usize];
+                    acc1 += s * (x10 * q0 + x11 * q1 + x12 * q2 + x13 * q3)
+                        + b * (x10 + x11 + x12 + x13);
+                }
+                if batch_m >= 3u32 {
+                    let b2 = 2usize * xs + c0;
+                    let x20 = x[b2];
+                    let x21 = x[b2 + 1usize];
+                    let x22 = x[b2 + 2usize];
+                    let x23 = x[b2 + 3usize];
+                    acc2 += s * (x20 * q0 + x21 * q1 + x22 * q2 + x23 * q3)
+                        + b * (x20 + x21 + x22 + x23);
+                }
+                if batch_m >= 4u32 {
+                    let b3 = 3usize * xs + c0;
+                    let x30 = x[b3];
+                    let x31 = x[b3 + 1usize];
+                    let x32 = x[b3 + 2usize];
+                    let x33 = x[b3 + 3usize];
+                    acc3 += s * (x30 * q0 + x31 * q1 + x32 * q2 + x33 * q3)
+                        + b * (x30 + x31 + x32 + x33);
+                }
+
+                w_idx += 32usize;
+            }
+        }
+
+        let t0 = plane_sum(acc0);
+        let t1 = plane_sum(acc1);
+        let t2 = plane_sum(acc2);
+        let t3 = plane_sum(acc3);
+
+        if tid == 0usize && r < rows_u {
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            let os = out_stride as usize;
+            let as_ = accum_stride as usize;
+
+            if epilogue_mode == 0u32 {
+                out[o_off + r] = t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = t3;
+                }
+            } else if epilogue_mode == 1u32 {
+                out[o_off + r] = residual[r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                }
+            } else if epilogue_mode == 2u32 {
+                out[o_off + r] = out[o_off + r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = out[o_off + os + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = out[o_off + 2usize * os + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = out[o_off + 3usize * os + r] + t3;
+                }
+            } else if epilogue_mode == 3u32 {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                    accum_out[a_off + as_ + r] = t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                    accum_out[a_off + 2usize * as_ + r] = t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                    accum_out[a_off + 3usize * as_ + r] = t3;
+                }
+            } else {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = accum_out[a_off + r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                    accum_out[a_off + as_ + r] = accum_out[a_off + as_ + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                    accum_out[a_off + 2usize * as_ + r] = accum_out[a_off + 2usize * as_ + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                    accum_out[a_off + 3usize * as_ + r] = accum_out[a_off + 3usize * as_ + r] + t3;
+                }
+            }
+        }
+    }
+
+    /// Batched `M`-token (`batch_m in 2..=4`) dense `f32` GEMM kernel.
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_f32_gemm_m_kernel(
+        x: &Tensor<f32>,
+        weight: &Tensor<f32>,
+        bias: &Tensor<f32>,
+        residual: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        accum_out: &mut Tensor<f32>,
+        out_offset: u32,
+        accum_offset: u32,
+        #[comptime] rows: u32,
+        #[comptime] cols: u32,
+        #[comptime] x_stride: u32,
+        #[comptime] out_stride: u32,
+        #[comptime] accum_stride: u32,
+        #[comptime] batch_m: u32,
+        #[comptime] has_bias: bool,
+        #[comptime] epilogue_mode: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let r = (CUBE_POS_X as usize) * 4usize + (UNIT_POS_Y as usize);
+        let rows_u = rows as usize;
+        let cols_u = cols as usize;
+        let xs = x_stride as usize;
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+
+        if r < rows_u {
+            let b0 = r * cols_u;
+            let mut c = tid;
+            while c < cols_u {
+                let w = weight[b0 + c];
+                acc0 += w * x[c];
+                if batch_m >= 2u32 {
+                    acc1 += w * x[xs + c];
+                }
+                if batch_m >= 3u32 {
+                    acc2 += w * x[2usize * xs + c];
+                }
+                if batch_m >= 4u32 {
+                    acc3 += w * x[3usize * xs + c];
+                }
+                c += 32usize;
+            }
+        }
+
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        let s2 = plane_sum(acc2);
+        let s3 = plane_sum(acc3);
+
+        if tid == 0usize && r < rows_u {
+            let mut bv = 0.0_f32;
+            if has_bias {
+                bv = bias[r];
+            }
+            let t0 = s0 + bv;
+            let t1 = s1 + bv;
+            let t2 = s2 + bv;
+            let t3 = s3 + bv;
+            let o_off = out_offset as usize;
+            let a_off = accum_offset as usize;
+            let os = out_stride as usize;
+            let as_ = accum_stride as usize;
+
+            if epilogue_mode == 0u32 {
+                out[o_off + r] = t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = t3;
+                }
+            } else if epilogue_mode == 1u32 {
+                out[o_off + r] = residual[r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                }
+            } else if epilogue_mode == 2u32 {
+                out[o_off + r] = out[o_off + r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = out[o_off + os + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = out[o_off + 2usize * os + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = out[o_off + 3usize * os + r] + t3;
+                }
+            } else if epilogue_mode == 3u32 {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                    accum_out[a_off + as_ + r] = t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                    accum_out[a_off + 2usize * as_ + r] = t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                    accum_out[a_off + 3usize * as_ + r] = t3;
+                }
+            } else {
+                out[o_off + r] = residual[r] + t0;
+                accum_out[a_off + r] = accum_out[a_off + r] + t0;
+                if batch_m >= 2u32 {
+                    out[o_off + os + r] = residual[rows_u + r] + t1;
+                    accum_out[a_off + as_ + r] = accum_out[a_off + as_ + r] + t1;
+                }
+                if batch_m >= 3u32 {
+                    out[o_off + 2usize * os + r] = residual[2usize * rows_u + r] + t2;
+                    accum_out[a_off + 2usize * as_ + r] = accum_out[a_off + 2usize * as_ + r] + t2;
+                }
+                if batch_m >= 4u32 {
+                    out[o_off + 3usize * os + r] = residual[3usize * rows_u + r] + t3;
+                    accum_out[a_off + 3usize * as_ + r] = accum_out[a_off + 3usize * as_ + r] + t3;
+                }
+            }
+        }
+    }
+
+    /// Launch `w4_affine_g64_gemm_m_kernel` (`batch_m in 2..=4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_w4_affine_g64_gemm_m<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        packed: &CubeTensor<R>,
+        sb_packed: &CubeTensor<R>,
+        residual: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        accum_out: &CubeTensor<R>,
+        out_offset: usize,
+        accum_offset: usize,
+        rows: usize,
+        cols: usize,
+        x_stride: usize,
+        out_stride: usize,
+        accum_stride: usize,
+        batch_m: usize,
+        epilogue_mode: u32,
+    ) {
+        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        assert!(
+            cols.is_multiple_of(64),
+            "w4_affine_g64_gemm_m_kernel requires cols ({cols}) to be a multiple of 64"
+        );
+        let cubes = rows.div_ceil(4) as u32;
+        w4_affine_g64_gemm_m_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_2d(32, 4),
+            x.clone().into_tensor_arg(),
+            packed.clone().into_tensor_arg(),
+            sb_packed.clone().into_tensor_arg(),
+            residual.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            accum_out.clone().into_tensor_arg(),
+            out_offset as u32,
+            accum_offset as u32,
+            rows as u32,
+            cols as u32,
+            x_stride as u32,
+            out_stride as u32,
+            accum_stride as u32,
+            batch_m as u32,
+            epilogue_mode,
+        );
+    }
+
+    /// Launch `w8_affine_g64_gemm_m_kernel` (`batch_m in 2..=4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_w8_affine_g64_gemm_m<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        packed: &CubeTensor<R>,
+        sb_packed: &CubeTensor<R>,
+        residual: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        accum_out: &CubeTensor<R>,
+        out_offset: usize,
+        accum_offset: usize,
+        rows: usize,
+        cols: usize,
+        x_stride: usize,
+        out_stride: usize,
+        accum_stride: usize,
+        batch_m: usize,
+        epilogue_mode: u32,
+    ) {
+        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        assert!(
+            cols.is_multiple_of(64),
+            "w8_affine_g64_gemm_m_kernel requires cols ({cols}) to be a multiple of 64"
+        );
+        let cubes = rows.div_ceil(4) as u32;
+        w8_affine_g64_gemm_m_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_2d(32, 4),
+            x.clone().into_tensor_arg(),
+            packed.clone().into_tensor_arg(),
+            sb_packed.clone().into_tensor_arg(),
+            residual.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            accum_out.clone().into_tensor_arg(),
+            out_offset as u32,
+            accum_offset as u32,
+            rows as u32,
+            cols as u32,
+            x_stride as u32,
+            out_stride as u32,
+            accum_stride as u32,
+            batch_m as u32,
+            epilogue_mode,
+        );
+    }
+
+    /// Launch `dense_f32_gemm_m_kernel` (`batch_m in 2..=4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dense_f32_gemm_m<R: CubeRuntime>(
+        x: &CubeTensor<R>,
+        weight: &CubeTensor<R>,
+        bias: &CubeTensor<R>,
+        residual: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        accum_out: &CubeTensor<R>,
+        out_offset: usize,
+        accum_offset: usize,
+        rows: usize,
+        cols: usize,
+        x_stride: usize,
+        out_stride: usize,
+        accum_stride: usize,
+        batch_m: usize,
+        has_bias: bool,
+        epilogue_mode: u32,
+    ) {
+        assert!((2..=4).contains(&batch_m), "batch_m must be in 2..=4");
+        let cubes = rows.div_ceil(4) as u32;
+        dense_f32_gemm_m_kernel::launch::<R>(
             &x.client,
             CubeCount::Static(cubes, 1, 1),
             CubeDim::new_2d(32, 4),
             x.clone().into_tensor_arg(),
             weight.clone().into_tensor_arg(),
             bias.clone().into_tensor_arg(),
+            residual.clone().into_tensor_arg(),
             out.clone().into_tensor_arg(),
+            accum_out.clone().into_tensor_arg(),
+            out_offset as u32,
+            accum_offset as u32,
             rows as u32,
             cols as u32,
+            x_stride as u32,
+            out_stride as u32,
+            accum_stride as u32,
+            batch_m as u32,
             has_bias,
+            epilogue_mode,
         );
     }
 }

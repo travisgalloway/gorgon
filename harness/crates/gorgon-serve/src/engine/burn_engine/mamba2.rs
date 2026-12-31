@@ -196,11 +196,18 @@ impl CpuMambaBlock {
 pub mod gpu {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
-    use gorgon_kernels::common::gpu::{launch_rms_norm, launch_vec_add, launch_vec_slice_copy};
-    use gorgon_kernels::mamba2_step::gpu::{launch_conv1d_silu_step, launch_mamba2_ssm_step_gated};
+    use gorgon_kernels::common::gpu::{launch_rms_norm, launch_vec_slice_copy};
+    use gorgon_kernels::mamba2_step::gpu::{
+        launch_conv1d_silu_step, launch_conv1d_silu_step_offset,
+        launch_mamba2_dt_ssm_step_gated_offset, launch_mamba2_ssm_step_gated,
+        launch_mamba2_ssm_step_gated_offset,
+    };
+    use gorgon_kernels::w4_gemv::gpu::launch_w4_in_proj_conv1d_silu;
 
     use super::{BurnMambaReplay, CpuMambaBlock, HostMambaState};
-    use crate::engine::burn_engine::quant::gpu::{read_f32, upload_f32, zeros_f32, GpuLinear};
+    use crate::engine::burn_engine::quant::gpu::{
+        read_f32, upload_f32, zeros_f32, GemvEpilogue, GpuLinear,
+    };
     use crate::engine::burn_engine::quant::{BurnWeightStore, CpuLinear};
     use crate::engine::config::ModelConfig;
     use crate::error::Result;
@@ -279,17 +286,126 @@ pub mod gpu {
         }
     }
 
+    /// GPU-resident ReplaySSM buffer for one Mamba-2 layer (ZERO GPU->CPU state snapshots).
+    pub struct GpuMambaReplay<R: CubeRuntime> {
+        pub pre_conv_state: CubeTensor<R>,
+        pub pre_ssm_state: CubeTensor<R>,
+        pub x_main_buf: CubeTensor<R>,
+        pub xc_buf: CubeTensor<R>,
+        pub d_inner: usize,
+        pub len: usize,
+        pub cap: usize,
+        pub conv_len: usize,
+        pub ssm_len: usize,
+    }
+
+    impl<R: CubeRuntime> Clone for GpuMambaReplay<R> {
+        fn clone(&self) -> Self {
+            Self {
+                pre_conv_state: self.pre_conv_state.clone(),
+                pre_ssm_state: self.pre_ssm_state.clone(),
+                x_main_buf: self.x_main_buf.clone(),
+                xc_buf: self.xc_buf.clone(),
+                d_inner: self.d_inner,
+                len: self.len,
+                cap: self.cap,
+                conv_len: self.conv_len,
+                ssm_len: self.ssm_len,
+            }
+        }
+    }
+
+    impl<R: CubeRuntime> GpuMambaReplay<R> {
+        pub fn capture_pre_state(st: &GpuMambaState<R>, d_inner: usize, max_tokens: usize) -> Self {
+            let dev = &st.ssm_cur.device;
+            let cap = max_tokens.max(1);
+            let pre_conv_state = zeros_f32(st.conv_len, dev);
+            if st.conv_len > 0 {
+                launch_vec_slice_copy(&st.conv_cur, &pre_conv_state, 0, st.conv_len);
+            }
+            let pre_ssm_state = zeros_f32(st.ssm_len, dev);
+            launch_vec_slice_copy(&st.ssm_cur, &pre_ssm_state, 0, st.ssm_len);
+            Self {
+                pre_conv_state,
+                pre_ssm_state,
+                x_main_buf: zeros_f32(cap * d_inner, dev),
+                xc_buf: zeros_f32(cap * d_inner, dev),
+                d_inner,
+                len: 0,
+                cap,
+                conv_len: st.conv_len,
+                ssm_len: st.ssm_len,
+            }
+        }
+
+        pub fn push_step_offset(
+            &mut self,
+            in_proj_buf: &CubeTensor<R>,
+            in_proj_offset: usize,
+            xc_buf: &CubeTensor<R>,
+            xc_offset: usize,
+            d_inner: usize,
+            scratch_tmp: &CubeTensor<R>,
+        ) {
+            assert!(
+                self.len < self.cap,
+                "GpuMambaReplay capacity overflow: len={} >= cap={}",
+                self.len,
+                self.cap
+            );
+            let dst_off = self.len * d_inner;
+            if in_proj_offset == 0 {
+                gorgon_kernels::common::gpu::launch_vec_copy_to_offset(
+                    in_proj_buf,
+                    &self.x_main_buf,
+                    dst_off,
+                    d_inner,
+                );
+            } else {
+                launch_vec_slice_copy(in_proj_buf, scratch_tmp, in_proj_offset, d_inner);
+                gorgon_kernels::common::gpu::launch_vec_copy_to_offset(
+                    scratch_tmp,
+                    &self.x_main_buf,
+                    dst_off,
+                    d_inner,
+                );
+            }
+            if xc_offset == 0 {
+                gorgon_kernels::common::gpu::launch_vec_copy_to_offset(
+                    xc_buf,
+                    &self.xc_buf,
+                    dst_off,
+                    d_inner,
+                );
+            } else {
+                launch_vec_slice_copy(xc_buf, scratch_tmp, xc_offset, d_inner);
+                gorgon_kernels::common::gpu::launch_vec_copy_to_offset(
+                    scratch_tmp,
+                    &self.xc_buf,
+                    dst_off,
+                    d_inner,
+                );
+            }
+            self.len += 1;
+        }
+
+        pub fn push_step(
+            &mut self,
+            in_proj_buf: &CubeTensor<R>,
+            xc_buf: &CubeTensor<R>,
+            d_inner: usize,
+            scratch_tmp: &CubeTensor<R>,
+        ) {
+            self.push_step_offset(in_proj_buf, 0, xc_buf, 0, d_inner, scratch_tmp);
+        }
+    }
+
     /// Reusable GPU scratch buffers for zero-allocation Mamba-2 `M=1` step.
     pub struct MambaGpuScratch<R: CubeRuntime> {
         pub norm_buf: CubeTensor<R>,
         pub in_proj_buf: CubeTensor<R>,
-        pub x_main_buf: CubeTensor<R>,
-        pub z_buf: CubeTensor<R>,
         pub xc_buf: CubeTensor<R>,
         pub x_proj_buf: CubeTensor<R>,
-        pub dt_pre_buf: CubeTensor<R>,
-        pub b_buf: CubeTensor<R>,
-        pub c_buf: CubeTensor<R>,
         pub dt_raw_buf: CubeTensor<R>,
         pub y_buf: CubeTensor<R>,
         pub out_buf: CubeTensor<R>,
@@ -431,85 +547,353 @@ pub mod gpu {
             })
         }
 
-        /// Zero-host-sync, zero-allocation `M=1` Mamba-2 step on GPU.
-        /// Writes output (or delta when `return_delta == true`) into `out_dst`.
-        pub fn step_gpu(
+        /// Zero-host-sync, zero-allocation `M=1` Mamba-2 step on GPU with fused epilogue and
+        /// optional pre-normalized input (`pre_normed == true` reuses `scratch.norm_buf`).
+        /// When `record_x_main` is `true` (ReplaySSM capture), uses unfused `in_proj` + `conv1d`
+        /// so `scratch.in_proj_buf[0..d_inner]` holds `x_main`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn step_gpu_epilogue(
             &self,
             x: &CubeTensor<R>,
             state: &mut GpuMambaState<R>,
             scratch: &MambaGpuScratch<R>,
             out_dst: &CubeTensor<R>,
-            return_delta: bool,
+            pre_normed: bool,
+            record_x_main: bool,
+            epilogue: GemvEpilogue<'_, R>,
         ) {
-            launch_rms_norm(x, &self.norm_w, &scratch.norm_buf, 1, self.d_model, 1e-5);
-            self.in_proj
-                .gemv(&scratch.norm_buf, &scratch.in_proj_buf, &scratch.dummy_bias);
-            launch_vec_slice_copy(&scratch.in_proj_buf, &scratch.x_main_buf, 0, self.d_inner);
-            launch_vec_slice_copy(
-                &scratch.in_proj_buf,
-                &scratch.z_buf,
-                self.d_inner,
-                self.d_inner,
-            );
-
-            launch_conv1d_silu_step(
-                &scratch.x_main_buf,
-                &state.conv_cur,
-                &self.conv_w,
-                &self.conv_b,
-                &scratch.xc_buf,
-                &state.conv_alt,
-                self.d_inner,
-                self.d_conv,
-            );
+            if !pre_normed {
+                launch_rms_norm(x, &self.norm_w, &scratch.norm_buf, 1, self.d_model, 1e-5);
+            }
+            if !record_x_main {
+                if let GpuLinear::W4G64 {
+                    ref packed,
+                    ref sb_packed,
+                    bias: None,
+                    ..
+                } = self.in_proj
+                {
+                    launch_w4_in_proj_conv1d_silu(
+                        &scratch.norm_buf,
+                        packed,
+                        sb_packed,
+                        &state.conv_cur,
+                        &self.conv_w,
+                        &self.conv_b,
+                        &scratch.xc_buf,
+                        &state.conv_alt,
+                        &scratch.in_proj_buf,
+                        self.d_inner,
+                        self.d_model,
+                        self.d_conv,
+                    );
+                } else {
+                    self.in_proj
+                        .gemv(&scratch.norm_buf, &scratch.in_proj_buf, &scratch.dummy_bias);
+                    launch_conv1d_silu_step(
+                        &scratch.in_proj_buf,
+                        &state.conv_cur,
+                        &self.conv_w,
+                        &self.conv_b,
+                        &scratch.xc_buf,
+                        &state.conv_alt,
+                        self.d_inner,
+                        self.d_conv,
+                    );
+                }
+            } else {
+                self.in_proj
+                    .gemv(&scratch.norm_buf, &scratch.in_proj_buf, &scratch.dummy_bias);
+                launch_conv1d_silu_step(
+                    &scratch.in_proj_buf,
+                    &state.conv_cur,
+                    &self.conv_w,
+                    &self.conv_b,
+                    &scratch.xc_buf,
+                    &state.conv_alt,
+                    self.d_inner,
+                    self.d_conv,
+                );
+            }
             std::mem::swap(&mut state.conv_cur, &mut state.conv_alt);
 
             self.x_proj
                 .gemv(&scratch.xc_buf, &scratch.x_proj_buf, &scratch.dummy_bias);
-            launch_vec_slice_copy(&scratch.x_proj_buf, &scratch.dt_pre_buf, 0, self.dt_rank);
-            launch_vec_slice_copy(
-                &scratch.x_proj_buf,
-                &scratch.b_buf,
-                self.dt_rank,
-                self.d_state,
-            );
-            launch_vec_slice_copy(
-                &scratch.x_proj_buf,
-                &scratch.c_buf,
-                self.dt_rank + self.d_state,
-                self.d_state,
-            );
-            self.dt_proj.gemv(
-                &scratch.dt_pre_buf,
-                &scratch.dt_raw_buf,
-                &scratch.dummy_bias,
-            );
-
-            launch_mamba2_ssm_step_gated(
-                &scratch.xc_buf,
-                &scratch.z_buf,
-                &scratch.dt_raw_buf,
-                &scratch.b_buf,
-                &scratch.c_buf,
-                &self.a_log,
-                &self.d_skip,
-                &state.ssm_cur,
-                &scratch.y_buf,
-                &state.ssm_alt,
-                self.n_heads,
-                self.head_dim,
-                self.d_state,
-                self.long_ctx_factor,
-            );
+            if let GpuLinear::Dense {
+                ref weight,
+                ref bias,
+                ..
+            } = self.dt_proj
+            {
+                if self.d_state.is_multiple_of(4) && self.dt_rank.is_multiple_of(4) {
+                    let (dt_b_ct, has_dt_bias) = match bias {
+                        Some(b) => (b, true),
+                        None => (&scratch.dummy_bias, false),
+                    };
+                    launch_mamba2_dt_ssm_step_gated_offset(
+                        &scratch.xc_buf,
+                        &scratch.in_proj_buf,
+                        &scratch.x_proj_buf,
+                        weight,
+                        dt_b_ct,
+                        &self.a_log,
+                        &self.d_skip,
+                        &state.ssm_cur,
+                        &scratch.y_buf,
+                        &state.ssm_alt,
+                        0,
+                        self.d_inner,
+                        0,
+                        self.dt_rank,
+                        self.dt_rank + self.d_state,
+                        0,
+                        self.n_heads,
+                        self.head_dim,
+                        self.d_state,
+                        self.dt_rank,
+                        has_dt_bias,
+                        self.long_ctx_factor,
+                    );
+                } else {
+                    self.dt_proj.gemv(
+                        &scratch.x_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.dummy_bias,
+                    );
+                    launch_mamba2_ssm_step_gated(
+                        &scratch.xc_buf,
+                        &scratch.in_proj_buf,
+                        &scratch.dt_raw_buf,
+                        &scratch.x_proj_buf,
+                        &self.a_log,
+                        &self.d_skip,
+                        &state.ssm_cur,
+                        &scratch.y_buf,
+                        &state.ssm_alt,
+                        self.n_heads,
+                        self.head_dim,
+                        self.d_state,
+                        self.d_inner,
+                        self.dt_rank,
+                        self.dt_rank + self.d_state,
+                        self.long_ctx_factor,
+                    );
+                }
+            } else {
+                self.dt_proj.gemv(
+                    &scratch.x_proj_buf,
+                    &scratch.dt_raw_buf,
+                    &scratch.dummy_bias,
+                );
+                launch_mamba2_ssm_step_gated(
+                    &scratch.xc_buf,
+                    &scratch.in_proj_buf,
+                    &scratch.dt_raw_buf,
+                    &scratch.x_proj_buf,
+                    &self.a_log,
+                    &self.d_skip,
+                    &state.ssm_cur,
+                    &scratch.y_buf,
+                    &state.ssm_alt,
+                    self.n_heads,
+                    self.head_dim,
+                    self.d_state,
+                    self.d_inner,
+                    self.dt_rank,
+                    self.dt_rank + self.d_state,
+                    self.long_ctx_factor,
+                );
+            }
             std::mem::swap(&mut state.ssm_cur, &mut state.ssm_alt);
 
-            if return_delta {
-                self.out_proj
-                    .gemv(&scratch.y_buf, out_dst, &scratch.dummy_bias);
-            } else {
-                self.out_proj
-                    .gemv(&scratch.y_buf, &scratch.out_buf, &scratch.dummy_bias);
-                launch_vec_add(x, &scratch.out_buf, out_dst, self.d_model);
+            self.out_proj
+                .gemv_epilogue(&scratch.y_buf, out_dst, &scratch.dummy_bias, epilogue);
+        }
+
+        /// Batched `M`-token (`batch_m in 2..=4`) Mamba-2 GPU forward: reads `in_proj`, `x_proj`,
+        /// `dt_proj`, and `out_proj` weights ONCE across all `M` tokens and runs `M` tiny
+        /// coalesced conv1d + SSM steps in sequence.
+        #[allow(clippy::too_many_arguments)]
+        pub fn step_batch_m_gpu(
+            &self,
+            x: &CubeTensor<R>,
+            state: &mut GpuMambaState<R>,
+            scratch: &MambaGpuScratch<R>,
+            out_dst: &CubeTensor<R>,
+            batch_m: usize,
+            pre_normed: bool,
+            out_stride: usize,
+            accum_stride: usize,
+            epilogue: GemvEpilogue<'_, R>,
+            mut replay: Option<&mut GpuMambaReplay<R>>,
+        ) {
+            if !pre_normed {
+                launch_rms_norm(
+                    x,
+                    &self.norm_w,
+                    &scratch.norm_buf,
+                    batch_m,
+                    self.d_model,
+                    1e-5,
+                );
+            }
+            let in_proj_stride = 2 * self.d_inner;
+            self.in_proj.gemm_m_epilogue(
+                &scratch.norm_buf,
+                &scratch.in_proj_buf,
+                &scratch.dummy_bias,
+                self.d_model,
+                in_proj_stride,
+                0,
+                batch_m,
+                GemvEpilogue::Store { out_offset: 0 },
+            );
+
+            for t in 0..batch_m {
+                launch_conv1d_silu_step_offset(
+                    &scratch.in_proj_buf,
+                    &state.conv_cur,
+                    &self.conv_w,
+                    &self.conv_b,
+                    &scratch.xc_buf,
+                    &state.conv_alt,
+                    t * in_proj_stride,
+                    t * self.d_inner,
+                    self.d_inner,
+                    self.d_conv,
+                );
+                std::mem::swap(&mut state.conv_cur, &mut state.conv_alt);
+                if let Some(ref mut rep) = replay {
+                    rep.push_step_offset(
+                        &scratch.in_proj_buf,
+                        t * in_proj_stride,
+                        &scratch.xc_buf,
+                        t * self.d_inner,
+                        self.d_inner,
+                        &scratch.y_buf,
+                    );
+                }
+            }
+
+            let xp_stride = self.dt_rank + 2 * self.d_state;
+            self.x_proj.gemm_m_epilogue(
+                &scratch.xc_buf,
+                &scratch.x_proj_buf,
+                &scratch.dummy_bias,
+                self.d_inner,
+                xp_stride,
+                0,
+                batch_m,
+                GemvEpilogue::Store { out_offset: 0 },
+            );
+            self.dt_proj.gemm_m_epilogue(
+                &scratch.x_proj_buf,
+                &scratch.dt_raw_buf,
+                &scratch.dummy_bias,
+                xp_stride,
+                self.n_heads,
+                0,
+                batch_m,
+                GemvEpilogue::Store { out_offset: 0 },
+            );
+
+            for t in 0..batch_m {
+                launch_mamba2_ssm_step_gated_offset(
+                    &scratch.xc_buf,
+                    &scratch.in_proj_buf,
+                    &scratch.dt_raw_buf,
+                    &scratch.x_proj_buf,
+                    &self.a_log,
+                    &self.d_skip,
+                    &state.ssm_cur,
+                    &scratch.y_buf,
+                    &state.ssm_alt,
+                    t * self.d_inner,
+                    t * in_proj_stride + self.d_inner,
+                    t * self.n_heads,
+                    t * xp_stride + self.dt_rank,
+                    t * xp_stride + self.dt_rank + self.d_state,
+                    t * self.d_inner,
+                    self.n_heads,
+                    self.head_dim,
+                    self.d_state,
+                    self.long_ctx_factor,
+                );
+                std::mem::swap(&mut state.ssm_cur, &mut state.ssm_alt);
+            }
+
+            self.out_proj.gemm_m_epilogue(
+                &scratch.y_buf,
+                out_dst,
+                &scratch.dummy_bias,
+                self.d_inner,
+                out_stride,
+                accum_stride,
+                batch_m,
+                epilogue,
+            );
+        }
+
+        /// GPU-resident ReplaySSM rollback: reconstruct exact `(conv_cur, ssm_cur)` after
+        /// `accepted` tokens with ZERO host syncs and ZERO GPU<->CPU transfers.
+        pub fn rollback_state_gpu(
+            &self,
+            state: &mut GpuMambaState<R>,
+            replay: &GpuMambaReplay<R>,
+            accepted: usize,
+            scratch: &MambaGpuScratch<R>,
+        ) {
+            if replay.conv_len > 0 {
+                launch_vec_slice_copy(&replay.pre_conv_state, &state.conv_cur, 0, replay.conv_len);
+            }
+            launch_vec_slice_copy(&replay.pre_ssm_state, &state.ssm_cur, 0, replay.ssm_len);
+            if accepted == 0 {
+                return;
+            }
+            for t in 0..accepted {
+                let t_off = t * self.d_inner;
+                if replay.conv_len > 0 {
+                    launch_conv1d_silu_step_offset(
+                        &replay.x_main_buf,
+                        &state.conv_cur,
+                        &self.conv_w,
+                        &self.conv_b,
+                        &scratch.xc_buf,
+                        &state.conv_alt,
+                        t_off,
+                        0,
+                        self.d_inner,
+                        self.d_conv,
+                    );
+                    std::mem::swap(&mut state.conv_cur, &mut state.conv_alt);
+                }
+                launch_vec_slice_copy(&replay.xc_buf, &scratch.xc_buf, t_off, self.d_inner);
+                self.x_proj
+                    .gemv(&scratch.xc_buf, &scratch.x_proj_buf, &scratch.dummy_bias);
+                self.dt_proj.gemv(
+                    &scratch.x_proj_buf,
+                    &scratch.dt_raw_buf,
+                    &scratch.dummy_bias,
+                );
+                launch_mamba2_ssm_step_gated(
+                    &scratch.xc_buf,
+                    &scratch.in_proj_buf,
+                    &scratch.dt_raw_buf,
+                    &scratch.x_proj_buf,
+                    &self.a_log,
+                    &self.d_skip,
+                    &state.ssm_cur,
+                    &scratch.y_buf,
+                    &state.ssm_alt,
+                    self.n_heads,
+                    self.head_dim,
+                    self.d_state,
+                    self.d_inner,
+                    self.dt_rank,
+                    self.dt_rank + self.d_state,
+                    self.long_ctx_factor,
+                );
+                std::mem::swap(&mut state.ssm_cur, &mut state.ssm_alt);
             }
         }
     }

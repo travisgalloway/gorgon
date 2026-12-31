@@ -27,6 +27,7 @@ pub mod gpu {
         k_cache: &mut Tensor<f32>,
         v_cache: &mut Tensor<f32>,
         pos: u32,
+        qkv_offset: u32,
         rope_base_ln: f32,
         #[comptime] n_heads: u32,
         #[comptime] n_kv_heads: u32,
@@ -42,6 +43,7 @@ pub mod gpu {
         let d_attn = nh_u * hd_u;
         let d_kv = nkv_u * hd_u;
         let pos_u = pos as usize;
+        let qkv_off = qkv_offset as usize;
 
         if head_idx >= nh_u + nkv_u {
             terminate!();
@@ -52,12 +54,13 @@ pub mod gpu {
         if head_idx < nh_u {
             // Query head
             let q_base = head_idx * hd_u;
+            let q_src_base = qkv_off + q_base;
             let mut inv_rms = 1.0_f32;
             if has_qk_norm != 0u32 {
                 let mut sum_sq = 0.0_f32;
                 let mut d = tid;
                 while d < hd_u {
-                    let v = qkv[q_base + d];
+                    let v = qkv[q_src_base + d];
                     sum_sq += v * v;
                     d += 128usize;
                 }
@@ -78,8 +81,8 @@ pub mod gpu {
             let pos_f = pos as f32;
             let mut i = tid;
             while i < half_u {
-                let mut x1 = qkv[q_base + i];
-                let mut x2 = qkv[q_base + half_u + i];
+                let mut x1 = qkv[q_src_base + i];
+                let mut x2 = qkv[q_src_base + half_u + i];
                 if has_qk_norm != 0u32 {
                     x1 = x1 * inv_rms * q_norm_w[i];
                     x2 = x2 * inv_rms * q_norm_w[half_u + i];
@@ -95,8 +98,8 @@ pub mod gpu {
         } else {
             // Key + Value head
             let kh = head_idx - nh_u;
-            let k_src_base = d_attn + kh * hd_u;
-            let v_src_base = d_attn + d_kv + kh * hd_u;
+            let k_src_base = qkv_off + d_attn + kh * hd_u;
+            let v_src_base = qkv_off + d_attn + d_kv + kh * hd_u;
             let kv_dst_base = pos_u * d_kv + kh * hd_u;
 
             let mut inv_rms = 1.0_f32;
@@ -162,6 +165,8 @@ pub mod gpu {
         g_pre: &Tensor<f32>,
         attn_out: &mut Tensor<f32>,
         total_len: u32,
+        g_offset: u32,
+        out_offset: u32,
         scale: f32,
         #[comptime] n_heads: u32,
         #[comptime] n_kv_heads: u32,
@@ -286,22 +291,24 @@ pub mod gpu {
         }
 
         let inv_sum = 1.0_f32 / running_sum;
+        let g_off = g_offset as usize;
+        let o_off = out_offset as usize;
         let mut d_w = tid;
         while d_w < hd_u {
             let mut val = smem_out[d_w] * inv_sum;
             if has_output_gate != 0u32 {
-                let gv = g_pre[q_base + d_w];
+                let gv = g_pre[g_off + q_base + d_w];
                 let sig = 1.0_f32 / (1.0_f32 + f32::exp(-gv));
                 val *= sig;
             }
-            attn_out[q_base + d_w] = val;
+            attn_out[o_off + q_base + d_w] = val;
             d_w += 128usize;
         }
     }
 
-    /// Launch `gqa_qk_norm_rope_cache_kernel` on a CubeCL runtime.
+    /// Launch `gqa_qk_norm_rope_cache_kernel` with an explicit `qkv_offset`.
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_gqa_qk_norm_rope_cache<R: CubeRuntime>(
+    pub fn launch_gqa_qk_norm_rope_cache_offset<R: CubeRuntime>(
         qkv: &CubeTensor<R>,
         q_norm_w: &CubeTensor<R>,
         k_norm_w: &CubeTensor<R>,
@@ -309,6 +316,7 @@ pub mod gpu {
         k_cache: &CubeTensor<R>,
         v_cache: &CubeTensor<R>,
         pos: usize,
+        qkv_offset: usize,
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
@@ -328,11 +336,82 @@ pub mod gpu {
             k_cache.clone().into_tensor_arg(),
             v_cache.clone().into_tensor_arg(),
             pos as u32,
+            qkv_offset as u32,
             rope_base_ln,
             n_heads as u32,
             n_kv_heads as u32,
             head_dim as u32,
             u32::from(has_qk_norm),
+        );
+    }
+
+    /// Launch `gqa_qk_norm_rope_cache_kernel` on a CubeCL runtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_gqa_qk_norm_rope_cache<R: CubeRuntime>(
+        qkv: &CubeTensor<R>,
+        q_norm_w: &CubeTensor<R>,
+        k_norm_w: &CubeTensor<R>,
+        q_out: &CubeTensor<R>,
+        k_cache: &CubeTensor<R>,
+        v_cache: &CubeTensor<R>,
+        pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_base: f64,
+        has_qk_norm: bool,
+    ) {
+        launch_gqa_qk_norm_rope_cache_offset(
+            qkv,
+            q_norm_w,
+            k_norm_w,
+            q_out,
+            k_cache,
+            v_cache,
+            pos,
+            0,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_base,
+            has_qk_norm,
+        );
+    }
+
+    /// Launch `gqa_decode_attn_gated_kernel` with explicit `g_offset` and `out_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_gqa_decode_attn_gated_offset<R: CubeRuntime>(
+        q: &CubeTensor<R>,
+        k_cache: &CubeTensor<R>,
+        v_cache: &CubeTensor<R>,
+        g_pre: &CubeTensor<R>,
+        attn_out: &CubeTensor<R>,
+        total_len: usize,
+        g_offset: usize,
+        out_offset: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        has_output_gate: bool,
+    ) {
+        let scale = (1.0_f64 / (head_dim as f64).sqrt()) as f32;
+        gqa_decode_attn_gated_kernel::launch::<R>(
+            &q.client,
+            CubeCount::Static(n_heads as u32, 1, 1),
+            CubeDim::new_1d(128),
+            q.clone().into_tensor_arg(),
+            k_cache.clone().into_tensor_arg(),
+            v_cache.clone().into_tensor_arg(),
+            g_pre.clone().into_tensor_arg(),
+            attn_out.clone().into_tensor_arg(),
+            total_len as u32,
+            g_offset as u32,
+            out_offset as u32,
+            scale,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            u32::from(has_output_gate),
         );
     }
 
@@ -350,22 +429,19 @@ pub mod gpu {
         head_dim: usize,
         has_output_gate: bool,
     ) {
-        let scale = (1.0_f64 / (head_dim as f64).sqrt()) as f32;
-        gqa_decode_attn_gated_kernel::launch::<R>(
-            &q.client,
-            CubeCount::Static(n_heads as u32, 1, 1),
-            CubeDim::new_1d(128),
-            q.clone().into_tensor_arg(),
-            k_cache.clone().into_tensor_arg(),
-            v_cache.clone().into_tensor_arg(),
-            g_pre.clone().into_tensor_arg(),
-            attn_out.clone().into_tensor_arg(),
-            total_len as u32,
-            scale,
-            n_heads as u32,
-            n_kv_heads as u32,
-            head_dim as u32,
-            u32::from(has_output_gate),
+        launch_gqa_decode_attn_gated_offset(
+            q,
+            k_cache,
+            v_cache,
+            g_pre,
+            attn_out,
+            total_len,
+            0,
+            0,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            has_output_gate,
         );
     }
 }

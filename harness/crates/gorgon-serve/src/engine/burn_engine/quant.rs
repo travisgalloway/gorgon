@@ -753,7 +753,9 @@ pub mod gpu {
     use cubecl::prelude::CubeElement;
     use gorgon_kernels::common::gpu::launch_vec_add_inplace;
     use gorgon_kernels::w4_gemv::gpu::{
-        launch_dense_f32_gemv, launch_w4_affine_g64_gemv, launch_w8_affine_g64_gemv,
+        launch_dense_f32_gemm_m, launch_dense_f32_gemv_epilogue, launch_w4_affine_g64_gemm_m,
+        launch_w4_affine_g64_gemv_epilogue, launch_w8_affine_g64_gemm_m,
+        launch_w8_affine_g64_gemv_epilogue,
     };
 
     use super::{BurnWeightStore, CpuLinear, CpuMoEExperts};
@@ -831,6 +833,32 @@ pub mod gpu {
         },
     }
 
+    /// Fused epilogue operation for `GpuLinear::gemv_epilogue` and `indexed_w4_moe_down_combine`.
+    #[derive(Clone, Copy)]
+    pub enum GemvEpilogue<'a, R: CubeRuntime> {
+        /// `out[out_offset + r] = y[r]`
+        Store { out_offset: usize },
+        /// `out[out_offset + r] = residual[r] + y[r]`
+        AddResidual {
+            residual: &'a CubeTensor<R>,
+            out_offset: usize,
+        },
+        /// `out[out_offset + r] += y[r]`
+        AccumInplace { out_offset: usize },
+        /// `out[r] = residual[r] + y[r]` AND `accum[accum_offset + r] = y[r]`
+        AddResidualAndStoreAccum {
+            residual: &'a CubeTensor<R>,
+            accum: &'a CubeTensor<R>,
+            accum_offset: usize,
+        },
+        /// `out[r] = residual[r] + y[r]` AND `accum[accum_offset + r] += y[r]`
+        AddResidualAndAccumInplace {
+            residual: &'a CubeTensor<R>,
+            accum: &'a CubeTensor<R>,
+            accum_offset: usize,
+        },
+    }
+
     impl<R: CubeRuntime> GpuLinear<R> {
         pub fn from_cpu(cpu: &CpuLinear, dev: &R::Device) -> Self {
             match cpu {
@@ -900,8 +928,33 @@ pub mod gpu {
             }
         }
 
-        /// Launch single-token GEMV (`x: [in_features]` -> `out: [out_features]`) with zero host syncs.
-        pub fn gemv(&self, x: &CubeTensor<R>, out: &CubeTensor<R>, dummy_bias: &CubeTensor<R>) {
+        /// Launch single-token GEMV (`x: [in_features]` -> `out`) with fused residual/BlockAttnRes
+        /// epilogue and zero host syncs.
+        pub fn gemv_epilogue(
+            &self,
+            x: &CubeTensor<R>,
+            out: &CubeTensor<R>,
+            dummy_bias: &CubeTensor<R>,
+            epilogue: GemvEpilogue<'_, R>,
+        ) {
+            let (res_ref, accum_ref, out_off, accum_off, mode) = match epilogue {
+                GemvEpilogue::Store { out_offset } => (x, dummy_bias, out_offset, 0, 0u32),
+                GemvEpilogue::AddResidual {
+                    residual,
+                    out_offset,
+                } => (residual, dummy_bias, out_offset, 0, 1u32),
+                GemvEpilogue::AccumInplace { out_offset } => (x, dummy_bias, out_offset, 0, 2u32),
+                GemvEpilogue::AddResidualAndStoreAccum {
+                    residual,
+                    accum,
+                    accum_offset,
+                } => (residual, accum, 0, accum_offset, 3u32),
+                GemvEpilogue::AddResidualAndAccumInplace {
+                    residual,
+                    accum,
+                    accum_offset,
+                } => (residual, accum, 0, accum_offset, 4u32),
+            };
             match self {
                 Self::W4G64 {
                     packed,
@@ -910,16 +963,55 @@ pub mod gpu {
                     out_features,
                     in_features,
                 } => {
-                    launch_w4_affine_g64_gemv(
-                        x,
-                        packed,
-                        sb_packed,
-                        out,
-                        *out_features,
-                        *in_features,
-                    );
                     if let Some(b) = bias {
-                        launch_vec_add_inplace(out, b, *out_features);
+                        if mode == 0 {
+                            launch_w4_affine_g64_gemv_epilogue(
+                                x,
+                                packed,
+                                sb_packed,
+                                b,
+                                out,
+                                dummy_bias,
+                                out_off,
+                                0,
+                                *out_features,
+                                *in_features,
+                                1,
+                            );
+                        } else {
+                            assert!(
+                                out_off == 0 && mode < 3,
+                                "W4G64 bias not supported with non-zero out_offset or dual-output epilogue"
+                            );
+                            launch_w4_affine_g64_gemv_epilogue(
+                                x,
+                                packed,
+                                sb_packed,
+                                res_ref,
+                                out,
+                                accum_ref,
+                                out_off,
+                                accum_off,
+                                *out_features,
+                                *in_features,
+                                mode,
+                            );
+                            launch_vec_add_inplace(out, b, *out_features);
+                        }
+                    } else {
+                        launch_w4_affine_g64_gemv_epilogue(
+                            x,
+                            packed,
+                            sb_packed,
+                            res_ref,
+                            out,
+                            accum_ref,
+                            out_off,
+                            accum_off,
+                            *out_features,
+                            *in_features,
+                            mode,
+                        );
                     }
                 }
                 Self::W8G64 {
@@ -929,16 +1021,53 @@ pub mod gpu {
                     out_features,
                     in_features,
                 } => {
-                    launch_w8_affine_g64_gemv(
-                        x,
-                        packed,
-                        sb_packed,
-                        out,
-                        *out_features,
-                        *in_features,
-                    );
                     if let Some(b) = bias {
-                        launch_vec_add_inplace(out, b, *out_features);
+                        if mode == 0 {
+                            launch_w8_affine_g64_gemv_epilogue(
+                                x,
+                                packed,
+                                sb_packed,
+                                b,
+                                out,
+                                dummy_bias,
+                                out_off,
+                                0,
+                                *out_features,
+                                *in_features,
+                                1,
+                            );
+                        } else {
+                            launch_w8_affine_g64_gemv_epilogue(
+                                x,
+                                packed,
+                                sb_packed,
+                                res_ref,
+                                out,
+                                accum_ref,
+                                out_off,
+                                accum_off,
+                                *out_features,
+                                *in_features,
+                                mode,
+                            );
+                            if out_off == 0 {
+                                launch_vec_add_inplace(out, b, *out_features);
+                            }
+                        }
+                    } else {
+                        launch_w8_affine_g64_gemv_epilogue(
+                            x,
+                            packed,
+                            sb_packed,
+                            res_ref,
+                            out,
+                            accum_ref,
+                            out_off,
+                            accum_off,
+                            *out_features,
+                            *in_features,
+                            mode,
+                        );
                     }
                 }
                 Self::Dense {
@@ -951,14 +1080,146 @@ pub mod gpu {
                         Some(b) => (b, true),
                         None => (dummy_bias, false),
                     };
-                    launch_dense_f32_gemv(
+                    launch_dense_f32_gemv_epilogue(
                         x,
                         weight,
                         b_ref,
+                        res_ref,
                         out,
+                        accum_ref,
+                        out_off,
+                        accum_off,
                         *out_features,
                         *in_features,
                         has_bias,
+                        mode,
+                    );
+                }
+            }
+        }
+
+        /// Launch single-token GEMV (`x: [in_features]` -> `out: [out_features]`) with zero host syncs.
+        pub fn gemv(&self, x: &CubeTensor<R>, out: &CubeTensor<R>, dummy_bias: &CubeTensor<R>) {
+            self.gemv_epilogue(x, out, dummy_bias, GemvEpilogue::Store { out_offset: 0 });
+        }
+
+        /// Launch batched `M`-token (`batch_m in 2..=4`) GEMM reading weights ONCE across all `M` tokens.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gemm_m_epilogue(
+            &self,
+            x: &CubeTensor<R>,
+            out: &CubeTensor<R>,
+            dummy_bias: &CubeTensor<R>,
+            x_stride: usize,
+            out_stride: usize,
+            accum_stride: usize,
+            batch_m: usize,
+            epilogue: GemvEpilogue<'_, R>,
+        ) {
+            let (res_ref, accum_ref, out_off, accum_off, mode) = match epilogue {
+                GemvEpilogue::Store { out_offset } => (x, dummy_bias, out_offset, 0, 0u32),
+                GemvEpilogue::AddResidual {
+                    residual,
+                    out_offset,
+                } => (residual, dummy_bias, out_offset, 0, 1u32),
+                GemvEpilogue::AccumInplace { out_offset } => (x, dummy_bias, out_offset, 0, 2u32),
+                GemvEpilogue::AddResidualAndStoreAccum {
+                    residual,
+                    accum,
+                    accum_offset,
+                } => (residual, accum, 0, accum_offset, 3u32),
+                GemvEpilogue::AddResidualAndAccumInplace {
+                    residual,
+                    accum,
+                    accum_offset,
+                } => (residual, accum, 0, accum_offset, 4u32),
+            };
+            match self {
+                Self::W4G64 {
+                    packed,
+                    sb_packed,
+                    bias,
+                    out_features,
+                    in_features,
+                } => {
+                    assert!(
+                        bias.is_none(),
+                        "W4G64 gemm_m_epilogue does not support non-None bias"
+                    );
+                    launch_w4_affine_g64_gemm_m(
+                        x,
+                        packed,
+                        sb_packed,
+                        res_ref,
+                        out,
+                        accum_ref,
+                        out_off,
+                        accum_off,
+                        *out_features,
+                        *in_features,
+                        x_stride,
+                        out_stride,
+                        accum_stride,
+                        batch_m,
+                        mode,
+                    );
+                }
+                Self::W8G64 {
+                    packed,
+                    sb_packed,
+                    bias,
+                    out_features,
+                    in_features,
+                } => {
+                    assert!(
+                        bias.is_none(),
+                        "W8G64 gemm_m_epilogue does not support non-None bias"
+                    );
+                    launch_w8_affine_g64_gemm_m(
+                        x,
+                        packed,
+                        sb_packed,
+                        res_ref,
+                        out,
+                        accum_ref,
+                        out_off,
+                        accum_off,
+                        *out_features,
+                        *in_features,
+                        x_stride,
+                        out_stride,
+                        accum_stride,
+                        batch_m,
+                        mode,
+                    );
+                }
+                Self::Dense {
+                    weight,
+                    bias,
+                    out_features,
+                    in_features,
+                } => {
+                    let (b_ref, has_bias) = match bias {
+                        Some(b) => (b, true),
+                        None => (dummy_bias, false),
+                    };
+                    launch_dense_f32_gemm_m(
+                        x,
+                        weight,
+                        b_ref,
+                        res_ref,
+                        out,
+                        accum_ref,
+                        out_off,
+                        accum_off,
+                        *out_features,
+                        *in_features,
+                        x_stride,
+                        out_stride,
+                        accum_stride,
+                        batch_m,
+                        has_bias,
+                        mode,
                     );
                 }
             }

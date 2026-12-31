@@ -315,13 +315,17 @@ impl CpuMoEBlock {
 pub mod gpu {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
-    use gorgon_kernels::common::gpu::{launch_rms_norm, launch_vec_add};
-    use gorgon_kernels::moe_gemv::gpu::{launch_indexed_w4_moe, launch_moe_router_topk};
+    use gorgon_kernels::common::gpu::{launch_rms_norm, launch_vec_add, launch_vec_copy_to_offset};
+    use gorgon_kernels::moe_gemv::gpu::{
+        launch_indexed_w4_moe, launch_indexed_w4_moe_batch_m, launch_indexed_w4_moe_epilogue,
+        launch_indexed_w4_moe_topk_epilogue, launch_moe_router_topk,
+    };
     use gorgon_kernels::moe_gemv::moe_router_topk_cpu;
 
     use super::CpuMoEBlock;
     use crate::engine::burn_engine::quant::gpu::{
-        read_f32, read_i32, upload_f32, upload_i32, GpuExpert, GpuLinear, GpuMoEExperts,
+        read_f32, read_i32, upload_f32, upload_i32, GemvEpilogue, GpuExpert, GpuLinear,
+        GpuMoEExperts,
     };
     use crate::engine::burn_engine::quant::BurnWeightStore;
     use crate::engine::config::ModelConfig;
@@ -414,22 +418,104 @@ pub mod gpu {
             })
         }
 
-        /// Zero-host-sync `M=1` MoE step on GPU when experts are 3D-packed W4A16 (fast path),
-        /// with clean fallback for dense/latent parity fixtures.
-        pub fn step_gpu(
+        /// Deduplicated batched `M`-token (`batch_m in 2..=4`) W4A16 MoE GPU forward:
+        /// reads every active expert weight AT MOST ONCE across all `M` tokens.
+        #[allow(clippy::too_many_arguments)]
+        pub fn step_batch_m_gpu(
             &self,
             x: &CubeTensor<R>,
             scratch: &MoEGpuScratch<R>,
             out_dst: &CubeTensor<R>,
-            return_delta: bool,
-            capture_routing: bool,
-        ) -> Result<Option<Vec<u16>>> {
-            launch_rms_norm(x, &self.norm_w, &scratch.norm_buf, 1, self.d_model, 1e-5);
-            self.router.gemv(
+            batch_m: usize,
+            pre_normed: bool,
+            out_stride: usize,
+            epilogue: GemvEpilogue<'_, R>,
+        ) {
+            if !pre_normed {
+                launch_rms_norm(
+                    x,
+                    &self.norm_w,
+                    &scratch.norm_buf,
+                    batch_m,
+                    self.d_model,
+                    1e-5,
+                );
+            }
+            self.router.gemm_m_epilogue(
                 &scratch.norm_buf,
                 &scratch.router_logits_buf,
                 &scratch.dummy_bias,
+                self.d_model,
+                self.n_experts,
+                0,
+                batch_m,
+                GemvEpilogue::Store { out_offset: 0 },
             );
+            let (rb_ref, has_bias) = match &self.route_bias {
+                Some(b) => (b, true),
+                None => (&scratch.dummy_bias, false),
+            };
+            let k_routed = self.top_k.min(self.n_experts);
+            let GpuMoEExperts::PackedW4(pw4) = &self.experts else {
+                unreachable!("step_batch_m_gpu requires PackedW4 experts");
+            };
+            let (res_ref, out_off, ep_mode) = match epilogue {
+                GemvEpilogue::Store { out_offset } => (&scratch.norm_buf, out_offset, 0u32),
+                GemvEpilogue::AddResidual {
+                    residual,
+                    out_offset,
+                } => (residual, out_offset, 1u32),
+                GemvEpilogue::AccumInplace { out_offset } => (&scratch.norm_buf, out_offset, 2u32),
+                GemvEpilogue::AddResidualAndStoreAccum { .. }
+                | GemvEpilogue::AddResidualAndAccumInplace { .. } => {
+                    unreachable!("MoE does not use dual-output epilogue")
+                }
+            };
+            launch_indexed_w4_moe_batch_m(
+                &scratch.norm_buf,
+                &scratch.router_logits_buf,
+                rb_ref,
+                &pw4.gate_packed,
+                &pw4.gate_sb,
+                &pw4.up_packed,
+                &pw4.up_sb,
+                &pw4.down_packed,
+                &pw4.down_sb,
+                &scratch.expert_ids_buf,
+                &scratch.expert_weights_buf,
+                &scratch.moe_hidden_buf,
+                res_ref,
+                out_dst,
+                out_off,
+                out_stride,
+                self.n_experts,
+                k_routed,
+                self.n_shared,
+                pw4.d_in,
+                pw4.d_ff,
+                pw4.d_out,
+                batch_m,
+                has_bias,
+                ep_mode,
+            );
+        }
+
+        /// Zero-host-sync `M=1` MoE step on GPU when experts are 3D-packed W4A16 (fast path)
+        /// with fused router GEMV+topk, fused residual/BlockAttnRes epilogue, and optional
+        /// pre-normalized input (`pre_normed == true` reuses `scratch.norm_buf`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn step_gpu_epilogue(
+            &self,
+            x: &CubeTensor<R>,
+            scratch: &MoEGpuScratch<R>,
+            out_dst: &CubeTensor<R>,
+            pre_normed: bool,
+            epilogue: GemvEpilogue<'_, R>,
+            capture_routing: bool,
+        ) -> Result<Option<Vec<u16>>> {
+            if !pre_normed {
+                launch_rms_norm(x, &self.norm_w, &scratch.norm_buf, 1, self.d_model, 1e-5);
+            }
             let (rb_ref, has_bias) = match &self.route_bias {
                 Some(b) => (b, true),
                 None => (&scratch.dummy_bias, false),
@@ -441,7 +527,60 @@ pub mod gpu {
             };
 
             // Zero-host-sync GPU top-k kernel supports 1 <= n_experts <= 128 and top_k <= 16.
-            // Fall back safely to host top-k + upload for larger expert counts without OOB shared-mem access.
+            // Keep router GEMV multi-workgroup so all GPU cores participate on `[n_experts, d_model]`.
+            self.router.gemv(
+                &scratch.norm_buf,
+                &scratch.router_logits_buf,
+                &scratch.dummy_bias,
+            );
+            if !capture_routing
+                && (1..=32).contains(&self.n_experts)
+                && k_routed <= 16
+                && k_routed + n_shared_merged <= 24
+            {
+                if let (GpuMoEExperts::PackedW4(pw4), None) = (&self.experts, &self.latent) {
+                    let (res_ref, out_off, ep_mode) = match epilogue {
+                        GemvEpilogue::Store { out_offset } => (&scratch.norm_buf, out_offset, 0u32),
+                        GemvEpilogue::AddResidual {
+                            residual,
+                            out_offset,
+                        } => (residual, out_offset, 1u32),
+                        GemvEpilogue::AccumInplace { out_offset } => {
+                            (&scratch.norm_buf, out_offset, 2u32)
+                        }
+                        GemvEpilogue::AddResidualAndStoreAccum { .. }
+                        | GemvEpilogue::AddResidualAndAccumInplace { .. } => {
+                            unreachable!("MoE does not use dual-output epilogue")
+                        }
+                    };
+                    launch_indexed_w4_moe_topk_epilogue(
+                        &scratch.norm_buf,
+                        &scratch.router_logits_buf,
+                        rb_ref,
+                        &pw4.gate_packed,
+                        &pw4.gate_sb,
+                        &pw4.up_packed,
+                        &pw4.up_sb,
+                        &pw4.down_packed,
+                        &pw4.down_sb,
+                        &scratch.expert_ids_buf,
+                        &scratch.expert_weights_buf,
+                        &scratch.moe_hidden_buf,
+                        res_ref,
+                        out_dst,
+                        out_off,
+                        self.n_experts,
+                        k_routed,
+                        n_shared_merged,
+                        has_bias,
+                        pw4.d_in,
+                        pw4.d_ff,
+                        pw4.d_out,
+                        ep_mode,
+                    );
+                    return Ok(None);
+                }
+            }
             let (ids_ct_fallback, ws_ct_fallback, captured) = if (1..=128).contains(&self.n_experts)
                 && k_routed <= 16
             {
@@ -491,12 +630,21 @@ pub mod gpu {
             match (&self.experts, &self.latent) {
                 (GpuMoEExperts::PackedW4(pw4), None) => {
                     let k_active = k_routed + n_shared_merged;
-                    let target = if return_delta {
-                        out_dst
-                    } else {
-                        &scratch.out_buf
+                    let (res_ref, out_off, ep_mode) = match epilogue {
+                        GemvEpilogue::Store { out_offset } => (&scratch.norm_buf, out_offset, 0u32),
+                        GemvEpilogue::AddResidual {
+                            residual,
+                            out_offset,
+                        } => (residual, out_offset, 1u32),
+                        GemvEpilogue::AccumInplace { out_offset } => {
+                            (&scratch.norm_buf, out_offset, 2u32)
+                        }
+                        GemvEpilogue::AddResidualAndStoreAccum { .. }
+                        | GemvEpilogue::AddResidualAndAccumInplace { .. } => {
+                            unreachable!("MoE does not use dual-output epilogue")
+                        }
                     };
-                    launch_indexed_w4_moe(
+                    launch_indexed_w4_moe_epilogue(
                         &scratch.norm_buf,
                         &pw4.gate_packed,
                         &pw4.gate_sb,
@@ -507,15 +655,15 @@ pub mod gpu {
                         expert_ids_ref,
                         expert_weights_ref,
                         &scratch.moe_hidden_buf,
-                        target,
+                        res_ref,
+                        out_dst,
+                        out_off,
                         pw4.d_in,
                         pw4.d_ff,
                         pw4.d_out,
                         k_active,
+                        ep_mode,
                     );
-                    if !return_delta {
-                        launch_vec_add(x, &scratch.out_buf, out_dst, self.d_model);
-                    }
                 }
                 (GpuMoEExperts::PackedW4(pw4), Some(lat)) => {
                     let dev = &x.device;
@@ -544,12 +692,8 @@ pub mod gpu {
                     let y_norm =
                         crate::engine::burn_engine::quant::gpu::zeros_f32(lat.latent_dim, dev);
                     launch_rms_norm(&y_lat, &lat.norm_w, &y_norm, 1, lat.latent_dim, 1e-5);
-                    if return_delta {
-                        lat.up.gemv(&y_norm, out_dst, &scratch.dummy_bias);
-                    } else {
-                        lat.up.gemv(&y_norm, &scratch.out_buf, &scratch.dummy_bias);
-                        launch_vec_add(x, &scratch.out_buf, out_dst, self.d_model);
-                    }
+                    lat.up
+                        .gemv_epilogue(&y_norm, out_dst, &scratch.dummy_bias, epilogue);
                 }
                 (
                     GpuMoEExperts::PerExpert {
@@ -605,15 +749,44 @@ pub mod gpu {
                         }
                     }
                     let delta_ct = upload_f32(&out_host, dev);
-                    if return_delta {
-                        gorgon_kernels::common::gpu::launch_vec_slice_copy(
-                            &delta_ct,
-                            out_dst,
-                            0,
-                            self.d_model,
-                        );
-                    } else {
-                        launch_vec_add(x, &delta_ct, out_dst, self.d_model);
+                    match epilogue {
+                        GemvEpilogue::Store { out_offset } => {
+                            launch_vec_copy_to_offset(&delta_ct, out_dst, out_offset, self.d_model);
+                        }
+                        GemvEpilogue::AddResidual {
+                            residual,
+                            out_offset,
+                        } => {
+                            if out_offset == 0 {
+                                launch_vec_add(residual, &delta_ct, out_dst, self.d_model);
+                            } else {
+                                launch_vec_add(residual, &delta_ct, &scratch.out_buf, self.d_model);
+                                launch_vec_copy_to_offset(
+                                    &scratch.out_buf,
+                                    out_dst,
+                                    out_offset,
+                                    self.d_model,
+                                );
+                            }
+                        }
+                        GemvEpilogue::AccumInplace { out_offset } => {
+                            gorgon_kernels::common::gpu::launch_vec_slice_copy(
+                                out_dst,
+                                &scratch.out_buf,
+                                out_offset,
+                                self.d_model,
+                            );
+                            gorgon_kernels::common::gpu::launch_vec_add_inplace(
+                                &delta_ct,
+                                &scratch.out_buf,
+                                self.d_model,
+                            );
+                            launch_vec_copy_to_offset(&delta_ct, out_dst, out_offset, self.d_model);
+                        }
+                        GemvEpilogue::AddResidualAndStoreAccum { .. }
+                        | GemvEpilogue::AddResidualAndAccumInplace { .. } => {
+                            unreachable!("MoE does not use dual-output epilogue")
+                        }
                     }
                 }
             }

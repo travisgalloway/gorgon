@@ -273,6 +273,46 @@ pub mod gpu {
         }
     }
 
+    /// GPU-resident ReplaySSM buffer for one Engram layer (ZERO GPU->CPU state snapshots).
+    pub struct GpuEngramReplay<R: CubeRuntime> {
+        pub pre_conv_state: Option<CubeTensor<R>>,
+        pub un_seq: Vec<CubeTensor<R>>,
+        pub conv_len: usize,
+    }
+
+    impl<R: CubeRuntime> Clone for GpuEngramReplay<R> {
+        fn clone(&self) -> Self {
+            Self {
+                pre_conv_state: self.pre_conv_state.clone(),
+                un_seq: self.un_seq.clone(),
+                conv_len: self.conv_len,
+            }
+        }
+    }
+
+    impl<R: CubeRuntime> GpuEngramReplay<R> {
+        pub fn capture_pre_state(st: &GpuEngramState<R>) -> Self {
+            let pre_conv_state = st.conv_cur.as_ref().map(|cur| {
+                let dst = zeros_f32(st.conv_len, &cur.device);
+                if st.conv_len > 0 {
+                    launch_vec_slice_copy(cur, &dst, 0, st.conv_len);
+                }
+                dst
+            });
+            Self {
+                pre_conv_state,
+                un_seq: Vec::new(),
+                conv_len: st.conv_len,
+            }
+        }
+
+        pub fn push_un(&mut self, un_buf: &CubeTensor<R>, d_model: usize) {
+            let dst = zeros_f32(d_model, &un_buf.device);
+            launch_vec_slice_copy(un_buf, &dst, 0, d_model);
+            self.un_seq.push(dst);
+        }
+    }
+
     /// Reusable GPU scratch buffers for zero-allocation Engram `M=1` step.
     pub struct EngramGpuScratch<R: CubeRuntime> {
         pub k_buf: CubeTensor<R>,
@@ -406,6 +446,44 @@ pub mod gpu {
                 launch_vec_add(&scratch.u_buf, h_ct, out_dst, self.d_model);
             }
             Ok(())
+        }
+
+        /// GPU-resident ReplaySSM rollback for Engram conv1d state (ZERO host syncs).
+        pub fn rollback_state_gpu(
+            &self,
+            state: &mut GpuEngramState<R>,
+            replay: &GpuEngramReplay<R>,
+            accepted: usize,
+            scratch: &EngramGpuScratch<R>,
+        ) {
+            if self.conv_width == 0 || replay.conv_len == 0 {
+                return;
+            }
+            if let (Some(pre), Some(cur)) = (&replay.pre_conv_state, &state.conv_cur) {
+                launch_vec_slice_copy(pre, cur, 0, replay.conv_len);
+            }
+            if accepted == 0 {
+                return;
+            }
+            let conv_w = self.conv_w.as_ref().expect("conv_w");
+            let conv_b = self.conv_b.as_ref().expect("conv_b");
+            for un in replay.un_seq.iter().take(accepted) {
+                {
+                    let conv_cur = state.conv_cur.as_ref().expect("engram conv_cur");
+                    let conv_alt = state.conv_alt.as_ref().expect("engram conv_alt");
+                    launch_conv1d_silu_step(
+                        un,
+                        conv_cur,
+                        conv_w,
+                        conv_b,
+                        &scratch.uc_buf,
+                        conv_alt,
+                        self.d_model,
+                        self.conv_width,
+                    );
+                }
+                std::mem::swap(&mut state.conv_cur, &mut state.conv_alt);
+            }
         }
 
         pub fn rollback_state(

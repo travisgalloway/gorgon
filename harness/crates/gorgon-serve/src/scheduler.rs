@@ -588,6 +588,18 @@ fn execute_quantum(
                     return true;
                 }
             }
+        } else if sess.json_mask.is_none()
+            && !sess.think_disabled
+            && sess.thinking_budget.is_none()
+            && sess.sampling.temperature <= 1e-5
+        {
+            match engine.step_greedy(last_tok, &mut state) {
+                Ok(tok) => vec![tok],
+                Err(e) => {
+                    let _ = sess.tx.try_send(GenerationEvent::Error(e.to_string()));
+                    return true;
+                }
+            }
         } else {
             match engine.step(last_tok, &mut state) {
                 Ok(logits) => vec![sess.sample_logits(logits.as_slice())],

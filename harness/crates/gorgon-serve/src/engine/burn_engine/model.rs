@@ -213,11 +213,105 @@ pub struct BurnEngineState {
 }
 
 /// Per-layer ReplaySSM buffer for `BurnGorgonEngine`.
-#[derive(Debug, Clone)]
 pub enum BurnLayerReplay {
     Mamba2(BurnMambaReplay),
+    #[cfg(feature = "burn-metal")]
+    Mamba2Metal(
+        Box<
+            crate::engine::burn_engine::mamba2::gpu::GpuMambaReplay<
+                burn::backend::wgpu::WgpuRuntime,
+            >,
+        >,
+    ),
+    #[cfg(feature = "burn-cuda")]
+    Mamba2Cuda(
+        Box<
+            crate::engine::burn_engine::mamba2::gpu::GpuMambaReplay<
+                burn::backend::cuda::CudaRuntime,
+            >,
+        >,
+    ),
     Gdn2(BurnGdn2Replay),
-    Attention { pre_len: usize },
+    Attention {
+        pre_len: usize,
+    },
+}
+
+impl std::fmt::Debug for BurnLayerReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mamba2(_) => f.write_str("BurnLayerReplay::Mamba2(..)"),
+            #[cfg(feature = "burn-metal")]
+            Self::Mamba2Metal(_) => f.write_str("BurnLayerReplay::Mamba2Metal(..)"),
+            #[cfg(feature = "burn-cuda")]
+            Self::Mamba2Cuda(_) => f.write_str("BurnLayerReplay::Mamba2Cuda(..)"),
+            Self::Gdn2(_) => f.write_str("BurnLayerReplay::Gdn2(..)"),
+            Self::Attention { pre_len } => f
+                .debug_struct("BurnLayerReplay::Attention")
+                .field("pre_len", pre_len)
+                .finish(),
+        }
+    }
+}
+
+impl Clone for BurnLayerReplay {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Mamba2(r) => Self::Mamba2(r.clone()),
+            #[cfg(feature = "burn-metal")]
+            Self::Mamba2Metal(r) => Self::Mamba2Metal(r.clone()),
+            #[cfg(feature = "burn-cuda")]
+            Self::Mamba2Cuda(r) => Self::Mamba2Cuda(r.clone()),
+            Self::Gdn2(r) => Self::Gdn2(r.clone()),
+            Self::Attention { pre_len } => Self::Attention { pre_len: *pre_len },
+        }
+    }
+}
+
+/// GPU-resident Engram ReplaySSM slot for `BurnGorgonEngine`.
+pub enum BurnEngramReplaySlot {
+    #[cfg(feature = "burn-metal")]
+    Metal(
+        Box<
+            crate::engine::burn_engine::engram::gpu::GpuEngramReplay<
+                burn::backend::wgpu::WgpuRuntime,
+            >,
+        >,
+    ),
+    #[cfg(feature = "burn-cuda")]
+    Cuda(
+        Box<
+            crate::engine::burn_engine::engram::gpu::GpuEngramReplay<
+                burn::backend::cuda::CudaRuntime,
+            >,
+        >,
+    ),
+}
+
+impl std::fmt::Debug for BurnEngramReplaySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(_) => f.write_str("BurnEngramReplaySlot::Metal(..)"),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(_) => f.write_str("BurnEngramReplaySlot::Cuda(..)"),
+            #[allow(unreachable_patterns)]
+            _ => f.write_str("BurnEngramReplaySlot"),
+        }
+    }
+}
+
+impl Clone for BurnEngramReplaySlot {
+    fn clone(&self) -> Self {
+        match self {
+            #[cfg(feature = "burn-metal")]
+            Self::Metal(r) => Self::Metal(r.clone()),
+            #[cfg(feature = "burn-cuda")]
+            Self::Cuda(r) => Self::Cuda(r.clone()),
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// ReplaySSM buffer captured across all layers during `BurnGorgonEngine::verify_block`.
@@ -228,6 +322,7 @@ pub struct BurnReplayBuffer {
     pub pre_engram_history: Vec<u32>,
     pub layer_replays: Vec<Option<BurnLayerReplay>>,
     pub engram_replays: Vec<Option<BurnEngramReplay>>,
+    pub gpu_engram_replays: Vec<Option<BurnEngramReplaySlot>>,
     pub pre_last_trunk_hidden: Option<Vec<f32>>,
     pub trunk_hiddens: Vec<Vec<f32>>,
 }
@@ -899,6 +994,7 @@ impl CpuGorgonModel {
                     pre_engram_history,
                     layer_replays: layer_replays.unwrap_or_default(),
                     engram_replays: engram_replays.unwrap_or_default(),
+                    gpu_engram_replays: Vec::new(),
                     pre_last_trunk_hidden,
                     trunk_hiddens,
                 })
@@ -1035,6 +1131,7 @@ impl CpuGorgonModel {
                 pre_engram_history,
                 layer_replays,
                 engram_replays,
+                gpu_engram_replays: Vec::new(),
                 pre_last_trunk_hidden,
                 trunk_hiddens,
             })
@@ -1163,24 +1260,26 @@ mod gpu_model {
     use burn_cubecl::tensor::CubeTensor;
     use burn_cubecl::CubeRuntime;
     use gorgon_kernels::common::gpu::{
-        launch_block_attn_res_read, launch_rms_norm, launch_vec_add, launch_vec_copy_to_offset,
+        launch_argmax_f32, launch_block_attn_res_read, launch_block_attn_res_read_batch,
+        launch_block_attn_res_read_rms_norm, launch_rms_norm, launch_vec_add,
+        launch_vec_add_inplace, launch_vec_copy_to_offset, launch_vec_slice_copy,
     };
 
     use super::{
-        BurnBlockAttnRes, BurnEngineState, BurnEngramSlotState, BurnLayerReplay, BurnLayerState,
-        BurnMtpBlock, BurnReplayBuffer, RoutingStep, SeqRunOutput,
+        BurnBlockAttnRes, BurnEngineState, BurnEngramReplaySlot, BurnEngramSlotState,
+        BurnLayerReplay, BurnLayerState, BurnMtpBlock, BurnReplayBuffer, RoutingStep, SeqRunOutput,
     };
     use crate::engine::burn_engine::attention::gpu::{GpuAttentionBlock, GpuAttentionState};
     use crate::engine::burn_engine::engram::gpu::{
-        EngramGpuScratch, GpuEngramBlock, GpuEngramState,
+        EngramGpuScratch, GpuEngramBlock, GpuEngramReplay, GpuEngramState,
     };
-    use crate::engine::burn_engine::engram::BurnEngramReplay;
     use crate::engine::burn_engine::gdn2::{BurnGdn2Replay, CpuGdn2Block};
-    use crate::engine::burn_engine::mamba2::gpu::{GpuMambaBlock, GpuMambaState, MambaGpuScratch};
-    use crate::engine::burn_engine::mamba2::BurnMambaReplay;
+    use crate::engine::burn_engine::mamba2::gpu::{
+        GpuMambaBlock, GpuMambaReplay, GpuMambaState, MambaGpuScratch,
+    };
     use crate::engine::burn_engine::moe::gpu::{GpuMoEBlock, MoEGpuScratch};
     use crate::engine::burn_engine::quant::gpu::{
-        read_f32, upload_f32, zeros_f32, zeros_i32, GpuLinear,
+        read_f32, read_i32, upload_f32, zeros_f32, zeros_i32, GemvEpilogue, GpuLinear,
     };
     use crate::engine::burn_engine::quant::{BurnEmbedding, BurnWeightStore, CpuLinear};
     use crate::engine::config::ModelConfig;
@@ -1226,12 +1325,14 @@ mod gpu_model {
         }
     }
 
-    /// Pre-allocated reusable GPU scratch buffers for ZERO allocations per `step()`.
+    const MAX_BATCH_M: usize = 4;
+
+    /// Pre-allocated reusable GPU scratch buffers for ZERO allocations per `step()` / `step_batch_m()`.
     pub struct GpuScratch<R: CubeRuntime> {
         pub x_buf: CubeTensor<R>,
         pub x_alt_buf: CubeTensor<R>,
         pub attn_res_bank: CubeTensor<R>,
-        pub attn_res_partial: CubeTensor<R>,
+        pub attn_res_bank_stride: usize,
         pub attn_res_in: CubeTensor<R>,
         pub mamba: MambaGpuScratch<R>,
         pub moe: MoEGpuScratch<R>,
@@ -1241,6 +1342,7 @@ mod gpu_model {
         pub g_buf: CubeTensor<R>,
         pub attn_out_buf: CubeTensor<R>,
         pub logits_buf: CubeTensor<R>,
+        pub argmax_buf: CubeTensor<R>,
     }
 
     impl<R: CubeRuntime> GpuScratch<R> {
@@ -1252,11 +1354,14 @@ mod gpu_model {
             let n_heads = config.n_heads();
             let n_experts = config.n_experts.max(1);
             let k_active = (config.top_k + config.n_shared_experts).max(1);
+            let max_unique = ((MAX_BATCH_M * config.top_k).min(n_experts)
+                + config.n_shared_experts)
+                .max(k_active);
             let moe_d_ff = config.moe_d_ff_resolved();
             let d_attn = config.n_attn_heads_resolved() * config.attn_head_dim();
             let d_kv = config.n_kv_heads_resolved() * config.attn_head_dim();
             let qkv_len = (d_attn + 2 * d_kv).max(1);
-            let (attn_res_bank_len, attn_res_vec_len) = if config.use_block_attn_res {
+            let (attn_res_bank_stride, attn_res_vec_len) = if config.use_block_attn_res {
                 let block_size = config.attn_res_block_size.max(1);
                 let max_slots = (config.n_layers / block_size) + 4;
                 (max_slots * d_model, d_model)
@@ -1264,37 +1369,32 @@ mod gpu_model {
                 (1, 1)
             };
 
-            let norm_buf = zeros_f32(d_model, dev);
-            let out_buf = zeros_f32(d_model, dev);
+            let norm_buf = zeros_f32(MAX_BATCH_M * d_model, dev);
+            let out_buf = zeros_f32(MAX_BATCH_M * d_model, dev);
             let dummy_bias = zeros_f32(1, dev);
 
             Self {
-                x_buf: zeros_f32(d_model, dev),
-                x_alt_buf: zeros_f32(d_model, dev),
-                attn_res_bank: zeros_f32(attn_res_bank_len, dev),
-                attn_res_partial: zeros_f32(attn_res_vec_len, dev),
-                attn_res_in: zeros_f32(attn_res_vec_len, dev),
+                x_buf: zeros_f32(MAX_BATCH_M * d_model, dev),
+                x_alt_buf: zeros_f32(MAX_BATCH_M * d_model, dev),
+                attn_res_bank: zeros_f32(MAX_BATCH_M * attn_res_bank_stride, dev),
+                attn_res_bank_stride,
+                attn_res_in: zeros_f32(MAX_BATCH_M * attn_res_vec_len, dev),
                 mamba: MambaGpuScratch {
                     norm_buf: norm_buf.clone(),
-                    in_proj_buf: zeros_f32(2 * d_inner, dev),
-                    x_main_buf: zeros_f32(d_inner, dev),
-                    z_buf: zeros_f32(d_inner, dev),
-                    xc_buf: zeros_f32(d_inner, dev),
-                    x_proj_buf: zeros_f32(dt_rank + 2 * d_state, dev),
-                    dt_pre_buf: zeros_f32(dt_rank, dev),
-                    b_buf: zeros_f32(d_state, dev),
-                    c_buf: zeros_f32(d_state, dev),
-                    dt_raw_buf: zeros_f32(n_heads, dev),
-                    y_buf: zeros_f32(d_inner, dev),
+                    in_proj_buf: zeros_f32(MAX_BATCH_M * 2 * d_inner, dev),
+                    xc_buf: zeros_f32(MAX_BATCH_M * d_inner, dev),
+                    x_proj_buf: zeros_f32(MAX_BATCH_M * (dt_rank + 2 * d_state), dev),
+                    dt_raw_buf: zeros_f32(MAX_BATCH_M * n_heads, dev),
+                    y_buf: zeros_f32(MAX_BATCH_M * d_inner, dev),
                     out_buf: out_buf.clone(),
                     dummy_bias: dummy_bias.clone(),
                 },
                 moe: MoEGpuScratch {
                     norm_buf,
-                    router_logits_buf: zeros_f32(n_experts, dev),
-                    expert_ids_buf: zeros_i32(k_active, dev),
-                    expert_weights_buf: zeros_f32(k_active, dev),
-                    moe_hidden_buf: zeros_f32(k_active * moe_d_ff, dev),
+                    router_logits_buf: zeros_f32(MAX_BATCH_M * n_experts, dev),
+                    expert_ids_buf: zeros_i32(max_unique, dev),
+                    expert_weights_buf: zeros_f32(max_unique * MAX_BATCH_M, dev),
+                    moe_hidden_buf: zeros_f32(max_unique * MAX_BATCH_M * moe_d_ff, dev),
                     out_buf,
                     dummy_bias: dummy_bias.clone(),
                 },
@@ -1306,11 +1406,12 @@ mod gpu_model {
                     uc_buf: zeros_f32(d_model, dev),
                     dummy_bias,
                 },
-                qkv_buf: zeros_f32(qkv_len, dev),
+                qkv_buf: zeros_f32(MAX_BATCH_M * qkv_len, dev),
                 q_buf: zeros_f32(d_attn.max(1), dev),
-                g_buf: zeros_f32(d_attn.max(1), dev),
-                attn_out_buf: zeros_f32(d_attn.max(1), dev),
-                logits_buf: zeros_f32(config.vocab_size, dev),
+                g_buf: zeros_f32(MAX_BATCH_M * d_attn.max(1), dev),
+                attn_out_buf: zeros_f32(MAX_BATCH_M * d_attn.max(1), dev),
+                logits_buf: zeros_f32(MAX_BATCH_M * config.vocab_size, dev),
+                argmax_buf: zeros_i32(1, dev),
             }
         }
     }
@@ -1331,6 +1432,16 @@ mod gpu_model {
             es: &'a mut BurnEngramSlotState,
             dev: &R::Device,
         ) -> Result<&'a mut GpuEngramState<R>>;
+        fn wrap_mamba_replay(rep: GpuMambaReplay<R>) -> BurnLayerReplay;
+        fn get_mamba_replay_mut(
+            slot: &mut Option<BurnLayerReplay>,
+        ) -> Result<&mut GpuMambaReplay<R>>;
+        fn get_mamba_replay(rep: &BurnLayerReplay) -> Option<&GpuMambaReplay<R>>;
+        fn wrap_engram_replay(rep: GpuEngramReplay<R>) -> BurnEngramReplaySlot;
+        fn get_engram_replay_mut(
+            slot: &mut Option<BurnEngramReplaySlot>,
+        ) -> Result<&mut GpuEngramReplay<R>>;
+        fn get_engram_replay(rep: &BurnEngramReplaySlot) -> Option<&GpuEngramReplay<R>>;
     }
 
     #[cfg(feature = "burn-metal")]
@@ -1393,6 +1504,51 @@ mod gpu_model {
                 )),
             }
         }
+        fn wrap_mamba_replay(
+            rep: GpuMambaReplay<burn::backend::wgpu::WgpuRuntime>,
+        ) -> BurnLayerReplay {
+            BurnLayerReplay::Mamba2Metal(Box::new(rep))
+        }
+        fn get_mamba_replay_mut(
+            slot: &mut Option<BurnLayerReplay>,
+        ) -> Result<&mut GpuMambaReplay<burn::backend::wgpu::WgpuRuntime>> {
+            match slot.as_mut() {
+                Some(BurnLayerReplay::Mamba2Metal(r)) => Ok(r.as_mut()),
+                _ => Err(ServeError::State("expected Mamba2Metal replay".to_string())),
+            }
+        }
+        fn get_mamba_replay(
+            rep: &BurnLayerReplay,
+        ) -> Option<&GpuMambaReplay<burn::backend::wgpu::WgpuRuntime>> {
+            match rep {
+                BurnLayerReplay::Mamba2Metal(r) => Some(r.as_ref()),
+                _ => None,
+            }
+        }
+        fn wrap_engram_replay(
+            rep: GpuEngramReplay<burn::backend::wgpu::WgpuRuntime>,
+        ) -> BurnEngramReplaySlot {
+            BurnEngramReplaySlot::Metal(Box::new(rep))
+        }
+        fn get_engram_replay_mut(
+            slot: &mut Option<BurnEngramReplaySlot>,
+        ) -> Result<&mut GpuEngramReplay<burn::backend::wgpu::WgpuRuntime>> {
+            match slot.as_mut() {
+                Some(BurnEngramReplaySlot::Metal(r)) => Ok(r.as_mut()),
+                _ => Err(ServeError::State(
+                    "expected Metal engram replay".to_string(),
+                )),
+            }
+        }
+        fn get_engram_replay(
+            rep: &BurnEngramReplaySlot,
+        ) -> Option<&GpuEngramReplay<burn::backend::wgpu::WgpuRuntime>> {
+            match rep {
+                BurnEngramReplaySlot::Metal(r) => Some(r.as_ref()),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            }
+        }
     }
 
     #[cfg(feature = "burn-cuda")]
@@ -1453,6 +1609,49 @@ mod gpu_model {
                 _ => Err(ServeError::State(
                     "expected Cuda engram state for CUDA GPU engine".to_string(),
                 )),
+            }
+        }
+        fn wrap_mamba_replay(
+            rep: GpuMambaReplay<burn::backend::cuda::CudaRuntime>,
+        ) -> BurnLayerReplay {
+            BurnLayerReplay::Mamba2Cuda(Box::new(rep))
+        }
+        fn get_mamba_replay_mut(
+            slot: &mut Option<BurnLayerReplay>,
+        ) -> Result<&mut GpuMambaReplay<burn::backend::cuda::CudaRuntime>> {
+            match slot.as_mut() {
+                Some(BurnLayerReplay::Mamba2Cuda(r)) => Ok(r.as_mut()),
+                _ => Err(ServeError::State("expected Mamba2Cuda replay".to_string())),
+            }
+        }
+        fn get_mamba_replay(
+            rep: &BurnLayerReplay,
+        ) -> Option<&GpuMambaReplay<burn::backend::cuda::CudaRuntime>> {
+            match rep {
+                BurnLayerReplay::Mamba2Cuda(r) => Some(r.as_ref()),
+                _ => None,
+            }
+        }
+        fn wrap_engram_replay(
+            rep: GpuEngramReplay<burn::backend::cuda::CudaRuntime>,
+        ) -> BurnEngramReplaySlot {
+            BurnEngramReplaySlot::Cuda(Box::new(rep))
+        }
+        fn get_engram_replay_mut(
+            slot: &mut Option<BurnEngramReplaySlot>,
+        ) -> Result<&mut GpuEngramReplay<burn::backend::cuda::CudaRuntime>> {
+            match slot.as_mut() {
+                Some(BurnEngramReplaySlot::Cuda(r)) => Ok(r.as_mut()),
+                _ => Err(ServeError::State("expected Cuda engram replay".to_string())),
+            }
+        }
+        fn get_engram_replay(
+            rep: &BurnEngramReplaySlot,
+        ) -> Option<&GpuEngramReplay<burn::backend::cuda::CudaRuntime>> {
+            match rep {
+                BurnEngramReplaySlot::Cuda(r) => Some(r.as_ref()),
+                #[allow(unreachable_patterns)]
+                _ => None,
             }
         }
     }
@@ -1668,55 +1867,70 @@ mod gpu_model {
             }
             let mut st = self.init_state::<C>();
             let _ = self.step_one::<C>(0, &mut st, false, None, None)?;
+            if self.can_batch_m() {
+                let _ = self.step_batch_m::<C>(&[0, 0, 0, 0], &mut st, None, None, 4)?;
+            }
             Ok(())
         }
 
         #[inline]
+        fn mixer_norm_w(mixer: &GpuMixerLayer<R>) -> Option<&CubeTensor<R>> {
+            match mixer {
+                GpuMixerLayer::Mamba2(m) => Some(&m.norm_w),
+                GpuMixerLayer::Attention(a) => Some(&a.norm_w),
+                GpuMixerLayer::Gdn2(_) => None,
+            }
+        }
+
         fn gpu_attn_res_read(
             ar: &GpuBlockAttnRes<R>,
             scratch: &GpuScratch<R>,
             read_idx: usize,
             bank_len: usize,
             has_partial: bool,
+            fuse_norm_w: Option<&CubeTensor<R>>,
         ) {
-            let n_sources = if has_partial {
-                launch_vec_copy_to_offset(
-                    &scratch.attn_res_partial,
+            // Partial accumulator lives directly in `attn_res_bank[bank_len * d_model..]`:
+            // zero pre-read copy and zero block-boundary commit copy.
+            let n_sources = if has_partial { bank_len + 1 } else { bank_len };
+            if let Some(norm_w) = fuse_norm_w {
+                launch_block_attn_res_read_rms_norm(
                     &scratch.attn_res_bank,
-                    bank_len * ar.d_model,
+                    &ar.key_norm_w,
+                    &ar.queries[read_idx],
+                    norm_w,
+                    &scratch.attn_res_in,
+                    &scratch.mamba.norm_buf,
+                    n_sources,
                     ar.d_model,
                 );
-                bank_len + 1
             } else {
-                bank_len
-            };
-            launch_block_attn_res_read(
-                &scratch.attn_res_bank,
-                &ar.key_norm_w,
-                &ar.queries[read_idx],
-                &scratch.attn_res_in,
-                n_sources,
-                ar.d_model,
-            );
+                launch_block_attn_res_read(
+                    &scratch.attn_res_bank,
+                    &ar.key_norm_w,
+                    &ar.queries[read_idx],
+                    &scratch.attn_res_in,
+                    n_sources,
+                    ar.d_model,
+                );
+            }
         }
 
         #[inline]
-        fn gpu_attn_res_accum(
+        fn gpu_attn_res_accum_to_bank(
             scratch: &GpuScratch<R>,
             delta_buf: &CubeTensor<R>,
+            bank_len: usize,
             has_partial: &mut bool,
             d_model: usize,
         ) {
+            let off = bank_len * d_model;
             if *has_partial {
-                launch_vec_add(
-                    &scratch.attn_res_partial,
-                    delta_buf,
-                    &scratch.x_buf,
-                    d_model,
-                );
-                launch_vec_copy_to_offset(&scratch.x_buf, &scratch.attn_res_partial, 0, d_model);
+                launch_vec_slice_copy(&scratch.attn_res_bank, &scratch.x_buf, off, d_model);
+                launch_vec_add_inplace(&scratch.x_buf, delta_buf, d_model);
+                launch_vec_copy_to_offset(&scratch.x_buf, &scratch.attn_res_bank, off, d_model);
             } else {
-                launch_vec_copy_to_offset(delta_buf, &scratch.attn_res_partial, 0, d_model);
+                launch_vec_copy_to_offset(delta_buf, &scratch.attn_res_bank, off, d_model);
                 *has_partial = true;
             }
         }
@@ -1729,29 +1943,47 @@ mod gpu_model {
             ls: &mut BurnLayerState,
             scratch: &GpuScratch<R>,
             out_dst: &CubeTensor<R>,
-            return_delta: bool,
+            pre_normed: bool,
+            epilogue: GemvEpilogue<'_, R>,
             replay_slot: Option<&mut Option<BurnLayerReplay>>,
+            replay_cap: usize,
         ) -> Result<()> {
             match mixer {
                 GpuMixerLayer::Mamba2(m) => {
                     let st = C::get_mut(ls, &self.dev)?;
                     if let Some(slot) = replay_slot {
                         if slot.is_none() {
-                            *slot = Some(BurnLayerReplay::Mamba2(BurnMambaReplay {
-                                pre_state: st.to_host()?,
-                                x_main_seq: Vec::new(),
-                                xc_seq: Vec::new(),
-                            }));
+                            *slot = Some(C::wrap_mamba_replay(GpuMambaReplay::capture_pre_state(
+                                st,
+                                m.d_inner,
+                                replay_cap.max(MAX_BATCH_M),
+                            )));
                         }
-                        m.step_gpu(x_ct, st, &scratch.mamba, out_dst, return_delta);
-                        let xm = read_f32(&scratch.mamba.x_main_buf, m.d_inner)?;
-                        let xc = read_f32(&scratch.mamba.xc_buf, m.d_inner)?;
-                        if let Some(BurnLayerReplay::Mamba2(rep)) = slot.as_mut() {
-                            rep.x_main_seq.push(xm);
-                            rep.xc_seq.push(xc);
-                        }
+                        m.step_gpu_epilogue(
+                            x_ct,
+                            st,
+                            &scratch.mamba,
+                            out_dst,
+                            pre_normed,
+                            true,
+                            epilogue,
+                        );
+                        C::get_mamba_replay_mut(slot)?.push_step(
+                            &scratch.mamba.in_proj_buf,
+                            &scratch.mamba.xc_buf,
+                            m.d_inner,
+                            &scratch.mamba.y_buf,
+                        );
                     } else {
-                        m.step_gpu(x_ct, st, &scratch.mamba, out_dst, return_delta);
+                        m.step_gpu_epilogue(
+                            x_ct,
+                            st,
+                            &scratch.mamba,
+                            out_dst,
+                            pre_normed,
+                            false,
+                            epilogue,
+                        );
                     }
                     Ok(())
                 }
@@ -1764,7 +1996,7 @@ mod gpu_model {
                             });
                         }
                     }
-                    a.step_gpu(
+                    a.step_gpu_epilogue(
                         x_ct,
                         st,
                         &scratch.mamba.norm_buf,
@@ -1772,17 +2004,18 @@ mod gpu_model {
                         &scratch.q_buf,
                         &scratch.g_buf,
                         &scratch.attn_out_buf,
-                        &scratch.mamba.out_buf,
                         &scratch.mamba.dummy_bias,
                         out_dst,
-                        return_delta,
+                        pre_normed,
+                        epilogue,
                     )
                 }
                 GpuMixerLayer::Gdn2(g) => {
                     let BurnLayerState::Gdn2(st) = ls else {
                         return Err(ServeError::State("expected Gdn2 state".to_string()));
                     };
-                    let x_host = read_f32(x_ct, self.config.d_model)?;
+                    let d_model = self.config.d_model;
+                    let x_host = read_f32(x_ct, d_model)?;
                     if let Some(slot) = replay_slot {
                         if slot.is_none() {
                             *slot = Some(BurnLayerReplay::Gdn2(BurnGdn2Replay {
@@ -1794,14 +2027,77 @@ mod gpu_model {
                             rep.x_seq.push(x_host.clone());
                         }
                     }
-                    let y_host = g.step(&x_host, st, return_delta);
-                    let y_ct = upload_f32(&y_host, &self.dev);
-                    gorgon_kernels::common::gpu::launch_vec_slice_copy(
-                        &y_ct,
-                        out_dst,
-                        0,
-                        self.config.d_model,
-                    );
+                    let delta_host = g.step(&x_host, st, true);
+                    let delta_ct = upload_f32(&delta_host, &self.dev);
+                    match epilogue {
+                        GemvEpilogue::Store { out_offset } => {
+                            launch_vec_copy_to_offset(&delta_ct, out_dst, out_offset, d_model);
+                        }
+                        GemvEpilogue::AddResidual {
+                            residual,
+                            out_offset,
+                        } => {
+                            if out_offset == 0 {
+                                launch_vec_add(residual, &delta_ct, out_dst, d_model);
+                            } else {
+                                launch_vec_add(
+                                    residual,
+                                    &delta_ct,
+                                    &scratch.mamba.out_buf,
+                                    d_model,
+                                );
+                                launch_vec_copy_to_offset(
+                                    &scratch.mamba.out_buf,
+                                    out_dst,
+                                    out_offset,
+                                    d_model,
+                                );
+                            }
+                        }
+                        GemvEpilogue::AccumInplace { out_offset } => {
+                            launch_vec_slice_copy(
+                                out_dst,
+                                &scratch.mamba.out_buf,
+                                out_offset,
+                                d_model,
+                            );
+                            launch_vec_add_inplace(&scratch.mamba.out_buf, &delta_ct, d_model);
+                            launch_vec_copy_to_offset(
+                                &scratch.mamba.out_buf,
+                                out_dst,
+                                out_offset,
+                                d_model,
+                            );
+                        }
+                        GemvEpilogue::AddResidualAndStoreAccum {
+                            residual,
+                            accum,
+                            accum_offset,
+                        } => {
+                            launch_vec_add(residual, &delta_ct, out_dst, d_model);
+                            launch_vec_copy_to_offset(&delta_ct, accum, accum_offset, d_model);
+                        }
+                        GemvEpilogue::AddResidualAndAccumInplace {
+                            residual,
+                            accum,
+                            accum_offset,
+                        } => {
+                            launch_vec_add(residual, &delta_ct, out_dst, d_model);
+                            launch_vec_slice_copy(
+                                accum,
+                                &scratch.mamba.out_buf,
+                                accum_offset,
+                                d_model,
+                            );
+                            launch_vec_add_inplace(&scratch.mamba.out_buf, &delta_ct, d_model);
+                            launch_vec_copy_to_offset(
+                                &scratch.mamba.out_buf,
+                                accum,
+                                accum_offset,
+                                d_model,
+                            );
+                        }
+                    }
                     Ok(())
                 }
             }
@@ -1817,23 +2113,20 @@ mod gpu_model {
             scratch: &GpuScratch<R>,
             out_dst: &CubeTensor<R>,
             return_delta: bool,
-            engram_replays: Option<&mut Vec<Option<BurnEngramReplay>>>,
+            engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
         ) -> Result<()> {
             let st = C::get_engram_mut(es, &self.dev)?;
             let eb = &self.engram_blocks[e_idx];
             if let Some(ereps) = engram_replays {
                 if ereps[e_idx].is_none() {
-                    ereps[e_idx] = Some(BurnEngramReplay {
-                        pre_conv_state: st.to_host()?.conv_state,
-                        un_seq: Vec::new(),
-                    });
+                    ereps[e_idx] = Some(C::wrap_engram_replay(GpuEngramReplay::capture_pre_state(
+                        st,
+                    )));
                 }
                 eb.step_gpu(h_ct, indices, st, &scratch.engram, out_dst, return_delta)?;
                 if eb.conv_width > 0 {
-                    let un = read_f32(&scratch.engram.un_buf, eb.d_model)?;
-                    if let Some(rep) = ereps[e_idx].as_mut() {
-                        rep.un_seq.push(un);
-                    }
+                    C::get_engram_replay_mut(&mut ereps[e_idx])?
+                        .push_un(&scratch.engram.un_buf, eb.d_model);
                 }
             } else {
                 eb.step_gpu(h_ct, indices, st, &scratch.engram, out_dst, return_delta)?;
@@ -1847,9 +2140,67 @@ mod gpu_model {
             token: u32,
             state: &mut BurnEngineState,
             capture_routing: bool,
-            mut layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
-            mut engram_replays: Option<&mut Vec<Option<BurnEngramReplay>>>,
+            layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
+            engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
         ) -> Result<(Vec<f32>, Option<Vec<f32>>, RoutingStep)> {
+            self.step_one_with_cap::<C>(
+                token,
+                state,
+                capture_routing,
+                layer_replays,
+                engram_replays,
+                MAX_BATCH_M,
+            )
+        }
+
+        pub fn step_one_with_cap<C: MambaStateCodec<R>>(
+            &self,
+            token: u32,
+            state: &mut BurnEngineState,
+            capture_routing: bool,
+            layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
+            engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
+            replay_cap: usize,
+        ) -> Result<(Vec<f32>, Option<Vec<f32>>, RoutingStep)> {
+            let (logits_opt, _, normed_opt, routing) = self.step_one_impl::<C>(
+                token,
+                state,
+                capture_routing,
+                layer_replays,
+                engram_replays,
+                replay_cap,
+                false,
+            )?;
+            Ok((
+                logits_opt.expect("full logits requested"),
+                normed_opt,
+                routing,
+            ))
+        }
+
+        /// Fast-path greedy `M=1` step on GPU: runs `argmax_f32_kernel` on-device and reads back
+        /// 4 bytes instead of `vocab_size * 4` bytes (197 KB).
+        pub fn step_greedy_one<C: MambaStateCodec<R>>(
+            &self,
+            token: u32,
+            state: &mut BurnEngineState,
+        ) -> Result<u32> {
+            let (_, tok, _, _) =
+                self.step_one_impl::<C>(token, state, false, None, None, MAX_BATCH_M, true)?;
+            Ok(tok)
+        }
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn step_one_impl<C: MambaStateCodec<R>>(
+            &self,
+            token: u32,
+            state: &mut BurnEngineState,
+            capture_routing: bool,
+            mut layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
+            mut engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
+            replay_cap: usize,
+            greedy_only: bool,
+        ) -> Result<(Option<Vec<f32>>, u32, Option<Vec<f32>>, RoutingStep)> {
             let h0 = self.embedding.lookup_row(token)?;
             let engram_indices = if self.config.use_engram && !self.engram_blocks.is_empty() {
                 let (idx, new_hist) = compute_engram_indices(
@@ -1871,9 +2222,12 @@ mod gpu_model {
                 .map_err(|_| ServeError::State("GPU scratch mutex poisoned".to_string()))?;
             let d_model = self.config.d_model;
             let mut captured_routing = Vec::new();
+            let mut final_normed_ready = false;
 
             let final_x_ct: CubeTensor<R> = if let Some(ref ar) = self.attn_res_gpu {
-                // Zero-host-sync GPU BlockAttnRes: bank[0] = h0, all reads/accumulations stay on GPU.
+                // Zero-host-sync GPU BlockAttnRes: bank[0] = h0, partial lives directly at
+                // bank[bank_len * d_model..], reads fuse downstream RMSNorm, and projections
+                // fuse residual + partial accumulation directly into the epilogue.
                 let h0_ct = upload_f32(&h0, &self.dev);
                 launch_vec_copy_to_offset(&h0_ct, &scratch.attn_res_bank, 0, d_model);
                 let mut bank_len: usize = 1;
@@ -1881,7 +2235,26 @@ mod gpu_model {
 
                 if ar.sublayer_granularity {
                     for (i, layer) in self.layers.iter().enumerate() {
-                        Self::gpu_attn_res_read(ar, &scratch, 2 * i, bank_len, has_partial);
+                        let GpuLayerBlock::Paired { mixer, moe } = layer else {
+                            return Err(ServeError::Config(
+                                "sublayer BlockAttnRes requires paired block_mode".to_string(),
+                            ));
+                        };
+                        let has_engram =
+                            engram_indices.is_some() && self.engram_layer_map.contains_key(&i);
+                        let fuse_nw = if has_engram {
+                            None
+                        } else {
+                            Self::mixer_norm_w(mixer)
+                        };
+                        Self::gpu_attn_res_read(
+                            ar,
+                            &scratch,
+                            2 * i,
+                            bank_len,
+                            has_partial,
+                            fuse_nw,
+                        );
                         if let (Some(ref indices), Some(&e_idx)) =
                             (&engram_indices, self.engram_layer_map.get(&i))
                         {
@@ -1895,69 +2268,63 @@ mod gpu_model {
                                 true,
                                 engram_replays.as_deref_mut(),
                             )?;
-                            launch_vec_add(
+                            launch_vec_add_inplace(
                                 &scratch.attn_res_in,
                                 &scratch.x_alt_buf,
-                                &scratch.x_buf,
                                 d_model,
                             );
-                            launch_vec_copy_to_offset(
-                                &scratch.x_buf,
-                                &scratch.attn_res_in,
-                                0,
-                                d_model,
-                            );
-                            Self::gpu_attn_res_accum(
+                            Self::gpu_attn_res_accum_to_bank(
                                 &scratch,
                                 &scratch.x_alt_buf,
+                                bank_len,
                                 &mut has_partial,
                                 d_model,
                             );
                         }
-                        let GpuLayerBlock::Paired { mixer, moe } = layer else {
-                            return Err(ServeError::Config(
-                                "sublayer BlockAttnRes requires paired block_mode".to_string(),
-                            ));
+                        let accum_off = bank_len * d_model;
+                        let mixer_ep = if has_partial {
+                            GemvEpilogue::AccumInplace {
+                                out_offset: accum_off,
+                            }
+                        } else {
+                            GemvEpilogue::Store {
+                                out_offset: accum_off,
+                            }
                         };
                         self.step_mixer_gpu::<C>(
                             mixer,
                             &scratch.attn_res_in,
                             &mut state.layer_states[i],
                             &scratch,
-                            &scratch.x_alt_buf,
-                            true,
+                            &scratch.attn_res_bank,
+                            fuse_nw.is_some(),
+                            mixer_ep,
                             layer_replays.as_mut().map(|r| &mut r[i]),
+                            replay_cap,
                         )?;
-                        Self::gpu_attn_res_accum(
-                            &scratch,
-                            &scratch.x_alt_buf,
-                            &mut has_partial,
-                            d_model,
-                        );
+                        has_partial = true;
 
-                        Self::gpu_attn_res_read(ar, &scratch, 2 * i + 1, bank_len, has_partial);
-                        if let Some(r) = moe.step_gpu(
+                        Self::gpu_attn_res_read(
+                            ar,
+                            &scratch,
+                            2 * i + 1,
+                            bank_len,
+                            has_partial,
+                            Some(&moe.norm_w),
+                        );
+                        if let Some(r) = moe.step_gpu_epilogue(
                             &scratch.attn_res_in,
                             &scratch.moe,
-                            &scratch.x_alt_buf,
+                            &scratch.attn_res_bank,
                             true,
+                            GemvEpilogue::AccumInplace {
+                                out_offset: accum_off,
+                            },
                             capture_routing,
                         )? {
                             captured_routing.push(r);
                         }
-                        Self::gpu_attn_res_accum(
-                            &scratch,
-                            &scratch.x_alt_buf,
-                            &mut has_partial,
-                            d_model,
-                        );
                         if (i + 1) % ar.block_size == 0 {
-                            launch_vec_copy_to_offset(
-                                &scratch.attn_res_partial,
-                                &scratch.attn_res_bank,
-                                bank_len * d_model,
-                                d_model,
-                            );
                             bank_len += 1;
                             has_partial = false;
                         }
@@ -1968,11 +2335,24 @@ mod gpu_model {
                         2 * self.layers.len(),
                         bank_len,
                         has_partial,
+                        Some(&self.norm_f_w),
                     );
+                    final_normed_ready = true;
                     scratch.attn_res_in.clone()
                 } else {
                     for (i, layer) in self.layers.iter().enumerate() {
-                        Self::gpu_attn_res_read(ar, &scratch, i, bank_len, has_partial);
+                        let has_engram =
+                            engram_indices.is_some() && self.engram_layer_map.contains_key(&i);
+                        let fuse_nw = if has_engram {
+                            None
+                        } else {
+                            match layer {
+                                GpuLayerBlock::Paired { mixer, .. }
+                                | GpuLayerBlock::Mixer(mixer) => Self::mixer_norm_w(mixer),
+                                GpuLayerBlock::MoE(moe) => Some(&moe.norm_w),
+                            }
+                        };
+                        Self::gpu_attn_res_read(ar, &scratch, i, bank_len, has_partial, fuse_nw);
                         if let (Some(ref indices), Some(&e_idx)) =
                             (&engram_indices, self.engram_layer_map.get(&i))
                         {
@@ -1986,122 +2366,126 @@ mod gpu_model {
                                 true,
                                 engram_replays.as_deref_mut(),
                             )?;
-                            launch_vec_add(
+                            launch_vec_add_inplace(
                                 &scratch.attn_res_in,
                                 &scratch.x_alt_buf,
-                                &scratch.x_buf,
                                 d_model,
                             );
-                            launch_vec_copy_to_offset(
-                                &scratch.x_buf,
-                                &scratch.attn_res_in,
-                                0,
-                                d_model,
-                            );
-                            Self::gpu_attn_res_accum(
+                            Self::gpu_attn_res_accum_to_bank(
                                 &scratch,
                                 &scratch.x_alt_buf,
+                                bank_len,
                                 &mut has_partial,
                                 d_model,
                             );
                         }
+                        let accum_off = bank_len * d_model;
                         match layer {
                             GpuLayerBlock::Paired { mixer, moe } => {
+                                let mixer_ep = if has_partial {
+                                    GemvEpilogue::AddResidualAndAccumInplace {
+                                        residual: &scratch.attn_res_in,
+                                        accum: &scratch.attn_res_bank,
+                                        accum_offset: accum_off,
+                                    }
+                                } else {
+                                    GemvEpilogue::AddResidualAndStoreAccum {
+                                        residual: &scratch.attn_res_in,
+                                        accum: &scratch.attn_res_bank,
+                                        accum_offset: accum_off,
+                                    }
+                                };
                                 self.step_mixer_gpu::<C>(
                                     mixer,
                                     &scratch.attn_res_in,
                                     &mut state.layer_states[i],
                                     &scratch,
-                                    &scratch.x_alt_buf,
-                                    true,
-                                    layer_replays.as_mut().map(|r| &mut r[i]),
-                                )?;
-                                Self::gpu_attn_res_accum(
-                                    &scratch,
-                                    &scratch.x_alt_buf,
-                                    &mut has_partial,
-                                    d_model,
-                                );
-                                launch_vec_add(
-                                    &scratch.attn_res_in,
-                                    &scratch.x_alt_buf,
                                     &scratch.x_buf,
-                                    d_model,
-                                );
-                                if let Some(r) = moe.step_gpu(
+                                    fuse_nw.is_some(),
+                                    mixer_ep,
+                                    layer_replays.as_mut().map(|r| &mut r[i]),
+                                    replay_cap,
+                                )?;
+                                has_partial = true;
+                                if let Some(r) = moe.step_gpu_epilogue(
                                     &scratch.x_buf,
                                     &scratch.moe,
-                                    &scratch.x_alt_buf,
-                                    true,
+                                    &scratch.attn_res_bank,
+                                    false,
+                                    GemvEpilogue::AccumInplace {
+                                        out_offset: accum_off,
+                                    },
                                     capture_routing,
                                 )? {
                                     captured_routing.push(r);
                                 }
-                                Self::gpu_attn_res_accum(
-                                    &scratch,
-                                    &scratch.x_alt_buf,
-                                    &mut has_partial,
-                                    d_model,
-                                );
                             }
                             GpuLayerBlock::Mixer(mixer) => {
+                                let mixer_ep = if has_partial {
+                                    GemvEpilogue::AccumInplace {
+                                        out_offset: accum_off,
+                                    }
+                                } else {
+                                    GemvEpilogue::Store {
+                                        out_offset: accum_off,
+                                    }
+                                };
                                 self.step_mixer_gpu::<C>(
                                     mixer,
                                     &scratch.attn_res_in,
                                     &mut state.layer_states[i],
                                     &scratch,
-                                    &scratch.x_alt_buf,
-                                    true,
+                                    &scratch.attn_res_bank,
+                                    fuse_nw.is_some(),
+                                    mixer_ep,
                                     layer_replays.as_mut().map(|r| &mut r[i]),
+                                    replay_cap,
                                 )?;
-                                Self::gpu_attn_res_accum(
-                                    &scratch,
-                                    &scratch.x_alt_buf,
-                                    &mut has_partial,
-                                    d_model,
-                                );
+                                has_partial = true;
                             }
                             GpuLayerBlock::MoE(moe) => {
-                                if let Some(r) = moe.step_gpu(
+                                let moe_ep = if has_partial {
+                                    GemvEpilogue::AccumInplace {
+                                        out_offset: accum_off,
+                                    }
+                                } else {
+                                    GemvEpilogue::Store {
+                                        out_offset: accum_off,
+                                    }
+                                };
+                                if let Some(r) = moe.step_gpu_epilogue(
                                     &scratch.attn_res_in,
                                     &scratch.moe,
-                                    &scratch.x_alt_buf,
-                                    true,
+                                    &scratch.attn_res_bank,
+                                    fuse_nw.is_some(),
+                                    moe_ep,
                                     capture_routing,
                                 )? {
                                     captured_routing.push(r);
                                 }
-                                Self::gpu_attn_res_accum(
-                                    &scratch,
-                                    &scratch.x_alt_buf,
-                                    &mut has_partial,
-                                    d_model,
-                                );
+                                has_partial = true;
                             }
                         }
                         if (i + 1) % ar.block_size == 0 {
-                            launch_vec_copy_to_offset(
-                                &scratch.attn_res_partial,
-                                &scratch.attn_res_bank,
-                                bank_len * d_model,
-                                d_model,
-                            );
                             bank_len += 1;
                             has_partial = false;
                         }
                     }
-                    Self::gpu_attn_res_read(ar, &scratch, self.layers.len(), bank_len, has_partial);
+                    Self::gpu_attn_res_read(
+                        ar,
+                        &scratch,
+                        self.layers.len(),
+                        bank_len,
+                        has_partial,
+                        Some(&self.norm_f_w),
+                    );
+                    final_normed_ready = true;
                     scratch.attn_res_in.clone()
                 }
             } else {
-                // Zero-allocation ping-pong residual path across all layers (Gorgon 0.1.0!).
+                // Zero-allocation ping-pong residual path across all layers.
                 let h0_ct = upload_f32(&h0, &self.dev);
-                gorgon_kernels::common::gpu::launch_vec_slice_copy(
-                    &h0_ct,
-                    &scratch.x_buf,
-                    0,
-                    d_model,
-                );
+                launch_vec_slice_copy(&h0_ct, &scratch.x_buf, 0, d_model);
                 let mut cur_is_a = true;
 
                 for (i, layer) in self.layers.iter().enumerate() {
@@ -2140,7 +2524,12 @@ mod gpu_model {
                                 &scratch,
                                 dst,
                                 false,
+                                GemvEpilogue::AddResidual {
+                                    residual: src,
+                                    out_offset: 0,
+                                },
                                 layer_replays.as_mut().map(|r| &mut r[i]),
+                                replay_cap,
                             )?;
                             cur_is_a = !cur_is_a;
 
@@ -2149,9 +2538,17 @@ mod gpu_model {
                             } else {
                                 (&scratch.x_alt_buf, &scratch.x_buf)
                             };
-                            if let Some(r) =
-                                moe.step_gpu(src2, &scratch.moe, dst2, false, capture_routing)?
-                            {
+                            if let Some(r) = moe.step_gpu_epilogue(
+                                src2,
+                                &scratch.moe,
+                                dst2,
+                                false,
+                                GemvEpilogue::AddResidual {
+                                    residual: src2,
+                                    out_offset: 0,
+                                },
+                                capture_routing,
+                            )? {
                                 captured_routing.push(r);
                             }
                             cur_is_a = !cur_is_a;
@@ -2169,7 +2566,12 @@ mod gpu_model {
                                 &scratch,
                                 dst,
                                 false,
+                                GemvEpilogue::AddResidual {
+                                    residual: src,
+                                    out_offset: 0,
+                                },
                                 layer_replays.as_mut().map(|r| &mut r[i]),
+                                replay_cap,
                             )?;
                             cur_is_a = !cur_is_a;
                         }
@@ -2179,9 +2581,17 @@ mod gpu_model {
                             } else {
                                 (&scratch.x_alt_buf, &scratch.x_buf)
                             };
-                            if let Some(r) =
-                                moe.step_gpu(src, &scratch.moe, dst, false, capture_routing)?
-                            {
+                            if let Some(r) = moe.step_gpu_epilogue(
+                                src,
+                                &scratch.moe,
+                                dst,
+                                false,
+                                GemvEpilogue::AddResidual {
+                                    residual: src,
+                                    out_offset: 0,
+                                },
+                                capture_routing,
+                            )? {
                                 captured_routing.push(r);
                             }
                             cur_is_a = !cur_is_a;
@@ -2195,23 +2605,37 @@ mod gpu_model {
                 }
             };
 
-            launch_rms_norm(
-                &final_x_ct,
-                &self.norm_f_w,
-                &scratch.mamba.norm_buf,
-                1,
-                d_model,
-                1e-5,
-            );
+            if !final_normed_ready {
+                launch_rms_norm(
+                    &final_x_ct,
+                    &self.norm_f_w,
+                    &scratch.mamba.norm_buf,
+                    1,
+                    d_model,
+                    1e-5,
+                );
+            }
             self.lm_head.gemv(
                 &scratch.mamba.norm_buf,
                 &scratch.logits_buf,
                 &scratch.mamba.dummy_bias,
             );
 
-            // Single read_one at the end of step()!
-            let logits = read_f32(&scratch.logits_buf, self.config.vocab_size)?;
-            let normed_opt = if !self.mtp_blocks.is_empty() || layer_replays.is_some() {
+            // Single host sync at the end of step(): 4-byte GPU argmax for greedy decode,
+            // or full logits readback when sampling/inspection is needed.
+            let (logits_opt, greedy_tok) = if greedy_only {
+                launch_argmax_f32(
+                    &scratch.logits_buf,
+                    &scratch.argmax_buf,
+                    self.config.vocab_size,
+                );
+                let idx = read_i32(&scratch.argmax_buf, 1)?;
+                (None, idx[0].max(0) as u32)
+            } else {
+                let logits = read_f32(&scratch.logits_buf, self.config.vocab_size)?;
+                (Some(logits), 0u32)
+            };
+            let normed_opt = if !self.mtp_blocks.is_empty() {
                 let n = read_f32(&scratch.mamba.norm_buf, d_model)?;
                 state.last_trunk_hidden = Some(n.clone());
                 Some(n)
@@ -2219,14 +2643,716 @@ mod gpu_model {
                 None
             };
             state.position += 1;
-            Ok((logits, normed_opt, captured_routing))
+            Ok((logits_opt, greedy_tok, normed_opt, captured_routing))
         }
 
-        /// Sequence forward on GPU via `M=1` steps.
-        ///
-        /// Note: GPU `M=1` fused `indexed_w4_moe` already evaluates only `top_k` active experts
-        /// per token with zero host sync, so union budgeting across multi-token blocks
-        /// (`moe_budget`) is unbudgeted on GPU.
+        /// True when this model can execute batched `M in 2..=4` GPU forward passes
+        /// (reading all W4/W8 weights ONCE per `M`-token block in `verify_block` and `prefill`).
+        fn can_batch_m(&self) -> bool {
+            if !self.mtp_blocks.is_empty() {
+                return false;
+            }
+            if let Some(ref ar) = self.attn_res_gpu {
+                if ar.sublayer_granularity {
+                    return false;
+                }
+            }
+            for layer in &self.layers {
+                match layer {
+                    GpuLayerBlock::Paired { mixer, moe } => {
+                        if matches!(mixer.as_ref(), GpuMixerLayer::Gdn2(_)) {
+                            return false;
+                        }
+                        if moe.latent.is_some()
+                            || !matches!(
+                                moe.experts,
+                                crate::engine::burn_engine::quant::gpu::GpuMoEExperts::PackedW4(_)
+                            )
+                            || moe.n_experts == 0
+                            || moe.n_experts > 32
+                            || moe.top_k > 16
+                        {
+                            return false;
+                        }
+                    }
+                    GpuLayerBlock::Mixer(mixer) => {
+                        if matches!(mixer.as_ref(), GpuMixerLayer::Gdn2(_)) {
+                            return false;
+                        }
+                    }
+                    GpuLayerBlock::MoE(moe) => {
+                        if moe.latent.is_some()
+                            || !matches!(
+                                moe.experts,
+                                crate::engine::burn_engine::quant::gpu::GpuMoEExperts::PackedW4(_)
+                            )
+                            || moe.n_experts == 0
+                            || moe.n_experts > 32
+                            || moe.top_k > 16
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+
+        /// Batched `M`-token (`batch_m in 2..=4`) GPU forward pass: reads every W4/W8 weight
+        /// (Mamba-2, Attention, deduplicated MoE experts, and `lm_head`) ONCE across all `M`
+        /// tokens with a single GPU->CPU `read_f32` at the end.
+        fn step_batch_m<C: MambaStateCodec<R>>(
+            &self,
+            tokens: &[u32],
+            state: &mut BurnEngineState,
+            mut layer_replays: Option<&mut Vec<Option<BurnLayerReplay>>>,
+            mut engram_replays: Option<&mut Vec<Option<BurnEngramReplaySlot>>>,
+            replay_cap: usize,
+        ) -> Result<Vec<f32>> {
+            let batch_m = tokens.len();
+            debug_assert!((2..=MAX_BATCH_M).contains(&batch_m));
+            let d_model = self.config.d_model;
+
+            let mut h0_all = Vec::with_capacity(batch_m * d_model);
+            for &tok in tokens {
+                h0_all.extend_from_slice(&self.embedding.lookup_row(tok)?);
+            }
+
+            let engram_indices_seq: Option<Vec<Vec<usize>>> =
+                if self.config.use_engram && !self.engram_blocks.is_empty() {
+                    let (idx, new_hist) = compute_engram_indices(
+                        tokens,
+                        &state.engram_token_history,
+                        &self.config.engram_orders,
+                        self.config.engram_n_heads,
+                        self.config.engram_table_size,
+                    );
+                    state.engram_token_history = new_hist;
+                    let mut per_tok = Vec::with_capacity(batch_m);
+                    for t in 0..batch_m {
+                        per_tok.push(idx.iter().map(|v| v[t]).collect::<Vec<usize>>());
+                    }
+                    Some(per_tok)
+                } else {
+                    None
+                };
+
+            let scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| ServeError::State("GPU scratch mutex poisoned".to_string()))?;
+            let h0_ct = upload_f32(&h0_all, &self.dev);
+            let mut final_normed_ready = false;
+
+            let final_x_ct: CubeTensor<R> = if let Some(ref ar) = self.attn_res_gpu {
+                let bank_stride = scratch.attn_res_bank_stride;
+                for t in 0..batch_m {
+                    launch_vec_slice_copy(&h0_ct, &scratch.x_buf, t * d_model, d_model);
+                    launch_vec_copy_to_offset(
+                        &scratch.x_buf,
+                        &scratch.attn_res_bank,
+                        t * bank_stride,
+                        d_model,
+                    );
+                }
+                let mut bank_len: usize = 1;
+                let mut has_partial = false;
+
+                for (i, layer) in self.layers.iter().enumerate() {
+                    let has_engram =
+                        engram_indices_seq.is_some() && self.engram_layer_map.contains_key(&i);
+                    let fuse_nw = if has_engram {
+                        None
+                    } else {
+                        match layer {
+                            GpuLayerBlock::Paired { mixer, .. } | GpuLayerBlock::Mixer(mixer) => {
+                                Self::mixer_norm_w(mixer)
+                            }
+                            GpuLayerBlock::MoE(moe) => Some(&moe.norm_w),
+                        }
+                    };
+                    let n_sources = if has_partial { bank_len + 1 } else { bank_len };
+                    let nw_ref = fuse_nw.unwrap_or(&ar.key_norm_w);
+                    launch_block_attn_res_read_batch(
+                        &scratch.attn_res_bank,
+                        &ar.key_norm_w,
+                        &ar.queries[i],
+                        nw_ref,
+                        &scratch.attn_res_in,
+                        &scratch.mamba.norm_buf,
+                        n_sources,
+                        bank_stride,
+                        d_model,
+                        batch_m,
+                        fuse_nw.is_some(),
+                    );
+
+                    if let (Some(ref indices_seq), Some(&e_idx)) =
+                        (&engram_indices_seq, self.engram_layer_map.get(&i))
+                    {
+                        for (t, indices) in indices_seq.iter().enumerate().take(batch_m) {
+                            launch_vec_slice_copy(
+                                &scratch.attn_res_in,
+                                &scratch.x_buf,
+                                t * d_model,
+                                d_model,
+                            );
+                            self.step_engram_gpu::<C>(
+                                e_idx,
+                                &scratch.x_buf,
+                                indices,
+                                &mut state.engram_states[e_idx],
+                                &scratch,
+                                &scratch.x_alt_buf,
+                                true,
+                                engram_replays.as_deref_mut(),
+                            )?;
+                            launch_vec_add_inplace(&scratch.x_buf, &scratch.x_alt_buf, d_model);
+                            launch_vec_copy_to_offset(
+                                &scratch.x_buf,
+                                &scratch.attn_res_in,
+                                t * d_model,
+                                d_model,
+                            );
+                            let bank_off = t * bank_stride + bank_len * d_model;
+                            if has_partial {
+                                launch_vec_slice_copy(
+                                    &scratch.attn_res_bank,
+                                    &scratch.x_buf,
+                                    bank_off,
+                                    d_model,
+                                );
+                                launch_vec_add_inplace(&scratch.x_buf, &scratch.x_alt_buf, d_model);
+                                launch_vec_copy_to_offset(
+                                    &scratch.x_buf,
+                                    &scratch.attn_res_bank,
+                                    bank_off,
+                                    d_model,
+                                );
+                            } else {
+                                launch_vec_copy_to_offset(
+                                    &scratch.x_alt_buf,
+                                    &scratch.attn_res_bank,
+                                    bank_off,
+                                    d_model,
+                                );
+                            }
+                        }
+                        has_partial = true;
+                    }
+
+                    let accum_off = bank_len * d_model;
+                    match layer {
+                        GpuLayerBlock::Paired { mixer, moe } => {
+                            let mixer_ep = if has_partial {
+                                GemvEpilogue::AddResidualAndAccumInplace {
+                                    residual: &scratch.attn_res_in,
+                                    accum: &scratch.attn_res_bank,
+                                    accum_offset: accum_off,
+                                }
+                            } else {
+                                GemvEpilogue::AddResidualAndStoreAccum {
+                                    residual: &scratch.attn_res_in,
+                                    accum: &scratch.attn_res_bank,
+                                    accum_offset: accum_off,
+                                }
+                            };
+                            match mixer.as_ref() {
+                                GpuMixerLayer::Mamba2(m) => {
+                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(C::wrap_mamba_replay(
+                                                GpuMambaReplay::capture_pre_state(
+                                                    st,
+                                                    m.d_inner,
+                                                    replay_cap.max(batch_m),
+                                                ),
+                                            ));
+                                        }
+                                        let mrep = C::get_mamba_replay_mut(&mut reps[i])?;
+                                        m.step_batch_m_gpu(
+                                            &scratch.attn_res_in,
+                                            st,
+                                            &scratch.mamba,
+                                            &scratch.x_buf,
+                                            batch_m,
+                                            fuse_nw.is_some(),
+                                            d_model,
+                                            bank_stride,
+                                            mixer_ep,
+                                            Some(mrep),
+                                        );
+                                    } else {
+                                        m.step_batch_m_gpu(
+                                            &scratch.attn_res_in,
+                                            st,
+                                            &scratch.mamba,
+                                            &scratch.x_buf,
+                                            batch_m,
+                                            fuse_nw.is_some(),
+                                            d_model,
+                                            bank_stride,
+                                            mixer_ep,
+                                            None,
+                                        );
+                                    }
+                                }
+                                GpuMixerLayer::Attention(a) => {
+                                    let st =
+                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(BurnLayerReplay::Attention {
+                                                pre_len: st.seq_len,
+                                            });
+                                        }
+                                    }
+                                    a.step_batch_m_gpu(
+                                        &scratch.attn_res_in,
+                                        st,
+                                        &scratch.mamba.norm_buf,
+                                        &scratch.qkv_buf,
+                                        &scratch.q_buf,
+                                        &scratch.g_buf,
+                                        &scratch.attn_out_buf,
+                                        &scratch.mamba.dummy_bias,
+                                        &scratch.x_buf,
+                                        batch_m,
+                                        fuse_nw.is_some(),
+                                        d_model,
+                                        bank_stride,
+                                        mixer_ep,
+                                    )?;
+                                }
+                                GpuMixerLayer::Gdn2(_) => {
+                                    unreachable!("can_batch_m excludes Gdn2")
+                                }
+                            }
+                            has_partial = true;
+                            moe.step_batch_m_gpu(
+                                &scratch.x_buf,
+                                &scratch.moe,
+                                &scratch.attn_res_bank,
+                                batch_m,
+                                false,
+                                bank_stride,
+                                GemvEpilogue::AccumInplace {
+                                    out_offset: accum_off,
+                                },
+                            );
+                        }
+                        GpuLayerBlock::Mixer(mixer) => {
+                            let mixer_ep = if has_partial {
+                                GemvEpilogue::AccumInplace {
+                                    out_offset: accum_off,
+                                }
+                            } else {
+                                GemvEpilogue::Store {
+                                    out_offset: accum_off,
+                                }
+                            };
+                            match mixer.as_ref() {
+                                GpuMixerLayer::Mamba2(m) => {
+                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(C::wrap_mamba_replay(
+                                                GpuMambaReplay::capture_pre_state(
+                                                    st,
+                                                    m.d_inner,
+                                                    replay_cap.max(batch_m),
+                                                ),
+                                            ));
+                                        }
+                                        let mrep = C::get_mamba_replay_mut(&mut reps[i])?;
+                                        m.step_batch_m_gpu(
+                                            &scratch.attn_res_in,
+                                            st,
+                                            &scratch.mamba,
+                                            &scratch.attn_res_bank,
+                                            batch_m,
+                                            fuse_nw.is_some(),
+                                            bank_stride,
+                                            bank_stride,
+                                            mixer_ep,
+                                            Some(mrep),
+                                        );
+                                    } else {
+                                        m.step_batch_m_gpu(
+                                            &scratch.attn_res_in,
+                                            st,
+                                            &scratch.mamba,
+                                            &scratch.attn_res_bank,
+                                            batch_m,
+                                            fuse_nw.is_some(),
+                                            bank_stride,
+                                            bank_stride,
+                                            mixer_ep,
+                                            None,
+                                        );
+                                    }
+                                }
+                                GpuMixerLayer::Attention(a) => {
+                                    let st =
+                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(BurnLayerReplay::Attention {
+                                                pre_len: st.seq_len,
+                                            });
+                                        }
+                                    }
+                                    a.step_batch_m_gpu(
+                                        &scratch.attn_res_in,
+                                        st,
+                                        &scratch.mamba.norm_buf,
+                                        &scratch.qkv_buf,
+                                        &scratch.q_buf,
+                                        &scratch.g_buf,
+                                        &scratch.attn_out_buf,
+                                        &scratch.mamba.dummy_bias,
+                                        &scratch.attn_res_bank,
+                                        batch_m,
+                                        fuse_nw.is_some(),
+                                        bank_stride,
+                                        bank_stride,
+                                        mixer_ep,
+                                    )?;
+                                }
+                                GpuMixerLayer::Gdn2(_) => {
+                                    unreachable!("can_batch_m excludes Gdn2")
+                                }
+                            }
+                            has_partial = true;
+                        }
+                        GpuLayerBlock::MoE(moe) => {
+                            let moe_ep = if has_partial {
+                                GemvEpilogue::AccumInplace {
+                                    out_offset: accum_off,
+                                }
+                            } else {
+                                GemvEpilogue::Store {
+                                    out_offset: accum_off,
+                                }
+                            };
+                            moe.step_batch_m_gpu(
+                                &scratch.attn_res_in,
+                                &scratch.moe,
+                                &scratch.attn_res_bank,
+                                batch_m,
+                                fuse_nw.is_some(),
+                                bank_stride,
+                                moe_ep,
+                            );
+                            has_partial = true;
+                        }
+                    }
+
+                    if (i + 1) % ar.block_size == 0 {
+                        bank_len += 1;
+                        has_partial = false;
+                    }
+                }
+
+                let n_sources = if has_partial { bank_len + 1 } else { bank_len };
+                launch_block_attn_res_read_batch(
+                    &scratch.attn_res_bank,
+                    &ar.key_norm_w,
+                    &ar.queries[self.layers.len()],
+                    &self.norm_f_w,
+                    &scratch.attn_res_in,
+                    &scratch.mamba.norm_buf,
+                    n_sources,
+                    bank_stride,
+                    d_model,
+                    batch_m,
+                    true,
+                );
+                final_normed_ready = true;
+                scratch.attn_res_in.clone()
+            } else {
+                // Standard ping-pong residual path for batched M tokens.
+                launch_vec_slice_copy(&h0_ct, &scratch.x_buf, 0, batch_m * d_model);
+                let mut cur_is_a = true;
+
+                for (i, layer) in self.layers.iter().enumerate() {
+                    if let (Some(ref indices_seq), Some(&e_idx)) =
+                        (&engram_indices_seq, self.engram_layer_map.get(&i))
+                    {
+                        let (src, dst) = if cur_is_a {
+                            (&scratch.x_buf, &scratch.x_alt_buf)
+                        } else {
+                            (&scratch.x_alt_buf, &scratch.x_buf)
+                        };
+                        for (t, indices) in indices_seq.iter().enumerate().take(batch_m) {
+                            launch_vec_slice_copy(
+                                src,
+                                &scratch.mamba.out_buf,
+                                t * d_model,
+                                d_model,
+                            );
+                            self.step_engram_gpu::<C>(
+                                e_idx,
+                                &scratch.mamba.out_buf,
+                                indices,
+                                &mut state.engram_states[e_idx],
+                                &scratch,
+                                &scratch.mamba.norm_buf,
+                                false,
+                                engram_replays.as_deref_mut(),
+                            )?;
+                            launch_vec_copy_to_offset(
+                                &scratch.mamba.norm_buf,
+                                dst,
+                                t * d_model,
+                                d_model,
+                            );
+                        }
+                        cur_is_a = !cur_is_a;
+                    }
+
+                    match layer {
+                        GpuLayerBlock::Paired { mixer, moe } => {
+                            let (src, dst) = if cur_is_a {
+                                (&scratch.x_buf, &scratch.x_alt_buf)
+                            } else {
+                                (&scratch.x_alt_buf, &scratch.x_buf)
+                            };
+                            let ep = GemvEpilogue::AddResidual {
+                                residual: src,
+                                out_offset: 0,
+                            };
+                            match mixer.as_ref() {
+                                GpuMixerLayer::Mamba2(m) => {
+                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(C::wrap_mamba_replay(
+                                                GpuMambaReplay::capture_pre_state(
+                                                    st,
+                                                    m.d_inner,
+                                                    replay_cap.max(batch_m),
+                                                ),
+                                            ));
+                                        }
+                                        let mrep = C::get_mamba_replay_mut(&mut reps[i])?;
+                                        m.step_batch_m_gpu(
+                                            src,
+                                            st,
+                                            &scratch.mamba,
+                                            dst,
+                                            batch_m,
+                                            false,
+                                            d_model,
+                                            0,
+                                            ep,
+                                            Some(mrep),
+                                        );
+                                    } else {
+                                        m.step_batch_m_gpu(
+                                            src,
+                                            st,
+                                            &scratch.mamba,
+                                            dst,
+                                            batch_m,
+                                            false,
+                                            d_model,
+                                            0,
+                                            ep,
+                                            None,
+                                        );
+                                    }
+                                }
+                                GpuMixerLayer::Attention(a) => {
+                                    let st =
+                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(BurnLayerReplay::Attention {
+                                                pre_len: st.seq_len,
+                                            });
+                                        }
+                                    }
+                                    a.step_batch_m_gpu(
+                                        src,
+                                        st,
+                                        &scratch.mamba.norm_buf,
+                                        &scratch.qkv_buf,
+                                        &scratch.q_buf,
+                                        &scratch.g_buf,
+                                        &scratch.attn_out_buf,
+                                        &scratch.mamba.dummy_bias,
+                                        dst,
+                                        batch_m,
+                                        false,
+                                        d_model,
+                                        0,
+                                        ep,
+                                    )?;
+                                }
+                                GpuMixerLayer::Gdn2(_) => unreachable!(),
+                            }
+                            cur_is_a = !cur_is_a;
+
+                            let (src2, dst2) = if cur_is_a {
+                                (&scratch.x_buf, &scratch.x_alt_buf)
+                            } else {
+                                (&scratch.x_alt_buf, &scratch.x_buf)
+                            };
+                            moe.step_batch_m_gpu(
+                                src2,
+                                &scratch.moe,
+                                dst2,
+                                batch_m,
+                                false,
+                                d_model,
+                                GemvEpilogue::AddResidual {
+                                    residual: src2,
+                                    out_offset: 0,
+                                },
+                            );
+                            cur_is_a = !cur_is_a;
+                        }
+                        GpuLayerBlock::Mixer(mixer) => {
+                            let (src, dst) = if cur_is_a {
+                                (&scratch.x_buf, &scratch.x_alt_buf)
+                            } else {
+                                (&scratch.x_alt_buf, &scratch.x_buf)
+                            };
+                            let ep = GemvEpilogue::AddResidual {
+                                residual: src,
+                                out_offset: 0,
+                            };
+                            match mixer.as_ref() {
+                                GpuMixerLayer::Mamba2(m) => {
+                                    let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(C::wrap_mamba_replay(
+                                                GpuMambaReplay::capture_pre_state(
+                                                    st,
+                                                    m.d_inner,
+                                                    replay_cap.max(batch_m),
+                                                ),
+                                            ));
+                                        }
+                                        let mrep = C::get_mamba_replay_mut(&mut reps[i])?;
+                                        m.step_batch_m_gpu(
+                                            src,
+                                            st,
+                                            &scratch.mamba,
+                                            dst,
+                                            batch_m,
+                                            false,
+                                            d_model,
+                                            0,
+                                            ep,
+                                            Some(mrep),
+                                        );
+                                    } else {
+                                        m.step_batch_m_gpu(
+                                            src,
+                                            st,
+                                            &scratch.mamba,
+                                            dst,
+                                            batch_m,
+                                            false,
+                                            d_model,
+                                            0,
+                                            ep,
+                                            None,
+                                        );
+                                    }
+                                }
+                                GpuMixerLayer::Attention(a) => {
+                                    let st =
+                                        C::get_attn_mut(&mut state.layer_states[i], &self.dev)?;
+                                    if let Some(ref mut reps) = layer_replays {
+                                        if reps[i].is_none() {
+                                            reps[i] = Some(BurnLayerReplay::Attention {
+                                                pre_len: st.seq_len,
+                                            });
+                                        }
+                                    }
+                                    a.step_batch_m_gpu(
+                                        src,
+                                        st,
+                                        &scratch.mamba.norm_buf,
+                                        &scratch.qkv_buf,
+                                        &scratch.q_buf,
+                                        &scratch.g_buf,
+                                        &scratch.attn_out_buf,
+                                        &scratch.mamba.dummy_bias,
+                                        dst,
+                                        batch_m,
+                                        false,
+                                        d_model,
+                                        0,
+                                        ep,
+                                    )?;
+                                }
+                                GpuMixerLayer::Gdn2(_) => unreachable!(),
+                            }
+                            cur_is_a = !cur_is_a;
+                        }
+                        GpuLayerBlock::MoE(moe) => {
+                            let (src, dst) = if cur_is_a {
+                                (&scratch.x_buf, &scratch.x_alt_buf)
+                            } else {
+                                (&scratch.x_alt_buf, &scratch.x_buf)
+                            };
+                            moe.step_batch_m_gpu(
+                                src,
+                                &scratch.moe,
+                                dst,
+                                batch_m,
+                                false,
+                                d_model,
+                                GemvEpilogue::AddResidual {
+                                    residual: src,
+                                    out_offset: 0,
+                                },
+                            );
+                            cur_is_a = !cur_is_a;
+                        }
+                    }
+                }
+                if cur_is_a {
+                    scratch.x_buf.clone()
+                } else {
+                    scratch.x_alt_buf.clone()
+                }
+            };
+
+            if !final_normed_ready {
+                launch_rms_norm(
+                    &final_x_ct,
+                    &self.norm_f_w,
+                    &scratch.mamba.norm_buf,
+                    batch_m,
+                    d_model,
+                    1e-5,
+                );
+            }
+            self.lm_head.gemm_m_epilogue(
+                &scratch.mamba.norm_buf,
+                &scratch.logits_buf,
+                &scratch.mamba.dummy_bias,
+                d_model,
+                self.config.vocab_size,
+                0,
+                batch_m,
+                GemvEpilogue::Store { out_offset: 0 },
+            );
+
+            let logits = read_f32(&scratch.logits_buf, batch_m * self.config.vocab_size)?;
+            state.position += batch_m;
+            Ok(logits)
+        }
+
+        /// Sequence forward on GPU via batched `M in 2..=4` weight-reusing steps (when eligible)
+        /// or `M=1` steps.
         pub fn run_sequence<C: MambaStateCodec<R>>(
             &self,
             tokens: &[u32],
@@ -2251,7 +3377,7 @@ mod gpu_model {
             } else {
                 None
             };
-            let mut engram_replays = if capture_replay {
+            let mut gpu_engram_replays = if capture_replay {
                 Some(vec![None; self.engram_blocks.len()])
             } else {
                 None
@@ -2260,38 +3386,76 @@ mod gpu_model {
             let mut trunk_hiddens = Vec::with_capacity(tokens.len());
             let mut per_layer_routing: Vec<Vec<Vec<u16>>> = Vec::new();
 
-            for &tok in tokens {
-                let (logits, normed_opt, step_routes) = self.step_one::<C>(
-                    tok,
-                    state,
-                    capture_routing || capture_replay,
-                    layer_replays.as_mut(),
-                    engram_replays.as_mut(),
-                )?;
-                all_logits.extend_from_slice(&logits);
-                if let Some(n) = normed_opt {
-                    if capture_replay {
-                        trunk_hiddens.push(n);
+            if !capture_routing && tokens.len() >= 2 && self.can_batch_m() {
+                let mut offset = 0usize;
+                while offset < tokens.len() {
+                    let rem = tokens.len() - offset;
+                    if rem >= 2 {
+                        let m = rem.min(MAX_BATCH_M);
+                        let batch_logits = self.step_batch_m::<C>(
+                            &tokens[offset..offset + m],
+                            state,
+                            layer_replays.as_mut(),
+                            gpu_engram_replays.as_mut(),
+                            tokens.len(),
+                        )?;
+                        all_logits.extend_from_slice(&batch_logits);
+                        offset += m;
+                    } else {
+                        let (logits, normed_opt, _) = self.step_one_with_cap::<C>(
+                            tokens[offset],
+                            state,
+                            false,
+                            layer_replays.as_mut(),
+                            gpu_engram_replays.as_mut(),
+                            tokens.len(),
+                        )?;
+                        all_logits.extend_from_slice(&logits);
+                        if let Some(n) = normed_opt {
+                            if capture_replay {
+                                trunk_hiddens.push(n);
+                            }
+                        }
+                        offset += 1;
                     }
                 }
-                if !step_routes.is_empty() {
-                    if per_layer_routing.is_empty() {
-                        per_layer_routing =
-                            vec![Vec::with_capacity(tokens.len()); step_routes.len()];
+            } else {
+                for &tok in tokens {
+                    let (logits, normed_opt, step_routes) = self.step_one_with_cap::<C>(
+                        tok,
+                        state,
+                        capture_routing,
+                        layer_replays.as_mut(),
+                        gpu_engram_replays.as_mut(),
+                        tokens.len(),
+                    )?;
+                    all_logits.extend_from_slice(&logits);
+                    if let Some(n) = normed_opt {
+                        if capture_replay {
+                            trunk_hiddens.push(n);
+                        }
                     }
-                    for (m, r) in step_routes.into_iter().enumerate() {
-                        per_layer_routing[m].push(r);
+                    if !step_routes.is_empty() {
+                        if per_layer_routing.is_empty() {
+                            per_layer_routing =
+                                vec![Vec::with_capacity(tokens.len()); step_routes.len()];
+                        }
+                        for (m, r) in step_routes.into_iter().enumerate() {
+                            per_layer_routing[m].push(r);
+                        }
                     }
                 }
             }
 
             let mut max_active = 0usize;
-            if capture_replay {
+            if capture_routing {
                 for layer_r in &per_layer_routing {
                     let unique: std::collections::HashSet<u16> =
                         layer_r.iter().flat_map(|v| v.iter().copied()).collect();
                     max_active = max_active.max(unique.len());
                 }
+            } else if capture_replay && self.config.n_experts > 0 {
+                max_active = (self.config.top_k * tokens.len()).min(self.config.n_experts);
             }
 
             let replay = if capture_replay {
@@ -2300,7 +3464,8 @@ mod gpu_model {
                     tokens: tokens.to_vec(),
                     pre_engram_history,
                     layer_replays: layer_replays.unwrap_or_default(),
-                    engram_replays: engram_replays.unwrap_or_default(),
+                    engram_replays: Vec::new(),
+                    gpu_engram_replays: gpu_engram_replays.unwrap_or_default(),
                     pre_last_trunk_hidden,
                     trunk_hiddens,
                 })
@@ -2334,8 +3499,23 @@ mod gpu_model {
             if accepted == m {
                 return Ok(());
             }
+            let scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| ServeError::State("GPU scratch mutex poisoned".to_string()))?;
             for (i, layer) in self.layers.iter().enumerate() {
                 if let Some(ref rep) = replay.layer_replays[i] {
+                    if let Some(mrep_gpu) = C::get_mamba_replay(rep) {
+                        if let GpuLayerBlock::Paired { mixer, .. } | GpuLayerBlock::Mixer(mixer) =
+                            layer
+                        {
+                            if let GpuMixerLayer::Mamba2(mb) = mixer.as_ref() {
+                                let st = C::get_mut(&mut state.layer_states[i], &self.dev)?;
+                                mb.rollback_state_gpu(st, mrep_gpu, accepted, &scratch.mamba);
+                            }
+                        }
+                        continue;
+                    }
                     match (layer, rep) {
                         (
                             GpuLayerBlock::Paired { mixer, .. } | GpuLayerBlock::Mixer(mixer),
@@ -2374,7 +3554,14 @@ mod gpu_model {
             }
             if self.config.use_engram && !self.engram_blocks.is_empty() {
                 for (e_idx, eb) in self.engram_blocks.iter().enumerate() {
-                    if let Some(ref rep) = replay.engram_replays[e_idx] {
+                    if let Some(Some(ref slot)) = replay.gpu_engram_replays.get(e_idx) {
+                        if let Some(erep_gpu) = C::get_engram_replay(slot) {
+                            let st = C::get_engram_mut(&mut state.engram_states[e_idx], &self.dev)?;
+                            eb.rollback_state_gpu(st, erep_gpu, accepted, &scratch.engram);
+                            continue;
+                        }
+                    }
+                    if let Some(Some(ref rep)) = replay.engram_replays.get(e_idx) {
                         let rolled = eb.rollback_state(rep, accepted);
                         state.engram_states[e_idx] =
                             C::wrap_engram(GpuEngramState::from_host(&rolled, &self.dev));
@@ -2930,6 +4117,24 @@ impl Engine for BurnGorgonEngine {
         Ok(EngineLogits::from_step_vec(logits))
     }
 
+    fn step_greedy(&mut self, token: u32, state: &mut EngineState) -> Result<u32> {
+        let st = state.as_burn_mut()?;
+        match &self.inner {
+            BurnEngineInner::Cpu(m) => {
+                let (logits, _, _) = m.step_one(token, st, false, None, None)?;
+                Ok(logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map_or(0, |(idx, _)| idx as u32))
+            }
+            #[cfg(feature = "burn-metal")]
+            BurnEngineInner::Metal(m) => m.step_greedy_one::<gpu_model::MetalCodec>(token, st),
+            #[cfg(feature = "burn-cuda")]
+            BurnEngineInner::Cuda(m) => m.step_greedy_one::<gpu_model::CudaCodec>(token, st),
+        }
+    }
+
     fn verify_block(
         &mut self,
         tokens: &[u32],
@@ -3057,6 +4262,24 @@ impl Engine for std::sync::Arc<BurnGorgonEngine> {
     fn step(&mut self, token: u32, state: &mut EngineState) -> Result<EngineLogits> {
         let (logits, _) = self.step_internal(token, state.as_burn_mut()?, false)?;
         Ok(EngineLogits::from_step_vec(logits))
+    }
+
+    fn step_greedy(&mut self, token: u32, state: &mut EngineState) -> Result<u32> {
+        let st = state.as_burn_mut()?;
+        match &self.inner {
+            BurnEngineInner::Cpu(m) => {
+                let (logits, _, _) = m.step_one(token, st, false, None, None)?;
+                Ok(logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map_or(0, |(idx, _)| idx as u32))
+            }
+            #[cfg(feature = "burn-metal")]
+            BurnEngineInner::Metal(m) => m.step_greedy_one::<gpu_model::MetalCodec>(token, st),
+            #[cfg(feature = "burn-cuda")]
+            BurnEngineInner::Cuda(m) => m.step_greedy_one::<gpu_model::CudaCodec>(token, st),
+        }
     }
 
     fn verify_block(

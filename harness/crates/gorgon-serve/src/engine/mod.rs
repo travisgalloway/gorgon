@@ -391,6 +391,18 @@ pub trait Engine: Send {
     /// Single-token incremental decode step; returns `EngineLogits (1, 1, V)`.
     fn step(&mut self, token: u32, state: &mut EngineState) -> Result<EngineLogits>;
 
+    /// Fast-path greedy single-token decode step returning the argmax token ID directly
+    /// (allowing GPU engines to run argmax on-device and read back 4 bytes instead of full logits).
+    fn step_greedy(&mut self, token: u32, state: &mut EngineState) -> Result<u32> {
+        let logits = self.step(token, state)?;
+        Ok(logits
+            .last_row()
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(idx, _)| idx as u32))
+    }
+
     /// Batched speculative verification (`M = K + 1` tokens) with optional `MoE-Spec` expert budget.
     fn verify_block(
         &mut self,
