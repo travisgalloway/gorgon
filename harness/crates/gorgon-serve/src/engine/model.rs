@@ -110,7 +110,9 @@ impl MtpBlock {
         let x = self.proj.forward(&he)?;
         let (out, next_state) = self.layer.step(&x, state, false)?;
         let h_out = self.norm_f.forward(&out)?;
-        let logits = h_out.matmul(&head_weight.t()?)?;
+        let logits = h_out
+            .contiguous()?
+            .matmul(&head_weight.t()?.contiguous()?)?;
         Ok((logits, next_state, h_out))
     }
 }
@@ -500,7 +502,9 @@ impl CandleGorgonEngine {
                 let d_model = *dims.last().expect("non-empty dims");
                 let rows: usize = dims[..dims.len() - 1].iter().product();
                 let flat = hf.reshape((rows, d_model))?;
-                let logits = flat.matmul(&self.embedding.t()?)?;
+                let logits = flat
+                    .contiguous()?
+                    .matmul(&self.embedding.t()?.contiguous()?)?;
                 let mut out_dims = dims;
                 *out_dims.last_mut().expect("non-empty dims") = self.config.vocab_size;
                 Ok(logits.reshape(out_dims.as_slice())?)
