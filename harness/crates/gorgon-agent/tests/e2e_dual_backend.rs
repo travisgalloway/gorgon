@@ -20,8 +20,7 @@ use gorgon_agent::{
 };
 use gorgon_serve::engine::config::ModelConfig;
 use gorgon_serve::engine::{
-    CandleReplayBuffer, Engine, EngineLogits, EngineState, ReplayBuffer, StateSnapshot,
-    VerifyBlockOutput,
+    Engine, EngineLogits, EngineState, ReplayBuffer, StateSnapshot, VerifyBlockOutput,
 };
 use gorgon_serve::error::Result as ServeResult;
 use gorgon_serve::{
@@ -111,7 +110,7 @@ impl TurnScriptedServeEngine {
 
 impl Engine for TurnScriptedServeEngine {
     fn init_state(&self) -> ServeResult<EngineState> {
-        Ok(EngineState::empty_candle())
+        Ok(EngineState::empty())
     }
 
     fn prefill(&mut self, _tokens: &[u32]) -> ServeResult<(EngineLogits, EngineState)> {
@@ -119,9 +118,9 @@ impl Engine for TurnScriptedServeEngine {
         let first = seq[0];
         let mut state = self.init_state()?;
         {
-            let cst = state.as_candle_mut()?;
-            cst.engram_token_history = seq;
-            cst.position = 1;
+            let bst = state.as_burn_mut()?;
+            bst.engram_token_history = seq;
+            bst.position = 1;
         }
         Ok((self.one_hot_logits(first), state))
     }
@@ -138,7 +137,7 @@ impl Engine for TurnScriptedServeEngine {
     }
 
     fn step(&mut self, _token: u32, state: &mut EngineState) -> ServeResult<EngineLogits> {
-        let st = state.as_candle_mut()?;
+        let st = state.as_burn_mut()?;
         let idx = st.position;
         let tok = st.engram_token_history.get(idx).copied().unwrap_or(0);
         st.position += 1;
@@ -157,18 +156,10 @@ impl Engine for TurnScriptedServeEngine {
             data.extend_from_slice(l.as_slice());
         }
         let logits = EngineLogits::new(data, tokens.len(), self.cfg.vocab_size);
-        let st = state.as_candle()?;
+        let st = state.as_burn()?;
         Ok(VerifyBlockOutput {
             logits,
-            replay: ReplayBuffer::Candle(CandleReplayBuffer {
-                pre_position: st.position.saturating_sub(tokens.len()),
-                tokens: tokens.to_vec(),
-                pre_engram_history: st.engram_token_history.clone(),
-                layer_replays: Vec::new(),
-                engram_replays: Vec::new(),
-                pre_last_trunk_hidden: None,
-                trunk_hiddens: None,
-            }),
+            replay: ReplayBuffer::empty(st.position.saturating_sub(tokens.len()), tokens.to_vec()),
             max_active_experts: 0,
         })
     }
@@ -179,7 +170,7 @@ impl Engine for TurnScriptedServeEngine {
         replay: &ReplayBuffer,
         accepted: usize,
     ) -> ServeResult<()> {
-        state.as_candle_mut()?.position = replay.as_candle()?.pre_position + accepted;
+        state.as_burn_mut()?.position = replay.as_burn()?.pre_position + accepted;
         Ok(())
     }
 

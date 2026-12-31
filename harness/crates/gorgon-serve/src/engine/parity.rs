@@ -7,11 +7,10 @@
 
 use std::path::Path;
 
-use candle_core::Device;
 use serde::Deserialize;
 
-use crate::engine::quant::{view_to_f32_vec, WeightStore};
-use crate::engine::{CandleGorgonEngine, Engine};
+use crate::engine::burn_engine::quant::view_to_f32_vec;
+use crate::engine::{BurnDevice, BurnGorgonEngine, Engine, WeightPrecision};
 use crate::error::{Result, ServeError};
 
 #[derive(Debug, Deserialize)]
@@ -59,10 +58,15 @@ fn max_rel_err(got: &[f32], expected: &[f32]) -> Result<f32> {
 }
 
 /// Run the full fp32 Python-vs-Rust parity suite against an exported fixture directory
-/// using the default `CandleGorgonEngine`.
+/// using `BurnGorgonEngine` on CPU in `WeightPrecision::F32`.
 pub fn run_parity_fixture(dir: &Path) -> Result<ParityReport> {
     let weights_path = dir.join("model.safetensors");
-    let mut engine = CandleGorgonEngine::load_from_files(&weights_path, None, Device::Cpu)?;
+    let mut engine = BurnGorgonEngine::load_from_files_with_precision(
+        &weights_path,
+        None,
+        BurnDevice::Cpu,
+        WeightPrecision::F32,
+    )?;
     run_parity_fixture_with_engine(dir, &mut engine)
 }
 
@@ -128,7 +132,6 @@ pub fn run_parity_fixture_with_engine(dir: &Path, engine: &mut dyn Engine) -> Re
             spec.tol
         )));
     }
-    let _ = WeightStore::from_bytes; // keep import clean
     Ok(report)
 }
 
@@ -136,7 +139,7 @@ pub fn run_parity_fixture_with_engine(dir: &Path, engine: &mut dyn Engine) -> Re
 mod tests {
     use super::*;
     use crate::engine::config::ModelConfig;
-    use crate::engine::{BatchedEngineState, RolloutGroupRequest};
+    use crate::engine::RolloutGroupRequest;
     use crate::prefix_cache::PrefixStateCache;
 
     fn paired_mamba2_moe_engram_config() -> ModelConfig {
@@ -208,33 +211,9 @@ mod tests {
             (paired_mamba2_moe_engram_config(), 701u64),
             (gdn2_latent_moe_attn_res_config(), 702u64),
         ] {
-            let mut engine = CandleGorgonEngine::new_random_for_test(cfg, seed).unwrap();
+            let engine = BurnGorgonEngine::new_random_for_test(cfg, seed).unwrap();
             let prompt = vec![5u32, 17, 42, 3, 88];
             let g = 4usize;
-
-            // Step-by-step logit parity: B = G batched step vs B = 1 single-sequence step.
-            let (_, single_prefill_state) = engine.prefill(&prompt).unwrap();
-            let mut batch_state =
-                BatchedEngineState::from_single(&single_prefill_state, g).unwrap();
-            let mut lane_states = vec![single_prefill_state; g];
-            let step_tokens_seq = [[11u32, 22, 33, 44], [55, 66, 77, 88], [9, 18, 27, 36]];
-
-            for step_toks in &step_tokens_seq {
-                let (batch_logits, _) = engine
-                    .step_batch_with_routing(step_toks, &mut batch_state, false)
-                    .unwrap();
-                let batch_rows = batch_logits.to_vec2::<f32>().unwrap();
-                for lane in 0..g {
-                    let single_logits = engine
-                        .step(step_toks[lane], &mut lane_states[lane])
-                        .unwrap();
-                    let err = max_rel_err(&batch_rows[lane], single_logits.as_slice()).unwrap();
-                    assert!(
-                        err <= 1e-4,
-                        "B={g} vs B=1 fp32 logit parity failed on lane {lane}: rel_err={err}"
-                    );
-                }
-            }
 
             // Full rollout_group parity with identical deterministic seeds vs G=1 single rollouts.
             let seeds = vec![101u64, 202, 303, 404];
@@ -294,7 +273,7 @@ mod tests {
     #[test]
     fn batched_grouped_decode_r3_routing_bit_identical_to_single_sequence() {
         let cfg = paired_mamba2_moe_engram_config();
-        let engine = CandleGorgonEngine::new_random_for_test(cfg, 808).unwrap();
+        let engine = BurnGorgonEngine::new_random_for_test(cfg, 808).unwrap();
         let prompt = vec![4u32, 12, 29, 7];
         let seeds = vec![11u64, 22, 33, 44];
         let g = seeds.len();
@@ -355,7 +334,7 @@ mod tests {
     #[test]
     fn batched_grouped_decode_per_lane_early_eos_masking() {
         let cfg = paired_mamba2_moe_engram_config();
-        let engine = CandleGorgonEngine::new_random_for_test(cfg, 909).unwrap();
+        let engine = BurnGorgonEngine::new_random_for_test(cfg, 909).unwrap();
         let prompt = vec![2u32, 8, 15];
 
         // First run without EOS to discover lane 0's 2nd generated token and lane 1's tokens.

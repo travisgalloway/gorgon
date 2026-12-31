@@ -21,7 +21,7 @@ All training (`gorgon-train`), serving (`gorgon-serve`), and Python parity tools
 | Layer | Active Choice | Status |
 |---|---|---|
 | **Training & Post-Training** | Rust `harness/crates/gorgon-train` (**Burn `0.21` + CubeCL `0.10`** + `gorgon-kernels`) | **Primary** (`#655`; scaling via `#651`–`#654`) |
-| **Local / Pod Serving** | Rust `harness/crates/gorgon-serve` (`--engine burn` primary GPU, `--engine candle` CPU fallback) | **Primary** (`#552`, `#658`; local/pod-only) |
+| **Local / Pod Serving** | Rust `harness/crates/gorgon-serve` (**Burn `0.21` + CubeCL `0.10`** sole engine across CPU, Metal, CUDA) | **Primary** (`#552`, `#658`, `#669`; local/pod-only) |
 | **Tokenizer & Packing** | Rust `harness/crates/gorgon-tok` (HF `tokenizer.json`, Parquet, AST-FIM/SPM) | **Primary** (`#468`, `#543`) |
 | **Agent Harness & Tools** | Rust `gorgon-cli`, `gorgon-agent`, `gorgon-tools`, `gorgon-client` | **Primary** (`#466`, `#467`, `#553`, `#593`) |
 | **RLVR Verifiers & Sandbox** | Python/Linux `src/lsp/` (`tsc`, `tsserver`, `prettier`, `opengrep`) + `src/runtime/sandbox.py` | **Active (RLVR-only)** |

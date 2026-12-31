@@ -821,7 +821,7 @@ fn emit_and_advance(
 mod tests {
     use super::*;
     use crate::engine::config::ModelConfig;
-    use crate::engine::CandleGorgonEngine;
+    use crate::engine::BurnGorgonEngine;
 
     fn test_config() -> ModelConfig {
         serde_json::from_str(
@@ -849,8 +849,8 @@ mod tests {
     #[tokio::test]
     async fn scheduler_interleaves_concurrent_sessions_without_contamination() {
         let cfg = test_config();
-        let engine_a = CandleGorgonEngine::new_random_for_test(cfg.clone(), 909).unwrap();
-        let engine_b = CandleGorgonEngine::new_random_for_test(cfg, 909).unwrap();
+        let engine_a = BurnGorgonEngine::new_random_for_test(cfg.clone(), 909).unwrap();
+        let engine_b = BurnGorgonEngine::new_random_for_test(cfg, 909).unwrap();
         let tok = ServeTokenizer::byte_fallback(256);
 
         // Baseline isolated runs on separate handle.
@@ -966,8 +966,8 @@ mod tests {
     #[tokio::test]
     async fn prefix_cache_after_max_tokens_stop_matches_fresh_turn2() {
         let cfg = test_config();
-        let engine_cached = CandleGorgonEngine::new_random_for_test(cfg.clone(), 919).unwrap();
-        let engine_fresh = CandleGorgonEngine::new_random_for_test(cfg, 919).unwrap();
+        let engine_cached = BurnGorgonEngine::new_random_for_test(cfg.clone(), 919).unwrap();
+        let engine_fresh = BurnGorgonEngine::new_random_for_test(cfg, 919).unwrap();
         let tok = ServeTokenizer::byte_fallback(256);
 
         let cached_handle = SchedulerHandle::spawn(
@@ -1053,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn backpressured_slow_client_does_not_block_fast_client() {
         let cfg = test_config();
-        let engine = CandleGorgonEngine::new_random_for_test(cfg, 929).unwrap();
+        let engine = BurnGorgonEngine::new_random_for_test(cfg, 929).unwrap();
         let tok = ServeTokenizer::byte_fallback(256);
         let handle = SchedulerHandle::spawn(
             Box::new(engine),
@@ -1126,7 +1126,7 @@ mod tests {
 
     impl Engine for ScriptedByteEngine {
         fn init_state(&self) -> Result<EngineState> {
-            Ok(EngineState::empty_candle())
+            Ok(EngineState::empty())
         }
 
         fn prefill(
@@ -1134,7 +1134,7 @@ mod tests {
             tokens: &[u32],
         ) -> Result<(crate::engine::EngineLogits, EngineState)> {
             let mut st = self.init_state()?;
-            st.as_candle_mut()?.position = tokens.len();
+            st.as_burn_mut()?.position = tokens.len();
             let next = *self.output_tokens.first().unwrap_or(&0);
             Ok((self.logits_for(next, tokens.len()), st))
         }
@@ -1144,7 +1144,7 @@ mod tests {
             tokens: &[u32],
             state: &mut EngineState,
         ) -> Result<crate::engine::EngineLogits> {
-            state.as_candle_mut()?.position += tokens.len();
+            state.as_burn_mut()?.position += tokens.len();
             let next = *self.output_tokens.first().unwrap_or(&0);
             Ok(self.logits_for(next, tokens.len()))
         }
@@ -1154,7 +1154,7 @@ mod tests {
             _token: u32,
             state: &mut EngineState,
         ) -> Result<crate::engine::EngineLogits> {
-            let st = state.as_candle_mut()?;
+            let st = state.as_burn_mut()?;
             st.position += 1;
             // `position` starts at prompt_len (1); first step produces output_tokens[1], etc.
             let idx = st.position - 1;
@@ -1267,7 +1267,7 @@ mod tests {
 
     impl Engine for ThinkWrapUpEngine {
         fn init_state(&self) -> Result<EngineState> {
-            Ok(EngineState::empty_candle())
+            Ok(EngineState::empty())
         }
 
         fn prefill(
@@ -1277,7 +1277,7 @@ mod tests {
             let mut st = self.init_state()?;
             // engram_token_history[0] = mode (0 = think stream, 1 = answer stream), position = idx
             {
-                let cst = st.as_candle_mut()?;
+                let cst = st.as_burn_mut()?;
                 cst.engram_token_history = vec![0];
                 cst.position = 1;
             }
@@ -1302,7 +1302,7 @@ mod tests {
             token: u32,
             state: &mut EngineState,
         ) -> Result<crate::engine::EngineLogits> {
-            let st = state.as_candle_mut()?;
+            let st = state.as_burn_mut()?;
             let mode = st.engram_token_history.first().copied().unwrap_or(0);
             if mode == 0 && token == b'>' as u32 && st.position > "<think>".len() {
                 // Saw closing `>` of `</think>`, wait for trailing `\n` to start answer stream.
@@ -1532,14 +1532,14 @@ mod tests {
 
         impl Engine for PreferThinkThenFallbackEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState::empty_candle())
+                Ok(EngineState::empty())
             }
             fn prefill(
                 &mut self,
                 _tokens: &[u32],
             ) -> Result<(crate::engine::EngineLogits, EngineState)> {
                 let mut st = self.init_state()?;
-                st.as_candle_mut()?.position = 1;
+                st.as_burn_mut()?.position = 1;
                 let mut v = vec![-10.0f32; self.cfg.vocab_size];
                 v[self.think_id as usize] = 10.0;
                 v[self.fallback_id as usize] = 5.0;
@@ -1781,7 +1781,7 @@ mod tests {
 
         impl Engine for HfThinkBudgetEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState::empty_candle())
+                Ok(EngineState::empty())
             }
             fn prefill(
                 &mut self,
@@ -1789,7 +1789,7 @@ mod tests {
             ) -> Result<(crate::engine::EngineLogits, EngineState)> {
                 let mut st = self.init_state()?;
                 {
-                    let cst = st.as_candle_mut()?;
+                    let cst = st.as_burn_mut()?;
                     cst.engram_token_history = vec![0]; // 0 = think, 1 = saw close, 2 = answer emitted
                     cst.position = 1;
                 }
@@ -1811,7 +1811,7 @@ mod tests {
                 token: u32,
                 state: &mut EngineState,
             ) -> Result<crate::engine::EngineLogits> {
-                let st = state.as_candle_mut()?;
+                let st = state.as_burn_mut()?;
                 if token == self.think_close {
                     st.engram_token_history[0] = 1;
                 } else if st.engram_token_history[0] == 1 {
@@ -1968,11 +1968,11 @@ mod tests {
 
         impl Engine for RoutingSpyEngine {
             fn init_state(&self) -> Result<EngineState> {
-                Ok(EngineState::empty_candle())
+                Ok(EngineState::empty())
             }
             fn prefill(&mut self, tokens: &[u32]) -> Result<(EngineLogits, EngineState)> {
                 let mut st = self.init_state()?;
-                st.as_candle_mut()?.position = tokens.len();
+                st.as_burn_mut()?.position = tokens.len();
                 Ok((self.logits_for(b'a' as u32, tokens.len()), st))
             }
             fn prefill_with_state(
@@ -1980,17 +1980,17 @@ mod tests {
                 tokens: &[u32],
                 state: &mut EngineState,
             ) -> Result<EngineLogits> {
-                state.as_candle_mut()?.position += tokens.len();
+                state.as_burn_mut()?.position += tokens.len();
                 Ok(self.logits_for(b'a' as u32, tokens.len()))
             }
             fn step(&mut self, _token: u32, state: &mut EngineState) -> Result<EngineLogits> {
                 self.counts.step.fetch_add(1, Ordering::SeqCst);
-                state.as_candle_mut()?.position += 1;
+                state.as_burn_mut()?.position += 1;
                 Ok(self.logits_for(b'b' as u32, 1))
             }
             fn step_greedy(&mut self, _token: u32, state: &mut EngineState) -> Result<u32> {
                 self.counts.step_greedy.fetch_add(1, Ordering::SeqCst);
-                state.as_candle_mut()?.position += 1;
+                state.as_burn_mut()?.position += 1;
                 Ok(b'b' as u32)
             }
             fn verify_block(
@@ -2000,18 +2000,10 @@ mod tests {
                 _moe_budget: Option<usize>,
             ) -> Result<VerifyBlockOutput> {
                 self.counts.verify_block.fetch_add(1, Ordering::SeqCst);
-                state.as_candle_mut()?.position += tokens.len();
+                state.as_burn_mut()?.position += tokens.len();
                 Ok(VerifyBlockOutput {
                     logits: self.logits_for(b'b' as u32, tokens.len()),
-                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
-                        pre_position: 0,
-                        tokens: tokens.to_vec(),
-                        layer_replays: Vec::new(),
-                        engram_replays: Vec::new(),
-                        pre_engram_history: Vec::new(),
-                        pre_last_trunk_hidden: None,
-                        trunk_hiddens: None,
-                    }),
+                    replay: ReplayBuffer::empty(0, tokens.to_vec()),
                     max_active_experts: 0,
                 })
             }
@@ -2024,18 +2016,10 @@ mod tests {
                 self.counts
                     .verify_block_greedy
                     .fetch_add(1, Ordering::SeqCst);
-                state.as_candle_mut()?.position += tokens.len();
+                state.as_burn_mut()?.position += tokens.len();
                 Ok(VerifyBlockGreedyOutput {
                     argmax_tokens: vec![b'b' as u32; tokens.len()],
-                    replay: ReplayBuffer::Candle(crate::engine::CandleReplayBuffer {
-                        pre_position: 0,
-                        tokens: tokens.to_vec(),
-                        layer_replays: Vec::new(),
-                        engram_replays: Vec::new(),
-                        pre_engram_history: Vec::new(),
-                        pre_last_trunk_hidden: None,
-                        trunk_hiddens: None,
-                    }),
+                    replay: ReplayBuffer::empty(0, tokens.to_vec()),
                     max_active_experts: 0,
                 })
             }

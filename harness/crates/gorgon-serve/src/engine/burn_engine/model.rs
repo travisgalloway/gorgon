@@ -6,14 +6,16 @@ use std::path::Path;
 use gorgon_kernels::common::rms_norm_cpu;
 
 use crate::engine::burn_engine::attention::{BurnAttentionState, CpuAttentionBlock};
-use crate::engine::burn_engine::engram::{BurnEngramReplay, BurnEngramState, CpuEngramBlock};
+use crate::engine::burn_engine::engram::{
+    compute_engram_indices, BurnEngramReplay, BurnEngramState, CpuEngramBlock,
+};
 use crate::engine::burn_engine::gdn2::{BurnGdn2Replay, BurnGdn2State, CpuGdn2Block};
 use crate::engine::burn_engine::mamba2::{BurnMambaReplay, CpuMambaBlock, HostMambaState};
 use crate::engine::burn_engine::moe::CpuMoEBlock;
-use crate::engine::burn_engine::quant::{BurnDevice, BurnEmbedding, BurnWeightStore, CpuLinear};
+use crate::engine::burn_engine::quant::{
+    BurnDevice, BurnEmbedding, BurnWeightStore, CpuLinear, WeightPrecision,
+};
 use crate::engine::config::ModelConfig;
-use crate::engine::engram::compute_engram_indices;
-use crate::engine::quant::WeightPrecision;
 use crate::engine::{
     Engine, EngineLogits, EngineState, ReplayBuffer, RolloutGroupOutput, RolloutGroupRequest,
     RolloutLaneOutput, RolloutRoutingCapture, StateSnapshot, VerifyBlockGreedyOutput,
@@ -1113,7 +1115,7 @@ impl CpuGorgonModel {
         }
 
         // Layer-by-layer sequence path when `moe_budget` is active so cross-token MoE-Spec union
-        // budgeting matches `CandleGorgonEngine::verify_block`.
+        // budgeting enforces the unique routed-expert cap across the full verified block.
         let l = tokens.len();
         let mut hs: Vec<Vec<f32>> = Vec::with_capacity(l);
         for &tok in tokens {
@@ -1373,6 +1375,7 @@ mod gpu_model {
         BurnTrunkHiddensReplay, RoutingStep, SeqRunOutput,
     };
     use crate::engine::burn_engine::attention::gpu::{GpuAttentionBlock, GpuAttentionState};
+    use crate::engine::burn_engine::engram::compute_engram_indices;
     use crate::engine::burn_engine::engram::gpu::{
         EngramGpuScratch, GpuEngramBlock, GpuEngramReplay, GpuEngramState,
     };
@@ -1384,10 +1387,8 @@ mod gpu_model {
     use crate::engine::burn_engine::quant::gpu::{
         read_f32, read_i32, upload_f32, zeros_f32, zeros_i32, GemvEpilogue, GpuLinear,
     };
-    use crate::engine::burn_engine::quant::{BurnEmbedding, BurnWeightStore};
+    use crate::engine::burn_engine::quant::{BurnEmbedding, BurnWeightStore, WeightPrecision};
     use crate::engine::config::ModelConfig;
-    use crate::engine::engram::compute_engram_indices;
-    use crate::engine::quant::WeightPrecision;
     use crate::engine::EngineLogits;
     use crate::error::{Result, ServeError};
 
@@ -4855,7 +4856,6 @@ impl Engine for BurnGorgonEngine {
                     last_trunk_hidden,
                 })
             }
-            other => other.clone(),
         };
         StateSnapshot { state: snap_state }
     }

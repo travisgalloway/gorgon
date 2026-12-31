@@ -74,8 +74,8 @@ def _export_and_verify(
     tmp_path: Path,
     *,
     quantize: bool,
-    engine: str = "candle",
-    group_size: int = 32,
+    engine: str | None = None,
+    group_size: int = 64,
     f16_scales: bool = False,
 ) -> None:
     torch.manual_seed(42)
@@ -162,38 +162,35 @@ def _export_and_verify(
         encoding="utf-8",
     )
 
+    cmd = [
+        "cargo",
+        "run",
+        "-q",
+        "--bin",
+        "gorgon-serve",
+        "--",
+    ]
+    if engine is not None:
+        cmd.extend(["--engine", engine])
+    cmd.extend(["--parity-fixture", str(tmp_path)])
+
     proc = subprocess.run(
-        [
-            "cargo",
-            "run",
-            "-q",
-            "--bin",
-            "gorgon-serve",
-            "--",
-            "--engine",
-            engine,
-            "--parity-fixture",
-            str(tmp_path),
-        ],
+        cmd,
         cwd=str(HARNESS_DIR),
         capture_output=True,
         text=True,
         check=False,
     )
+    label = engine or "default(burn)"
     assert proc.returncode == 0, (
-        f"gorgon-serve ({engine}) parity check failed (rc={proc.returncode}):\n"
+        f"gorgon-serve ({label}) parity check failed (rc={proc.returncode}):\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
 
 
 @pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")
 def test_gorgon_serve_fp32_python_parity(tmp_path: Path) -> None:
-    _export_and_verify(tmp_path, quantize=False, engine="candle")
-
-
-@pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")
-def test_gorgon_serve_w4_engram_int8_python_parity(tmp_path: Path) -> None:
-    _export_and_verify(tmp_path, quantize=True, engine="candle", group_size=32)
+    _export_and_verify(tmp_path, quantize=False, engine=None)
 
 
 @pytest.mark.skipif(not HAS_CARGO, reason="cargo not available in PATH")

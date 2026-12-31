@@ -340,8 +340,7 @@ mod tests {
 
     #[test]
     fn train_checkpoint_loads_directly_into_gorgon_serve_with_fp32_parity() {
-        use candle_core::Device as CandleDevice;
-        use gorgon_serve::engine::{CandleGorgonEngine, Engine};
+        use gorgon_serve::engine::{BurnDevice, BurnGorgonEngine, Engine};
 
         let mut cfg = toy_test_config();
         cfg.seq_len = 32;
@@ -367,12 +366,12 @@ mod tests {
             .unwrap();
         let weights_path = store.latest_weights_path().unwrap().expect("LATEST exists");
 
-        // Load directly into gorgon-serve's CandleGorgonEngine (auto-detects .config.json)
+        // Load directly into gorgon-serve's BurnGorgonEngine (auto-detects .config.json)
         let mut serve_engine =
-            CandleGorgonEngine::load_from_files(&weights_path, None, CandleDevice::Cpu)
+            BurnGorgonEngine::load_from_files(&weights_path, None, BurnDevice::Cpu)
                 .expect("gorgon-serve loads gorgon-train checkpoint");
 
-        // Compare Burn forward logits vs Candle prefill + step decode logits
+        // Compare Burn training forward logits vs Burn serving prefill + step decode logits
         let prompt_u32: Vec<u32> = (0..12u32).map(|i| (i * 17 + 5) % 256).collect();
         let next_tok_u32: u32 = 42;
 
@@ -398,14 +397,14 @@ mod tests {
             &serve_prefill_all,
             FP32_RTOL,
             FP32_ATOL,
-            "burn_train_vs_candle_serve_prefill",
+            "burn_train_vs_burn_serve_prefill",
         );
         assert_allclose(
             burn_after_step,
             &serve_step_logits,
             FP32_RTOL,
             FP32_ATOL,
-            "burn_train_vs_candle_serve_step",
+            "burn_train_vs_burn_serve_step",
         );
     }
 

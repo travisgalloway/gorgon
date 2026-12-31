@@ -4,12 +4,12 @@ Drives a tiny 0.1.0-schema model (`paired` Mamba-2/MoE + `use_block_attn_res: tr
 `use_engram: true`) sequentially through:
   mvp_pretrain -> mvp_sft -> mvp_dpo -> mvp_rlvr
     -> scripts/quantize_checkpoint.py (W4A16 + INT8 Engram)
-    -> Rust/Candle `gorgon-serve` (fp32 <= 1e-4 rel parity + quantized parity + live HTTP)
+    -> Rust/Burn `gorgon-serve` (fp32 <= 1e-4 rel parity + quantized parity + live HTTP)
     -> native `gorgon` CLI
 
 Verifies:
   - 0 missing and 0 unexpected keys across every checkpoint handoff
-  - <= 1e-4 relative fp32 logit parity between Python and Rust/Candle `gorgon-serve`
+  - <= 1e-4 relative fp32 logit parity between Python and Rust/Burn `gorgon-serve`
   - W4A16 + INT8 Engram quantized serving via `gorgon-serve` + native `gorgon` CLI
   - Clean server shutdown with zero leaked background processes
 """
@@ -337,7 +337,7 @@ def test_e2e_synthetic_010_pipeline_pretrain_to_gorgon_cli(tmp_path: Path) -> No
     assert serve_bin.is_file(), f"gorgon-serve binary not found at {serve_bin}"
     assert cli_bin.is_file(), f"gorgon binary not found at {cli_bin}"
 
-    # ── 6a. Rust/Candle `gorgon-serve` fp32 logit parity (<= 1e-4 rel) ───────
+    # ── 6a. Rust/Burn `gorgon-serve` fp32 logit parity (<= 1e-4 rel) ─────────
     fp32_fixture = tmp_path / "fixture_fp32"
     _write_parity_fixture(fp32_fixture, rlvr_ckpt, rlvr_verify, tol=1e-4)
     p_fp32 = subprocess.run(
@@ -349,7 +349,7 @@ def test_e2e_synthetic_010_pipeline_pretrain_to_gorgon_cli(tmp_path: Path) -> No
     assert p_fp32.returncode == 0, f"gorgon-serve fp32 parity failed:\n{p_fp32.stdout}\n{p_fp32.stderr}"
     assert "PARITY OK" in p_fp32.stdout
 
-    # ── 6b. Rust/Candle `gorgon-serve` W4A16 + INT8 Engram parity ─────────────
+    # ── 6b. Rust/Burn `gorgon-serve` W4A16 + INT8 Engram parity ───────────────
     sd_q = safetensors_np.load_file(str(quant_ckpt))
     deq_sd = dequantize_portable_state_dict(sd_q, quant_meta["quant"], dequantize_engram_int8=True)
     deq_model = CUDAMambaModel(cfg, device="cpu")

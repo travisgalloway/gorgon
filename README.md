@@ -41,7 +41,7 @@ Gorgon uses a **hybrid SSM / Attention Mixture-of-Experts (MoE)** design.
 
 1. [`01-architecture.md`](docs/design/01-architecture.md), paired `[Mixer + MoE]` Mamba-2 / GDN-2, Gated GQA, Engram, Block AttnRes, LatentMoE, Soft-MTP
 2. [`02-rust-training.md`](docs/design/02-rust-training.md), primary Rust training harness (`gorgon-train`, Burn `0.21` + CubeCL `0.10`) and deprecated Python parity seam
-3. [`03-local-serving.md`](docs/design/03-local-serving.md), local/pod-only model server (`gorgon-serve`, Burn GPU and Candle fallback)
+3. [`03-local-serving.md`](docs/design/03-local-serving.md), local/pod-only model server (`gorgon-serve`, Burn + CubeCL)
 4. [`04-agent-harness.md`](docs/design/04-agent-harness.md), 9-crate cross-platform Rust workspace (`harness/`) for macOS, Linux, and Windows
 5. [`05-data-and-rlvr.md`](docs/design/05-data-and-rlvr.md), clean-license data policy, `gorgon-tok` packing, and Python/Linux RLVR-only verifiers (`src/lsp/`)
 6. [`06-verification-and-parity.md`](docs/design/06-verification-and-parity.md), `fp32 <= 1e-4` numerical parity, Quint/Apalache and Kani formal verification, CI policy
@@ -54,7 +54,7 @@ Gorgon uses a **hybrid SSM / Attention Mixture-of-Experts (MoE)** design.
 ```text
 harness/                Primary Rust workspace (unsafe_code = "forbid", macOS / Linux / Windows)
   crates/gorgon-train   Native Burn + CubeCL training, post-training, smoke, bench & soup CLI
-  crates/gorgon-serve   Local/pod model server (--engine burn GPU & --engine candle CPU fallback)
+  crates/gorgon-serve   Local/pod model server (Burn + CubeCL across CPU, Metal, and CUDA)
   crates/gorgon-cli     Standalone `gorgon` coding-agent CLI (run, repl, benchmark)
   crates/gorgon-agent   ReAct loop, safety gates, compaction, telemetry & S* test-time scaling
   crates/gorgon-tools   Workspace-contained file & sandbox tools (zero live LSP)

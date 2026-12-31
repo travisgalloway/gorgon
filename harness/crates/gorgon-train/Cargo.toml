@@ -38,6 +38,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-candle-core = { workspace = true }
 gorgon-serve = { path = "../gorgon-serve" }
 tempfile = { workspace = true }

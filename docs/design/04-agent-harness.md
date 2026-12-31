@@ -9,7 +9,7 @@ flowchart TB
     KERN["gorgon-kernels<br/>Burn/CubeCL GPU Kernels"]
     TOK["gorgon-tok<br/>BPE + Parquet + FIM Packer"]
     TRAIN["gorgon-train<br/>Primary Training Harness"]
-    SERVE["gorgon-serve<br/>Local/Pod Server (Burn + Candle)"]
+    SERVE["gorgon-serve<br/>Local/Pod Server (Burn + CubeCL)"]
     TOOLS["gorgon-tools<br/>Workspace & Sandbox Tools"]
     CLIENT["gorgon-client<br/>HTTP/SSE + RewindTree"]
     AGENT["gorgon-agent<br/>ReAct Loop, Safety, Compaction, S* TTS"]
@@ -36,7 +36,7 @@ flowchart TB
 | `gorgon-config` | Shared `config/*.yaml` parsing, validation, and model geometry contracts across training and serving. |
 | `gorgon-kernels` | Zero-`unsafe` Burn `0.21` + CubeCL `0.10` kernels (W4A16/W8A16 GEMV, batched top-k MoE, fused Mamba-2, Soft-MTP). |
 | `gorgon-train` | Primary native training, post-training, smoke-gating, benchmarking, and checkpoint souping CLI (`#655`). |
-| `gorgon-serve` | Local/training-pod model server (`--engine burn` + `--engine candle`) exposing OpenAI, Anthropic, Google GenAI, and RLVR admin APIs (`#552`, `#658`). |
+| `gorgon-serve` | Local/training-pod model server (Burn + CubeCL across CPU, Metal, and CUDA) exposing OpenAI, Anthropic, Google GenAI, and RLVR admin APIs (`#552`, `#658`, `#669`). |
 | `gorgon-tok` | Cross-platform Rust BPE trainer/tokenizer (standard HF `tokenizer.json` + `tokenizer_config.json`, Option A non-lookahead pretokenizer, Picky BPE `--picky-ios`), pure-Rust Parquet reader, and SplitMix64 FIM/SPM/repo-DAG shard packer (`#468`, `#543`) with 3-OS golden SHA-256 bit-identity. |
 | `gorgon-tools` | Workspace-contained file tools (`read`, `edit`, `write`, `glob`, `grep`, `update_plan`), `CommandExecutor` (local process, Docker/Podman HTTP Engine API, optional `--features wasi` Wasmtime sandbox), and MCP tool schema validation (`#466`). |
 | `gorgon-client` | Streaming HTTP/SSE clients (`OpenAiCompatClient` + `StatefulModelClient`), incremental `<tool_call>` parser, and LRU `RewindTree<T>` (`#466`). |

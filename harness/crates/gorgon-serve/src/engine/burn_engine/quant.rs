@@ -8,14 +8,31 @@ use std::path::Path;
 use gorgon_kernels::w4_gemv::{dense_f32_gemv_cpu, w4_affine_g64_gemv_cpu, w8_affine_g64_gemv_cpu};
 use gorgon_kernels::{pack_f16_pair, unpack_f16_pair};
 use half::{bf16, f16};
+use rayon::prelude::*;
 use safetensors::tensor::{Dtype as StDtype, TensorView};
 use safetensors::SafeTensors;
 
 use crate::engine::config::QuantConfig;
-use crate::engine::quant::{
-    dequantize_mlx_affine, view_to_f32_vec, view_to_i8_vec, view_to_u32_vec, EngramTable,
-};
 use crate::error::{Result, ServeError};
+
+/// Compute / storage precision for linear layer weights and GPU recurrent/KV caches in `gorgon-serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeightPrecision {
+    #[default]
+    F32,
+    F16,
+    BF16,
+}
+
+impl WeightPrecision {
+    /// Select the fastest safe default precision for `device` (`f16` on Metal/CUDA, `f32` on CPU).
+    pub fn default_for_device(device: BurnDevice) -> Self {
+        match device {
+            BurnDevice::Metal | BurnDevice::Cuda => Self::F16,
+            BurnDevice::Cpu => Self::F32,
+        }
+    }
+}
 
 /// Target compute device for `BurnGorgonEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,9 +56,9 @@ impl BurnDevice {
                 #[cfg(not(feature = "burn-metal"))]
                 {
                     Err(ServeError::BadRequest(
-                        "Burn Metal backend requested (`--engine burn --device metal`), \
-                         but this binary was built without `--features burn-metal`; \
-                         rebuild with `cargo build --features burn-metal`"
+                        "Metal backend requested (`--device metal`), \
+                         but this binary was built without `--features metal` (or `--features burn-metal`); \
+                         rebuild with `cargo build --features metal`"
                             .to_string(),
                     ))
                 }
@@ -54,12 +71,343 @@ impl BurnDevice {
                 #[cfg(not(feature = "burn-cuda"))]
                 {
                     Err(ServeError::BadRequest(
-                        "Burn CUDA backend requested (`--engine burn --device cuda`), \
-                         but this binary was built without `--features burn-cuda`; \
-                         rebuild with `cargo build --features burn-cuda`"
+                        "CUDA backend requested (`--device cuda`), \
+                         but this binary was built without `--features cuda` (or `--features burn-cuda`); \
+                         rebuild with `cargo build --features cuda`"
                             .to_string(),
                     ))
                 }
+            }
+        }
+    }
+}
+
+/// Safely extract a `u32` `TensorView` into `Vec<u32>`.
+pub fn view_to_u32_vec(name: &str, view: &TensorView<'_>) -> Result<(Vec<u32>, Vec<usize>)> {
+    if view.dtype() != StDtype::U32 {
+        return Err(ServeError::InvalidWeight {
+            name: name.to_string(),
+            detail: format!("expected U32 dtype, got {:?}", view.dtype()),
+        });
+    }
+    let vals: Vec<u32> = view
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    Ok((vals, view.shape().to_vec()))
+}
+
+/// Safely extract an `i8` `TensorView` into `Vec<i8>`.
+pub fn view_to_i8_vec(name: &str, view: &TensorView<'_>) -> Result<(Vec<i8>, Vec<usize>)> {
+    if view.dtype() != StDtype::I8 {
+        return Err(ServeError::InvalidWeight {
+            name: name.to_string(),
+            detail: format!("expected I8 dtype, got {:?}", view.dtype()),
+        });
+    }
+    let vals: Vec<i8> = view.data().iter().map(|&b| b as i8).collect();
+    Ok((vals, view.shape().to_vec()))
+}
+
+/// Safely extract a float `TensorView` into `Vec<f32>`.
+pub fn view_to_f32_vec(name: &str, view: &TensorView<'_>) -> Result<(Vec<f32>, Vec<usize>)> {
+    let data = view.data();
+    let vals: Vec<f32> = match view.dtype() {
+        StDtype::F32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect(),
+        StDtype::F16 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_le_bytes(c).to_f32())
+            .collect(),
+        StDtype::BF16 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c).to_f32())
+            .collect(),
+        other => {
+            return Err(ServeError::InvalidWeight {
+                name: name.to_string(),
+                detail: format!("expected floating-point dtype, got {other:?}"),
+            });
+        }
+    };
+    Ok((vals, view.shape().to_vec()))
+}
+
+/// Unpack little-endian `u32` packed codes and dequantize via group-wise affine
+/// parameters (`codes * scales + biases`), matching `src/eval/quantize.py::mlx_affine_dequantize`.
+pub fn dequantize_mlx_affine(
+    packed: &[u32],
+    scales: &[f32],
+    biases: &[f32],
+    rows: usize,
+    cols: usize,
+    bits: u8,
+    group_size: usize,
+) -> Result<Vec<f32>> {
+    if !matches!(bits, 2 | 4 | 8) {
+        return Err(ServeError::Config(format!(
+            "unsupported affine quant bit width {bits} (expected 2, 4, or 8)"
+        )));
+    }
+    if group_size == 0 || !cols.is_multiple_of(group_size) {
+        return Err(ServeError::Config(format!(
+            "group_size={group_size} must evenly divide cols={cols}"
+        )));
+    }
+    let per_word = 32usize / (bits as usize);
+    if !cols.is_multiple_of(per_word) {
+        return Err(ServeError::Config(format!(
+            "cols={cols} must be a multiple of 32/bits={per_word}"
+        )));
+    }
+    let n_words = cols / per_word;
+    let n_groups = cols / group_size;
+    if packed.len() != rows * n_words {
+        return Err(ServeError::InvalidWeight {
+            name: "packed".to_string(),
+            detail: format!(
+                "packed length {} != rows({rows}) * n_words({n_words})",
+                packed.len()
+            ),
+        });
+    }
+    if scales.len() != rows * n_groups || biases.len() != rows * n_groups {
+        return Err(ServeError::InvalidWeight {
+            name: "scales/biases".to_string(),
+            detail: format!(
+                "scales({})/biases({}) != rows({rows}) * n_groups({n_groups})",
+                scales.len(),
+                biases.len()
+            ),
+        });
+    }
+
+    if rows == 0 || cols == 0 {
+        return Ok(Vec::new());
+    }
+    let mask: u32 = (1u32 << bits) - 1;
+    let mut out = vec![0.0f32; rows * cols];
+    out.par_chunks_mut(cols).enumerate().for_each(|(r, o_row)| {
+        let p_row = &packed[r * n_words..(r + 1) * n_words];
+        let s_row = &scales[r * n_groups..(r + 1) * n_groups];
+        let b_row = &biases[r * n_groups..(r + 1) * n_groups];
+        for (c, slot) in o_row.iter_mut().enumerate() {
+            let word = p_row[c / per_word];
+            let shift = (c % per_word) * (bits as usize);
+            let code = ((word >> shift) & mask) as f64;
+            let g = c / group_size;
+            let val = code * (s_row[g] as f64) + (b_row[g] as f64);
+            *slot = val as f32;
+        }
+    });
+    Ok(out)
+}
+
+/// Pack unpacked `u32` codes `(rows, cols)` into little-endian `u32` words.
+pub fn pack_uint32_codes(codes: &[u32], rows: usize, cols: usize, bits: u8) -> Result<Vec<u32>> {
+    if !matches!(bits, 2 | 4 | 8) {
+        return Err(ServeError::Config(format!("unsupported bits={bits}")));
+    }
+    let per_word = 32usize / (bits as usize);
+    if !cols.is_multiple_of(per_word) || codes.len() != rows * cols {
+        return Err(ServeError::Config(
+            "invalid shape for pack_uint32_codes".to_string(),
+        ));
+    }
+    let n_words = cols / per_word;
+    let mut packed = vec![0u32; rows * n_words];
+    for r in 0..rows {
+        for c in 0..cols {
+            let w_idx = r * n_words + (c / per_word);
+            let shift = (c % per_word) * (bits as usize);
+            packed[w_idx] |= codes[r * cols + c] << shift;
+        }
+    }
+    Ok(packed)
+}
+
+/// Quantize a 2D `f32` matrix `(rows, cols)` using `mlx_affine_quantize` (signed scale,
+/// zero-preserving edge-exact). Returns `(packed_u32, scales, biases)`.
+pub fn mlx_affine_quantize(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    bits: u8,
+    group_size: usize,
+) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>)> {
+    if !matches!(bits, 2 | 4 | 8) || group_size == 0 || !cols.is_multiple_of(group_size) {
+        return Err(ServeError::Config(
+            "invalid bits or group_size for mlx_affine_quantize".to_string(),
+        ));
+    }
+    if w.len() != rows * cols {
+        return Err(ServeError::Config(
+            "weight length mismatch in mlx_affine_quantize".to_string(),
+        ));
+    }
+    let n_groups = cols / group_size;
+    let n = ((1u32 << bits) - 1) as f64;
+    let mut codes = vec![0u32; rows * cols];
+    let mut scales = vec![0.0f32; rows * n_groups];
+    let mut biases = vec![0.0f32; rows * n_groups];
+
+    for r in 0..rows {
+        for g in 0..n_groups {
+            let base = r * cols + g * group_size;
+            let slice = &w[base..base + group_size];
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for &v in slice {
+                let vf = v as f64;
+                if vf < mn {
+                    mn = vf;
+                }
+                if vf > mx {
+                    mx = vf;
+                }
+            }
+            let mask = mn.abs() > mx.abs();
+            let mut s0 = (mx - mn).max(1e-7) / n;
+            if !mask {
+                s0 = -s0;
+            }
+            let edge = if mask { mn } else { mx };
+            let q0 = (edge / s0).round();
+            let (scale, bias) = if q0 == 0.0 {
+                (s0, 0.0)
+            } else {
+                (edge / q0, edge)
+            };
+            scales[r * n_groups + g] = scale as f32;
+            biases[r * n_groups + g] = bias as f32;
+            for i in 0..group_size {
+                let q = (((slice[i] as f64) - bias) / scale).round().clamp(0.0, n) as u32;
+                codes[base + i] = q;
+            }
+        }
+    }
+    let packed = pack_uint32_codes(&codes, rows, cols, bits)?;
+    Ok((packed, scales, biases))
+}
+
+/// Safe compact Engram embedding table: either per-row symmetric INT8 (`Vec<i8>` + `Vec<f32>`
+/// per-row scales, zero `unsafe`) or full `f32` table.
+#[derive(Debug, Clone)]
+pub enum EngramTable {
+    Int8 {
+        weights: Vec<i8>,
+        scales: Vec<f32>,
+        num_rows: usize,
+        head_dim: usize,
+    },
+    Fp32 {
+        weights: Vec<f32>,
+        num_rows: usize,
+        head_dim: usize,
+    },
+}
+
+impl EngramTable {
+    /// Quantize an fp32 `(num_rows, head_dim)` table to per-row symmetric INT8.
+    pub fn quantize_rowwise_int8(w: &[f32], num_rows: usize, head_dim: usize) -> Result<Self> {
+        if w.len() != num_rows * head_dim {
+            return Err(ServeError::Config(
+                "engram table weight length mismatch".to_string(),
+            ));
+        }
+        let mut weights = vec![0i8; num_rows * head_dim];
+        let mut scales = vec![0.0f32; num_rows];
+        for r in 0..num_rows {
+            let row = &w[r * head_dim..(r + 1) * head_dim];
+            let absmax = row.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let scale = if absmax == 0.0 { 1.0 } else { absmax / 127.0 };
+            scales[r] = scale;
+            for d in 0..head_dim {
+                let q = (row[d] / scale).round().clamp(-127.0, 127.0) as i8;
+                weights[r * head_dim + d] = q;
+            }
+        }
+        Ok(Self::Int8 {
+            weights,
+            scales,
+            num_rows,
+            head_dim,
+        })
+    }
+
+    pub fn is_int8(&self) -> bool {
+        matches!(self, Self::Int8 { .. })
+    }
+
+    pub fn head_dim(&self) -> usize {
+        match self {
+            Self::Int8 { head_dim, .. } | Self::Fp32 { head_dim, .. } => *head_dim,
+        }
+    }
+
+    pub fn storage_bytes(&self) -> usize {
+        match self {
+            Self::Int8 {
+                weights, scales, ..
+            } => weights.len() + scales.len() * std::mem::size_of::<f32>(),
+            Self::Fp32 { weights, .. } => weights.len() * std::mem::size_of::<f32>(),
+        }
+    }
+
+    /// Gather and dequantize strictly the requested row indices into an fp32 `Vec<f32>`
+    /// of length `indices.len() * head_dim`.
+    pub fn gather_rows_f32(&self, indices: &[usize]) -> Result<Vec<f32>> {
+        match self {
+            Self::Int8 {
+                weights,
+                scales,
+                num_rows,
+                head_dim,
+            } => {
+                let mut out = vec![0.0f32; indices.len() * head_dim];
+                for (i, &row) in indices.iter().enumerate() {
+                    if row >= *num_rows {
+                        return Err(ServeError::State(format!(
+                            "engram row index {row} out of range 0..{num_rows}"
+                        )));
+                    }
+                    let s = scales[row];
+                    let src = &weights[row * head_dim..(row + 1) * head_dim];
+                    let dst = &mut out[i * head_dim..(i + 1) * head_dim];
+                    for d in 0..*head_dim {
+                        dst[d] = (src[d] as f32) * s;
+                    }
+                }
+                Ok(out)
+            }
+            Self::Fp32 {
+                weights,
+                num_rows,
+                head_dim,
+            } => {
+                let mut out = vec![0.0f32; indices.len() * head_dim];
+                for (i, &row) in indices.iter().enumerate() {
+                    if row >= *num_rows {
+                        return Err(ServeError::State(format!(
+                            "engram row index {row} out of range 0..{num_rows}"
+                        )));
+                    }
+                    let src = &weights[row * head_dim..(row + 1) * head_dim];
+                    let dst = &mut out[i * head_dim..(i + 1) * head_dim];
+                    dst.copy_from_slice(src);
+                }
+                Ok(out)
             }
         }
     }
@@ -1371,7 +1719,6 @@ mod tests {
     use safetensors::tensor::{Dtype as StDtype, TensorView};
 
     use super::*;
-    use crate::engine::quant::{dequantize_mlx_affine, mlx_affine_quantize};
 
     fn f32_bytes(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
@@ -1546,5 +1893,63 @@ mod tests {
         assert!(BurnDevice::Metal.validate_compiled().is_ok());
         #[cfg(not(feature = "burn-cuda"))]
         assert!(BurnDevice::Cuda.validate_compiled().is_err());
+    }
+
+    #[test]
+    fn mlx_affine_w4_roundtrip_and_zero_cols() {
+        let rows = 8;
+        let cols = 64;
+        let group_size = 32;
+        let bits = 4;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+            .collect();
+
+        let (packed, scales, biases) =
+            mlx_affine_quantize(&w, rows, cols, bits, group_size).unwrap();
+        let deq =
+            dequantize_mlx_affine(&packed, &scales, &biases, rows, cols, bits, group_size).unwrap();
+
+        let max_err = w
+            .iter()
+            .zip(deq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.08, "W4 max quant error too large: {max_err}");
+
+        // Zero cols must return empty without panicking in rayon par_chunks_mut.
+        assert!(dequantize_mlx_affine(&[], &[], &[], 4, 0, 4, 64)
+            .unwrap()
+            .is_empty());
+        // Malformed bits / group_size rejected cleanly.
+        assert!(dequantize_mlx_affine(&[], &[], &[], 4, 32, 0, 32).is_err());
+        assert!(dequantize_mlx_affine(&[], &[], &[], 4, 32, 3, 32).is_err());
+        assert!(dequantize_mlx_affine(&[], &[], &[], 4, 32, 4, 0).is_err());
+    }
+
+    #[test]
+    fn int8_engram_table_compact_storage_and_lookup() {
+        let num_rows = 127;
+        let head_dim = 32;
+        let w: Vec<f32> = (0..num_rows * head_dim)
+            .map(|i| ((i as f32) * 0.05).sin())
+            .collect();
+        let tbl = EngramTable::quantize_rowwise_int8(&w, num_rows, head_dim).unwrap();
+        assert!(tbl.is_int8());
+        // Compact INT8 storage is ~3.5x smaller than fp32.
+        assert!(tbl.storage_bytes() < num_rows * head_dim * 2);
+
+        let rows = tbl.gather_rows_f32(&[0, 42, 126]).unwrap();
+        assert_eq!(rows.len(), 3 * head_dim);
+        for (i, &r) in [0usize, 42, 126].iter().enumerate() {
+            for d in 0..head_dim {
+                let orig = w[r * head_dim + d];
+                let got = rows[i * head_dim + d];
+                assert!(
+                    (orig - got).abs() < 0.015,
+                    "INT8 row {r} dim {d}: orig={orig}, got={got}"
+                );
+            }
+        }
     }
 }
