@@ -7,11 +7,15 @@ use std::time::Instant;
 use burn::tensor::backend::AutodiffBackend;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gorgon_train::bench::{run_ddp_benchmark, DdpBenchConfig};
-use gorgon_train::checkpoint::{AsyncR2Uploader, CheckpointStore, PreemptionSignal};
+use gorgon_train::checkpoint::{
+    soup_safetensors, AsyncR2Uploader, CheckpointStore, PreemptionSignal,
+};
 use gorgon_train::data::{
     DataSource, LengthCurriculum, PackedLoader, R2StreamingLoader, ReplayMixer, StreamState,
 };
-use gorgon_train::dist::{ddp_train_step, LocalHostBackend, LocalProcessGroup, RankHandle};
+use gorgon_train::dist::{
+    BucketPlan, CollectiveBackend, LocalHostBackend, LocalProcessGroup, RankHandle,
+};
 use gorgon_train::hybrid::ActiveModel;
 use gorgon_train::kernels::GorgonKernelBackend;
 use gorgon_train::metrics::{mean_moe_load_cv, HeartbeatWriter, MetricRecord, MetricsWriter};
@@ -19,7 +23,7 @@ use gorgon_train::muon::{
     BalanceMode, DecayShape, MoEBalancer, MuonConfig, MuonGroup, WsdSchedule,
 };
 use gorgon_train::optim::{
-    build_fp32_master_adamw, cross_entropy_loss, train_step_active_accum_with_mtp, CosineSchedule,
+    build_fp32_master_adamw, cross_entropy_loss, train_step_active_unified, CosineSchedule,
     MtpStepOptions,
 };
 use gorgon_train::posttrain::{
@@ -203,6 +207,12 @@ struct TrainArgs {
     /// Number of local data-parallel (DDP) ranks (`> 1` spawns multi-GPU/multi-rank threads with gradient all-reduce).
     #[arg(long, default_value_t = 1)]
     world_size: usize,
+    /// Collective transport backend when `--world-size > 1` (`auto` -> `nccl` on CUDA, `host` on CPU/Metal).
+    #[arg(long, value_enum, default_value_t = CommBackendChoice::Auto)]
+    comm_backend: CommBackendChoice,
+    /// Target contiguous gradient bucket size in MB for DDP all-reduce.
+    #[arg(long, default_value_t = 64)]
+    bucket_mb: usize,
     #[arg(long, default_value_t = 50)]
     steps: usize,
     #[arg(long, default_value_t = 8)]
@@ -335,6 +345,18 @@ enum Command {
     },
     /// Run post-training (SFT, Contrastive SFT, DPO, GRPO/GSPO from Python RLVR JSONL, or SDPO).
     Posttrain(Box<PosttrainArgs>),
+    /// Average two or more portable `weights.safetensors` checkpoints into a single model soup.
+    Soup {
+        /// Input `weights.safetensors` checkpoint paths.
+        #[arg(long, num_args = 1.., required = true)]
+        inputs: Vec<PathBuf>,
+        /// Optional per-checkpoint non-negative weights (normalized to sum to 1.0; default: uniform).
+        #[arg(long, num_args = 1..)]
+        weights: Option<Vec<f64>>,
+        /// Output `weights.safetensors` path (copies `<inputs[0]>.config.json` sidecar if present).
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn eval_fixed_val_loss<B: AutodiffBackend + GorgonKernelBackend>(
@@ -376,10 +398,16 @@ fn reject_non_cuda_bf16(backend: BackendChoice, precision: PrecisionChoice) -> R
     Ok(())
 }
 
-fn spawn_ddp_train<B, F>(cfg: &ModelConfig, args: &TrainArgs, make_device: F) -> Result<()>
+fn spawn_ddp_train<B, FDev, FComm>(
+    cfg: &ModelConfig,
+    args: &TrainArgs,
+    make_device: FDev,
+    make_comm: FComm,
+) -> Result<()>
 where
     B: AutodiffBackend + GorgonKernelBackend,
-    F: Fn(usize) -> B::Device + Sync,
+    FDev: Fn(usize) -> B::Device + Sync,
+    FComm: Fn(RankHandle) -> Arc<dyn CollectiveBackend<B::InnerBackend>> + Sync,
 {
     ActiveModel::<B>::validate_training_config(cfg)?;
     let signal = PreemptionSignal::new();
@@ -395,12 +423,15 @@ where
         let mut threads = Vec::with_capacity(world_size);
         for h in handles {
             let make_dev = &make_device;
+            let make_c = &make_comm;
             let sig = &signal;
+            let abort_h = h.clone();
             threads.push(s.spawn(move || {
                 let device = make_dev(h.rank());
-                let res = run_train_rank::<B>(cfg, args, &device, Some(&h), sig);
+                let comm = make_c(h);
+                let res = run_train_rank::<B>(cfg, args, &device, Some(comm.as_ref()), sig);
                 if res.is_err() {
-                    h.abort();
+                    abort_h.abort();
                 }
                 res
             }));
@@ -426,11 +457,11 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     cfg: &ModelConfig,
     args: &TrainArgs,
     device: &B::Device,
-    handle: Option<&RankHandle>,
+    comm: Option<&dyn CollectiveBackend<B::InnerBackend>>,
     signal: &PreemptionSignal,
 ) -> Result<()> {
-    let rank = handle.map(RankHandle::rank).unwrap_or(0);
-    let world_size = handle.map(RankHandle::world_size).unwrap_or(1);
+    let rank = comm.map(CollectiveBackend::rank).unwrap_or(0);
+    let world_size = comm.map(CollectiveBackend::world_size).unwrap_or(1);
     let is_master = rank == 0;
 
     let mut model = ActiveModel::<B>::try_init(cfg, args.seed, device)?;
@@ -644,6 +675,14 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
     let mut last_loss = 0.0f64;
     let mut last_tps = 0.0f64;
 
+    // Build static BucketPlan once after resume/init-weights and synchronize ranks before
+    // entering the training loop so init failures abort peers before NCCL comm_init_rank.
+    let bucket_plan =
+        comm.map(|_| BucketPlan::for_pretrain(&model, args.bucket_mb, args.detach_trunk));
+    if let Some(c) = comm {
+        c.barrier()?;
+    }
+
     for step in start_step..total_steps {
         let (cur_seq, cur_bs) = if let Some(ref cur) = curriculum {
             let idx = cur.stage_index_at(step);
@@ -677,36 +716,22 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
             mtp_soft_kl_weight: args.mtp_soft_kl_weight,
             detach_trunk: args.detach_trunk,
         };
-        let (next_model, loss) = if let Some(h) = handle {
-            ddp_train_step(
-                h,
-                model,
-                &mut optim,
-                muon_group.as_mut(),
-                balancers.as_deref_mut(),
-                progress,
-                &micro_batches,
-                step_lr,
-                args.grad_clip,
-                chunk_ce,
-                mtp_opts,
-                device,
-            )?
-        } else {
-            train_step_active_accum_with_mtp(
-                model,
-                &mut optim,
-                muon_group.as_mut(),
-                balancers.as_deref_mut(),
-                progress,
-                &micro_batches,
-                step_lr,
-                args.grad_clip,
-                chunk_ce,
-                mtp_opts,
-                device,
-            )
-        };
+        let (next_model, loss, _) = train_step_active_unified(
+            model,
+            &mut optim,
+            muon_group.as_mut(),
+            balancers.as_deref_mut(),
+            progress,
+            &micro_batches,
+            step_lr,
+            args.grad_clip,
+            chunk_ce,
+            mtp_opts,
+            comm,
+            bucket_plan.as_ref(),
+            false,
+            device,
+        )?;
         let step_s = t_step.elapsed().as_secs_f64().max(1e-9);
         model = next_model;
         let global_step_tokens = step_tokens * world_size as u64;
@@ -762,8 +787,8 @@ fn run_train_rank<B: AutodiffBackend + GorgonKernelBackend>(
         }
 
         let local_preempted = signal.is_triggered();
-        let preempted = match handle {
-            Some(h) => h.all_reduce_any_bool(local_preempted)?,
+        let preempted = match comm {
+            Some(c) => c.all_reduce_any_bool(local_preempted)?,
             None => local_preempted,
         };
         let should_ckpt = preempted
@@ -1139,15 +1164,25 @@ fn main() -> Result<()> {
         }
         Command::Train(args) => {
             reject_non_cuda_bf16(args.backend, args.precision)?;
+            if args.comm_backend == CommBackendChoice::Nccl
+                && !matches!(args.backend, BackendChoice::Cuda)
+            {
+                return Err(TrainError::Invalid(
+                    "--comm-backend nccl is only supported with --backend cuda".to_string(),
+                ));
+            }
             let cfg = ModelConfig::from_file(&args.config)?;
             match args.backend {
                 BackendChoice::Cpu => {
                     #[cfg(feature = "cpu")]
                     {
                         use burn::backend::{Autodiff, NdArray};
-                        spawn_ddp_train::<Autodiff<NdArray<f32>>, _>(&cfg, &args, |_| {
-                            Default::default()
-                        })
+                        spawn_ddp_train::<Autodiff<NdArray<f32>>, _, _>(
+                            &cfg,
+                            &args,
+                            |_| Default::default(),
+                            |h| Arc::new(LocalHostBackend::new(h)),
+                        )
                     }
                     #[cfg(not(feature = "cpu"))]
                     {
@@ -1165,15 +1200,19 @@ fn main() -> Result<()> {
                         use burn::backend::{Autodiff, Wgpu};
                         type MetalFused = Wgpu<f32, i32>;
                         if cfg.grad_checkpoint {
-                            spawn_ddp_train::<Autodiff<MetalFused, BalancedCheckpointing>, _>(
+                            spawn_ddp_train::<Autodiff<MetalFused, BalancedCheckpointing>, _, _>(
                                 &cfg,
                                 &args,
                                 |_| WgpuDevice::DefaultDevice,
+                                |h| Arc::new(LocalHostBackend::new(h)),
                             )
                         } else {
-                            spawn_ddp_train::<Autodiff<MetalFused>, _>(&cfg, &args, |_| {
-                                WgpuDevice::DefaultDevice
-                            })
+                            spawn_ddp_train::<Autodiff<MetalFused>, _, _>(
+                                &cfg,
+                                &args,
+                                |_| WgpuDevice::DefaultDevice,
+                                |h| Arc::new(LocalHostBackend::new(h)),
+                            )
                         }
                     }
                     #[cfg(not(feature = "metal"))]
@@ -1192,32 +1231,81 @@ fn main() -> Result<()> {
                         use burn::backend::cuda::CudaDevice;
                         use burn::backend::{Autodiff, Cuda};
                         use burn::tensor::bf16;
+                        use gorgon_train::dist::CubeNcclBackend;
 
                         let base_dev = args.cuda_device;
+                        let use_nccl = matches!(
+                            args.comm_backend,
+                            CommBackendChoice::Auto | CommBackendChoice::Nccl
+                        );
                         match (args.precision, cfg.grad_checkpoint) {
-                            (PrecisionChoice::Fp32, true) => {
-                                spawn_ddp_train::<Autodiff<Cuda<f32, i32>, BalancedCheckpointing>, _>(
-                                    &cfg,
-                                    &args,
-                                    |r| CudaDevice::new(base_dev + r),
-                                )
-                            }
+                            (PrecisionChoice::Fp32, true) => spawn_ddp_train::<
+                                Autodiff<Cuda<f32, i32>, BalancedCheckpointing>,
+                                _,
+                                _,
+                            >(
+                                &cfg,
+                                &args,
+                                |r| CudaDevice::new(base_dev + r),
+                                |h| {
+                                    if use_nccl {
+                                        Arc::new(CubeNcclBackend::new(h, base_dev))
+                                            as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                    } else {
+                                        Arc::new(LocalHostBackend::new(h))
+                                            as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                    }
+                                },
+                            ),
                             (PrecisionChoice::Fp32, false) => {
-                                spawn_ddp_train::<Autodiff<Cuda<f32, i32>>, _>(&cfg, &args, |r| {
-                                    CudaDevice::new(base_dev + r)
-                                })
-                            }
-                            (PrecisionChoice::Bf16, true) => {
-                                spawn_ddp_train::<Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>, _>(
+                                spawn_ddp_train::<Autodiff<Cuda<f32, i32>>, _, _>(
                                     &cfg,
                                     &args,
                                     |r| CudaDevice::new(base_dev + r),
+                                    |h| {
+                                        if use_nccl {
+                                            Arc::new(CubeNcclBackend::new(h, base_dev))
+                                                as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                        } else {
+                                            Arc::new(LocalHostBackend::new(h))
+                                                as Arc<dyn CollectiveBackend<Cuda<f32, i32>>>
+                                        }
+                                    },
                                 )
                             }
+                            (PrecisionChoice::Bf16, true) => spawn_ddp_train::<
+                                Autodiff<Cuda<bf16, i32>, BalancedCheckpointing>,
+                                _,
+                                _,
+                            >(
+                                &cfg,
+                                &args,
+                                |r| CudaDevice::new(base_dev + r),
+                                |h| {
+                                    if use_nccl {
+                                        Arc::new(CubeNcclBackend::new(h, base_dev))
+                                            as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                    } else {
+                                        Arc::new(LocalHostBackend::new(h))
+                                            as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                    }
+                                },
+                            ),
                             (PrecisionChoice::Bf16, false) => {
-                                spawn_ddp_train::<Autodiff<Cuda<bf16, i32>>, _>(&cfg, &args, |r| {
-                                    CudaDevice::new(base_dev + r)
-                                })
+                                spawn_ddp_train::<Autodiff<Cuda<bf16, i32>>, _, _>(
+                                    &cfg,
+                                    &args,
+                                    |r| CudaDevice::new(base_dev + r),
+                                    |h| {
+                                        if use_nccl {
+                                            Arc::new(CubeNcclBackend::new(h, base_dev))
+                                                as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                        } else {
+                                            Arc::new(LocalHostBackend::new(h))
+                                                as Arc<dyn CollectiveBackend<Cuda<bf16, i32>>>
+                                        }
+                                    },
+                                )
                             }
                         }
                     }
@@ -1686,6 +1774,22 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Soup {
+            inputs,
+            weights,
+            output,
+        } => {
+            let report = soup_safetensors(&inputs, weights.as_deref(), &output)?;
+            println!(
+                "gorgon-train soup: averaged {} checkpoints ({} tensors, {} params) -> {} (config_copied={})",
+                report.inputs,
+                report.tensors,
+                report.total_params,
+                report.output.display(),
+                report.config_copied
+            );
+            Ok(())
         }
     }
 }

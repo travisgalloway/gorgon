@@ -529,3 +529,316 @@ impl AsyncR2Uploader {
         Ok(None)
     }
 }
+
+/// Summary emitted by [`soup_safetensors`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoupReport {
+    pub inputs: usize,
+    pub tensors: usize,
+    pub total_params: usize,
+    pub output: PathBuf,
+    pub config_copied: bool,
+}
+
+fn decode_tensor_f64(view: &safetensors::tensor::TensorView<'_>, name: &str) -> Result<Vec<f64>> {
+    let raw = view.data();
+    match view.dtype() {
+        safetensors::Dtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(TrainError::Invalid(format!(
+                    "tensor '{name}' F32 byte length {} not divisible by 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+                .collect())
+        }
+        safetensors::Dtype::F64 => {
+            if !raw.len().is_multiple_of(8) {
+                return Err(TrainError::Invalid(format!(
+                    "tensor '{name}' F64 byte length {} not divisible by 8",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .chunks_exact(8)
+                .map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                .collect())
+        }
+        safetensors::Dtype::BF16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(TrainError::Invalid(format!(
+                    "tensor '{name}' BF16 byte length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .chunks_exact(2)
+                .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f64())
+                .collect())
+        }
+        safetensors::Dtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(TrainError::Invalid(format!(
+                    "tensor '{name}' F16 byte length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .chunks_exact(2)
+                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f64())
+                .collect())
+        }
+        other => Err(TrainError::Invalid(format!(
+            "tensor '{name}' has unsupported soup dtype {other:?}"
+        ))),
+    }
+}
+
+/// Average two or more portable `weights.safetensors` checkpoints in `f64` precision
+/// (uniform or normalized weighted average), writing an atomic `F32` `safetensors` output
+/// and copying `<input[0]>.config.json` sidecar if present.
+///
+/// Mirrors `scripts/soup_checkpoints.py` under `#![forbid(unsafe_code)]`.
+pub fn soup_safetensors(
+    inputs: &[PathBuf],
+    weights: Option<&[f64]>,
+    output: &Path,
+) -> Result<SoupReport> {
+    if inputs.is_empty() {
+        return Err(TrainError::Invalid(
+            "soup_safetensors requires at least 1 input checkpoint".into(),
+        ));
+    }
+    let norm_weights: Vec<f64> = match weights {
+        Some(ws) => {
+            if ws.len() != inputs.len() {
+                return Err(TrainError::Invalid(format!(
+                    "soup weights length ({}) must match inputs length ({})",
+                    ws.len(),
+                    inputs.len()
+                )));
+            }
+            if ws.iter().any(|w| !w.is_finite() || *w < 0.0) {
+                return Err(TrainError::Invalid(
+                    "soup weights must be finite and >= 0.0".into(),
+                ));
+            }
+            let sum: f64 = ws.iter().sum();
+            if sum <= 0.0 {
+                return Err(TrainError::Invalid("soup weights sum must be > 0.0".into()));
+            }
+            ws.iter().map(|w| w / sum).collect()
+        }
+        None => vec![1.0 / inputs.len() as f64; inputs.len()],
+    };
+
+    let mut acc: std::collections::BTreeMap<String, (Vec<usize>, Vec<f64>)> =
+        std::collections::BTreeMap::new();
+    for (idx, (path, &w)) in inputs.iter().zip(norm_weights.iter()).enumerate() {
+        let bytes = std::fs::read(path)?;
+        let st = safetensors::SafeTensors::deserialize(&bytes).map_err(|e| {
+            TrainError::Invalid(format!(
+                "failed to read safetensors {}: {e}",
+                path.display()
+            ))
+        })?;
+        let names = st.names();
+        if idx == 0 {
+            for name in names {
+                let view = st
+                    .tensor(name)
+                    .map_err(|e| TrainError::Invalid(format!("tensor '{name}' read error: {e}")))?;
+                let shape = view.shape().to_vec();
+                let vals = decode_tensor_f64(&view, name)?
+                    .into_iter()
+                    .map(|v| v * w)
+                    .collect();
+                acc.insert(name.to_string(), (shape, vals));
+            }
+        } else {
+            if names.len() != acc.len() {
+                return Err(TrainError::Invalid(format!(
+                    "checkpoint {} has {} tensors, expected {}",
+                    path.display(),
+                    names.len(),
+                    acc.len()
+                )));
+            }
+            for name in names {
+                let view = st
+                    .tensor(name)
+                    .map_err(|e| TrainError::Invalid(format!("tensor '{name}' read error: {e}")))?;
+                let Some((exp_shape, sum_vals)) = acc.get_mut(name) else {
+                    return Err(TrainError::Invalid(format!(
+                        "checkpoint {} contains unexpected tensor '{name}'",
+                        path.display()
+                    )));
+                };
+                if view.shape() != exp_shape.as_slice() {
+                    return Err(TrainError::Invalid(format!(
+                        "tensor '{name}' shape mismatch in {}: got {:?}, expected {:?}",
+                        path.display(),
+                        view.shape(),
+                        exp_shape
+                    )));
+                }
+                let vals = decode_tensor_f64(&view, name)?;
+                for (a, v) in sum_vals.iter_mut().zip(vals.into_iter()) {
+                    *a += v * w;
+                }
+            }
+        }
+    }
+
+    let mut total_params = 0usize;
+    let mut encoded: std::collections::BTreeMap<String, (Vec<usize>, Vec<u8>)> =
+        std::collections::BTreeMap::new();
+    for (name, (shape, vals)) in acc {
+        total_params += vals.len();
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            bytes.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        encoded.insert(name, (shape, bytes));
+    }
+
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = encoded
+        .iter()
+        .map(|(k, (shape, data))| {
+            (
+                k.clone(),
+                safetensors::tensor::TensorView::new(
+                    safetensors::Dtype::F32,
+                    shape.clone(),
+                    data.as_slice(),
+                )
+                .expect("valid f32 safetensors view"),
+            )
+        })
+        .collect();
+    let out_bytes = safetensors::serialize(views, &None)
+        .map_err(|e| TrainError::Invalid(format!("serialize soup safetensors: {e}")))?;
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = output.with_extension("safetensors.tmp");
+    std::fs::write(&tmp, out_bytes)?;
+    std::fs::rename(&tmp, output)?;
+
+    // Copy `<inputs[0]>.config.json` sidecar if present so `gorgon-serve` loads directly.
+    let src_cfg = PathBuf::from(format!("{}.config.json", inputs[0].display()));
+    let config_copied = if src_cfg.exists() {
+        let dst_cfg = PathBuf::from(format!("{}.config.json", output.display()));
+        std::fs::copy(&src_cfg, &dst_cfg)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(SoupReport {
+        inputs: inputs.len(),
+        tensors: encoded.len(),
+        total_params,
+        output: output.to_path_buf(),
+        config_copied,
+    })
+}
+
+#[cfg(test)]
+mod soup_tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn write_f32_st(path: &Path, tensors: &[(&str, Vec<usize>, Vec<f32>)]) {
+        let encoded: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(k, shape, vals)| {
+                let mut bytes = Vec::with_capacity(vals.len() * 4);
+                for v in vals {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                ((*k).to_string(), shape.clone(), bytes)
+            })
+            .collect();
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = encoded
+            .iter()
+            .map(|(k, shape, data)| {
+                (
+                    k.clone(),
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        shape.clone(),
+                        data.as_slice(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let bytes = safetensors::serialize(views, &None).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn soup_safetensors_uniform_weighted_sidecar_and_validation() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("ckpt_a.safetensors");
+        let b = dir.path().join("ckpt_b.safetensors");
+        let out_u = dir.path().join("soup_uniform.safetensors");
+        let out_w = dir.path().join("soup_weighted.safetensors");
+
+        write_f32_st(
+            &a,
+            &[
+                ("w", vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]),
+                ("b", vec![2], vec![10.0, 20.0]),
+            ],
+        );
+        std::fs::write(format!("{}.config.json", a.display()), r#"{"d_model":64}"#).unwrap();
+        write_f32_st(
+            &b,
+            &[
+                ("w", vec![2, 2], vec![5.0, 6.0, 7.0, 8.0]),
+                ("b", vec![2], vec![30.0, 40.0]),
+            ],
+        );
+
+        let rep = soup_safetensors(&[a.clone(), b.clone()], None, &out_u).unwrap();
+        assert_eq!(rep.inputs, 2);
+        assert_eq!(rep.tensors, 2);
+        assert_eq!(rep.total_params, 6);
+        assert!(rep.config_copied);
+        assert!(PathBuf::from(format!("{}.config.json", out_u.display())).exists());
+
+        let bytes = std::fs::read(&out_u).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        let w_vals = decode_tensor_f64(&st.tensor("w").unwrap(), "w").unwrap();
+        assert_eq!(w_vals, vec![3.0, 4.0, 5.0, 6.0]);
+
+        // Weighted average (0.25 * a + 0.75 * b)
+        soup_safetensors(&[a.clone(), b.clone()], Some(&[1.0, 3.0]), &out_w).unwrap();
+        let bytes_w = std::fs::read(&out_w).unwrap();
+        let st_w = safetensors::SafeTensors::deserialize(&bytes_w).unwrap();
+        let b_vals = decode_tensor_f64(&st_w.tensor("b").unwrap(), "b").unwrap();
+        assert_eq!(b_vals, vec![25.0, 35.0]);
+
+        // Reject mismatched shape
+        let bad = dir.path().join("bad.safetensors");
+        write_f32_st(
+            &bad,
+            &[
+                ("w", vec![4], vec![1.0, 2.0, 3.0, 4.0]),
+                ("b", vec![2], vec![0.0, 0.0]),
+            ],
+        );
+        assert!(soup_safetensors(&[a.clone(), bad], None, &out_u).is_err());
+        assert!(soup_safetensors(&[], None, &out_u).is_err());
+        assert!(soup_safetensors(&[a, b], Some(&[1.0]), &out_u).is_err());
+    }
+}

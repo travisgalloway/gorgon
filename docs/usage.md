@@ -1647,6 +1647,26 @@ and optional single-rank loss parity:
   - **Convergence & parity:** `first_loss`, `last_loss`, `parity_max_loss_diff`, and `parity_passed`
     (`null` when `--verify-parity` is unset or `--world-size 1`).
 
+### Multi-GPU DDP training (`gorgon-train train`) & checkpoint souping (`gorgon-train soup`)
+
+`gorgon-train train` shares the same zero-`unsafe` `CubeNcclBackend` + hoisted static `BucketPlan`
+pipeline when `--world-size > 1` (`--comm-backend auto` selects `cube-nccl` on CUDA and
+`local-host` on CPU/Metal), and `gorgon-train soup` averages multiple portable `weights.safetensors`
+checkpoints in `f64` (copying `<inputs[0]>.config.json` automatically for `gorgon-serve`):
+
+```bash
+# Multi-GPU CUDA BF16 training with CubeNcclBackend + 64 MB gradient buckets:
+(cd harness && cargo run --release -p gorgon-train --features cuda -- train \
+    --config ../config/poc.yaml --shard ../data/split/train.bin \
+    --backend cuda --precision bf16 --world-size 2 --grad-accum 2 \
+    --comm-backend auto --bucket-mb 64 --out-dir ../runs/rust-ddp)
+
+# Uniform or weighted checkpoint soup (writes atomic F32 safetensors + .config.json sidecar):
+(cd harness && cargo run --release -p gorgon-train -- soup \
+    --inputs ../runs/decay-1/weights.safetensors ../runs/decay-2/weights.safetensors \
+    --weights 0.4 0.6 --output ../runs/soup/weights.safetensors)
+```
+
 ---
 
 ## Local Candle model server (`gorgon-serve`, `#552`)
