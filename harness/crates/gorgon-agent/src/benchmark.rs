@@ -2,11 +2,11 @@
 //! (`swe-bench-lite`, `humaneval`, `refactoring`) with pass@k, token/trajectory/latency
 //! aggregation, and JSON/JSONL artifact writers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gorgon_client::{ChatMessage, ClientError};
@@ -22,6 +22,7 @@ use crate::runtime::{
     agent_tool_descriptors, AgentConfig, AgentRuntime, JsonlTrajectoryLogger, RunStatus,
 };
 use crate::telemetry::{FailureCounters, FailureMode};
+use crate::tts::{CriticScorer, TtsConfig, TtsOrchestrator, TtsTelemetry};
 
 /// Benchmark stage selector (`poc`, `mvp`, or `all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,8 @@ pub struct TaskExecutionResult {
     pub failure_reason: Option<String>,
     #[serde(default)]
     pub failure_counts: FailureCounters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts: Option<TtsTelemetry>,
 }
 
 /// Aggregate summary emitted by [`run_benchmark`].
@@ -179,7 +182,7 @@ impl BenchmarkRunSummary {
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| AgentError::Benchmark(format!("failed to serialize summary: {e}")))?;
-        fs::write(path, body)?;
+        fs::write(path, format!("{body}\n"))?;
         Ok(())
     }
 }
@@ -460,6 +463,10 @@ pub struct BenchmarkOptions {
     pub command_executor: Option<Arc<dyn CommandExecutor>>,
     /// Optional custom task list replacing [`default_mvp_tasks`] when executing MVP trials.
     pub custom_tasks: Option<Vec<BenchmarkTask>>,
+    /// Optional `S*` test-time scaling configuration (`candidates > 1` enables parallel `S*`).
+    pub tts_config: Option<TtsConfig>,
+    /// Optional `MODEL-11` auxiliary critic scorer for `S*` tie-breaking.
+    pub tts_critic: Option<Arc<dyn CriticScorer>>,
 }
 
 impl fmt::Debug for BenchmarkOptions {
@@ -480,6 +487,8 @@ impl fmt::Debug for BenchmarkOptions {
                 "custom_tasks_len",
                 &self.custom_tasks.as_ref().map(Vec::len),
             )
+            .field("tts_config", &self.tts_config)
+            .field("has_tts_critic", &self.tts_critic.is_some())
             .finish()
     }
 }
@@ -499,6 +508,8 @@ impl Default for BenchmarkOptions {
             run_timeout: None,
             command_executor: None,
             custom_tasks: None,
+            tts_config: None,
+            tts_critic: None,
         }
     }
 }
@@ -532,6 +543,10 @@ where
         ));
     }
 
+    if let Some(tts_cfg) = &options.tts_config {
+        tts_cfg.validate()?;
+    }
+
     if matches!(options.stage, BenchmarkStage::Mvp | BenchmarkStage::All) {
         let all_tasks = options
             .custom_tasks
@@ -563,7 +578,7 @@ where
             selected.truncate(lim);
         }
 
-        let runtime = AgentRuntime::new(AgentConfig {
+        let agent_cfg = AgentConfig {
             max_turns: options.max_turns,
             planning_policy: options.planning_policy,
             rewind_on_failure: false,
@@ -572,7 +587,10 @@ where
             run_timeout: options.run_timeout,
             command_executor: options.command_executor.clone(),
             ..Default::default()
-        });
+        };
+        let runtime = AgentRuntime::new(agent_cfg.clone());
+
+        let active_tts_cfg = options.tts_config.as_ref().filter(|cfg| cfg.candidates > 1);
 
         for task in &selected {
             let task_start = Instant::now();
@@ -580,13 +598,81 @@ where
             task.setup_workspace(dir.path())?;
             let ws = WorkspaceRoot::new(dir.path())?;
 
-            let res = match backend_factory(task) {
-                Ok(mut backend) => {
-                    backend_label = backend.backend_name().to_string();
-                    let run_res = runtime.run(&task.instruction, ws, backend.as_mut()).await;
-                    let _ = backend.close().await;
-                    match run_res {
-                        Ok(run) => {
+            let res = if let Some(tts_cfg) = active_tts_cfg {
+                let total_pool = tts_cfg.candidates + tts_cfg.max_distinguishing_tests;
+                let mut pool: VecDeque<Box<dyn AgentModelBackend>> =
+                    VecDeque::with_capacity(total_pool);
+                let mut factory_err: Option<AgentError> = None;
+                for _ in 0..total_pool {
+                    match backend_factory(task) {
+                        Ok(b) => {
+                            if pool.is_empty() {
+                                backend_label = b.backend_name().to_string();
+                            }
+                            pool.push_back(b);
+                        }
+                        Err(err) => {
+                            factory_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = factory_err {
+                    for mut b in pool {
+                        let _ = b.close().await;
+                    }
+                    let mut failure_counts = FailureCounters::new();
+                    failure_counts.record(FailureMode::BackendHttpError);
+                    TaskExecutionResult {
+                        task_id: task.task_id.clone(),
+                        suite: task.suite.clone(),
+                        name: task.name.clone(),
+                        success: false,
+                        status: RunStatus::MaxTurnsExceeded,
+                        reward: 0.0,
+                        turns: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        generation_wall_s: 0.0,
+                        tool_wall_s: 0.0,
+                        total_wall_s: task_start.elapsed().as_secs_f64(),
+                        failure_reason: Some(err.to_string()),
+                        failure_counts,
+                        tts: None,
+                    }
+                } else {
+                    let mut task_tts_cfg = tts_cfg.clone();
+                    // Keep benchmark JSONL transcript strictly in TaskExecutionResult schema.
+                    task_tts_cfg.transcript_path = None;
+                    let orchestrator = TtsOrchestrator::new(
+                        agent_cfg.clone(),
+                        task_tts_cfg,
+                        options.command_executor.clone(),
+                        options.tts_critic.clone(),
+                    )?;
+                    let pool = Mutex::new(pool);
+                    let tts_res = orchestrator
+                        .run_parallel(&task.instruction, ws, |_idx| {
+                            let mut guard = pool.lock().map_err(|_| {
+                                AgentError::Benchmark("TTS backend pool lock poisoned".to_string())
+                            })?;
+                            guard.pop_front().ok_or_else(|| {
+                                AgentError::Benchmark("TTS backend pool exhausted".to_string())
+                            })
+                        })
+                        .await;
+                    let remaining: Vec<Box<dyn AgentModelBackend>> = pool
+                        .into_inner()
+                        .map(|q| q.into_iter().collect())
+                        .unwrap_or_default();
+                    for mut unused in remaining {
+                        let _ = unused.close().await;
+                    }
+                    match tts_res {
+                        Ok(res) => {
+                            let run = res.selected_run;
+                            let telemetry = res.telemetry;
                             let (verified, verify_err) = task.verify_workspace(dir.path());
                             let success = verified
                                 && matches!(
@@ -601,14 +687,15 @@ where
                                 status: run.status,
                                 reward: if success { 1.0 } else { 0.0 },
                                 turns: run.telemetry.total_turns,
-                                prompt_tokens: run.telemetry.total_prompt_tokens,
-                                completion_tokens: run.telemetry.total_completion_tokens,
-                                total_tokens: run.telemetry.total_tokens,
+                                prompt_tokens: telemetry.total_prompt_tokens,
+                                completion_tokens: telemetry.total_completion_tokens,
+                                total_tokens: telemetry.total_tokens,
                                 generation_wall_s: run.telemetry.total_generation_wall_s,
                                 tool_wall_s: run.telemetry.total_tool_wall_s,
                                 total_wall_s: task_start.elapsed().as_secs_f64(),
                                 failure_reason: verify_err.or(run.failure_reason),
                                 failure_counts: run.telemetry.failure_counts,
+                                tts: Some(telemetry),
                             }
                         }
                         Err(err) => {
@@ -638,29 +725,99 @@ where
                                 total_wall_s: task_start.elapsed().as_secs_f64(),
                                 failure_reason: Some(err.to_string()),
                                 failure_counts,
+                                tts: None,
                             }
                         }
                     }
                 }
-                Err(err) => {
-                    let mut failure_counts = FailureCounters::new();
-                    failure_counts.record(FailureMode::BackendHttpError);
-                    TaskExecutionResult {
-                        task_id: task.task_id.clone(),
-                        suite: task.suite.clone(),
-                        name: task.name.clone(),
-                        success: false,
-                        status: RunStatus::MaxTurnsExceeded,
-                        reward: 0.0,
-                        turns: 0,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        total_tokens: 0,
-                        generation_wall_s: 0.0,
-                        tool_wall_s: 0.0,
-                        total_wall_s: task_start.elapsed().as_secs_f64(),
-                        failure_reason: Some(err.to_string()),
-                        failure_counts,
+            } else {
+                match backend_factory(task) {
+                    Ok(mut backend) => {
+                        backend_label = backend.backend_name().to_string();
+                        let run_res = runtime.run(&task.instruction, ws, backend.as_mut()).await;
+                        let _ = backend.close().await;
+                        match run_res {
+                            Ok(run) => {
+                                let (verified, verify_err) = task.verify_workspace(dir.path());
+                                let success = verified
+                                    && matches!(
+                                        run.status,
+                                        RunStatus::Completed | RunStatus::ExitGateCompleted
+                                    );
+                                TaskExecutionResult {
+                                    task_id: task.task_id.clone(),
+                                    suite: task.suite.clone(),
+                                    name: task.name.clone(),
+                                    success,
+                                    status: run.status,
+                                    reward: if success { 1.0 } else { 0.0 },
+                                    turns: run.telemetry.total_turns,
+                                    prompt_tokens: run.telemetry.total_prompt_tokens,
+                                    completion_tokens: run.telemetry.total_completion_tokens,
+                                    total_tokens: run.telemetry.total_tokens,
+                                    generation_wall_s: run.telemetry.total_generation_wall_s,
+                                    tool_wall_s: run.telemetry.total_tool_wall_s,
+                                    total_wall_s: task_start.elapsed().as_secs_f64(),
+                                    failure_reason: verify_err.or(run.failure_reason),
+                                    failure_counts: run.telemetry.failure_counts,
+                                    tts: None,
+                                }
+                            }
+                            Err(err) => {
+                                let mut failure_counts = FailureCounters::new();
+                                let (status, mode) = match &err {
+                                    AgentError::Client(
+                                        ClientError::StreamTimeout(_)
+                                        | ClientError::ConnectTimeout(_)
+                                        | ClientError::RequestTimeout(_),
+                                    ) => (RunStatus::TimedOut, FailureMode::StreamTimeout),
+                                    _ => {
+                                        (RunStatus::MaxTurnsExceeded, FailureMode::BackendHttpError)
+                                    }
+                                };
+                                failure_counts.record(mode);
+                                TaskExecutionResult {
+                                    task_id: task.task_id.clone(),
+                                    suite: task.suite.clone(),
+                                    name: task.name.clone(),
+                                    success: false,
+                                    status,
+                                    reward: 0.0,
+                                    turns: 0,
+                                    prompt_tokens: 0,
+                                    completion_tokens: 0,
+                                    total_tokens: 0,
+                                    generation_wall_s: 0.0,
+                                    tool_wall_s: 0.0,
+                                    total_wall_s: task_start.elapsed().as_secs_f64(),
+                                    failure_reason: Some(err.to_string()),
+                                    failure_counts,
+                                    tts: None,
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let mut failure_counts = FailureCounters::new();
+                        failure_counts.record(FailureMode::BackendHttpError);
+                        TaskExecutionResult {
+                            task_id: task.task_id.clone(),
+                            suite: task.suite.clone(),
+                            name: task.name.clone(),
+                            success: false,
+                            status: RunStatus::MaxTurnsExceeded,
+                            reward: 0.0,
+                            turns: 0,
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            total_tokens: 0,
+                            generation_wall_s: 0.0,
+                            tool_wall_s: 0.0,
+                            total_wall_s: task_start.elapsed().as_secs_f64(),
+                            failure_reason: Some(err.to_string()),
+                            failure_counts,
+                            tts: None,
+                        }
                     }
                 }
             };
@@ -789,5 +946,59 @@ mod tests {
         assert_eq!(summary.passed_tasks, 1);
         assert!((summary.pass_at_1 - 0.5).abs() < 1e-9);
         assert_eq!(summary.pass_at_k, summary.pass_at_1);
+        assert!(summary.tasks.iter().all(|t| t.tts.is_none()));
+    }
+
+    #[tokio::test]
+    async fn benchmark_with_tts_candidates_runs_parallel_and_records_telemetry() {
+        let opts = BenchmarkOptions {
+            stage: BenchmarkStage::Mvp,
+            limit: Some(1),
+            tts_config: Some(TtsConfig {
+                candidates: 4,
+                max_debug_rounds: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let summary = run_benchmark(&opts, |task| {
+            Ok(Box::new(ScriptedBackend::new(task.scripted_turns.clone())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(summary.total_tasks, 1);
+        assert_eq!(summary.passed_tasks, 1);
+        let tts = summary.tasks[0]
+            .tts
+            .as_ref()
+            .expect("expected TtsTelemetry on N=4 benchmark task");
+        assert_eq!(tts.candidate_count, 4);
+        assert_eq!(tts.candidates_executed, 4);
+        assert_eq!(summary.tasks[0].total_tokens, tts.total_tokens);
+    }
+
+    #[tokio::test]
+    async fn benchmark_rejects_invalid_tts_config_before_running_tasks() {
+        let opts = BenchmarkOptions {
+            stage: BenchmarkStage::Mvp,
+            limit: Some(1),
+            tts_config: Some(TtsConfig {
+                candidates: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut factory_calls = 0usize;
+        let err = run_benchmark(&opts, |task| {
+            factory_calls += 1;
+            Ok(Box::new(ScriptedBackend::new(task.scripted_turns.clone())))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AgentError::InvalidConfig(_)));
+        assert_eq!(factory_calls, 0);
     }
 }

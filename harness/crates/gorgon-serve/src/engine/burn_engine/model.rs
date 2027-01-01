@@ -45,11 +45,7 @@ pub enum BurnLayerState {
     ),
     #[cfg(feature = "burn-cuda")]
     Mamba2Cuda(
-        Box<
-            crate::engine::burn_engine::mamba2::gpu::GpuMambaState<
-                burn::backend::cuda::CudaRuntime,
-            >,
-        >,
+        Box<crate::engine::burn_engine::mamba2::gpu::GpuMambaState<cubecl::cuda::CudaRuntime>>,
     ),
     Gdn2(BurnGdn2State),
     Attention(BurnAttentionState),
@@ -65,7 +61,7 @@ pub enum BurnLayerState {
     AttentionCuda(
         Box<
             crate::engine::burn_engine::attention::gpu::GpuAttentionState<
-                burn::backend::cuda::CudaRuntime,
+                cubecl::cuda::CudaRuntime,
             >,
         >,
     ),
@@ -151,13 +147,7 @@ pub enum BurnEngramSlotState {
         >,
     ),
     #[cfg(feature = "burn-cuda")]
-    Cuda(
-        Box<
-            crate::engine::burn_engine::engram::gpu::GpuEngramState<
-                burn::backend::cuda::CudaRuntime,
-            >,
-        >,
-    ),
+    Cuda(Box<crate::engine::burn_engine::engram::gpu::GpuEngramState<cubecl::cuda::CudaRuntime>>),
 }
 
 impl std::fmt::Debug for BurnEngramSlotState {
@@ -212,7 +202,7 @@ pub enum BurnLastTrunkHidden {
     #[cfg(feature = "burn-metal")]
     Metal(Box<burn_cubecl::tensor::CubeTensor<burn::backend::wgpu::WgpuRuntime>>),
     #[cfg(feature = "burn-cuda")]
-    Cuda(Box<burn_cubecl::tensor::CubeTensor<burn::backend::cuda::CudaRuntime>>),
+    Cuda(Box<burn_cubecl::tensor::CubeTensor<cubecl::cuda::CudaRuntime>>),
 }
 
 impl std::fmt::Debug for BurnLastTrunkHidden {
@@ -273,7 +263,7 @@ pub enum BurnTrunkHiddensReplay {
     #[cfg(feature = "burn-metal")]
     Metal(Box<burn_cubecl::tensor::CubeTensor<burn::backend::wgpu::WgpuRuntime>>),
     #[cfg(feature = "burn-cuda")]
-    Cuda(Box<burn_cubecl::tensor::CubeTensor<burn::backend::cuda::CudaRuntime>>),
+    Cuda(Box<burn_cubecl::tensor::CubeTensor<cubecl::cuda::CudaRuntime>>),
 }
 
 impl std::fmt::Debug for BurnTrunkHiddensReplay {
@@ -326,11 +316,7 @@ pub enum BurnLayerReplay {
     ),
     #[cfg(feature = "burn-cuda")]
     Mamba2Cuda(
-        Box<
-            crate::engine::burn_engine::mamba2::gpu::GpuMambaReplay<
-                burn::backend::cuda::CudaRuntime,
-            >,
-        >,
+        Box<crate::engine::burn_engine::mamba2::gpu::GpuMambaReplay<cubecl::cuda::CudaRuntime>>,
     ),
     Gdn2(BurnGdn2Replay),
     Attention {
@@ -380,13 +366,7 @@ pub enum BurnEngramReplaySlot {
         >,
     ),
     #[cfg(feature = "burn-cuda")]
-    Cuda(
-        Box<
-            crate::engine::burn_engine::engram::gpu::GpuEngramReplay<
-                burn::backend::cuda::CudaRuntime,
-            >,
-        >,
-    ),
+    Cuda(Box<crate::engine::burn_engine::engram::gpu::GpuEngramReplay<cubecl::cuda::CudaRuntime>>),
 }
 
 impl std::fmt::Debug for BurnEngramReplaySlot {
@@ -1752,15 +1732,15 @@ mod gpu_model {
     #[cfg(feature = "burn-cuda")]
     pub struct CudaCodec;
     #[cfg(feature = "burn-cuda")]
-    impl MambaStateCodec<burn::backend::cuda::CudaRuntime> for CudaCodec {
-        fn wrap(st: GpuMambaState<burn::backend::cuda::CudaRuntime>) -> BurnLayerState {
+    impl MambaStateCodec<cubecl::cuda::CudaRuntime> for CudaCodec {
+        fn wrap(st: GpuMambaState<cubecl::cuda::CudaRuntime>) -> BurnLayerState {
             BurnLayerState::Mamba2Cuda(Box::new(st))
         }
         fn get_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &burn::backend::cuda::CudaDevice,
             f16_state: bool,
-        ) -> Result<&'a mut GpuMambaState<burn::backend::cuda::CudaRuntime>> {
+        ) -> Result<&'a mut GpuMambaState<cubecl::cuda::CudaRuntime>> {
             if let BurnLayerState::Mamba2Host(host) = ls {
                 let gpu_st = GpuMambaState::from_host_with_precision(host, f16_state, dev);
                 *ls = BurnLayerState::Mamba2Cuda(Box::new(gpu_st));
@@ -1772,14 +1752,14 @@ mod gpu_model {
                 )),
             }
         }
-        fn wrap_attn(st: GpuAttentionState<burn::backend::cuda::CudaRuntime>) -> BurnLayerState {
+        fn wrap_attn(st: GpuAttentionState<cubecl::cuda::CudaRuntime>) -> BurnLayerState {
             BurnLayerState::AttentionCuda(Box::new(st))
         }
         fn get_attn_mut<'a>(
             ls: &'a mut BurnLayerState,
             dev: &burn::backend::cuda::CudaDevice,
             f16_state: bool,
-        ) -> Result<&'a mut GpuAttentionState<burn::backend::cuda::CudaRuntime>> {
+        ) -> Result<&'a mut GpuAttentionState<cubecl::cuda::CudaRuntime>> {
             if let BurnLayerState::Attention(host) = ls {
                 let gpu_st = GpuAttentionState::from_host_with_precision(host, f16_state, dev);
                 *ls = BurnLayerState::AttentionCuda(Box::new(gpu_st));
@@ -1791,15 +1771,13 @@ mod gpu_model {
                 )),
             }
         }
-        fn wrap_engram(
-            st: GpuEngramState<burn::backend::cuda::CudaRuntime>,
-        ) -> BurnEngramSlotState {
+        fn wrap_engram(st: GpuEngramState<cubecl::cuda::CudaRuntime>) -> BurnEngramSlotState {
             BurnEngramSlotState::Cuda(Box::new(st))
         }
         fn get_engram_mut<'a>(
             es: &'a mut BurnEngramSlotState,
             dev: &burn::backend::cuda::CudaDevice,
-        ) -> Result<&'a mut GpuEngramState<burn::backend::cuda::CudaRuntime>> {
+        ) -> Result<&'a mut GpuEngramState<cubecl::cuda::CudaRuntime>> {
             if let BurnEngramSlotState::Host(host) = es {
                 let gpu_st = GpuEngramState::from_host(host, dev);
                 *es = BurnEngramSlotState::Cuda(Box::new(gpu_st));
@@ -1811,14 +1789,12 @@ mod gpu_model {
                 )),
             }
         }
-        fn wrap_mamba_replay(
-            rep: GpuMambaReplay<burn::backend::cuda::CudaRuntime>,
-        ) -> BurnLayerReplay {
+        fn wrap_mamba_replay(rep: GpuMambaReplay<cubecl::cuda::CudaRuntime>) -> BurnLayerReplay {
             BurnLayerReplay::Mamba2Cuda(Box::new(rep))
         }
         fn get_mamba_replay_mut(
             slot: &mut Option<BurnLayerReplay>,
-        ) -> Result<&mut GpuMambaReplay<burn::backend::cuda::CudaRuntime>> {
+        ) -> Result<&mut GpuMambaReplay<cubecl::cuda::CudaRuntime>> {
             match slot.as_mut() {
                 Some(BurnLayerReplay::Mamba2Cuda(r)) => Ok(r.as_mut()),
                 _ => Err(ServeError::State("expected Mamba2Cuda replay".to_string())),
@@ -1826,20 +1802,20 @@ mod gpu_model {
         }
         fn get_mamba_replay(
             rep: &BurnLayerReplay,
-        ) -> Option<&GpuMambaReplay<burn::backend::cuda::CudaRuntime>> {
+        ) -> Option<&GpuMambaReplay<cubecl::cuda::CudaRuntime>> {
             match rep {
                 BurnLayerReplay::Mamba2Cuda(r) => Some(r.as_ref()),
                 _ => None,
             }
         }
         fn wrap_engram_replay(
-            rep: GpuEngramReplay<burn::backend::cuda::CudaRuntime>,
+            rep: GpuEngramReplay<cubecl::cuda::CudaRuntime>,
         ) -> BurnEngramReplaySlot {
             BurnEngramReplaySlot::Cuda(Box::new(rep))
         }
         fn get_engram_replay_mut(
             slot: &mut Option<BurnEngramReplaySlot>,
-        ) -> Result<&mut GpuEngramReplay<burn::backend::cuda::CudaRuntime>> {
+        ) -> Result<&mut GpuEngramReplay<cubecl::cuda::CudaRuntime>> {
             match slot.as_mut() {
                 Some(BurnEngramReplaySlot::Cuda(r)) => Ok(r.as_mut()),
                 _ => Err(ServeError::State("expected Cuda engram replay".to_string())),
@@ -1847,22 +1823,20 @@ mod gpu_model {
         }
         fn get_engram_replay(
             rep: &BurnEngramReplaySlot,
-        ) -> Option<&GpuEngramReplay<burn::backend::cuda::CudaRuntime>> {
+        ) -> Option<&GpuEngramReplay<cubecl::cuda::CudaRuntime>> {
             match rep {
                 BurnEngramReplaySlot::Cuda(r) => Some(r.as_ref()),
                 #[allow(unreachable_patterns)]
                 _ => None,
             }
         }
-        fn wrap_trunk_hidden(
-            ct: CubeTensor<burn::backend::cuda::CudaRuntime>,
-        ) -> BurnLastTrunkHidden {
+        fn wrap_trunk_hidden(ct: CubeTensor<cubecl::cuda::CudaRuntime>) -> BurnLastTrunkHidden {
             BurnLastTrunkHidden::Cuda(Box::new(ct))
         }
         fn get_trunk_hidden(
             h: &BurnLastTrunkHidden,
             dev: &burn::backend::cuda::CudaDevice,
-        ) -> Result<CubeTensor<burn::backend::cuda::CudaRuntime>> {
+        ) -> Result<CubeTensor<cubecl::cuda::CudaRuntime>> {
             match h {
                 BurnLastTrunkHidden::Cuda(ct) => Ok((**ct).clone()),
                 BurnLastTrunkHidden::Host(v) => Ok(upload_f32(v, dev)),
@@ -1872,14 +1846,12 @@ mod gpu_model {
                 )),
             }
         }
-        fn wrap_trunk_replay(
-            ct: CubeTensor<burn::backend::cuda::CudaRuntime>,
-        ) -> BurnTrunkHiddensReplay {
+        fn wrap_trunk_replay(ct: CubeTensor<cubecl::cuda::CudaRuntime>) -> BurnTrunkHiddensReplay {
             BurnTrunkHiddensReplay::Cuda(Box::new(ct))
         }
         fn get_trunk_replay(
             r: &BurnTrunkHiddensReplay,
-        ) -> Option<&CubeTensor<burn::backend::cuda::CudaRuntime>> {
+        ) -> Option<&CubeTensor<cubecl::cuda::CudaRuntime>> {
             match r {
                 BurnTrunkHiddensReplay::Cuda(ct) => Some(ct.as_ref()),
                 _ => None,
@@ -4166,7 +4138,7 @@ enum BurnEngineInner {
     #[cfg(feature = "burn-metal")]
     Metal(Box<gpu_model::GpuGorgonModel<burn::backend::wgpu::WgpuRuntime>>),
     #[cfg(feature = "burn-cuda")]
-    Cuda(Box<gpu_model::GpuGorgonModel<burn::backend::cuda::CudaRuntime>>),
+    Cuda(Box<gpu_model::GpuGorgonModel<cubecl::cuda::CudaRuntime>>),
 }
 
 /// Pure-Rust Burn + CubeCL inference engine for Gorgon `0.1.0`.
@@ -4254,13 +4226,12 @@ impl BurnGorgonEngine {
                 #[cfg(feature = "burn-cuda")]
                 {
                     let dev = burn::backend::cuda::CudaDevice::default();
-                    let model =
-                        gpu_model::GpuGorgonModel::<burn::backend::cuda::CudaRuntime>::load(
-                            config.clone(),
-                            store,
-                            dev,
-                            precision,
-                        )?;
+                    let model = gpu_model::GpuGorgonModel::<cubecl::cuda::CudaRuntime>::load(
+                        config.clone(),
+                        store,
+                        dev,
+                        precision,
+                    )?;
                     model.warmup::<gpu_model::CudaCodec>()?;
                     BurnEngineInner::Cuda(Box::new(model))
                 }

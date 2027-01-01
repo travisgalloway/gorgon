@@ -20,7 +20,7 @@ metal = ["burn-metal"]
 cuda = ["burn-cuda"]
 burn-cpu = ["gorgon-kernels/cpu"]
 burn-metal = ["burn-cpu", "burn/metal", "gorgon-kernels/metal", "dep:burn-cubecl", "dep:cubecl"]
-burn-cuda = ["burn-cpu", "burn/cuda", "gorgon-kernels/cuda", "dep:burn-cubecl", "dep:cubecl"]
+burn-cuda = ["burn-cpu", "burn/cuda", "gorgon-kernels/cuda", "dep:burn-cubecl", "dep:cubecl", "cubecl/cuda"]
 
 [dependencies]
 axum.workspace = true

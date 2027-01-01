@@ -250,6 +250,8 @@ __marimo__/
 
 # LSP harness: keep JSON summaries (doc provenance), drop bulky per-record transcripts
 results/*.jsonl
+!results/harness_benchmark.jsonl
+!results/harness_benchmark_linux_cuda.jsonl
 
 # LSP harness scratch dirs (leaked if a run is interrupted mid-compile/exec)
 eval_sets/ts_error_injection/lsp_scratch_*
