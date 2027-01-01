@@ -548,6 +548,29 @@ Executed on **`1× NVIDIA H100 NVL 94GB`** (RunPod pod `e6ibeyckcjsplm`, termina
 
 - **Throughput Note:** Both backends verify functional parity, `< 3.0 GiB` unified/GPU footprint, multi-protocol HTTP/SSE serving, and turn-boundary prefix caching with zero Python runtime dependency. Baseline throughput is currently bounded by single-threaded CPU dequantization in `LinearLayer::AffineQuant::forward` and dense 32-expert evaluation in `MoEBlock::dispatch_on_device`; sparse `top_k=4` dispatch and fused GPU W4A16/BF16 kernels to reach `>= 80–120 tok/s` (and `>= 250 tok/s` stretch) are tracked in `#645` and `#578`.
 
+#### 3. Live Multi-Turn Rust `gorgon` Harness E2E Benchmark (`0.1.0`, `#663`)
+
+Executed with compiled release binaries (`gorgon-serve --engine burn --bundle runs/releases/0.1.0` + `gorgon benchmark --stage all --serve-url http://127.0.0.1:18080 --model gorgon-0.1.0 --max-turns 12 --turn-timeout-secs 120 --run-timeout-secs 300`) against the frozen `0.1.0` W4A16+KV8+INT8 Engram bundle (`3.137 GiB`). Replaces the legacy `240s` `stall_timeout` record in `results/harness_benchmark.jsonl` (Windows live GPU execution skipped per scope).
+
+| Platform | Hardware / Provenance | POC Checks (`5` invariants) | MVP Tasks Completed (Zero Timeouts) | Total Tokens (Prompt / Compl) | Per-Task Wall Time (`swe` / `humaneval` / `refactor`) | Total Wall Time | Artifacts |
+|---|---|---:|---:|---:|---:|---:|---|
+| **macOS (Metal)** | **developer Apple Silicon** (`Apple M1 Pro`, `32 GB` unified RAM, `burn-metal`) | **`5 / 5` PASS** | `3 / 3` completed (`0 / 3` `pass@1`, `0` timeouts) | `3,193` (`3,127` / `66`) | `10.71s` / `11.08s` / `10.96s` | **`32.77s`** | `results/harness_benchmark_macos_metal.json`, `results/harness_benchmark.jsonl` |
+| **Linux (CUDA)** | RunPod `1× NVIDIA A100-SXM4-80GB` (`pod tj7hvgpl29l7nn`, `burn-cuda`, terminated to **`$0/hr`**, `Active pods (0)`) | **`5 / 5` PASS** | `3 / 3` completed (`0 / 3` `pass@1`, `0` timeouts) | `3,193` (`3,127` / `66`) | `4.95s` / `4.72s` / `4.43s` | **`14.10s`** (`2.32×` faster) | `results/harness_benchmark_linux_cuda.json`, `results/harness_benchmark_linux_cuda.jsonl` |
+
+- **Cross-backend parity & findings:** Apple M1 Pro Metal and NVIDIA A100-SXM4 CUDA produced identical per-task prompt/completion token counts (`1045/12`, `1044/37`, `1038/17`) with zero timeouts and `5/5` POC invariant passes (`anti_spin_circuit_breaker`, `staged_context_compaction`, `read_before_write_safety_gate`, `capability_adaptive_planning`, `zero_live_lsp_boundary`). On `0.1.0` weights, the model terminated after 1 turn without emitting `<tool_call>` edits (`0/3` MVP `pass@1`), establishing the honest `0.1.0` baseline targeted by `0.3.0` Round-2 post-training (`#602`, `#589`–`#592`). Compiling `--features cuda` on Linux also surfaced and fixed 26 private `burn::backend::cuda::CudaRuntime` import errors in `harness/crates/gorgon-serve/src/engine/burn_engine/model.rs` (switched to `cubecl::cuda::CudaRuntime`).
+- **Teardown proof:** RunPod pod `tj7hvgpl29l7nn` terminated immediately on script exit (`status: TERMINATED`, `cloud_pod.py list` confirmed `Active pods (0)`, **`$0/hr`**).
+
+#### 4. Rust `gorgon` `S*` Test-Time Scaling (`--tts-candidates 1` vs `4`) on `0.1.0` Weights (`#666`)
+
+Executed locally on **developer Apple Silicon** (`Apple M1 Pro`, `32 GB` unified RAM, `$0` GPU cost) via `gorgon-serve --bundle runs/releases/0.1.0 --engine burn --device metal` and `gorgon benchmark --stage mvp --serve-url http://127.0.0.1:18081 --model gorgon-0.1.0 --tts-candidates {1,4} --tts-debug-rounds 0 --tts-timeout-secs 240 --stream-idle-timeout-secs 120 --turn-timeout-secs 180 --run-timeout-secs 300`:
+
+| Arm | Candidates Executed | `pass@1` | Total Tokens (Prompt / Compl) | Token Cost Ratio | Per-Task Wall Time (`swe` / `humaneval` / `refactor`) | Total Wall Time | Latency Ratio | Artifact |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Single-Shot (`N=1`)** | `3 / 3` (`0` timeouts) | `0 / 3` (`0.0%`) | `3,193` (`3,127` / `66`) | `1.00×` | `10.66s` / `11.08s` / `10.65s` | **`32.39s`** | `1.00×` | `results/tts_s_star_010_n1.json` |
+| **`S*` Parallel (`N=4`)** | `12 / 12` (`4/4` per task, `0` timeouts) | `0 / 3` (`0.0%`, `+0.0 pts`) | `14,104` (`13,672` / `432`) | **`4.42×`** | `46.72s` / `50.44s` / `48.47s` | **`145.64s`** | **`4.50×`** | `results/tts_s_star_010_n4.json` |
+
+- **Findings:** All `12/12` `S*` parallel candidates completed cleanly with `prefix_reused: true`, `critic_fallback_used: true`, and zero timeouts once `--stream-idle-timeout-secs 120` was supplied (the default `30s` SSE idle cap times out queued candidates when 4 concurrent `~1,140`-token prefills serialize on a single Metal GPU). Both `N=1` and `N=4` scored `0/3` `pass@1` on frozen `0.1.0` weights because `0.1.0` did not emit `<tool_call>` file edits in these prompts, establishing the `0.1.0` `S*` latency/token baseline (`4.42×` tokens, `4.50×` wall time on single-GPU Metal) ahead of `0.3.0` Round-2 post-training (`#602`, `#592`).
+
 ### Code-Graph `explore` Tool PoC A/B Benchmark (`#597`)
 
 Deterministic 3-task multi-file codebase refactoring comparison (`cross_file_caller_fix`, `config_propagation_fix`, `handler_validation_fix`) plus a missing-binary fallback resilience run, executed via:

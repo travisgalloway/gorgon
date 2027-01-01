@@ -1,0 +1,77 @@
+{
+  "stage": "mvp",
+  "backend": "openai",
+  "poc_checks": [],
+  "poc_passed": true,
+  "tasks": [
+    {
+      "task_id": "swe-lite-001",
+      "suite": "swe-bench-lite",
+      "name": "fix_off_by_one_pagination",
+      "success": false,
+      "status": "completed",
+      "reward": 0.0,
+      "turns": 1,
+      "prompt_tokens": 1045,
+      "completion_tokens": 12,
+      "total_tokens": 1057,
+      "generation_wall_s": 10.653170959,
+      "tool_wall_s": 0.0,
+      "total_wall_s": 10.657868791,
+      "failure_reason": "file `paginate.py` did not contain expected `(items + page_size - 1) // page_size`",
+      "failure_counts": {
+        "counts": {}
+      }
+    },
+    {
+      "task_id": "humaneval-001",
+      "suite": "humaneval",
+      "name": "implement_is_palindrome",
+      "success": false,
+      "status": "completed",
+      "reward": 0.0,
+      "turns": 1,
+      "prompt_tokens": 1044,
+      "completion_tokens": 37,
+      "total_tokens": 1081,
+      "generation_wall_s": 11.083540041,
+      "tool_wall_s": 0.0,
+      "total_wall_s": 11.08426825,
+      "failure_reason": "file `strings.py` did not contain expected `return s == s[::-1]`",
+      "failure_counts": {
+        "counts": {}
+      }
+    },
+    {
+      "task_id": "refactor-001",
+      "suite": "refactoring",
+      "name": "rename_legacy_helper",
+      "success": false,
+      "status": "completed",
+      "reward": 0.0,
+      "turns": 1,
+      "prompt_tokens": 1038,
+      "completion_tokens": 17,
+      "total_tokens": 1055,
+      "generation_wall_s": 10.646336458,
+      "tool_wall_s": 0.0,
+      "total_wall_s": 10.64712125,
+      "failure_reason": "file `calc.py` did not contain expected `def sum_values(xs):`",
+      "failure_counts": {
+        "counts": {}
+      }
+    }
+  ],
+  "total_tasks": 3,
+  "passed_tasks": 0,
+  "pass_at_1": 0.0,
+  "pass_at_k": 0.0,
+  "total_prompt_tokens": 3127,
+  "total_completion_tokens": 66,
+  "total_tokens": 3193,
+  "mean_turns": 1.0,
+  "total_wall_s": 32.390556375,
+  "failure_counts": {
+    "counts": {}
+  }
+}

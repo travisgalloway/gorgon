@@ -569,6 +569,9 @@ enum Commands {
         /// Maximum ReAct turns per benchmark task.
         #[arg(long, default_value_t = 20)]
         max_turns: usize,
+
+        #[command(flatten)]
+        tts: TtsArgs,
     },
 }
 
@@ -714,7 +717,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             let mut public_test_cmd: Vec<String> = tts
                 .tts_test_cmd
                 .as_deref()
-                .map(|s| s.split_whitespace().map(ToString::to_string).collect())
+                .map(split_shell_tokens)
                 .unwrap_or_default();
             if public_test_cmd.is_empty() && !verify_cmd.is_empty() {
                 public_test_cmd = verify_cmd.clone();
@@ -1001,10 +1004,32 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             transcript,
             dry_run,
             max_turns,
+            tts,
         } => {
             let parsed_stage = BenchmarkStage::parse(&stage)?;
             let turn_timeout = backend.turn_timeout()?;
             let run_timeout = backend.run_timeout()?;
+            let public_test_cmd: Vec<String> = tts
+                .tts_test_cmd
+                .as_deref()
+                .map(split_shell_tokens)
+                .unwrap_or_default();
+            let tts_config = TtsConfig {
+                candidates: tts.tts_candidates,
+                max_debug_rounds: tts.tts_debug_rounds,
+                per_task_timeout: Duration::from_secs(tts.tts_timeout_secs),
+                public_test_cmd,
+                adaptive_escalate: tts.tts_adaptive,
+                ..Default::default()
+            };
+            tts_config.validate()?;
+            let tts_critic: Option<Arc<dyn CriticScorer>> = match &tts.tts_critic_url {
+                Some(url) => Some(Arc::new(HttpCriticScorer::new(
+                    url,
+                    tts_config.critic_timeout,
+                )?)),
+                None => None,
+            };
             let opts = BenchmarkOptions {
                 stage: parsed_stage,
                 suites: suite,
@@ -1015,6 +1040,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
                 planning_policy: PlanningPolicy::None,
                 turn_timeout,
                 run_timeout,
+                tts_config: Some(tts_config),
+                tts_critic,
                 ..Default::default()
             };
 
@@ -1308,5 +1335,38 @@ mod tests {
         ])
         .is_err());
         assert!(Cli::try_parse_from(["gorgon", "repl", "--explore", "--no-explore"]).is_err());
+    }
+
+    #[test]
+    fn cli_benchmark_parses_tts_flags_and_quoted_test_cmd() {
+        let parsed = Cli::try_parse_from([
+            "gorgon",
+            "benchmark",
+            "--stage",
+            "mvp",
+            "--tts-candidates",
+            "4",
+            "--tts-debug-rounds",
+            "1",
+            "--tts-timeout-secs",
+            "240",
+            "--tts-adaptive",
+            "--tts-test-cmd",
+            r#"python -c "assert 1 == 1""#,
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Benchmark { tts, .. } => {
+                assert_eq!(tts.tts_candidates, 4);
+                assert_eq!(tts.tts_debug_rounds, 1);
+                assert_eq!(tts.tts_timeout_secs, 240);
+                assert!(tts.tts_adaptive);
+                assert_eq!(
+                    split_shell_tokens(tts.tts_test_cmd.as_deref().unwrap()),
+                    vec!["python", "-c", "assert 1 == 1"]
+                );
+            }
+            _ => panic!("expected Benchmark command"),
+        }
     }
 }
