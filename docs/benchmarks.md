@@ -548,6 +548,22 @@ Executed on **`1× NVIDIA H100 NVL 94GB`** (RunPod pod `e6ibeyckcjsplm`, termina
 
 - **Throughput Note:** Both backends verify functional parity, `< 3.0 GiB` unified/GPU footprint, multi-protocol HTTP/SSE serving, and turn-boundary prefix caching with zero Python runtime dependency. Baseline throughput is currently bounded by single-threaded CPU dequantization in `LinearLayer::AffineQuant::forward` and dense 32-expert evaluation in `MoEBlock::dispatch_on_device`; sparse `top_k=4` dispatch and fused GPU W4A16/BF16 kernels to reach `>= 80–120 tok/s` (and `>= 250 tok/s` stretch) are tracked in `#645` and `#578`.
 
+### Code-Graph `explore` Tool PoC A/B Benchmark (`#597`)
+
+Deterministic 3-task multi-file codebase refactoring comparison (`cross_file_caller_fix`, `config_propagation_fix`, `handler_validation_fix`) plus a missing-binary fallback resilience run, executed via:
+
+```bash
+(cd harness && cargo test -p gorgon-agent --test explore_tool_poc -- --nocapture)
+```
+
+| Arm | Total Turns (3 tasks) | Estimated Prompt Tokens (`estimate_tokens`) | First-Pass Hashline Edit Success | Explore Fallback Rate | Rewind Count | Provenance |
+|---|---:|---:|---:|---:|---:|---|
+| **`glob` + `grep` + `read` baseline** (`ExploreMode::Disabled`) | `15` (`5.0` / task) | `19,684` | `3 / 3` (`100.0%`) | `n/a` | `0` | Deterministic `gorgon-agent` PoC (`explore_tool_poc.rs`) |
+| **`explore` + Hashline stamping** (`ExploreMode::Auto` on indexed repo) | **`9`** (`3.0` / task, **`-40.0%`**) | **`12,553`** (**`-36.2%`**) | **`3 / 3`** (`100.0%`) | **`0 / 3`** (`0.0%`) | `0` | Deterministic `gorgon-agent` PoC (`explore_tool_poc.rs`) |
+| **`explore` graceful fallback** (missing binary -> `read` + `edit`) | `4` (single resilience task) | — | `1 / 1` (`100.0%`) | `1 / 1` (`fallback: true`, `is_error: false`) | `0` | Deterministic `gorgon-agent` PoC (`explore_tool_poc.rs`) |
+
+**Decision (`#597` `0.2.0` Backend Go/No-Go):** **GO** on the backend-agnostic `explore` tool contract (`-40.0%` turns, `-36.2%` prompt tokens, `100%` 1-turn `explore -> edit` Hashline success). For `0.2.0` default shipping distribution, **recommend an embedded Rust `tree-sitter-tags` + `scip` crate behind `ExploreBackend`** (zero external daemon/CLI setup, single-binary 3-OS portability) while retaining `SpannerCgExploreAdapter` as an opt-in backend for SpannerCG-onboarded workspaces (`docs/design/04-agent-harness.md` §3).
+
 ## Which numbers came from where — summary
 
 - **CI runner (GitHub-hosted `macos-latest`, `xcodebuild`)**: the Swift-engine prefill row
