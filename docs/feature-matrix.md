@@ -152,7 +152,7 @@ real hardware checkpoints and eval artifacts are recorded.
 | EVAL-3 | A person can probe long-context behaviour | done | done | n/a | n/a | Shipped | — | design/06 |
 | EVAL-4 | A person can evaluate against the real external code suites | done | n/a | n/a | n/a | Shipped | #304 | design/13 |
 | EVAL-5 | A person can evaluate FIM infilling | done | done | n/a | n/a | Shipped | — | design/13 |
-| EVAL-6 | A person can measure code recall, cross-file needle retrieval (up to 32k), FIM, and external suites through the fail-closed POC post-train acceptance bridge | done | done | n/a | n/a | Shipped | #217, #426 | design/13 |
+| EVAL-6 | A person can measure code recall (cross-file symbol ranking plus `verbatim_hunk` 3–8 line `old_text` vs. `#596` Hashline range-anchor targeting), code needle retrieval (`single`, `multikey`, `multivalue`, `var_tracking`, and `8K–64K` `anchor_copy` Hashline reproduction up to 128k), FIM, and external suites through the fail-closed POC post-train acceptance bridge | done | done | n/a | n/a | Shipped | #217, #426, #599 | design/13 |
 | EVAL-7 | A person can run synthetic retrieval probes | done | done | n/a | n/a | Shipped | — | design/06 |
 | EVAL-8 | A person can inspect MoE routing histograms | done | done | done | done | Shipped | #217 | design/13 |
 | EVAL-9 | A person can evaluate tool-calling with BFCL | done | done | n/a | n/a | Shipped | — | design/11 |

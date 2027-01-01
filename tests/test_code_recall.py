@@ -10,8 +10,11 @@ import numpy as np
 import pytest
 
 from src.eval.code_recall import (
+    HunkRecallInstance,
     build_recall_instances,
+    build_verbatim_hunk_instances,
     evaluate_code_recall,
+    evaluate_verbatim_hunk_recall,
     exported_symbols,
     imported_symbols,
     resolve_module,
@@ -599,3 +602,163 @@ def test_evaluate_blast_radius_suite():
     assert res["n_passed"] == 2
     assert "signature_mutation" in res["by_bucket"]
     assert "required_param_added" in res["by_bucket"]
+
+
+# --------------------------------------------------------------------------------------- #
+# Verbatim Multi-Line Edit-Hunk vs Hashline Anchor Recall (#599)
+# --------------------------------------------------------------------------------------- #
+
+def test_verbatim_hunk_instances_extract_3_to_8_line_blocks_with_hashline_anchors():
+    from src.eval.code_needle import hashline_hash
+    from src.eval.code_suite import bucket_for_distance
+
+    files = load_code_files(FIXTURE)
+    by_path = {f["path"]: f["text"] for f in files}
+    encode = make_byte_encoder()
+
+    instances = build_verbatim_hunk_instances(
+        files, encode, np.random.default_rng(0), max_instances=20
+    )
+    assert instances, "fixture repo must yield verbatim_hunk instances"
+    assert {i.bucket for i in instances} >= {"short", "medium"}
+
+    for inst in instances:
+        assert isinstance(inst, HunkRecallInstance)
+        assert 3 <= inst.n_lines <= 8
+        assert inst.end_line - inst.start_line + 1 == inst.n_lines
+        assert bucket_for_distance(inst.distance) == inst.bucket
+        # Verify anchor matches source file lines under #596 Hashline normalization
+        src_lines = by_path[inst.source_file].splitlines()
+        s_hash = hashline_hash(src_lines[inst.start_line - 1], is_first_line=(inst.start_line == 1))
+        e_hash = hashline_hash(src_lines[inst.end_line - 1], is_first_line=(inst.end_line == 1))
+        assert inst.anchor_text == f"{inst.start_line}:{s_hash}..{inst.end_line}:{e_hash}"
+        # Context contains Hashline-formatted read output of the source file
+        ctx_text = bytes(int(t) for t in inst.context_tokens).decode("utf-8", "replace")
+        assert f"// read {inst.source_file}" in ctx_text
+        assert f"{inst.start_line}:{s_hash}| " in ctx_text
+        assert f"{inst.end_line}:{e_hash}| " in ctx_text
+
+    # Deterministic seed reproduction
+    again = build_verbatim_hunk_instances(
+        files, encode, np.random.default_rng(0), max_instances=20
+    )
+    assert [i.id for i in instances] == [i.id for i in again]
+    for a, b in zip(instances, again):
+        np.testing.assert_array_equal(a.context_tokens, b.context_tokens)
+        assert (a.hunk_text, a.anchor_text, a.distance) == (b.hunk_text, b.anchor_text, b.distance)
+
+
+def test_evaluate_verbatim_hunk_recall_paired_scoring_lift_and_anti_vacuity():
+    from src.eval.code_suite import RECORD_FIELDS
+
+    files = load_code_files(FIXTURE)
+    encode = make_byte_encoder()
+    instances = build_verbatim_hunk_instances(
+        files, encode, np.random.default_rng(3), max_instances=6
+    )
+    assert instances
+
+    # 1. Shared schema, paired modes, None for empty buckets, batching invariance
+    model = StubCausalModel(vocab_size=256, seed=9)
+    res_one = evaluate_verbatim_hunk_recall(model, instances, batch_size=1)
+    res_many = evaluate_verbatim_hunk_recall(model, instances, batch_size=8)
+    assert len(res_one["records"]) == 2 * len(instances)
+    for r1, r2 in zip(res_one["records"], res_many["records"]):
+        assert tuple(sorted(r1)) == tuple(sorted(RECORD_FIELDS))
+        assert r1["suite"] == "code_recall_verbatim_hunk"
+        assert r1["meta"]["mode"] in ("old_text", "hashline_anchor")
+        assert r1["ce_nats"] == pytest.approx(r2["ce_nats"], rel=1e-12)
+
+    assert "old_text" in res_one and "hashline_anchor" in res_one and "comparison" in res_one
+    for key in ("exact_match_lift", "token_accuracy_lift", "ce_delta", "n_instances"):
+        assert key in res_one["comparison"]
+    assert res_one["comparison"]["n_instances"] == len(instances)
+
+    # Unreachable xlong bucket is reported as None, never 0
+    custom_buckets = (("short", 0, 512), ("unreachable", 10_000_000, None))
+    res_sparse = evaluate_verbatim_hunk_recall(model, instances[:2], buckets=custom_buckets)
+    assert res_sparse["old_text"]["by_bucket"]["unreachable"] is None
+    assert res_sparse["hashline_anchor"]["by_bucket"]["unreachable"] is None
+
+    # 2. Oracle proof: a model that predicts the exact anchor tokens but fails old_text yields +1.0 lift
+    inst = instances[0]
+    anchor_prefix = np.concatenate([inst.context_tokens, inst.anchor_query_tokens])
+    anchor_full = np.concatenate([anchor_prefix, inst.anchor_tokens])
+
+    class _AnchorOnlyOracle:
+        """Predicts `anchor_full[t+1]` only when input length matches `anchor_full - 1`."""
+
+        def forward(self, inputs):
+            arr = np.asarray(inputs)
+            b, length = arr.shape
+            out = np.full((b, length, 256), -50.0, dtype=np.float32)
+            # Only boost positions matching the anchor row's exact target tokens
+            for row_i in range(b):
+                if (
+                    length >= anchor_full.size - 1
+                    and np.array_equal(arr[row_i, : anchor_prefix.size], anchor_prefix)
+                ):
+                    for t in range(anchor_full.size - 1):
+                        out[row_i, t, int(anchor_full[t + 1]) % 256] = 50.0
+                else:
+                    # Wrong token everywhere else
+                    out[row_i, :, 0] = 50.0
+            return out
+
+    res_oracle = evaluate_verbatim_hunk_recall(_AnchorOnlyOracle(), [inst], batch_size=2)
+    assert res_oracle["hashline_anchor"]["overall"]["exact_match_rate"] == pytest.approx(1.0)
+    assert res_oracle["old_text"]["overall"]["exact_match_rate"] == pytest.approx(0.0)
+    assert res_oracle["comparison"]["exact_match_lift"] == pytest.approx(1.0)
+    assert res_oracle["comparison"]["ce_delta"] < 0.0
+
+    # 3. Anti-vacuous empty instances fail closed + invalid args fail fast
+    with pytest.raises(ValueError, match="nothing scored"):
+        evaluate_verbatim_hunk_recall(StubCausalModel(), [])
+    with pytest.raises(ValueError, match="hash_len"):
+        build_verbatim_hunk_instances(files, encode, np.random.default_rng(0), hash_len=5)
+    with pytest.raises(ValueError, match="min_lines"):
+        build_verbatim_hunk_instances(files, encode, np.random.default_rng(0), min_lines=0)
+    with pytest.raises(ValueError, match="max_lines"):
+        build_verbatim_hunk_instances(
+            files, encode, np.random.default_rng(0), min_lines=5, max_lines=3
+        )
+
+
+def test_verbatim_hunk_strips_leading_utf8_bom_and_splits_lf_only():
+    from src.eval.code_needle import hashline_hash
+
+    bom_source = (
+        "\ufeffexport function add(a: number, b: number): number {\r\n"
+        "  const note = 'line\u2028sep\u2029bare\rcr';\r\n"
+        "  return a + b;\r\n"
+        "}\r\n"
+    )
+    files = [{"path": "src/bom_math.ts", "text": bom_source}]
+    encode = make_byte_encoder()
+
+    instances = build_verbatim_hunk_instances(
+        files, encode, np.random.default_rng(0), buckets=(("short", 0, None),)
+    )
+    assert len(instances) == 1
+    inst = instances[0]
+    assert (inst.start_line, inst.end_line, inst.n_lines) == (1, 4, 4)
+    assert not inst.hunk_text.startswith("\ufeff")
+    assert inst.hunk_text.startswith("export function add(a: number, b: number): number {")
+    assert "\u2028" in inst.hunk_text and "\u2029" in inst.hunk_text and "\r" in inst.hunk_text
+
+    expected_start = hashline_hash(
+        "export function add(a: number, b: number): number {", is_first_line=True
+    )
+    expected_end = hashline_hash("}", is_first_line=False)
+    assert inst.anchor_text == f"1:{expected_start}..4:{expected_end}"
+    ctx_text = bytes(int(t) for t in inst.context_tokens).decode("utf-8", "replace")
+    assert f"1:{expected_start}| export function add(" in ctx_text
+    assert "\ufeff" not in ctx_text
+
+
+def test_code_recall_docstring_references_rust_gorgon_tok():
+    import src.eval.code_recall as mod
+
+    doc = mod.__doc__ or ""
+    assert "harness/crates/gorgon-tok" in doc
+    assert "swift/gorgon-tok" not in doc

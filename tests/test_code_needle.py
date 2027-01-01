@@ -4,14 +4,23 @@ import numpy as np
 import pytest
 
 from src.eval.code_needle import (
+    ANCHOR_COPY_CONTEXT_LENS,
     DEFAULT_DEPTHS,
     LONG_CONTEXT_DRIFT_LENS,
+    SUPPORTED_VARIANTS,
+    anchor_copy_query_text,
     bucket_name,
     build_needle_instances,
     evaluate_code_needle,
     evaluate_code_needle_state_drift,
+    format_hashline_line,
+    hashline_hash,
+    multivalue_needle_text,
+    multivalue_query_text,
     needle_text,
+    normalize_line_for_hash,
     query_text,
+    var_tracking_query_text,
 )
 from src.eval.code_suite import StubCausalModel, load_code_files, make_byte_encoder
 
@@ -114,7 +123,7 @@ def test_different_seeds_draw_different_needles():
 
 def test_unknown_variant_is_rejected():
     with pytest.raises(ValueError, match="unknown needle variant"):
-        _build(variants=("multivalue",))
+        _build(variants=("bogus_variant",))
 
 
 def test_n_needles_must_be_positive():
@@ -298,5 +307,236 @@ def test_state_drift_gate_reports_both_ce_and_drift_errors():
     assert res["ok"] is False
     assert "max_ce_delta" in res["error"]
     assert "max_rel_state_drift" in res["error"]
+
+
+# --------------------------------------------------------------------------------------- #
+# Hashline helper parity & #599 variants (multivalue, var_tracking, anchor_copy)
+# --------------------------------------------------------------------------------------- #
+
+def test_hashline_helpers_match_gorgon_tools_read_rs_vectors():
+    """Pure-stdlib Hashline helpers match `harness/crates/gorgon-tools/src/read.rs` byte-for-byte."""
+    # Empty and whitespace-only lines hash SHA-256("") -> "e3b0..."
+    assert normalize_line_for_hash("   \t\r", is_first_line=False) == ""
+    assert hashline_hash("", is_first_line=False) == "e3b0"
+    assert hashline_hash("   \t\r", is_first_line=False) == "e3b0"
+    assert hashline_hash("", is_first_line=False, hash_len=2) == "e3"
+    assert hashline_hash("", is_first_line=False, hash_len=3) == "e3b"
+
+    # Blank line formatting parity with `read.rs::blank_lines_receive_first_class_content_anchors`
+    assert format_hashline_line(2, "") == ("e3b0", "2:e3b0| ")
+    assert format_hashline_line(3, "   \t") == ("e3b0", "3:e3b0|    \t")
+
+    # BOM + CRLF + trailing whitespace invariance on line 1 (`read.rs::hashes_are_invariant_*`)
+    h_lf = hashline_hash("fn main() {", is_first_line=True)
+    h_bom = hashline_hash("\ufefffn main() {   \t\r", is_first_line=True)
+    assert h_lf == h_bom
+    assert len(h_lf) == 4 and h_lf == h_lf.lower()
+
+    # Leading BOM is stripped on line 1 display text, but NOT stripped on line 2
+    h1, fmt1 = format_hashline_line(1, "\ufefffn main() {   \t\r")
+    assert h1 == h_lf
+    assert fmt1 == f"1:{h_lf}| fn main() {{   \t"
+    assert hashline_hash("\ufefffn main() {", is_first_line=False) != h_lf
+
+    for bad_len in (0, 1, 5, -1, True, "4"):
+        with pytest.raises(ValueError, match="hash_len"):
+            hashline_hash("abc", hash_len=bad_len)
+    with pytest.raises(ValueError, match="line_number"):
+        format_hashline_line(0, "abc")
+
+
+def test_multivalue_plants_distinct_values_in_order_and_scores_exact_span():
+    encode = make_byte_encoder()
+    assert "multivalue" in SUPPORTED_VARIANTS
+
+    instances = _build(
+        seed=17,
+        context_lens=(1024,),
+        depths=(0.0, 0.5, 1.0),
+        variants=("multivalue",),
+        n_needles=4,
+    )
+    assert len(instances) == 3
+    by_depth = {inst.depth: inst for inst in instances}
+    assert by_depth[0.0].distance > by_depth[0.5].distance > by_depth[1.0].distance
+
+    for inst in instances:
+        assert inst.tokens.size == 1024
+        assert inst.variant == "multivalue"
+        assert inst.n_needles == 4
+        values = inst.value.split(", ")
+        assert len(values) == 4 and len(set(values)) == 4
+        text = bytes(int(t) for t in inst.tokens).decode("utf-8", "replace")
+        # All 4 push statements appear in exact planted order before the query.
+        positions = [text.index(multivalue_needle_text(inst.key, v).strip()) for v in values]
+        assert positions == sorted(positions)
+        assert multivalue_query_text(inst.key).strip() in text
+        assert list(inst.tokens[inst.span_start:]) == list(encode(inst.value))
+
+    # Deterministic seed reproduction
+    again = _build(
+        seed=17, context_lens=(1024,), depths=(0.0, 0.5, 1.0), variants=("multivalue",), n_needles=4
+    )
+    for a, b in zip(instances, again):
+        np.testing.assert_array_equal(a.tokens, b.tokens)
+        assert a.value == b.value
+
+    # Oracle exact-span scoring + off-by-one anti-vacuity
+    inst = by_depth[0.5]
+    res_ok = evaluate_code_needle(
+        _ScriptedModel(inst.tokens[1:]), [inst], batch_size=1, context_lens=(1024,), depths=(0.5,)
+    )
+    assert res_ok["records"][0]["exact_match"] == 1.0
+    assert res_ok["records"][0]["ce_nats"] < 1e-6
+
+    res_bad = evaluate_code_needle(
+        _ScriptedModel(inst.tokens[2:]), [inst], batch_size=1, context_lens=(1024,), depths=(0.5,)
+    )
+    assert res_bad["records"][0]["exact_match"] == 0.0
+
+    # Validation & anti-vacuous unreachable cell
+    with pytest.raises(ValueError, match="n_needles must be >= 2"):
+        _build(variants=("multivalue",), n_needles=1)
+    assert _build(context_lens=(16,), depths=(0.5,), variants=("multivalue",), n_needles=3) == []
+
+
+def test_var_tracking_chains_causal_aliases_and_scores_root_value():
+    import re
+
+    encode = make_byte_encoder()
+    assert "var_tracking" in SUPPORTED_VARIANTS
+
+    instances = _build(
+        seed=23,
+        context_lens=(1024,),
+        depths=(0.0, 0.5, 1.0),
+        variants=("var_tracking",),
+        n_needles=4,
+    )
+    assert len(instances) == 3
+    by_depth = {inst.depth: inst for inst in instances}
+    assert by_depth[0.0].distance > by_depth[0.5].distance > by_depth[1.0].distance
+
+    for inst in instances:
+        assert inst.tokens.size == 1024
+        assert inst.variant == "var_tracking"
+        assert inst.n_needles == 4
+        text = bytes(int(t) for t in inst.tokens).decode("utf-8", "replace")
+        # Reconstruct causal chain from root value to terminal alias `inst.key`.
+        root_m = re.search(rf'const (gorgonVar_[A-Z0-9]+) = "{re.escape(inst.value)}";', text)
+        assert root_m is not None
+        prev_var = root_m.group(1)
+        prev_pos = root_m.end()
+        hops = 0
+        for hop_m in re.finditer(r"const (gorgonVar_[A-Z0-9]+) = (gorgonVar_[A-Z0-9]+);", text):
+            assert hop_m.group(2) == prev_var
+            assert hop_m.start() >= prev_pos
+            prev_var = hop_m.group(1)
+            prev_pos = hop_m.end()
+            hops += 1
+        assert hops == 3
+        assert prev_var == inst.key
+        assert var_tracking_query_text(inst.key).strip() in text
+        assert list(inst.tokens[inst.span_start:]) == list(encode(inst.value))
+
+    # Oracle exact-span scoring + off-by-one anti-vacuity
+    inst = by_depth[0.5]
+    res_ok = evaluate_code_needle(
+        _ScriptedModel(inst.tokens[1:]), [inst], batch_size=1, context_lens=(1024,), depths=(0.5,)
+    )
+    assert res_ok["records"][0]["exact_match"] == 1.0
+    assert res_ok["records"][0]["ce_nats"] < 1e-6
+
+    res_bad = evaluate_code_needle(
+        _ScriptedModel(inst.tokens[2:]), [inst], batch_size=1, context_lens=(1024,), depths=(0.5,)
+    )
+    assert res_bad["records"][0]["exact_match"] == 0.0
+
+    with pytest.raises(ValueError, match="n_needles must be >= 2"):
+        _build(variants=("var_tracking",), n_needles=1)
+    assert _build(context_lens=(16,), depths=(0.5,), variants=("var_tracking",), n_needles=3) == []
+
+
+def test_anchor_copy_builds_hashline_haystack_and_scores_exact_anchor():
+    encode = make_byte_encoder()
+    assert ANCHOR_COPY_CONTEXT_LENS == (8192, 16384, 32768, 65536)
+    assert "anchor_copy" in SUPPORTED_VARIANTS
+
+    # Verify full 8K-64K ladder builds exact token lengths
+    ladder = _build(
+        seed=31,
+        context_lens=ANCHOR_COPY_CONTEXT_LENS,
+        depths=(0.5,),
+        variants=("anchor_copy",),
+    )
+    assert [inst.context_len for inst in ladder] == [8192, 16384, 32768, 65536]
+    assert [inst.tokens.size for inst in ladder] == [8192, 16384, 32768, 65536]
+
+    # Verify Hashline anchor format, depth ordering, and hash_len in 2..=4
+    for hlen in (2, 3, 4):
+        instances = _build(
+            seed=37,
+            context_lens=(1024,),
+            depths=(0.0, 0.5, 1.0),
+            variants=("anchor_copy",),
+            hash_len=hlen,
+        )
+        by_depth = {inst.depth: inst for inst in instances}
+        assert by_depth[0.0].distance > by_depth[0.5].distance > by_depth[1.0].distance
+        for inst in instances:
+            assert inst.tokens.size == 1024
+            line_str, digest = inst.value.split(":")
+            line_num = int(line_str)
+            assert line_num >= 1 and len(digest) == hlen and digest == digest.lower()
+            text = bytes(int(t) for t in inst.tokens).decode("utf-8", "replace")
+            expected_prefix = f"{line_num}:{digest}| export const GORGON_ANCHOR_{inst.key} = "
+            assert expected_prefix in text
+            # Re-verify hash directly against the planted line text
+            planted_line = next(
+                ln for ln in text.splitlines() if ln.startswith(expected_prefix)
+            )
+            raw_body = planted_line.split("| ", 1)[1]
+            assert hashline_hash(raw_body, is_first_line=(line_num == 1), hash_len=hlen) == digest
+            assert anchor_copy_query_text(inst.key).strip() in text
+            assert list(inst.tokens[inst.span_start:]) == list(encode(inst.value))
+
+    # Oracle exact-span scoring + off-by-one anti-vacuity + unreachable cell as None
+    inst = _build(seed=41, context_lens=(1024,), depths=(0.5,), variants=("anchor_copy",))[0]
+    res_ok = evaluate_code_needle(
+        _ScriptedModel(inst.tokens[1:]),
+        [inst],
+        batch_size=1,
+        context_lens=(1024, 16),
+        depths=(0.5,),
+    )
+    assert res_ok["records"][0]["exact_match"] == 1.0
+    assert res_ok["records"][0]["ce_nats"] < 1e-6
+    assert res_ok["by_bucket"][bucket_name(16, 0.5)] is None
+
+    res_bad = evaluate_code_needle(
+        _ScriptedModel(inst.tokens[2:]), [inst], batch_size=1, context_lens=(1024,), depths=(0.5,)
+    )
+    assert res_bad["records"][0]["exact_match"] == 0.0
+
+    assert _build(context_lens=(16,), depths=(0.5,), variants=("anchor_copy",)) == []
+    for bad_len in (1, 5):
+        with pytest.raises(ValueError, match="hash_len"):
+            _build(variants=("anchor_copy",), hash_len=bad_len)
+
+    # Suffix-fill cycle guard raises ValueError when filler lines encode to zero tokens
+    def _zero_filler_encode(s: str):
+        if "GORGON_ANCHOR_" in s or ":" in s and "|" not in s:
+            return encode(s)
+        return []
+
+    with pytest.raises(ValueError, match="zero tokens"):
+        build_needle_instances(
+            [{"path": "a.ts", "text": "const x = 1;\n"}],
+            _zero_filler_encode,
+            np.random.default_rng(0),
+            context_lens=(256,),
+            depths=(0.0,),
+            variants=("anchor_copy",),
+        )
 
 

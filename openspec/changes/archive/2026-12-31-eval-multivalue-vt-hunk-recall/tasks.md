@@ -1,0 +1,16 @@
+# Tasks
+
+## 1. Hashline Helper & Code Needle Extensions (`src/eval/code_needle.py`)
+
+- [x] 1.1 Implement pure-stdlib `#596` Hashline helpers (`normalize_line_for_hash`, `hashline_hash`, `format_hashline_line`, validating `2 <= hash_len <= 4` and matching `harness/crates/gorgon-tools/src/read.rs` BOM/trailing-whitespace normalization and `e3b0` empty-line hash) in `src/eval/code_needle.py`, and add unit tests in `tests/test_code_needle.py` verifying parity with `read.rs` vectors; verify with `.venv/bin/python -m pytest tests/test_code_needle.py -k hashline`.
+- [x] 1.2 Add `multivalue` and `var_tracking` variants to `src/eval/code_needle.py` (`SUPPORTED_VARIANTS`, exact `context_len` token budgeting, `n_needles >= 2` validation, monotonic causal alias chain for `var_tracking`, ordered multi-value span for `multivalue`, and `None` anti-vacuous reporting for unreachable grid cells), update `test_unknown_variant_is_rejected`, and add deterministic + `_ScriptedModel` oracle tests in `tests/test_code_needle.py`; verify with `.venv/bin/python -m pytest tests/test_code_needle.py -k "multivalue or var_tracking or unknown_variant"`.
+- [x] 1.3 Add `anchor_copy` mode and `ANCHOR_COPY_CONTEXT_LENS = (8192, 16384, 32768, 65536)` to `src/eval/code_needle.py` (rendering haystack lines in `{line}:{hash}| {text}` format, scoring exact `{line}:{hash}` reproduction, and reporting `None` for unreachable cells) with unit tests covering `hash_len` bounds (`2..=4`), `8K–64K` ladder construction, and `_ScriptedModel` exact-span verification in `tests/test_code_needle.py`; verify with `.venv/bin/python -m pytest tests/test_code_needle.py`.
+
+## 2. Verbatim Edit-Hunk Recall & Docstring Cleanup (`src/eval/code_recall.py`)
+
+- [x] 2.1 Implement `HunkRecallInstance`, `build_verbatim_hunk_instances` (3–8 line contiguous TypeScript block extraction, Hashline `read` rendering, `k` distractor files/tool outputs across `DEFAULT_BUCKETS`), and `evaluate_verbatim_hunk_recall` (paired `old_text` vs. `hashline_anchor` `{start}:{hash}..{end}:{hash}` scoring via `score_rows`, `RECORD_FIELDS` schema, `None` for empty buckets, `comparison` lift summary, and fail-closed `ValueError` on empty instances) in `src/eval/code_recall.py`, plus update the stale `swift/gorgon-tok` docstring on line 45 to `harness/crates/gorgon-tok`; add deterministic and oracle/anti-vacuous tests in `tests/test_code_recall.py` and verify with `.venv/bin/python -m pytest tests/test_code_recall.py`.
+
+## 3. Living Documentation & Portable Seam Verification
+
+- [x] 3.1 Update `docs/test-plan.md` and `docs/feature-matrix.md` (`EVAL-6` rows) to document the new `multivalue`, `var_tracking`, `anchor_copy` (`8K–64K`), and `verbatim_hunk` (`old_text` vs. Hashline anchor) coverage, `#599` tracking reference, and `0.2.0` / `0.5.0` (`#605`) target thresholds; verify with `git diff docs/test-plan.md docs/feature-matrix.md`.
+- [x] 3.2 Run the fresh-subprocess portable import guard and full needle/recall/agentic eval test suite to verify zero hardware-backend leakage and zero regressions: `.venv/bin/python -m pytest tests/test_import_guard.py tests/test_code_needle.py tests/test_code_recall.py tests/test_agentic_eval_suite.py -q`.
