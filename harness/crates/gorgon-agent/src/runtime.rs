@@ -1,7 +1,7 @@
 //! Autonomous multi-turn ReAct coding-agent loop, anti-spin circuit breaker,
 //! native workspace tool dispatcher, turn-boundary rewind-on-failure, and JSONL trajectory logging.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -27,6 +27,11 @@ use crate::compaction::{
     CompactionConfig, CompactionReport, ContextCompactor, TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN,
 };
 use crate::error::AgentError;
+use crate::explore::{
+    explore_tool_descriptor, extract_explore_referenced_files, stamp_explore_source_blocks,
+    truncate_utf8_bytes, ExploreBackend, ExploreConfig, ExploreRequest, SpannerCgExploreAdapter,
+    MAX_EXPLORE_MAX_FILES, MIN_EXPLORE_MAX_FILES,
+};
 use crate::planning::{PlanItem, PlanManager, PlanningPolicy};
 use crate::safety::{
     is_test_file_path, resolve_contained_existing, resolve_contained_for_write, FileReadRegistry,
@@ -67,6 +72,15 @@ pub fn agent_tool_descriptors() -> Vec<ToolDescriptor> {
 /// Returns the tool descriptors registered by `gorgon-agent`, optionally including
 /// sandboxed `run_command` when a [`CommandExecutor`] is configured.
 pub fn agent_tool_descriptors_with_command(include_run_command: bool) -> Vec<ToolDescriptor> {
+    agent_tool_descriptors_with_options(include_run_command, false)
+}
+
+/// Returns the tool descriptors registered by `gorgon-agent`, optionally including
+/// sandboxed `run_command` and/or the opt-in backend-agnostic `explore` code-graph tool.
+pub fn agent_tool_descriptors_with_options(
+    include_run_command: bool,
+    include_explore: bool,
+) -> Vec<ToolDescriptor> {
     let mut tools = native_tool_descriptors();
     tools.push(ToolDescriptor {
         name: "update_plan".to_string(),
@@ -98,6 +112,9 @@ pub fn agent_tool_descriptors_with_command(include_run_command: bool) -> Vec<Too
     });
     if include_run_command {
         tools.push(run_command_tool_descriptor());
+    }
+    if include_explore {
+        tools.push(explore_tool_descriptor());
     }
     tools
 }
@@ -458,6 +475,10 @@ pub struct AgentConfig {
     pub command_executor: Option<Arc<dyn CommandExecutor>>,
     /// Optional opt-in web search and Firecrawl extraction tool registry.
     pub web_tools: Option<WebToolRegistry>,
+    /// Opt-in backend-agnostic code-graph `explore` tool configuration (`#597`).
+    pub explore: ExploreConfig,
+    /// Optional custom `explore` backend (defaults to [`SpannerCgExploreAdapter`] when `None`).
+    pub explore_backend: Option<Arc<dyn ExploreBackend>>,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -494,6 +515,8 @@ impl fmt::Debug for AgentConfig {
                     .as_ref()
                     .is_some_and(WebToolRegistry::has_any_tools),
             )
+            .field("explore", &self.explore)
+            .field("has_explore_backend", &self.explore_backend.is_some())
             .finish()
     }
 }
@@ -525,6 +548,8 @@ impl Default for AgentConfig {
             close_backend_on_timeout: true,
             command_executor: None,
             web_tools: None,
+            explore: ExploreConfig::default(),
+            explore_backend: None,
         }
     }
 }
@@ -657,6 +682,8 @@ pub struct WorkspaceToolDispatcher {
     touched_files: BTreeSet<String>,
     command_executor: Option<Arc<dyn CommandExecutor>>,
     web_tools: Option<WebToolRegistry>,
+    explore_config: ExploreConfig,
+    explore_backend: Option<Arc<dyn ExploreBackend>>,
     tool_timeout: Option<Duration>,
     active_schemas: Vec<ToolSchema>,
 }
@@ -673,6 +700,8 @@ impl fmt::Debug for WorkspaceToolDispatcher {
             .field("touched_files", &self.touched_files)
             .field("has_command_executor", &self.command_executor.is_some())
             .field("web_tools", &self.web_tools)
+            .field("explore_config", &self.explore_config)
+            .field("has_explore_backend", &self.explore_backend.is_some())
             .field("tool_timeout", &self.tool_timeout)
             .finish()
     }
@@ -681,7 +710,10 @@ impl fmt::Debug for WorkspaceToolDispatcher {
 impl WorkspaceToolDispatcher {
     /// Creates a new dispatcher rooted at `workspace`.
     pub fn new(workspace: WorkspaceRoot, plan_manager: PlanManager) -> Self {
-        let active_schemas = descriptors_to_schemas(&agent_tool_descriptors_with_command(false));
+        let explore_config = ExploreConfig::default();
+        let include_explore = explore_config.is_enabled_for_workspace(&workspace);
+        let active_schemas =
+            descriptors_to_schemas(&agent_tool_descriptors_with_options(false, include_explore));
         Self {
             workspace,
             read_registry: FileReadRegistry::new(),
@@ -692,6 +724,8 @@ impl WorkspaceToolDispatcher {
             touched_files: BTreeSet::new(),
             command_executor: None,
             web_tools: None,
+            explore_config,
+            explore_backend: None,
             tool_timeout: None,
             active_schemas,
         }
@@ -719,7 +753,11 @@ impl WorkspaceToolDispatcher {
     }
 
     fn rebuild_active_schemas(&mut self) {
-        let mut descriptors = agent_tool_descriptors_with_command(self.command_executor.is_some());
+        let include_explore = self
+            .explore_config
+            .is_enabled_for_workspace(&self.workspace);
+        let mut descriptors =
+            agent_tool_descriptors_with_options(self.command_executor.is_some(), include_explore);
         if let Some(web) = &self.web_tools {
             descriptors.extend(web.descriptors());
         }
@@ -738,6 +776,23 @@ impl WorkspaceToolDispatcher {
         self.web_tools = web_tools;
         self.rebuild_active_schemas();
         self
+    }
+
+    /// Configures the opt-in `explore` code-graph read tool and optional custom backend.
+    pub fn with_explore(
+        mut self,
+        config: ExploreConfig,
+        backend: Option<Arc<dyn ExploreBackend>>,
+    ) -> Self {
+        self.explore_config = config;
+        self.explore_backend = backend;
+        self.rebuild_active_schemas();
+        self
+    }
+
+    /// Returns the currently active tool schemas registered on this dispatcher.
+    pub fn active_schemas(&self) -> &[ToolSchema] {
+        &self.active_schemas
     }
 
     /// Configures an optional per-tool wall-clock timeout for `run_command`.
@@ -781,7 +836,8 @@ impl WorkspaceToolDispatcher {
                     .unwrap_or(false);
                 (val, err, None)
             }
-            "run_command" | "web_search" | "scrape_url" | "map_site" | "extract_structured" => (
+            "run_command" | "explore" | "web_search" | "scrape_url" | "map_site"
+            | "extract_structured" => (
                 json!({
                     "is_error": true,
                     "error_code": "async_dispatch_required",
@@ -820,6 +876,17 @@ impl WorkspaceToolDispatcher {
         }
         if call.name == "run_command" {
             let (output, is_error, failure_mode) = self.exec_run_command(&call.arguments).await;
+            return ToolObservation {
+                name: call.name.clone(),
+                output,
+                is_error,
+                wall_s: start.elapsed().as_secs_f64(),
+                redirection_warning: None,
+                failure_mode,
+            };
+        }
+        if call.name == "explore" {
+            let (output, is_error, failure_mode) = self.exec_explore(&call.arguments).await;
             return ToolObservation {
                 name: call.name.clone(),
                 output,
@@ -1539,6 +1606,170 @@ impl WorkspaceToolDispatcher {
             }
         }
     }
+
+    async fn exec_explore(&mut self, args: &Value) -> (Value, bool, Option<FailureMode>) {
+        if !self
+            .explore_config
+            .is_enabled_for_workspace(&self.workspace)
+        {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "explore_disabled",
+                    "error": "code-graph `explore` is not enabled for this workspace"
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        }
+
+        if let Some(obj) = args.as_object() {
+            let unknown_keys: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !matches!(*k, "query" | "max_files"))
+                .collect();
+            if !unknown_keys.is_empty() {
+                return (
+                    json!({
+                        "is_error": true,
+                        "error_code": "invalid_arguments",
+                        "error": format!(
+                            "unexpected argument(s) for `explore`: {}",
+                            unknown_keys.join(", ")
+                        ),
+                        "hint": "Only `query` (required) and `max_files` (optional, 1..=24) are accepted."
+                    }),
+                    true,
+                    Some(FailureMode::ToolSchemaDivergence),
+                );
+            }
+        }
+
+        let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `query` must be a non-empty string",
+                    "hint": "Pass symbol names, file paths, or a concise code question in `query`."
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        };
+        if query.trim().is_empty() {
+            return (
+                json!({
+                    "is_error": true,
+                    "error_code": "invalid_arguments",
+                    "error": "argument `query` must not be blank",
+                    "hint": "Pass symbol names, file paths, or a concise code question in `query`."
+                }),
+                true,
+                Some(FailureMode::ToolSchemaDivergence),
+            );
+        }
+
+        let requested_max_files = match args.get("max_files") {
+            None | Some(Value::Null) => None,
+            Some(val) => match val.as_u64() {
+                Some(n)
+                    if (MIN_EXPLORE_MAX_FILES as u64..=MAX_EXPLORE_MAX_FILES as u64)
+                        .contains(&n) =>
+                {
+                    Some(n as usize)
+                }
+                _ => {
+                    return (
+                        json!({
+                            "is_error": true,
+                            "error_code": "invalid_arguments",
+                            "error": format!(
+                                "argument `max_files` must be an integer between {MIN_EXPLORE_MAX_FILES} and {MAX_EXPLORE_MAX_FILES}"
+                            )
+                        }),
+                        true,
+                        Some(FailureMode::ToolSchemaDivergence),
+                    );
+                }
+            },
+        };
+
+        let req = ExploreRequest {
+            query: query.trim().to_string(),
+            max_files: self.explore_config.effective_max_files(requested_max_files),
+            timeout: self.explore_config.effective_timeout(self.tool_timeout),
+            max_output_bytes: self.explore_config.max_output_bytes,
+        };
+
+        let mut resp = if let Some(backend) = &self.explore_backend {
+            backend.explore(&self.workspace, &req).await
+        } else {
+            let adapter = SpannerCgExploreAdapter::new(self.explore_config.binary_path.clone());
+            adapter.explore(&self.workspace, &req).await
+        };
+
+        const MAX_EXPLORE_REGISTER_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+        if resp.available && !resp.fallback {
+            if let Some(raw_content) = resp.content.take() {
+                let (processed_content, candidate_files, stamped) =
+                    if self.explore_config.stamp_hashlines {
+                        let stamped_out = stamp_explore_source_blocks(&raw_content);
+                        (
+                            stamped_out.content,
+                            stamped_out.referenced_files,
+                            stamped_out.stamped_lines > 0,
+                        )
+                    } else {
+                        let files = extract_explore_referenced_files(&raw_content);
+                        (raw_content, files, false)
+                    };
+
+                let (final_content, post_truncated) =
+                    truncate_utf8_bytes(&processed_content, req.max_output_bytes);
+                resp.truncated |= post_truncated;
+
+                let effective_candidates = if post_truncated {
+                    extract_explore_referenced_files(&final_content)
+                } else {
+                    candidate_files
+                };
+
+                let mut registered_files = Vec::new();
+                let mut seen_rel = HashSet::new();
+                for candidate in &effective_candidates {
+                    if let Ok((resolved, rel)) =
+                        resolve_contained_existing(&self.workspace, candidate)
+                    {
+                        if !seen_rel.insert(rel.clone()) {
+                            continue;
+                        }
+                        let Ok(meta) = resolved.metadata() else {
+                            continue;
+                        };
+                        if meta.is_file() && meta.len() <= MAX_EXPLORE_REGISTER_FILE_BYTES {
+                            if let Ok(full_bytes) = fs::read(&resolved) {
+                                self.read_registry.register_read(&rel, &full_bytes);
+                                registered_files.push(rel);
+                            }
+                        }
+                    }
+                }
+
+                resp.content = Some(final_content);
+                resp.referenced_files = registered_files;
+                resp.stamped_hashlines = stamped;
+            }
+        }
+
+        (
+            serde_json::to_value(resp).unwrap_or_else(|_| json!({})),
+            false,
+            None,
+        )
+    }
 }
 
 fn classify_tool_error(err: &ToolError) -> Option<FailureMode> {
@@ -1617,10 +1848,15 @@ impl AgentRuntime {
         plan_manager.model_size_b = self.config.model_size_b;
         let include_plan_slot = plan_manager.effective_policy() != PlanningPolicy::None;
 
+        let include_explore = self.config.explore.is_enabled_for_workspace(&workspace);
         let mut dispatcher = WorkspaceToolDispatcher::new(workspace, plan_manager)
             .with_write_scope(scope_guard)
             .with_command_executor(self.config.command_executor.clone())
             .with_web_tools(self.config.web_tools.clone())
+            .with_explore(
+                self.config.explore.clone(),
+                self.config.explore_backend.clone(),
+            )
             .with_tool_timeout(self.config.tool_timeout);
         let mut breaker = AntiSpinCircuitBreaker::new(
             self.config.redirection_threshold,
@@ -1638,8 +1874,10 @@ impl AgentRuntime {
             None => None,
         };
 
-        let mut active_descriptors =
-            agent_tool_descriptors_with_command(self.config.command_executor.is_some());
+        let mut active_descriptors = agent_tool_descriptors_with_options(
+            self.config.command_executor.is_some(),
+            include_explore,
+        );
         if let Some(web) = &self.config.web_tools {
             active_descriptors.extend(web.descriptors());
         }

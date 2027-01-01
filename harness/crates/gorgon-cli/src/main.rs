@@ -11,9 +11,9 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use gorgon_agent::{
     parse_plan_markdown, run_benchmark, AgentConfig, AgentError, AgentModelBackend, AgentRunResult,
-    AgentRuntime, BenchmarkOptions, BenchmarkStage, CriticScorer, HttpCriticScorer, OpenAiBackend,
-    PlanItem, PlanningPolicy, ReasoningEffort, RunStatus, ScriptedBackend, StatefulBackend,
-    TtsConfig, TtsOrchestrator, TtsTelemetry, WriteScopePolicy,
+    AgentRuntime, BenchmarkOptions, BenchmarkStage, CriticScorer, ExploreConfig, ExploreMode,
+    HttpCriticScorer, OpenAiBackend, PlanItem, PlanningPolicy, ReasoningEffort, RunStatus,
+    ScriptedBackend, StatefulBackend, TtsConfig, TtsOrchestrator, TtsTelemetry, WriteScopePolicy,
 };
 use gorgon_client::ClientTimeouts;
 use gorgon_tools::{
@@ -495,6 +495,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_rewind: bool,
 
+        /// Explicitly enable the opt-in code-graph `explore` read tool.
+        #[arg(long, default_value_t = false, conflicts_with = "no_explore")]
+        explore: bool,
+
+        /// Explicitly disable the opt-in code-graph `explore` read tool.
+        #[arg(long, default_value_t = false, conflicts_with = "explore")]
+        no_explore: bool,
+
         #[command(flatten)]
         tts: TtsArgs,
     },
@@ -519,6 +527,14 @@ enum Commands {
         /// Reasoning effort forwarded to `gorgon-serve`: none | low | medium | high | xhigh.
         #[arg(long)]
         effort: Option<String>,
+
+        /// Explicitly enable the opt-in code-graph `explore` read tool.
+        #[arg(long, default_value_t = false, conflicts_with = "no_explore")]
+        explore: bool,
+
+        /// Explicitly disable the opt-in code-graph `explore` read tool.
+        #[arg(long, default_value_t = false, conflicts_with = "explore")]
+        no_explore: bool,
     },
 
     /// Run headless POC stress validation and/or MVP coding benchmark suites.
@@ -554,6 +570,16 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         max_turns: usize,
     },
+}
+
+fn resolve_explore_mode(explore: bool, no_explore: bool) -> ExploreMode {
+    if explore {
+        ExploreMode::Enabled
+    } else if no_explore {
+        ExploreMode::Disabled
+    } else {
+        ExploreMode::Auto
+    }
 }
 
 fn parse_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffort>, AgentError> {
@@ -622,6 +648,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             effort,
             transcript,
             no_rewind,
+            explore,
+            no_explore,
             tts,
         } => {
             let step_spec = match &step_file {
@@ -730,6 +758,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
                 rewind_on_failure: !no_rewind,
                 turn_timeout,
                 run_timeout,
+                explore: ExploreConfig {
+                    mode: resolve_explore_mode(explore, no_explore),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
 
@@ -851,6 +883,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
             max_turns,
             planning,
             effort,
+            explore,
+            no_explore,
         } => {
             if max_turns == 0 {
                 return Err(AgentError::InvalidConfig(
@@ -870,6 +904,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, AgentError> {
                 model_name: Some(backend.model.clone()),
                 turn_timeout,
                 run_timeout,
+                explore: ExploreConfig {
+                    mode: resolve_explore_mode(explore, no_explore),
+                    ..Default::default()
+                },
                 ..Default::default()
             });
 
@@ -1209,5 +1247,66 @@ mod tests {
             diff.contains("src/new_file.rs") && diff.contains("+pub fn answer() -> i32 { 42 }"),
             "expected untracked file diff, got:\n{diff}"
         );
+    }
+
+    #[test]
+    fn cli_parses_explore_and_no_explore_flags_and_rejects_conflict() {
+        // Default on run -> Auto
+        let run_default = Cli::try_parse_from(["gorgon", "run", "--prompt", "hi"]).unwrap();
+        match run_default.command {
+            Commands::Run {
+                explore,
+                no_explore,
+                ..
+            } => {
+                assert_eq!(resolve_explore_mode(explore, no_explore), ExploreMode::Auto);
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        // --explore on run -> Enabled
+        let run_enabled =
+            Cli::try_parse_from(["gorgon", "run", "--prompt", "hi", "--explore"]).unwrap();
+        match run_enabled.command {
+            Commands::Run {
+                explore,
+                no_explore,
+                ..
+            } => {
+                assert_eq!(
+                    resolve_explore_mode(explore, no_explore),
+                    ExploreMode::Enabled
+                );
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        // --no-explore on repl -> Disabled
+        let repl_disabled = Cli::try_parse_from(["gorgon", "repl", "--no-explore"]).unwrap();
+        match repl_disabled.command {
+            Commands::Repl {
+                explore,
+                no_explore,
+                ..
+            } => {
+                assert_eq!(
+                    resolve_explore_mode(explore, no_explore),
+                    ExploreMode::Disabled
+                );
+            }
+            _ => panic!("expected Repl command"),
+        }
+
+        // --explore and --no-explore conflict on both run and repl
+        assert!(Cli::try_parse_from([
+            "gorgon",
+            "run",
+            "--prompt",
+            "hi",
+            "--explore",
+            "--no-explore"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["gorgon", "repl", "--explore", "--no-explore"]).is_err());
     }
 }
