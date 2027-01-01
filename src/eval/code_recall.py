@@ -41,7 +41,7 @@ claim it was.
 Tokenization
 ------------
 Python has no code tokenizer any more (retired with #245; the tokenizer is the native
-Swift `swift/gorgon-tok` package), so this module takes an **injected**
+Rust `harness/crates/gorgon-tok` crate), so this module takes an **injected**
 `encode: Callable[[str], Sequence[int]]`. `src.data.tokenize.ByteTokenizer().encode` is the
 offline fixture encoder; `gorgon-tokenize encode --json` is the real one.
 
@@ -61,6 +61,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .code_needle import _split_lines_lf, format_hashline_line, hashline_hash
 from .code_suite import (ScoreRow, make_record, score_rows, summarize_bucketed)
 from .fim_eval import DEFAULT_BUCKETS, bucket_of
 
@@ -394,3 +395,339 @@ def evaluate_code_recall(model, instances: Sequence[RecallInstance], *, batch_si
 
     summary = summarize_bucketed(records, [b[0] for b in buckets])
     return {"records": records, **summary}
+
+
+# --------------------------------------------------------------------------------------- #
+# Verbatim Multi-Line Edit-Hunk vs Hashline Anchor Recall (#599)
+# --------------------------------------------------------------------------------------- #
+
+_BLOCK_START_RE = re.compile(
+    r"^(?:export\s+)?(?:async\s+)?(?:function|interface|class|type|const|let|var)\b"
+)
+
+
+@dataclass(frozen=True)
+class HunkRecallInstance:
+    """One verbatim multi-line edit-hunk recall instance with paired Hashline anchor."""
+
+    id: str
+    context_tokens: np.ndarray
+    old_text_query_tokens: np.ndarray
+    hunk_tokens: np.ndarray
+    anchor_query_tokens: np.ndarray
+    anchor_tokens: np.ndarray
+    hunk_text: str
+    anchor_text: str
+    start_line: int
+    end_line: int
+    n_lines: int
+    distance: int
+    bucket: str
+    source_file: str
+    n_distractor_files: int
+
+
+def _extract_ts_hunks(
+    source: str,
+    *,
+    min_lines: int = 3,
+    max_lines: int = 8,
+) -> List[Tuple[int, int, str]]:
+    """Extract deterministic contiguous `min_lines..max_lines` TypeScript blocks.
+
+    Prefers exported/top-level brace-delimited `function`/`interface`/`class`/`type`/`const`
+    blocks; falls back to contiguous non-blank line windows when no brace block fits.
+    Returns 1-based inclusive `(start_line, end_line, hunk_text)` tuples.
+    """
+    lines = _split_lines_lf(source)
+    if lines and lines[0].startswith("\ufeff"):
+        lines[0] = lines[0][1:]
+    n = len(lines)
+    if n < min_lines:
+        return []
+
+    hunks: List[Tuple[int, int, str]] = []
+    i = 0
+    while i < n:
+        line = lines[i]
+        if _BLOCK_START_RE.match(line) and "{" in line:
+            depth = 0
+            saw_open = False
+            end = i
+            while end < n:
+                cur = lines[end]
+                for ch in cur:
+                    if ch == "{":
+                        depth += 1
+                        saw_open = True
+                    elif ch == "}":
+                        depth -= 1
+                if saw_open and depth <= 0:
+                    break
+                end += 1
+            if saw_open and depth == 0 and end < n:
+                span_len = end - i + 1
+                if min_lines <= span_len <= max_lines:
+                    block = lines[i : end + 1]
+                    if block[0].strip() and block[-1].strip():
+                        hunks.append((i + 1, end + 1, "\n".join(block)))
+                        i = end + 1
+                        continue
+        i += 1
+
+    if hunks:
+        return hunks
+
+    # Fallback: contiguous non-blank windows of `min_lines..max_lines` lines.
+    run_start: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if line.strip():
+            if run_start is None:
+                run_start = idx
+        else:
+            if run_start is not None:
+                run_len = idx - run_start
+                if run_len >= min_lines:
+                    take = min(run_len, max_lines)
+                    hunks.append(
+                        (run_start + 1, run_start + take, "\n".join(lines[run_start : run_start + take]))
+                    )
+                    break
+                run_start = None
+    if not hunks and run_start is not None:
+        run_len = n - run_start
+        if run_len >= min_lines:
+            take = min(run_len, max_lines)
+            hunks.append(
+                (run_start + 1, run_start + take, "\n".join(lines[run_start : run_start + take]))
+            )
+    return hunks
+
+
+def _render_hashline_file(path: str, text: str, *, hash_len: int = 4) -> Tuple[List[str], List[str]]:
+    """Render a file as a Hashline-anchored `read` output, returning `(lines, line_hashes)`."""
+    raw_lines = _split_lines_lf(text)
+    rendered: List[str] = [f"// read {path}"]
+    hashes: List[str] = []
+    for idx, line in enumerate(raw_lines, start=1):
+        h, fmt = format_hashline_line(idx, line, hash_len=hash_len)
+        hashes.append(h)
+        rendered.append(fmt)
+    return rendered, hashes
+
+
+def build_verbatim_hunk_instances(
+    files: Sequence[dict],
+    encode: Encode,
+    rng: np.random.Generator,
+    *,
+    buckets: Sequence[Tuple[str, int, Optional[int]]] = DEFAULT_BUCKETS,
+    min_lines: int = 3,
+    max_lines: int = 8,
+    max_distractor_files: int = 24,
+    hash_len: int = 4,
+    max_instances: Optional[int] = None,
+) -> List[HunkRecallInstance]:
+    """Build paired `old_text` vs. Hashline-anchor recall instances over 3-8 line TS blocks.
+
+    Each instance renders the source file in `#596` Hashline `read` format, appends `k`
+    distractor files/tool outputs until the token distance from the hunk's end lands in the
+    target bucket, and pairs the exact multi-line `old_text` target against its Hashline
+    range anchor (`{start_line}:{start_hash}..{end_line}:{end_hash}`) on the identical
+    context prefix.
+    """
+    if isinstance(min_lines, bool) or not isinstance(min_lines, int) or min_lines < 1:
+        raise ValueError(f"min_lines must be an int >= 1, got {min_lines!r}")
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < min_lines:
+        raise ValueError(f"max_lines must be >= min_lines ({min_lines}), got {max_lines!r}")
+    if (
+        isinstance(max_distractor_files, bool)
+        or not isinstance(max_distractor_files, int)
+        or max_distractor_files < 0
+    ):
+        raise ValueError(f"max_distractor_files must be >= 0, got {max_distractor_files!r}")
+    # Validate hash_len eagerly (raises ValueError outside 2..=4).
+    hashline_hash("", is_first_line=True, hash_len=hash_len)
+
+    by_path = {f["path"]: f["text"] for f in files}
+    paths = sorted(by_path)
+    valid_paths = [p for p in paths if not _tree_sitter_rejects(by_path[p])]
+
+    rendered_files: Dict[str, Tuple[List[str], List[str]]] = {
+        p: _render_hashline_file(p, by_path[p], hash_len=hash_len) for p in valid_paths
+    }
+    encoded_distractors: Dict[str, np.ndarray] = {
+        p: _encode_array(encode, "\n".join(rendered_files[p][0]) + "\n") for p in valid_paths
+    }
+    sep_tokens = _encode_array(encode, "\n")
+    bucket_names = [b[0] for b in buckets]
+
+    instances: List[HunkRecallInstance] = []
+    for source_file in valid_paths:
+        hunks = _extract_ts_hunks(by_path[source_file], min_lines=min_lines, max_lines=max_lines)
+        if not hunks:
+            continue
+
+        rendered_lines, line_hashes = rendered_files[source_file]
+        pool = [p for p in valid_paths if p != source_file]
+
+        for start_line, end_line, hunk_text in hunks:
+            start_hash = line_hashes[start_line - 1]
+            end_hash = line_hashes[end_line - 1]
+            anchor_text = f"{start_line}:{start_hash}..{end_line}:{end_hash}"
+
+            head_text = "\n".join(rendered_lines[: end_line + 1]) + "\n"
+            tail_lines = rendered_lines[end_line + 1 :]
+            tail_text = ("\n".join(tail_lines) + "\n") if tail_lines else ""
+
+            head_tokens = _encode_array(encode, head_text)
+            tail_tokens = (
+                _encode_array(encode, tail_text) if tail_text else np.zeros((0,), dtype=np.int64)
+            )
+            old_text_query_tokens = _encode_array(
+                encode,
+                f"\n// edit {source_file} (lines {start_line}-{end_line}) old_text:\n",
+            )
+            anchor_query_tokens = _encode_array(
+                encode,
+                f"\n// edit {source_file} (lines {start_line}-{end_line}) hashline_anchor: ",
+            )
+            hunk_tokens = _encode_array(encode, hunk_text)
+            anchor_tokens = _encode_array(encode, anchor_text)
+            if head_tokens.size < 1 or hunk_tokens.size < 1 or anchor_tokens.size < 1:
+                continue
+
+            order = [pool[i] for i in rng.permutation(len(pool))] if pool else []
+            order = order[:max_distractor_files]
+
+            for bucket_name in bucket_names:
+                mid_len = int(tail_tokens.size)
+                parts: List[np.ndarray] = [tail_tokens] if tail_tokens.size > 0 else []
+                matched: Optional[HunkRecallInstance] = None
+                for k in range(len(order) + 1):
+                    if k > 0:
+                        block = encoded_distractors[order[k - 1]]
+                        parts.append(sep_tokens)
+                        parts.append(block)
+                        mid_len += int(sep_tokens.size + block.size)
+                    if bucket_of(mid_len, buckets) == bucket_name:
+                        context_tokens = (
+                            np.concatenate([head_tokens] + parts) if parts else head_tokens
+                        )
+                        matched = HunkRecallInstance(
+                            id=f"{source_file}::L{start_line}-{end_line}::{bucket_name}",
+                            context_tokens=context_tokens,
+                            old_text_query_tokens=old_text_query_tokens,
+                            hunk_tokens=hunk_tokens,
+                            anchor_query_tokens=anchor_query_tokens,
+                            anchor_tokens=anchor_tokens,
+                            hunk_text=hunk_text,
+                            anchor_text=anchor_text,
+                            start_line=start_line,
+                            end_line=end_line,
+                            n_lines=end_line - start_line + 1,
+                            distance=mid_len,
+                            bucket=bucket_name,
+                            source_file=source_file,
+                            n_distractor_files=k,
+                        )
+                        break
+                if matched is not None:
+                    instances.append(matched)
+                    if max_instances is not None and len(instances) >= max_instances:
+                        return instances
+    return instances
+
+
+def evaluate_verbatim_hunk_recall(
+    model,
+    instances: Sequence[HunkRecallInstance],
+    *,
+    batch_size: int = 8,
+    pad_id: int = 0,
+    to_numpy=np.asarray,
+    buckets: Sequence[Tuple[str, int, Optional[int]]] = DEFAULT_BUCKETS,
+) -> dict:
+    """Score paired `old_text` vs. `hashline_anchor` recall on identical contexts (#599).
+
+    Returns `{"records", "old_text", "hashline_anchor", "comparison"}`. Empty buckets are
+    reported as `None` (never `0.0`); an empty `instances` sequence raises `ValueError`.
+    """
+    rows: List[ScoreRow] = []
+    owners: List[Tuple[int, str]] = []
+    for i, inst in enumerate(instances):
+        old_prefix = np.concatenate([inst.context_tokens, inst.old_text_query_tokens])
+        rows.append(
+            ScoreRow(
+                tokens=np.concatenate([old_prefix, inst.hunk_tokens]),
+                span_start=int(old_prefix.size),
+                span_len=int(inst.hunk_tokens.size),
+            )
+        )
+        owners.append((i, "old_text"))
+
+        anchor_prefix = np.concatenate([inst.context_tokens, inst.anchor_query_tokens])
+        rows.append(
+            ScoreRow(
+                tokens=np.concatenate([anchor_prefix, inst.anchor_tokens]),
+                span_start=int(anchor_prefix.size),
+                span_len=int(inst.anchor_tokens.size),
+            )
+        )
+        owners.append((i, "hashline_anchor"))
+
+    scored = score_rows(model, rows, pad_id=pad_id, batch_size=batch_size, to_numpy=to_numpy)
+
+    records: List[dict] = []
+    old_records: List[dict] = []
+    anchor_records: List[dict] = []
+    for (i, mode), s in zip(owners, scored):
+        inst = instances[i]
+        rec = make_record(
+            suite="code_recall_verbatim_hunk",
+            id=f"{inst.id}::{mode}",
+            bucket=inst.bucket,
+            distance=inst.distance,
+            n_scored_tokens=s["n_scored_tokens"],
+            ce_nats=s["ce_nats"],
+            token_accuracy=s["token_accuracy"],
+            exact_match=s["exact_match"],
+            meta={
+                "mode": mode,
+                "source_file": inst.source_file,
+                "start_line": inst.start_line,
+                "end_line": inst.end_line,
+                "n_lines": inst.n_lines,
+                "n_distractor_files": inst.n_distractor_files,
+                "anchor_text": inst.anchor_text,
+            },
+        )
+        records.append(rec)
+        if mode == "old_text":
+            old_records.append(rec)
+        else:
+            anchor_records.append(rec)
+
+    bucket_names = [b[0] for b in buckets]
+    old_summary = summarize_bucketed(old_records, bucket_names)
+    anchor_summary = summarize_bucketed(anchor_records, bucket_names)
+
+    old_overall = old_summary["overall"]
+    anchor_overall = anchor_summary["overall"]
+    comparison = {
+        "exact_match_lift": float(
+            anchor_overall["exact_match_rate"] - old_overall["exact_match_rate"]
+        ),
+        "token_accuracy_lift": float(
+            anchor_overall["token_accuracy"] - old_overall["token_accuracy"]
+        ),
+        "ce_delta": float(anchor_overall["ce"] - old_overall["ce"]),
+        "n_instances": len(instances),
+    }
+
+    return {
+        "records": records,
+        "old_text": old_summary,
+        "hashline_anchor": anchor_summary,
+        "comparison": comparison,
+    }

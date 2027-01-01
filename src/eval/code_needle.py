@@ -16,9 +16,11 @@ pass@1 gate.
 The grid, not the scalar, is the point. Results are reported over
 `context_len x depth` (RULER's grid), because a fixed-width recurrent state fails as a
 *shape* — degrading with context length, and asymmetrically in depth — and a single
-averaged retrieval number hides exactly that. `multikey` (plant N needles, query one) adds
-capacity pressure on top of distance. `multivalue` (one key, several values) is
-deliberately out of scope here; it is the natural next variant.
+averaged retrieval number hides exactly that. Beyond `single` and `multikey` (plant N
+needles, query one), the probe supports `multivalue` (one key, N distinct values queried
+in planted order), `var_tracking` (chained TypeScript alias assignments `v0 -> ... -> v_{n-1}`
+across distractor code), and `anchor_copy` (`#596` Hashline `{line}:{hash}| {text}` haystack
+scoring exact `{line}:{hash}` anchor reproduction across `8K-64K` contexts, #599).
 
 Relation to `src/eval/probes.py`
 --------------------------------
@@ -40,6 +42,7 @@ construction and is never scored.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -50,6 +53,15 @@ from .code_suite import ScoreRow, make_record, score_rows, summarize_bucketed
 
 Encode = Callable[[str], Sequence[int]]
 
+#: Supported needle retrieval variants (#221, #599).
+SUPPORTED_VARIANTS: Tuple[str, ...] = (
+    "single",
+    "multikey",
+    "multivalue",
+    "var_tracking",
+    "anchor_copy",
+)
+
 #: RULER's classic depth grid: the needle's fractional position in the haystack.
 DEFAULT_DEPTHS: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
 
@@ -57,11 +69,71 @@ DEFAULT_DEPTHS: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
 #: a real evaluation passes the model's actual context ladder.
 DEFAULT_CONTEXT_LENS: Tuple[int, ...] = (512, 1024, 2048)
 
+#: Hashline anchor-copy context ladder (8K-64K tokens, #599).
+ANCHOR_COPY_CONTEXT_LENS: Tuple[int, ...] = (8192, 16384, 32768, 65536)
+
 #: Production long-context state-drift verification ladder (32k-128k tokens, #462).
 LONG_CONTEXT_DRIFT_LENS: Tuple[int, ...] = (32768, 65536, 131072)
 
 _KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _VALUE_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789"
+
+
+def _validate_hash_len(hash_len: int) -> int:
+    if isinstance(hash_len, bool) or not isinstance(hash_len, int) or not (2 <= hash_len <= 4):
+        raise ValueError(f"hash_len must be an int in [2, 4], got {hash_len!r}")
+    return hash_len
+
+
+def normalize_line_for_hash(line: str, is_first_line: bool = False) -> str:
+    """Normalize a single line prior to Hashline hashing (#596 `gorgon-tools::read.rs`).
+
+    - Strips a leading UTF-8 BOM (`\\uFEFF`) on line 1 (`is_first_line=True`)
+    - Strips trailing `\\r` (`CRLF -> LF`) and trailing horizontal whitespace (`' '`, `'\\t'`)
+    """
+    without_bom = line[1:] if (is_first_line and line.startswith("\ufeff")) else line
+    return without_bom.rstrip(" \t\r")
+
+
+def _display_line_text(line: str, is_first_line: bool = False) -> str:
+    """Strip a leading UTF-8 BOM on line 1 and a single trailing `\\r` for display."""
+    without_bom = line[1:] if (is_first_line and line.startswith("\ufeff")) else line
+    return without_bom[:-1] if without_bom.endswith("\r") else without_bom
+
+
+def _split_lines_lf(text: str) -> List[str]:
+    """Split text on `\\n` (stripping a single trailing `\\r` per line), matching `gorgon-tools::read.rs`."""
+    if not text:
+        return []
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def hashline_hash(line: str, is_first_line: bool = False, *, hash_len: int = 4) -> str:
+    """Deterministic lowercase SHA-256 hex prefix matching `gorgon-tools::read::line_hash`.
+
+    Blank lines normalize to `""` and hash the empty byte slice (`e3b0` for `hash_len=4`).
+    """
+    length = _validate_hash_len(hash_len)
+    normalized = normalize_line_for_hash(line, is_first_line=is_first_line)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:length]
+
+
+def format_hashline_line(
+    line_number: int,
+    line: str,
+    *,
+    hash_len: int = 4,
+) -> Tuple[str, str]:
+    """Format a 1-based line as `{line_number}:{hash}| {display}`, returning `(hash, formatted)`."""
+    if isinstance(line_number, bool) or not isinstance(line_number, int) or line_number < 1:
+        raise ValueError(f"line_number must be an int >= 1, got {line_number!r}")
+    is_first = line_number == 1
+    display = _display_line_text(line, is_first_line=is_first)
+    digest = hashline_hash(line, is_first_line=is_first, hash_len=hash_len)
+    return digest, f"{line_number}:{digest}| {display}"
 
 
 def bucket_name(context_len: int, depth: float) -> str:
@@ -106,6 +178,57 @@ def query_text(key: str) -> str:
     return f'\nconst check = GORGON_NEEDLE_{key};\n// value: "'
 
 
+def multivalue_needle_text(key: str, value: str) -> str:
+    """One planted value registration for the `multivalue` needle variant."""
+    return f'\nGORGON_NEEDLE_{key}.push("{value}");\n'
+
+
+def multivalue_query_text(key: str) -> str:
+    """Trailing query for `multivalue`: expects all bound values comma-separated in order."""
+    return f"\n// all values for GORGON_NEEDLE_{key}: "
+
+
+def var_tracking_root_text(var_name: str, value: str) -> str:
+    """Root binding in a `var_tracking` alias chain."""
+    return f'\nconst {var_name} = "{value}";\n'
+
+
+def var_tracking_hop_text(dst_var: str, src_var: str) -> str:
+    """Intermediate alias hop in a `var_tracking` chain."""
+    return f"\nconst {dst_var} = {src_var};\n"
+
+
+def var_tracking_query_text(terminal_var: str) -> str:
+    """Trailing query for `var_tracking`: resolves `terminal_var` back to the root value."""
+    return f'\nconst check = {terminal_var};\n// value: "'
+
+
+def anchor_copy_needle_line(key: str, value: str) -> str:
+    """Un-anchored target declaration line for the `anchor_copy` Hashline variant."""
+    return f'export const GORGON_ANCHOR_{key} = "{value}";'
+
+
+def anchor_copy_query_text(key: str) -> str:
+    """Trailing query for `anchor_copy`: expects the exact `{line}:{hash}` anchor."""
+    return f"\n// edit anchor for GORGON_ANCHOR_{key}: "
+
+
+def _draw_distinct(
+    rng: np.random.Generator,
+    alphabet: str,
+    length: int,
+    count: int,
+) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    while len(out) < count:
+        item = _draw(rng, alphabet, length)
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _tile_to(blocks: Sequence[np.ndarray], budget: int) -> np.ndarray:
     """Concatenate `blocks` cyclically to exactly `budget` tokens (truncating the last)."""
     if budget <= 0:
@@ -134,33 +257,329 @@ def build_needle_instances(fillers: Sequence[dict], encode: Encode, rng: np.rand
                            depths: Sequence[float] = DEFAULT_DEPTHS,
                            variants: Sequence[str] = ("single",),
                            n_needles: int = 4,
-                           n_per_cell: int = 1) -> List[NeedleInstance]:
+                           n_per_cell: int = 1,
+                           hash_len: int = 4) -> List[NeedleInstance]:
     """Build the `context_len x depth x variant` grid of instances.
 
     A cell whose `context_len` is too small to hold the needles plus the query simply
     produces **no instance** — it is then reported as an empty bucket (`None`), never as a
     zero score. `rng` is explicit, so a seed reproduces the whole grid exactly.
     """
+    _validate_hash_len(hash_len)
     for variant in variants:
-        if variant not in ("single", "multikey"):
-            raise ValueError(f"unknown needle variant {variant!r} (want 'single' or 'multikey')")
+        if variant not in SUPPORTED_VARIANTS:
+            raise ValueError(
+                f"unknown needle variant {variant!r} (want one of {SUPPORTED_VARIANTS})"
+            )
     if n_needles < 1:
         raise ValueError(f"n_needles must be >= 1, got {n_needles}")
+    if any(v in ("multivalue", "var_tracking") for v in variants) and n_needles < 2:
+        raise ValueError(
+            f"n_needles must be >= 2 for multivalue/var_tracking, got {n_needles}"
+        )
 
     blocks = [_encode_array(encode, f["text"]) for f in fillers]
+    filler_lines = [line for f in fillers for line in _split_lines_lf(f["text"])]
     instances: List[NeedleInstance] = []
 
     for context_len in context_lens:
         for depth in depths:
             for variant in variants:
+                eff_needles = n_needles if variant in ("multikey", "multivalue", "var_tracking") else 1
                 for rep in range(n_per_cell):
-                    inst = _build_one(blocks, encode, rng, context_len=int(context_len),
-                                      depth=float(depth), variant=variant,
-                                      n_needles=(n_needles if variant == "multikey" else 1),
-                                      rep=rep)
+                    if variant == "anchor_copy":
+                        inst = _build_anchor_copy(
+                            filler_lines,
+                            encode,
+                            rng,
+                            context_len=int(context_len),
+                            depth=float(depth),
+                            rep=rep,
+                            hash_len=hash_len,
+                        )
+                    elif variant == "multivalue":
+                        inst = _build_multivalue(
+                            blocks,
+                            encode,
+                            rng,
+                            context_len=int(context_len),
+                            depth=float(depth),
+                            n_needles=eff_needles,
+                            rep=rep,
+                        )
+                    elif variant == "var_tracking":
+                        inst = _build_var_tracking(
+                            blocks,
+                            encode,
+                            rng,
+                            context_len=int(context_len),
+                            depth=float(depth),
+                            n_needles=eff_needles,
+                            rep=rep,
+                        )
+                    else:
+                        inst = _build_one(
+                            blocks,
+                            encode,
+                            rng,
+                            context_len=int(context_len),
+                            depth=float(depth),
+                            variant=variant,
+                            n_needles=eff_needles,
+                            rep=rep,
+                        )
                     if inst is not None:
                         instances.append(inst)
     return instances
+
+
+def _build_multivalue(
+    blocks: Sequence[np.ndarray],
+    encode: Encode,
+    rng: np.random.Generator,
+    *,
+    context_len: int,
+    depth: float,
+    n_needles: int,
+    rep: int,
+) -> Optional[NeedleInstance]:
+    key = _draw(rng, _KEY_ALPHABET, 8)
+    values = _draw_distinct(rng, _VALUE_ALPHABET, 12, n_needles)
+    needles = [_encode_array(encode, multivalue_needle_text(key, v)) for v in values]
+    target_value = ", ".join(values)
+    query = _encode_array(encode, multivalue_query_text(key))
+    value_tokens = _encode_array(encode, target_value)
+
+    overhead = int(sum(int(n.size) for n in needles) + query.size + value_tokens.size)
+    budget = context_len - overhead
+    if budget < 1 or value_tokens.size < 1:
+        return None
+
+    haystack = _tile_to(blocks, budget)
+
+    # Compute positions (first anchored at `depth`, rest spread across haystack), sort them,
+    # then assign `values[0..n-1]` in that exact sorted order so `", ".join(values)` always
+    # matches the planted sequence in the haystack.
+    raw_positions: List[Tuple[int, int]] = [(int(round(depth * budget)), 0)]
+    for i in range(1, n_needles):
+        raw_positions.append((int(round(budget * i / (n_needles + 1))), i))
+    raw_positions.sort(key=lambda p: (p[0], p[1]))
+
+    parts: List[np.ndarray] = []
+    total = 0
+    prev = 0
+    anchor_needle_end: Optional[int] = None
+    for idx, (pos, orig_order) in enumerate(raw_positions):
+        chunk = haystack[prev:pos]
+        parts.append(chunk)
+        total += int(chunk.size)
+        prev = pos
+        toks = needles[idx]
+        parts.append(toks)
+        total += int(toks.size)
+        if orig_order == 0:
+            anchor_needle_end = total
+    tail = haystack[prev:]
+    parts.append(tail)
+    total += int(tail.size)
+
+    context = np.concatenate(parts + [query, value_tokens])
+    span_start = total + int(query.size)
+    assert anchor_needle_end is not None
+    distance = span_start - anchor_needle_end
+
+    return NeedleInstance(
+        id=f"{bucket_name(context_len, depth)}_multivalue_{rep:02d}",
+        tokens=context,
+        span_start=span_start,
+        span_len=int(value_tokens.size),
+        bucket=bucket_name(context_len, depth),
+        distance=int(distance),
+        context_len=int(context_len),
+        depth=float(depth),
+        variant="multivalue",
+        key=key,
+        value=target_value,
+        n_needles=n_needles,
+    )
+
+
+def _build_var_tracking(
+    blocks: Sequence[np.ndarray],
+    encode: Encode,
+    rng: np.random.Generator,
+    *,
+    context_len: int,
+    depth: float,
+    n_needles: int,
+    rep: int,
+) -> Optional[NeedleInstance]:
+    var_names = [f"gorgonVar_{tok}" for tok in _draw_distinct(rng, _KEY_ALPHABET, 6, n_needles)]
+    root_value = _draw(rng, _VALUE_ALPHABET, 12)
+    decls = [_encode_array(encode, var_tracking_root_text(var_names[0], root_value))]
+    for i in range(1, n_needles):
+        decls.append(_encode_array(encode, var_tracking_hop_text(var_names[i], var_names[i - 1])))
+    query = _encode_array(encode, var_tracking_query_text(var_names[-1]))
+    value_tokens = _encode_array(encode, root_value)
+
+    overhead = int(sum(int(d.size) for d in decls) + query.size + value_tokens.size)
+    budget = context_len - overhead
+    if budget < 1 or value_tokens.size < 1:
+        return None
+
+    haystack = _tile_to(blocks, budget)
+    start_pos = int(round(depth * budget))
+
+    # Monotonically non-decreasing positions in [start_pos, budget] preserve causal TS order.
+    positions = [
+        start_pos + int(round((budget - start_pos) * i / n_needles))
+        for i in range(n_needles)
+    ]
+
+    parts: List[np.ndarray] = []
+    total = 0
+    prev = 0
+    root_end: Optional[int] = None
+    for i, (pos, toks) in enumerate(zip(positions, decls)):
+        chunk = haystack[prev:pos]
+        parts.append(chunk)
+        total += int(chunk.size)
+        prev = pos
+        parts.append(toks)
+        total += int(toks.size)
+        if i == 0:
+            root_end = total
+    tail = haystack[prev:]
+    parts.append(tail)
+    total += int(tail.size)
+
+    context = np.concatenate(parts + [query, value_tokens])
+    span_start = total + int(query.size)
+    assert root_end is not None
+    distance = span_start - root_end
+
+    return NeedleInstance(
+        id=f"{bucket_name(context_len, depth)}_var_tracking_{rep:02d}",
+        tokens=context,
+        span_start=span_start,
+        span_len=int(value_tokens.size),
+        bucket=bucket_name(context_len, depth),
+        distance=int(distance),
+        context_len=int(context_len),
+        depth=float(depth),
+        variant="var_tracking",
+        key=var_names[-1],
+        value=root_value,
+        n_needles=n_needles,
+    )
+
+
+def _build_anchor_copy(
+    filler_lines: Sequence[str],
+    encode: Encode,
+    rng: np.random.Generator,
+    *,
+    context_len: int,
+    depth: float,
+    rep: int,
+    hash_len: int,
+) -> Optional[NeedleInstance]:
+    if not filler_lines:
+        raise ValueError("_build_anchor_copy(): no filler lines — the haystack fixture is empty")
+
+    key = _draw(rng, _KEY_ALPHABET, 8)
+    raw_value = _draw(rng, _VALUE_ALPHABET, 12)
+    target_raw = anchor_copy_needle_line(key, raw_value)
+    query_tokens = _encode_array(encode, anchor_copy_query_text(key))
+
+    # Minimum possible size: target at line 1 with zero filler lines.
+    h1, fmt1 = format_hashline_line(1, target_raw, hash_len=hash_len)
+    t1 = _encode_array(encode, fmt1 + "\n")
+    a1 = _encode_array(encode, f"1:{h1}")
+    min_overhead = int(t1.size + query_tokens.size + a1.size)
+    if context_len - min_overhead < 1 or a1.size < 1:
+        return None
+
+    target_prefix_budget = int(round(depth * (context_len - min_overhead)))
+    prefix_parts: List[np.ndarray] = []
+    prefix_tok_count = 0
+    n_fill = len(filler_lines)
+
+    while True:
+        ln = len(prefix_parts) + 1
+        _, fmt_line = format_hashline_line(ln, filler_lines[(ln - 1) % n_fill], hash_len=hash_len)
+        line_toks = _encode_array(encode, fmt_line + "\n")
+        if line_toks.size == 0:
+            break
+        if prefix_tok_count + int(line_toks.size) > target_prefix_budget:
+            break
+        prefix_parts.append(line_toks)
+        prefix_tok_count += int(line_toks.size)
+
+    # Place target at `len(prefix_parts) + 1`; pop prefix lines if extra line-number digits
+    # caused overhead to exceed `context_len`.
+    while True:
+        target_line_num = len(prefix_parts) + 1
+        target_hash, target_fmt = format_hashline_line(
+            target_line_num, target_raw, hash_len=hash_len
+        )
+        target_toks = _encode_array(encode, target_fmt + "\n")
+        anchor_str = f"{target_line_num}:{target_hash}"
+        anchor_toks = _encode_array(encode, anchor_str)
+        suffix_budget = (
+            context_len
+            - prefix_tok_count
+            - int(target_toks.size)
+            - int(query_tokens.size)
+            - int(anchor_toks.size)
+        )
+        if suffix_budget >= 0:
+            break
+        if not prefix_parts:
+            return None
+        popped = prefix_parts.pop()
+        prefix_tok_count -= int(popped.size)
+
+    suffix_parts: List[np.ndarray] = []
+    suffix_tok_count = 0
+    ln = target_line_num + 1
+    zero_streak = 0
+    while suffix_tok_count < suffix_budget:
+        _, fmt_line = format_hashline_line(ln, filler_lines[(ln - 1) % n_fill], hash_len=hash_len)
+        line_toks = _encode_array(encode, fmt_line + "\n")
+        if line_toks.size == 0:
+            zero_streak += 1
+            if zero_streak > n_fill * 2:
+                raise ValueError("_build_anchor_copy(): every filler line encodes to zero tokens")
+            ln += 1
+            continue
+        zero_streak = 0
+        take = min(int(line_toks.size), suffix_budget - suffix_tok_count)
+        suffix_parts.append(line_toks[:take])
+        suffix_tok_count += take
+        ln += 1
+
+    context = np.concatenate(
+        prefix_parts + [target_toks] + suffix_parts + [query_tokens, anchor_toks]
+    )
+    needle_end = prefix_tok_count + int(target_toks.size)
+    span_start = int(context.size) - int(anchor_toks.size)
+    distance = span_start - needle_end
+
+    return NeedleInstance(
+        id=f"{bucket_name(context_len, depth)}_anchor_copy_{rep:02d}",
+        tokens=context,
+        span_start=span_start,
+        span_len=int(anchor_toks.size),
+        bucket=bucket_name(context_len, depth),
+        distance=int(distance),
+        context_len=int(context_len),
+        depth=float(depth),
+        variant="anchor_copy",
+        key=key,
+        value=anchor_str,
+        n_needles=1,
+    )
 
 
 def _build_one(blocks: Sequence[np.ndarray], encode: Encode, rng: np.random.Generator, *,
